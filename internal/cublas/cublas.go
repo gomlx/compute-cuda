@@ -3,6 +3,8 @@
 package cublas
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -33,12 +35,48 @@ var (
 	loadErr   error
 )
 
-func libraryCandidates() []string {
-	switch runtime.GOOS {
-	case "windows":
-		return []string{"cublas64_13.dll", "cublas64_12.dll", "cublas64_11.dll"}
-	default:
-		return []string{"libcublas.so.13", "libcublas.so.12", "libcublas.so.11", "libcublas.so"}
+func cublasSearchConfig() dynlib.SearchConfig {
+	if runtime.GOOS == "windows" {
+		stdDirs := []string{}
+		if pf := os.Getenv("ProgramFiles"); pf != "" {
+			stdDirs = append(stdDirs, filepath.Join(pf, "NVIDIA GPU Computing Toolkit", "CUDA", "v*", "bin"))
+		}
+		return dynlib.SearchConfig{
+			DisplayName:     "cuBLAS library",
+			LibNames:        []string{"cublas64_13.dll", "cublas64_12.dll", "cublas64_11.dll"},
+			OverrideEnvVars: []string{"GOMLX_CUDA_LIB_DIR"},
+			LinkerEnvVars:   []string{"PATH"},
+			RootEnvVars:     []string{"CUDA_PATH", "CUDA_HOME", "CUDA_ROOT", "CONDA_PREFIX", "VIRTUAL_ENV"},
+			RootSubdirs:     []string{"bin", `lib\x64`, `Library\bin`},
+			StandardDirs:    stdDirs,
+			Hint:            "Install the NVIDIA CUDA Toolkit (11/12/13) and ensure its bin directory is in CUDA_PATH, GOMLX_CUDA_LIB_DIR, or PATH.",
+		}
+	}
+	targetArch := dynlib.LinuxTargetArch()
+	return dynlib.SearchConfig{
+		DisplayName:     "cuBLAS library",
+		LibNames:        []string{"libcublas.so.13", "libcublas.so.12", "libcublas.so.11", "libcublas.so"},
+		OverrideEnvVars: []string{"GOMLX_CUDA_LIB_DIR"},
+		LinkerEnvVars:   []string{"LD_LIBRARY_PATH"},
+		RootEnvVars:     []string{"CUDA_PATH", "CUDA_HOME", "CUDA_ROOT", "CONDA_PREFIX", "VIRTUAL_ENV"},
+		RootSubdirs: []string{
+			"lib64",
+			"lib",
+			filepath.Join("targets", targetArch, "lib"),
+			filepath.Join("lib", "python*", "site-packages", "nvidia", "cublas", "lib"),
+		},
+		StandardDirs: []string{
+			"/usr/local/cuda/lib64",
+			"/usr/local/cuda/lib",
+			filepath.Join("/usr/local/cuda/targets", targetArch, "lib"),
+			"/usr/local/cuda-*/lib64",
+			filepath.Join("/usr/local/cuda-*/targets", targetArch, "lib"),
+			"/usr/lib/x86_64-linux-gnu",
+			"/usr/lib/aarch64-linux-gnu",
+			"/usr/lib64",
+			"/usr/lib",
+		},
+		Hint: "Install the NVIDIA CUDA Toolkit or cuBLAS runtime library (e.g., libcublas-12-* / libcublas-13-* / cuda-libraries-*), and set CUDA_HOME, GOMLX_CUDA_LIB_DIR, or LD_LIBRARY_PATH to its lib64 directory (e.g., /usr/local/cuda/lib64).",
 	}
 }
 
@@ -51,9 +89,9 @@ func Load() (*API, error) {
 }
 
 func loadInternal() (*API, error) {
-	lib, err := dynlib.Open(libraryCandidates())
+	lib, err := dynlib.OpenWithSearch(cublasSearchConfig())
 	if err != nil {
-		return nil, errors.Wrapf(ErrUnavailable, "loading cuBLAS library: %v", err)
+		return nil, errors.Wrapf(ErrUnavailable, "%v", err)
 	}
 	api := &API{lib: lib}
 	required := []struct {

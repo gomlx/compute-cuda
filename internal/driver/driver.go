@@ -4,6 +4,7 @@ package driver
 
 import (
 	"fmt"
+	"os"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -83,13 +84,43 @@ var (
 	loadErr   error
 )
 
-func libraryCandidates() []string {
-	switch runtime.GOOS {
-	case "windows":
-		return []string{"nvcuda.dll"}
-	default:
-		return []string{"libcuda.so.1", "libcuda.so"}
+func driverSearchConfig() dynlib.SearchConfig {
+	if runtime.GOOS == "windows" {
+		return dynlib.SearchConfig{
+			DisplayName:     "CUDA driver library",
+			LibNames:        []string{"nvcuda.dll"},
+			OverrideEnvVars: []string{"GOMLX_CUDA_LIB_DIR"},
+			LinkerEnvVars:   []string{"PATH"},
+			RootEnvVars:     []string{"CUDA_PATH", "CUDA_HOME", "CUDA_ROOT"},
+			RootSubdirs:     []string{"bin", `lib\x64`},
+			Hint:            "Ensure an NVIDIA GPU and compatible NVIDIA driver are installed (verify with `nvidia-smi`), or set GOMLX_CUDA_LIB_DIR / PATH to the directory containing nvcuda.dll.",
+		}
 	}
+	return dynlib.SearchConfig{
+		DisplayName:     "CUDA driver library",
+		LibNames:        []string{"libcuda.so.1", "libcuda.so"},
+		OverrideEnvVars: []string{"GOMLX_CUDA_LIB_DIR"},
+		LinkerEnvVars:   []string{"LD_LIBRARY_PATH"},
+		RootEnvVars:     []string{"CUDA_PATH", "CUDA_HOME", "CUDA_ROOT"},
+		RootSubdirs:     []string{"lib64", "lib"},
+		StandardDirs: []string{
+			"/usr/lib/x86_64-linux-gnu",
+			"/usr/lib/aarch64-linux-gnu",
+			"/usr/lib/wsl/lib",
+			"/usr/lib64",
+			"/usr/lib",
+			"/usr/local/nvidia/lib64",
+			"/usr/local/nvidia/lib",
+		},
+		Hint: "Ensure an NVIDIA GPU and compatible NVIDIA driver are installed (verify with `nvidia-smi`), or set GOMLX_CUDA_LIB_DIR or LD_LIBRARY_PATH to the directory containing libcuda.so.1.",
+	}
+}
+
+func formatCUDAVisibleDevices() string {
+	if val, ok := os.LookupEnv("CUDA_VISIBLE_DEVICES"); ok {
+		return fmt.Sprintf("%q", val)
+	}
+	return "(not set)"
 }
 
 // Load lazily opens the CUDA Driver library, binds core Driver API symbols, and calls cuInit(0).
@@ -102,9 +133,9 @@ func Load() (*API, error) {
 }
 
 func loadInternal() (*API, error) {
-	lib, err := dynlib.Open(libraryCandidates())
+	lib, err := dynlib.OpenWithSearch(driverSearchConfig())
 	if err != nil {
-		return nil, errors.Wrapf(ErrDriverUnavailable, "loading CUDA driver library: %v", err)
+		return nil, errors.Wrapf(ErrDriverUnavailable, "%v", err)
 	}
 
 	api := &API{lib: lib}
@@ -122,10 +153,21 @@ func loadInternal() (*API, error) {
 	}
 
 	if res := api.cuInit(0); res != Success {
-		if res == ErrorNoDevice || res == ErrorInsufficientDriver {
-			return nil, errors.Wrapf(ErrDriverUnavailable, "%v", api.resultErr("cuInit", res))
+		resErr := api.resultErr("cuInit", res)
+		switch res {
+		case ErrorNoDevice:
+			return nil, errors.Wrapf(ErrDriverUnavailable,
+				"no CUDA-capable GPU detected during cuInit (loaded %q; CUDA_VISIBLE_DEVICES=%s): %v. "+
+					"Verify that an NVIDIA GPU is present and accessible with `nvidia-smi`, and check CUDA_VISIBLE_DEVICES",
+				lib.Path(), formatCUDAVisibleDevices(), resErr)
+		case ErrorInsufficientDriver:
+			return nil, errors.Wrapf(ErrDriverUnavailable,
+				"installed NVIDIA driver is insufficient for this CUDA runtime (loaded %q): %v. "+
+					"Update the NVIDIA GPU driver and verify with `nvidia-smi`",
+				lib.Path(), resErr)
+		default:
+			return nil, resErr
 		}
-		return nil, api.resultErr("cuInit", res)
 	}
 
 	var ver int32

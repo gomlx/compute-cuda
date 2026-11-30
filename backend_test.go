@@ -63,10 +63,24 @@ func TestBackendRegistrationAndConfig(t *testing.T) {
 	bDev0 := newBackendOrSkip(t, "device=0")
 	bDev0.Finalize()
 
-	for _, badCfg := range []string{"unknown_opt", "device=", "device=-1", "device=abc", "device=99"} {
+	for _, badCfg := range []string{"unknown_opt", "device=", "device=-1", "device=abc"} {
 		if _, err := cudabackend.New(badCfg); err == nil {
 			t.Errorf("New(%q): expected error, got nil", badCfg)
 		}
+	}
+
+	// Out-of-range device ordinal should return a clear error listing valid range, env var, and available devices.
+	_, err = cudabackend.New("device=99")
+	if err == nil {
+		t.Errorf("New(%q): expected error, got nil", "device=99")
+	} else {
+		msg := err.Error()
+		for _, want := range []string{"requested device=99", "valid range: 0..", "CUDA_VISIBLE_DEVICES", "device 0:"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("New(\"device=99\") error missing %q:\n%s", want, msg)
+			}
+		}
+		t.Logf("Out-of-range device error:\n%s", msg)
 	}
 }
 

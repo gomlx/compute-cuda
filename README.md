@@ -1,20 +1,91 @@
 # compute-cuda
 
 > [!NOTE]
-> **Work in Progress:** This repository is currently under early development and is not yet ready for use.
+> **Experimental:** This backend is freshly made and experimental. It passes the full `compute/support/backendtest` compliance suite and real-model parity tests (BERT/MiniLM/BGE FP32 & GGUF embedders, Timestral, Qwen 3.5 4B, Gemma 4 E4B, KaLM-Gemma3 12B), while performance tuning and API refinements are still ongoing.
 
-`github.com/gomlx/compute-cuda` is a Pure-Go (`CGO_ENABLED=0`) direct CUDA compute backend for [GoMLX](https://github.com/gomlx/gomlx) / [`github.com/gomlx/compute`](https://github.com/gomlx/compute).
+`github.com/gomlx/compute-cuda` is a **Pure-Go (`CGO_ENABLED=0`) direct CUDA compute backend** (`package cudabackend`, registered as `"cuda"`) for [GoMLX](https://github.com/gomlx/gomlx) / [`github.com/gomlx/compute`](https://github.com/gomlx/compute).
 
-See [`docs/Plan.md`](./docs/Plan.md) for the architecture plan.
+It dynamically loads NVIDIA's Driver API (`libcuda.so.1` / `nvcuda.dll`) and cuBLAS (`libcublas.so.*` / `cublas64_*.dll`) at runtime without CGo or a build-time CUDA Toolkit, and executes precompiled embedded PTX kernels (`compute_75`) directly on NVIDIA GPUs.
 
-## Acknowledgments
+## Key Features
 
-This backend builds upon CUDA kernels adapted from:
-- [llama.cpp (`ggml-cuda`)](https://github.com/ggml-org/llama.cpp) (MIT License)
-- [HuggingFace Candle (`candle-kernels`)](https://github.com/huggingface/candle) (Apache-2.0 / MIT License)
+- **Pure Go (`CGO_ENABLED=0`)**: Zero CGo, zero C/C++ compiler or `nvcc` required at build time.
+- **Native Dynamic Shapes (`DynamicShapesNative`)**: Runs variable batch sizes and sequence lengths with zero JIT recompilation stalls.
+- **Broad NVIDIA GPU Support**: Precompiled `compute_75` PTX supports Turing (`sm_75`, e.g., RTX 2080 Ti) through Blackwell (`sm_120`, e.g., RTX 5090), with native `BFloat16`/`Float16` Tensor Cores on Ampere+ (`cc >= 80`) and transparent software `BFloat16` adaptation on Turing (`cc < 80`).
+- **Full `StandardOps`, Control Flow & `FusedOps`**:
+  - Element-wise, broadcasting, shape/slicing/indexing, reductions, scans, RNG (`Philox`, `ThreeFry`, `SplitMix64`), `DotGeneral` (cuBLAS), `ConvGeneral` (`im2col`+cuBLAS & direct), pooling, BatchNorm, and closures/control flow (`Call`, `If`, `While`, `Sort`).
+  - Transformer fused ops: all 12 activations/VJP (including `SwiGLU`), `FusedSoftmax`, `FusedLayerNorm`/VJP, `FusedDense`/VJP, `FusedAttentionQKVProjection`, FlashAttention-style online-softmax `FusedScaledDotProductAttention`, and `FusedTopK`.
+  - Quantized ops: `QuantizedGather`, `FusedQuantizedDense`, and `FusedQuantizedDenseVJP` across `QuantLinear`, `QuantNF4`, and all 12 GGML/GGUF formats (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`), with GPU dequantization + cuBLAS Tensor Core prefill for `M >= 16`.
+- **Stream-Ordered VRAM Pool & Zero-Copy Views**: Uses CUDA 11.2+ `cuMemAllocAsync`/`cuMemFreeAsync` stream-ordered memory pools, ref-counted zero-copy views (`Reshape`, `Bitcast`, `Identity`, contiguous `Transpose`/`BroadcastInDim`/`Slice`), and in-place buffer donation reuse.
 
-See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for full copyright and license details.
+## Usage
+
+### With GoMLX Default Backends
+
+On Linux (`amd64`/`arm64`) and Windows (`amd64`), `"cuda"` is included automatically when importing GoMLX's default backends (exclude at build time with `-tags=nocuda`):
+
+```go
+import (
+	"github.com/gomlx/compute"
+	_ "github.com/gomlx/gomlx/backends/default"
+)
+```
+
+Select it at runtime via `GOMLX_BACKEND`:
+
+```bash
+export GOMLX_BACKEND=cuda
+# Or target a specific GPU ordinal:
+export GOMLX_BACKEND="cuda:device=1"
+```
+
+### Direct Import (Pure-Go Binary)
+
+Import `compute-cuda` directly alongside `gobackend` (or alone) for a `CGO_ENABLED=0` binary without XLA/ONNX dependencies:
+
+```go
+import (
+	"github.com/gomlx/compute"
+	_ "github.com/gomlx/compute-cuda"
+)
+```
+
+## Runtime Requirements & Library Discovery
+
+At runtime, the host needs:
+1. An NVIDIA GPU (`sm_75` / Turing or newer) with a compatible NVIDIA driver (`libcuda.so.1` on Linux, `nvcuda.dll` on Windows).
+2. NVIDIA cuBLAS (`libcublas.so.13`, `libcublas.so.12`, `libcublas.so.11`, or `libcublas.so` on Linux; `cublas64_13.dll` / `12` / `11` on Windows) for dense matrix multiplication (`DotGeneral`, `FusedDense`, `ConvGeneral`, GGML prefill).
+
+Libraries are searched in order:
+1. `GOMLX_CUDA_LIB_DIR` (explicit directory override list, searched first).
+2. OS dynamic linker paths (`LD_LIBRARY_PATH`, `/etc/ld.so.cache`, system dirs on Linux; `PATH` / `System32` on Windows).
+3. `CUDA_PATH`, `CUDA_HOME`, `CUDA_ROOT` (and `CONDA_PREFIX`, `VIRTUAL_ENV` for cuBLAS).
+4. Standard OS and versioned CUDA Toolkit directories (e.g. `/usr/local/cuda/lib64`, `/usr/local/cuda-*/lib64` newest-first, `/usr/lib/wsl/lib` on WSL2, `/usr/lib/x86_64-linux-gnu`).
+
+Standard NVIDIA `CUDA_VISIBLE_DEVICES` is respected by the CUDA driver and reported in device-not-found diagnostics.
+
+## Limitations
+
+- `FFT` is not yet implemented (returns `compute.ErrNotImplemented`).
+- `HasSharedBuffers()` is `false` (discrete GPU VRAM; transfers use async H2D/D2H streams).
+- Native sub-byte dtypes (`Int2`, `Uint2`, `Int4`, `Uint4`) are supported via `Quantization.PackedDType` on `Uint8` tensors rather than standalone `DTypes`.
+- Memory offloading / weight streaming (models larger than VRAM) is planned for future work.
+
+## Development & Testing
+
+```bash
+# Pure-Go build & full compliance test suite
+CGO_ENABLED=0 go test -v ./...
+
+# Concurrency / race detector verification
+go test -race ./...
+
+# Regenerate embedded PTX kernels after editing kernels/gomlx/*.cu (requires nvcc)
+go generate ./internal/ptx
+```
+
+See [`docs/Plan.md`](./docs/Plan.md) for the architecture plan, benchmarks, and design decisions log.
 
 ## License
 
-This project is licensed under the Apache License, Version 2.0. See [LICENSE](./LICENSE) for details.
+This project is licensed under the Apache License, Version 2.0. See [LICENSE](./LICENSE) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for details.

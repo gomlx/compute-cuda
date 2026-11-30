@@ -14,6 +14,7 @@ package cudabackend
 
 import (
 	"fmt"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -118,11 +119,15 @@ func New(config string) (compute.Backend, error) {
 	if err != nil {
 		return nil, err
 	}
-	if devCount == 0 {
-		return nil, errors.Wrap(driver.ErrDriverUnavailable, "no CUDA devices found")
+	cudaVisible := "(not set)"
+	if v, ok := os.LookupEnv("CUDA_VISIBLE_DEVICES"); ok {
+		cudaVisible = fmt.Sprintf("%q", v)
 	}
-	if cfg.deviceOrdinal >= devCount {
-		return nil, errors.Errorf("cuda backend: requested device=%d, but only %d CUDA device(s) available", cfg.deviceOrdinal, devCount)
+	if devCount == 0 {
+		return nil, errors.Wrapf(driver.ErrDriverUnavailable,
+			"no CUDA-capable GPU devices found (driver %s loaded from %q; CUDA_VISIBLE_DEVICES=%s). "+
+				"Verify that an NVIDIA GPU is present and visible with `nvidia-smi`, and check CUDA_VISIBLE_DEVICES",
+			api.DriverVersionString(), api.LibraryPath(), cudaVisible)
 	}
 
 	deviceInfos := make([]driver.DeviceInfo, devCount)
@@ -132,6 +137,16 @@ func New(config string) (compute.Backend, error) {
 			return nil, errors.Wrapf(err, "querying CUDA device %d", i)
 		}
 		deviceInfos[i] = info
+	}
+
+	if cfg.deviceOrdinal >= devCount {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "cuda backend: requested device=%d, but only %d CUDA device(s) available (valid range: 0..%d; CUDA_VISIBLE_DEVICES=%s):",
+			cfg.deviceOrdinal, devCount, devCount-1, cudaVisible)
+		for i, info := range deviceInfos {
+			fmt.Fprintf(&sb, "\n  - device %d: %s", i, info.String())
+		}
+		return nil, errors.New(sb.String())
 	}
 
 	devCtx, err := driver.RetainDeviceContext(api, cfg.deviceOrdinal)
