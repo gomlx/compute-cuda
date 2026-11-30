@@ -17,9 +17,11 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/gomlx/compute"
+	"github.com/gomlx/compute-cuda/internal/cublas"
 	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/dtypes"
@@ -85,6 +87,9 @@ type Backend struct {
 	api          *driver.API
 	devCtx       *driver.DeviceContext
 	ptxReg       *ptx.Registry
+	cublasMu     sync.Mutex
+	cublasAPI    *cublas.API
+	cublasHandle cublas.Handle
 	deviceInfos  []driver.DeviceInfo
 	capabilities compute.Capabilities
 
@@ -234,6 +239,8 @@ func New(config string) (compute.Backend, error) {
 			compute.OpTypeCumSum:           true,
 			compute.OpTypeCumMax:           true,
 			compute.OpTypeRNGBitGenerator:  true,
+			// Linear algebra
+			compute.OpTypeDotGeneral: true,
 		},
 		RNGAlgorithms: map[compute.RNGAlgorithm]bool{
 			compute.RNGDefault:    true,
@@ -380,7 +387,18 @@ func (b *Backend) Finalize() {
 		for _, exec := range b.execTracker.Drain() {
 			exec.Finalize()
 		}
-		// Unload cached CUDA modules and free all live GPU buffers BEFORE releasing the primary context.
+		// Unload cached CUDA modules, destroy cuBLAS handle, and free all live GPU buffers BEFORE releasing the primary context.
+		b.cublasMu.Lock()
+		blasAPI := b.cublasAPI
+		blasHandle := b.cublasHandle
+		b.cublasHandle = 0
+		b.cublasAPI = nil
+		b.cublasMu.Unlock()
+		if blasAPI != nil && blasHandle != 0 && b.devCtx != nil {
+			_ = b.devCtx.WithContext(func() error {
+				return blasAPI.Destroy(blasHandle)
+			})
+		}
 		if b.ptxReg != nil {
 			b.ptxReg.UnloadAll()
 			b.ptxReg = nil

@@ -550,6 +550,20 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 					owned[proj.id] = true
 				}
 
+			case node.opType == compute.OpTypeDotGeneral:
+				lhsBuf := nodeBufs[node.inputs[0].id]
+				rhsBuf := nodeBufs[node.inputs[1].id]
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execDotGeneralInContext(node, lhsBuf, rhsBuf, outBuf, deviceNum, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
 			default:
 				return errors.Wrapf(compute.ErrNotImplemented, "backend %q: Executable.Execute op %s", BackendName, node.opType)
 			}

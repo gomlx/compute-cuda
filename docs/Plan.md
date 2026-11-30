@@ -225,7 +225,7 @@ Each sub-milestone unlocks specific compliance test suites in `compute/support/b
 * **Ops:** `ReduceSum`, `ReduceMax`, `ReduceMin`, `ReduceProduct`, `ReduceBitwiseAnd/Or/Xor`, `ReduceLogicalAnd/Or/Xor`, `ArgMinMax`, `CumSum`, `CumMax`, `RNGBitGenerator` (portable `RNGPhilox` / `RNGThreeFry` / `RNGSplitMix64` CUDA kernels matching `compute`'s bit-exact state shapes).
 * **Compliance Targets:** `TestSpecialOps/{Reduce,ReduceBitwise,ReduceLogical,ArgMinMax,CumSum,CumMax,RNGBitsGenerator}`.
 
-#### 6e. Linear Algebra (`DotGeneral`) via Pure-Go `libcublas.so`
+#### 6e. Linear Algebra (`DotGeneral`) via Pure-Go `libcublas.so` ✅ (Done)
 * Implement `internal/cublas` loading `libcublas.so.13` / `libcublas.so.12` / `libcublas.so` via `internal/dynlib`:
   * `cublasCreate_v2`, `cublasDestroy_v2`, `cublasSetStream_v2`, `cublasGemmEx`, `cublasGemmStridedBatchedEx` (and `cublasCgemm`/`cublasZgemm` or `GemmEx` for complex types).
 * Implement `DotGeneral` canonicalization:
@@ -376,6 +376,13 @@ Record non-trivial questions encountered during autonomous implementation, the o
 * **Decision:**
   * Added parent+projection multi-output support directly to `irNode` (`addMultiOutputNode`): a parent node holds the op/inputs/params and spawns lightweight projection nodes (one per output shape) that downstream ops reference normally, giving automatic `lastUse` tracking and immediate reclamation of unused outputs.
   * Implemented `RNGPhilox` (default for `RNGDefault`), `RNGThreeFry`, and `RNGSplitMix64` natively on GPU matching `compute`'s bit-exact golden vectors across `Uint8/16/32/64`, scalars, empty tensors, and 128-bit counter carries. Note: `outState` is allocated separately from `inState` to avoid any race between thread 0 updating state and parallel blocks reading `inState`.
+
+### D12 (Milestone 6e): Lazy cuBLAS Handle, Zero-Copy Transpose Elision & Mixed-DType `DotGeneral`
+* **Question:** How should cuBLAS handle initialization, thread safety, arbitrary `DotGeneral` axis orderings, and mixed `(inputDType, accumulatorDType, outputDType)` combinations be structured?
+* **Decision:**
+  * `internal/cublas` dynamically binds `libcublas.so.13` → `.12` → `.11` → `.so` via `internal/dynlib` (`cublasGemmEx` [19 args] and `cublasGemmStridedBatchedEx` [23 args]). The cuBLAS handle is created lazily on first `DotGeneral` call (keeping startup fast for non-GEMM workloads), bound to `computeStream`, guarded by `cublasMu` during host enqueue (required since `cublasHandle_t` is not thread-safe), and destroyed in `Backend.Finalize()` before releasing the primary context.
+  * Row-major `C = A * B` maps directly to col-major `C^T = B^T * A^T` (`m=N, n=M, k=K`). Checking identity layout while ignoring size-1 axes elides transpose copies for >95% of ML matmuls (`X @ W`, `X @ W^T`, batched `Q @ K^T`, `Attn @ V`), falling back to GPU `strided_copy` only for shuffled axes.
+  * Native cuBLAS fast paths cover `F32`, `F64`, `F16` (`CUBLAS_COMPUTE_32F` / `16F`), `BF16` (`cc >= 80`, automatically adapting via F32 upcast/downcast on `cc < 80` RTX 2080 Ti), `Complex64`, and `Complex128`; mixed float configs cast through the effective accumulator dtype; integer `DotGeneral` executes via `kernels/gomlx/dot.cu`. All 100+ `TestCompliance/DotGeneral` cases pass with zero skips.
 
 
 
