@@ -1,0 +1,478 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+//
+// Shape manipulation, slicing, padding, iota, gather, scatter, and dynamic slice/update kernels.
+// Compiled to compute_75 PTX for Turing (RTX 2080 Ti) through Blackwell (RTX 5090)+ compatibility.
+
+#include "common.cuh"
+
+// Integer index dtype codes matching internal/ptx/opcodes.go DTypeCode.
+enum IdxDTypeCode : uint32_t {
+    IDX_I8  = 1,
+    IDX_I16 = 2,
+    IDX_I32 = 3,
+    IDX_I64 = 4,
+    IDX_U8  = 5,
+    IDX_U16 = 6,
+    IDX_U32 = 7,
+    IDX_U64 = 8,
+};
+
+__device__ __forceinline__ int64_t load_index_at(const void* base, uint64_t elem_off, uint32_t idx_dt) {
+    switch (idx_dt) {
+        case IDX_I8:  return static_cast<int64_t>(reinterpret_cast<const int8_t*>(base)[elem_off]);
+        case IDX_I16: return static_cast<int64_t>(reinterpret_cast<const int16_t*>(base)[elem_off]);
+        case IDX_I32: return static_cast<int64_t>(reinterpret_cast<const int32_t*>(base)[elem_off]);
+        case IDX_I64: return reinterpret_cast<const int64_t*>(base)[elem_off];
+        case IDX_U8:  return static_cast<int64_t>(reinterpret_cast<const uint8_t*>(base)[elem_off]);
+        case IDX_U16: return static_cast<int64_t>(reinterpret_cast<const uint16_t*>(base)[elem_off]);
+        case IDX_U32: return static_cast<int64_t>(reinterpret_cast<const uint32_t*>(base)[elem_off]);
+        case IDX_U64: return static_cast<int64_t>(reinterpret_cast<const uint64_t*>(base)[elem_off]);
+        default:      return 0;
+    }
+}
+
+// ============================================================================
+// 1. Strided Copy & Strided Write (Transpose, BroadcastInDim, Slice, Reverse, Concatenate)
+// ============================================================================
+
+struct StridedCopySpec {
+    uint64_t dims[MAX_BCAST_RANK];
+    int64_t  strides[MAX_BCAST_RANK];
+    int64_t  base_offset;
+    uint32_t rank;
+    uint32_t _pad;
+};
+
+__device__ __forceinline__ int64_t decode_strided_offset(uint64_t idx, const StridedCopySpec& spec) {
+    int64_t off = spec.base_offset;
+    uint64_t rem = idx;
+    for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {
+        uint64_t dim = spec.dims[d];
+        uint64_t coord = rem % dim;
+        rem /= dim;
+        off += static_cast<int64_t>(coord) * spec.strides[d];
+    }
+    return off;
+}
+
+#define DEFINE_STRIDED_KERNELS(BYTES, T)                                                                         \
+    extern "C" __global__ void strided_copy_b##BYTES(                                                            \
+        const T* in, T* out, uint64_t n, StridedCopySpec spec) {                                                 \
+        uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                               \
+        if (i < n) out[i] = in[decode_strided_offset(i, spec)];                                                  \
+    }                                                                                                            \
+    extern "C" __global__ void strided_write_b##BYTES(                                                           \
+        const T* in, T* out, uint64_t n, StridedCopySpec spec) {                                                 \
+        uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                               \
+        if (i < n) out[decode_strided_offset(i, spec)] = in[i];                                                  \
+    }
+
+DEFINE_STRIDED_KERNELS(1, uint8_t)
+DEFINE_STRIDED_KERNELS(2, uint16_t)
+DEFINE_STRIDED_KERNELS(4, uint32_t)
+DEFINE_STRIDED_KERNELS(8, uint64_t)
+DEFINE_STRIDED_KERNELS(16, double2)
+
+// ============================================================================
+// 2. Pad (edge, interior, and negative cropping)
+// ============================================================================
+
+struct PadSpec {
+    uint64_t out_dims[MAX_BCAST_RANK];
+    uint64_t in_dims[MAX_BCAST_RANK];
+    uint64_t in_strides[MAX_BCAST_RANK];
+    int64_t  start[MAX_BCAST_RANK];
+    uint64_t interior_step[MAX_BCAST_RANK]; // interior + 1 (>= 1)
+    uint32_t rank;
+    uint32_t _pad;
+};
+
+#define DEFINE_PAD_KERNEL(BYTES, T)                                                                              \
+    extern "C" __global__ void pad_b##BYTES(                                                                     \
+        const T* in, const T* fill_ptr, T* out, uint64_t n, PadSpec spec) {                                      \
+        uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                             \
+        if (idx >= n) return;                                                                                    \
+        uint64_t rem = idx;                                                                                      \
+        uint64_t in_off = 0;                                                                                     \
+        bool inside = true;                                                                                      \
+        for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {                                             \
+            uint64_t dim = spec.out_dims[d];                                                                     \
+            int64_t coord = static_cast<int64_t>(rem % dim);                                                     \
+            rem /= dim;                                                                                          \
+            int64_t shifted = coord - spec.start[d];                                                             \
+            int64_t step = static_cast<int64_t>(spec.interior_step[d]);                                          \
+            if (shifted < 0 || (shifted % step) != 0) {                                                          \
+                inside = false;                                                                                  \
+                break;                                                                                           \
+            }                                                                                                    \
+            uint64_t ic = static_cast<uint64_t>(shifted / step);                                                 \
+            if (ic >= spec.in_dims[d]) {                                                                         \
+                inside = false;                                                                                  \
+                break;                                                                                           \
+            }                                                                                                    \
+            in_off += ic * spec.in_strides[d];                                                                   \
+        }                                                                                                        \
+        out[idx] = inside ? in[in_off] : fill_ptr[0];                                                            \
+    }
+
+DEFINE_PAD_KERNEL(1, uint8_t)
+DEFINE_PAD_KERNEL(2, uint16_t)
+DEFINE_PAD_KERNEL(4, uint32_t)
+DEFINE_PAD_KERNEL(8, uint64_t)
+DEFINE_PAD_KERNEL(16, double2)
+
+// ============================================================================
+// 3. Iota
+// ============================================================================
+
+#define DEFINE_IOTA_KERNEL(SUFFIX, T)                                                                            \
+    extern "C" __global__ void iota_##SUFFIX(T* out, uint64_t n, uint64_t axis_dim, uint64_t inner_stride) {     \
+        uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                               \
+        if (i < n) out[i] = static_cast<T>((i / inner_stride) % axis_dim);                                       \
+    }
+
+DEFINE_IOTA_KERNEL(i8, int8_t)
+DEFINE_IOTA_KERNEL(i16, int16_t)
+DEFINE_IOTA_KERNEL(i32, int32_t)
+DEFINE_IOTA_KERNEL(i64, int64_t)
+DEFINE_IOTA_KERNEL(u8, uint8_t)
+DEFINE_IOTA_KERNEL(u16, uint16_t)
+DEFINE_IOTA_KERNEL(u32, uint32_t)
+DEFINE_IOTA_KERNEL(u64, uint64_t)
+DEFINE_IOTA_KERNEL(f32, float)
+DEFINE_IOTA_KERNEL(f64, double)
+
+extern "C" __global__ void iota_f16(uint16_t* out, uint64_t n, uint64_t axis_dim, uint64_t inner_stride) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = f32_to_f16(static_cast<float>((i / inner_stride) % axis_dim));
+}
+extern "C" __global__ void iota_bf16(uint16_t* out, uint64_t n, uint64_t axis_dim, uint64_t inner_stride) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = f32_to_bf16(static_cast<float>((i / inner_stride) % axis_dim));
+}
+extern "C" __global__ void iota_c64(float2* out, uint64_t n, uint64_t axis_dim, uint64_t inner_stride) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = make_float2(static_cast<float>((i / inner_stride) % axis_dim), 0.0f);
+}
+extern "C" __global__ void iota_c128(double2* out, uint64_t n, uint64_t axis_dim, uint64_t inner_stride) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = make_double2(static_cast<double>((i / inner_stride) % axis_dim), 0.0);
+}
+
+// ============================================================================
+// 4. Gather (general XLA Gather)
+// ============================================================================
+
+struct GatherSpec {
+    uint64_t out_dims[MAX_BCAST_RANK];
+    uint64_t op_dims[MAX_BCAST_RANK];
+    uint64_t op_strides[MAX_BCAST_RANK];
+    uint64_t slice_sizes[MAX_BCAST_RANK];
+    uint64_t idx_batch_strides[MAX_BCAST_RANK]; // stride in startIndices per output axis (0 for offset axes)
+    uint64_t idx_vec_stride;                    // stride along indexVectorAxis in startIndices
+    int32_t  out_to_op_offset_axis[MAX_BCAST_RANK]; // >= 0 if output axis is an offset axis, else -1
+    int32_t  start_index_map[MAX_BCAST_RANK];       // maps j in [0..idx_vec_len) -> operand axis
+    uint32_t out_rank;
+    uint32_t op_rank;
+    uint32_t idx_vec_len;
+    uint32_t idx_dt;
+};
+
+#define DEFINE_GATHER_KERNEL(BYTES, T)                                                                           \
+    extern "C" __global__ void gather_b##BYTES(                                                                  \
+        const T* operand, const void* start_indices, T* out, uint64_t n, GatherSpec spec) {                      \
+        uint64_t out_idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                         \
+        if (out_idx >= n) return;                                                                                \
+        uint64_t op_coord[MAX_BCAST_RANK];                                                                       \
+        for (uint32_t d = 0; d < spec.op_rank; ++d) op_coord[d] = 0;                                             \
+        uint64_t idx_base = 0;                                                                                   \
+        uint64_t rem = out_idx;                                                                                  \
+        for (int d = static_cast<int>(spec.out_rank) - 1; d >= 0; --d) {                                         \
+            uint64_t dim = spec.out_dims[d];                                                                     \
+            uint64_t coord = rem % dim;                                                                          \
+            rem /= dim;                                                                                          \
+            int32_t oa = spec.out_to_op_offset_axis[d];                                                          \
+            if (oa >= 0) {                                                                                       \
+                op_coord[oa] = coord;                                                                            \
+            } else {                                                                                             \
+                idx_base += coord * spec.idx_batch_strides[d];                                                   \
+            }                                                                                                    \
+        }                                                                                                        \
+        for (uint32_t j = 0; j < spec.idx_vec_len; ++j) {                                                        \
+            int32_t target = spec.start_index_map[j];                                                            \
+            int64_t raw = load_index_at(start_indices, idx_base + j * spec.idx_vec_stride, spec.idx_dt);         \
+            int64_t max_start = static_cast<int64_t>(spec.op_dims[target] - spec.slice_sizes[target]);           \
+            if (raw < 0) raw = 0;                                                                                \
+            if (raw > max_start) raw = max_start;                                                                \
+            op_coord[target] += static_cast<uint64_t>(raw);                                                      \
+        }                                                                                                        \
+        uint64_t op_off = 0;                                                                                     \
+        for (uint32_t d = 0; d < spec.op_rank; ++d) op_off += op_coord[d] * spec.op_strides[d];                  \
+        out[out_idx] = operand[op_off];                                                                          \
+    }
+
+DEFINE_GATHER_KERNEL(1, uint8_t)
+DEFINE_GATHER_KERNEL(2, uint16_t)
+DEFINE_GATHER_KERNEL(4, uint32_t)
+DEFINE_GATHER_KERNEL(8, uint64_t)
+DEFINE_GATHER_KERNEL(16, double2)
+
+// ============================================================================
+// 5. Scatter (Sum / Max / Min with full atomic safety across all dtypes)
+// ============================================================================
+
+enum ScatterOp : uint32_t {
+    SCATTER_SUM = 0,
+    SCATTER_MAX = 1,
+    SCATTER_MIN = 2,
+};
+
+struct ScatterSpec {
+    uint64_t upd_dims[MAX_BCAST_RANK];
+    uint64_t op_dims[MAX_BCAST_RANK];
+    uint64_t op_strides[MAX_BCAST_RANK];
+    uint64_t idx_batch_strides[MAX_BCAST_RANK]; // stride in scatterIndices per update axis (0 for window axes)
+    uint64_t idx_vec_stride;
+    int32_t  upd_to_op_window_axis[MAX_BCAST_RANK]; // >= 0 if update axis is a window axis, else -1
+    int32_t  scatter_to_op_axis[MAX_BCAST_RANK];    // maps j in [0..idx_vec_len) -> operand axis
+    uint32_t upd_rank;
+    uint32_t op_rank;
+    uint32_t idx_vec_len;
+    uint32_t idx_dt;
+};
+
+__device__ __forceinline__ bool compute_scatter_op_offset(
+    uint64_t upd_idx,
+    const void* scatter_indices,
+    const ScatterSpec& spec,
+    uint64_t& op_off
+) {
+    int64_t op_coord[MAX_BCAST_RANK];
+    for (uint32_t d = 0; d < spec.op_rank; ++d) op_coord[d] = 0;
+    uint64_t idx_base = 0;
+    uint64_t rem = upd_idx;
+    for (int d = static_cast<int>(spec.upd_rank) - 1; d >= 0; --d) {
+        uint64_t dim = spec.upd_dims[d];
+        uint64_t coord = rem % dim;
+        rem /= dim;
+        int32_t oa = spec.upd_to_op_window_axis[d];
+        if (oa >= 0) {
+            op_coord[oa] = static_cast<int64_t>(coord);
+        } else {
+            idx_base += coord * spec.idx_batch_strides[d];
+        }
+    }
+    for (uint32_t j = 0; j < spec.idx_vec_len; ++j) {
+        int32_t target = spec.scatter_to_op_axis[j];
+        int64_t raw = load_index_at(scatter_indices, idx_base + j * spec.idx_vec_stride, spec.idx_dt);
+        op_coord[target] += raw;
+    }
+    op_off = 0;
+    for (uint32_t d = 0; d < spec.op_rank; ++d) {
+        if (op_coord[d] < 0 || op_coord[d] >= static_cast<int64_t>(spec.op_dims[d])) {
+            return false; // XLA scatter ignores out-of-bounds updates
+        }
+        op_off += static_cast<uint64_t>(op_coord[d]) * spec.op_strides[d];
+    }
+    return true;
+}
+
+__device__ __forceinline__ void atomic_combine_f32(float* addr, float val, uint32_t op) {
+    if (op == SCATTER_SUM) {
+        atomicAdd(addr, val);
+        return;
+    }
+    uint32_t* uaddr = reinterpret_cast<uint32_t*>(addr);
+    uint32_t old = *uaddr, assumed;
+    do {
+        assumed = old;
+        float cur = __uint_as_float(assumed);
+        float next = (op == SCATTER_MAX)
+            ? ((isnan(cur) || isnan(val)) ? NAN : (val > cur ? val : cur))
+            : ((isnan(cur) || isnan(val)) ? NAN : (val < cur ? val : cur));
+        old = atomicCAS(uaddr, assumed, __float_as_uint(next));
+    } while (assumed != old);
+}
+
+__device__ __forceinline__ void atomic_combine_f64(double* addr, double val, uint32_t op) {
+    unsigned long long* uaddr = reinterpret_cast<unsigned long long*>(addr);
+    unsigned long long old = *uaddr, assumed;
+    do {
+        assumed = old;
+        double cur = __longlong_as_double(static_cast<long long>(assumed));
+        double next;
+        if (op == SCATTER_SUM) next = cur + val;
+        else if (op == SCATTER_MAX) next = (isnan(cur) || isnan(val)) ? static_cast<double>(NAN) : (val > cur ? val : cur);
+        else next = (isnan(cur) || isnan(val)) ? static_cast<double>(NAN) : (val < cur ? val : cur);
+        old = atomicCAS(uaddr, assumed, static_cast<unsigned long long>(__double_as_longlong(next)));
+    } while (assumed != old);
+}
+
+__device__ __forceinline__ void atomic_combine_u16_float(uint16_t* base, uint64_t off, uint16_t val, uint32_t op, bool is_bf16) {
+    uintptr_t byte_addr = reinterpret_cast<uintptr_t>(base + off);
+    uint32_t shift = static_cast<uint32_t>((byte_addr & 2U) * 8U);
+    uint32_t* word_ptr = reinterpret_cast<uint32_t*>(byte_addr & ~static_cast<uintptr_t>(3U));
+    uint32_t mask = 0xffffU << shift;
+    uint32_t old = *word_ptr, assumed;
+    float fv = is_bf16 ? bf16_to_f32(val) : f16_to_f32(val);
+    do {
+        assumed = old;
+        uint16_t cur16 = static_cast<uint16_t>((assumed >> shift) & 0xffffU);
+        float fc = is_bf16 ? bf16_to_f32(cur16) : f16_to_f32(cur16);
+        float fn;
+        if (op == SCATTER_SUM) fn = fc + fv;
+        else if (op == SCATTER_MAX) fn = (isnan(fc) || isnan(fv)) ? NAN : (fv > fc ? fv : fc);
+        else fn = (isnan(fc) || isnan(fv)) ? NAN : (fv < fc ? fv : fc);
+        uint16_t next16 = is_bf16 ? f32_to_bf16(fn) : f32_to_f16(fn);
+        uint32_t next_word = (assumed & ~mask) | (static_cast<uint32_t>(next16) << shift);
+        old = atomicCAS(word_ptr, assumed, next_word);
+    } while (assumed != old);
+}
+
+template <typename T>
+__device__ __forceinline__ void atomic_combine_sub32(T* base, uint64_t off, T val, uint32_t op) {
+    uintptr_t byte_addr = reinterpret_cast<uintptr_t>(base + off);
+    uint32_t shift = static_cast<uint32_t>((byte_addr & 3U) * 8U);
+    uint32_t* word_ptr = reinterpret_cast<uint32_t*>(byte_addr & ~static_cast<uintptr_t>(3U));
+    uint32_t elem_mask = (sizeof(T) == 1) ? 0xffU : 0xffffU;
+    uint32_t mask = elem_mask << shift;
+    uint32_t old = *word_ptr, assumed;
+    do {
+        assumed = old;
+        uint32_t raw = (assumed >> shift) & elem_mask;
+        T cur = static_cast<T>(raw);
+        T next;
+        if (op == SCATTER_SUM) next = static_cast<T>(cur + val);
+        else if (op == SCATTER_MAX) next = val > cur ? val : cur;
+        else next = val < cur ? val : cur;
+        uint32_t next_word = (assumed & ~mask) | ((static_cast<uint32_t>(next) & elem_mask) << shift);
+        old = atomicCAS(word_ptr, assumed, next_word);
+    } while (assumed != old);
+}
+
+template <typename T>
+__device__ __forceinline__ void atomic_combine_32(T* addr, T val, uint32_t op) {
+    uint32_t* uaddr = reinterpret_cast<uint32_t*>(addr);
+    uint32_t old = *uaddr, assumed;
+    do {
+        assumed = old;
+        T cur = static_cast<T>(assumed);
+        T next = (op == SCATTER_SUM) ? static_cast<T>(cur + val) : (op == SCATTER_MAX ? (val > cur ? val : cur) : (val < cur ? val : cur));
+        old = atomicCAS(uaddr, assumed, static_cast<uint32_t>(next));
+    } while (assumed != old);
+}
+
+template <typename T>
+__device__ __forceinline__ void atomic_combine_64(T* addr, T val, uint32_t op) {
+    unsigned long long* uaddr = reinterpret_cast<unsigned long long*>(addr);
+    unsigned long long old = *uaddr, assumed;
+    do {
+        assumed = old;
+        T cur = static_cast<T>(assumed);
+        T next = (op == SCATTER_SUM) ? static_cast<T>(cur + val) : (op == SCATTER_MAX ? (val > cur ? val : cur) : (val < cur ? val : cur));
+        old = atomicCAS(uaddr, assumed, static_cast<unsigned long long>(next));
+    } while (assumed != old);
+}
+
+extern "C" __global__ void scatter_f32(float* out, const void* idx, const float* upd, uint64_t n, uint32_t op, ScatterSpec s) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t off;
+    if (i < n && compute_scatter_op_offset(i, idx, s, off)) atomic_combine_f32(out + off, upd[i], op);
+}
+extern "C" __global__ void scatter_f64(double* out, const void* idx, const double* upd, uint64_t n, uint32_t op, ScatterSpec s) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t off;
+    if (i < n && compute_scatter_op_offset(i, idx, s, off)) atomic_combine_f64(out + off, upd[i], op);
+}
+extern "C" __global__ void scatter_f16(uint16_t* out, const void* idx, const uint16_t* upd, uint64_t n, uint32_t op, ScatterSpec s) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t off;
+    if (i < n && compute_scatter_op_offset(i, idx, s, off)) atomic_combine_u16_float(out, off, upd[i], op, false);
+}
+extern "C" __global__ void scatter_bf16(uint16_t* out, const void* idx, const uint16_t* upd, uint64_t n, uint32_t op, ScatterSpec s) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t off;
+    if (i < n && compute_scatter_op_offset(i, idx, s, off)) atomic_combine_u16_float(out, off, upd[i], op, true);
+}
+
+#define DEFINE_SCATTER_INT(SUFFIX, T, FN)                                                                        \
+    extern "C" __global__ void scatter_##SUFFIX(                                                                 \
+        T* out, const void* idx, const T* upd, uint64_t n, uint32_t op, ScatterSpec s) {                         \
+        uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                               \
+        uint64_t off;                                                                                            \
+        if (i < n && compute_scatter_op_offset(i, idx, s, off)) FN;                                              \
+    }
+
+DEFINE_SCATTER_INT(i8, int8_t, atomic_combine_sub32<int8_t>(out, off, upd[i], op))
+DEFINE_SCATTER_INT(i16, int16_t, atomic_combine_sub32<int16_t>(out, off, upd[i], op))
+DEFINE_SCATTER_INT(u8, uint8_t, atomic_combine_sub32<uint8_t>(out, off, upd[i], op))
+DEFINE_SCATTER_INT(u16, uint16_t, atomic_combine_sub32<uint16_t>(out, off, upd[i], op))
+DEFINE_SCATTER_INT(i32, int32_t, atomic_combine_32<int32_t>(out + off, upd[i], op))
+DEFINE_SCATTER_INT(u32, uint32_t, atomic_combine_32<uint32_t>(out + off, upd[i], op))
+DEFINE_SCATTER_INT(i64, int64_t, atomic_combine_64<int64_t>(out + off, upd[i], op))
+DEFINE_SCATTER_INT(u64, uint64_t, atomic_combine_64<uint64_t>(out + off, upd[i], op))
+
+extern "C" __global__ void scatter_c64(float2* out, const void* idx, const float2* upd, uint64_t n, uint32_t op, ScatterSpec s) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t off;
+    if (i < n && compute_scatter_op_offset(i, idx, s, off)) {
+        atomicAdd(&out[off].x, upd[i].x);
+        atomicAdd(&out[off].y, upd[i].y);
+    }
+}
+extern "C" __global__ void scatter_c128(double2* out, const void* idx, const double2* upd, uint64_t n, uint32_t op, ScatterSpec s) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t off;
+    if (i < n && compute_scatter_op_offset(i, idx, s, off)) {
+        atomic_combine_f64(&out[off].x, upd[i].x, SCATTER_SUM);
+        atomic_combine_f64(&out[off].y, upd[i].y, SCATTER_SUM);
+    }
+}
+
+// ============================================================================
+// 6. DynamicSlice & DynamicUpdateSlice (GPU-side clamped start indices)
+// ============================================================================
+
+struct DynamicSliceSpec {
+    uint64_t op_dims[MAX_BCAST_RANK];
+    uint64_t op_strides[MAX_BCAST_RANK];
+    uint64_t slice_dims[MAX_BCAST_RANK];
+    uint64_t idx_ptrs[MAX_BCAST_RANK]; // CUdeviceptr to scalar index value for each axis
+    uint32_t rank;
+    uint32_t idx_dt;
+};
+
+__device__ __forceinline__ uint64_t compute_dynamic_slice_op_off(uint64_t slice_idx, const DynamicSliceSpec& spec) {
+    uint64_t op_off = 0;
+    uint64_t rem = slice_idx;
+    for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {
+        uint64_t sdim = spec.slice_dims[d];
+        uint64_t coord = rem % sdim;
+        rem /= sdim;
+        const void* ptr = reinterpret_cast<const void*>(static_cast<uintptr_t>(spec.idx_ptrs[d]));
+        int64_t start = load_index_at(ptr, 0, spec.idx_dt);
+        int64_t max_start = static_cast<int64_t>(spec.op_dims[d] - sdim);
+        if (start < 0) start = 0;
+        if (start > max_start) start = max_start;
+        op_off += (static_cast<uint64_t>(start) + coord) * spec.op_strides[d];
+    }
+    return op_off;
+}
+
+#define DEFINE_DYNSLICE_KERNELS(BYTES, T)                                                                        \
+    extern "C" __global__ void dynamic_slice_b##BYTES(                                                           \
+        const T* operand, T* out, uint64_t n, DynamicSliceSpec spec) {                                           \
+        uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                               \
+        if (i < n) out[i] = operand[compute_dynamic_slice_op_off(i, spec)];                                      \
+    }                                                                                                            \
+    extern "C" __global__ void dynamic_update_slice_b##BYTES(                                                    \
+        T* out, const T* update, uint64_t n, DynamicSliceSpec spec) {                                            \
+        uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                               \
+        if (i < n) out[compute_dynamic_slice_op_off(i, spec)] = update[i];                                       \
+    }
+
+DEFINE_DYNSLICE_KERNELS(1, uint8_t)
+DEFINE_DYNSLICE_KERNELS(2, uint16_t)
+DEFINE_DYNSLICE_KERNELS(4, uint32_t)
+DEFINE_DYNSLICE_KERNELS(8, uint64_t)
+DEFINE_DYNSLICE_KERNELS(16, double2)

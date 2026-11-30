@@ -217,7 +217,7 @@ Each sub-milestone unlocks specific compliance test suites in `compute/support/b
   * Type & control: `ConvertDType`, `Bitcast`, `Identity`, `Where`, `OptimizationBarrier`, `SchedulingBarrier`.
 * **Compliance Targets:** `TestUnaryOps`, `TestBinaryOps`, `TestConvertDType`, `TestBitcast`, `TestBarriers`, `TestSpecialOps/{Identity,Where,Clamp}`.
 
-#### 6c. Shape Manipulation, Slicing & Indexing Ops
+#### 6c. Shape Manipulation, Slicing & Indexing Ops ✅ (Done)
 * **Ops:** `Reshape` (zero-copy alias or D2D copy), `Transpose`, `BroadcastInDim`, `Slice`, `Concatenate`, `Pad` (edge, interior, and negative cropping), `Reverse`, `Iota`, `Gather`, `ScatterSum`, `ScatterMax`, `ScatterMin`, `DynamicSlice`, `DynamicUpdateSlice`.
 * **Compliance Targets:** `TestSpecialOps/{Reshape,Transpose,BroadcastInDim,Slice,Concatenate,Pad,Reverse,Iota,Gather,Scatter,DynamicSlice,DynamicUpdateSlice}`.
 

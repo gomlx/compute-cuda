@@ -23,6 +23,7 @@ type irNode struct {
 	paramName  string
 	constBytes []byte  // host copy of constant payload (uploaded once at Compile)
 	constBuf   *Buffer // pre-uploaded GPU buffer (e.g., from ConstantFromBuffer)
+	data       any     // op-specific immutable parameter struct
 }
 
 // Builder implements compute.Builder for the CUDA backend.

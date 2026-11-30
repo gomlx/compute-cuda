@@ -292,7 +292,8 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 				nodeBufs[node.id] = outBuf
 				owned[node.id] = true
 
-			case node.opType == compute.OpTypeBitcast || node.opType == compute.OpTypeIdentity ||
+			case node.opType == compute.OpTypeBitcast || node.opType == compute.OpTypeReshape ||
+				node.opType == compute.OpTypeIdentity ||
 				node.opType == compute.OpTypeOptimizationBarrier || node.opType == compute.OpTypeSchedulingBarrier:
 				inBuf := nodeBufs[node.inputs[0].id]
 				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
@@ -300,6 +301,178 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 					return err
 				}
 				if err := e.execCopyBytesInContext(inBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeTranspose:
+				inBuf := nodeBufs[node.inputs[0].id]
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execTransposeInContext(node, inBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeBroadcastInDim:
+				inBuf := nodeBufs[node.inputs[0].id]
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execBroadcastInDimInContext(node, inBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeSlice:
+				inBuf := nodeBufs[node.inputs[0].id]
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execSliceInContext(node, inBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeReverse:
+				inBuf := nodeBufs[node.inputs[0].id]
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execReverseInContext(node, inBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeConcatenate:
+				inBufs := make([]*Buffer, len(node.inputs))
+				for i, in := range node.inputs {
+					inBufs[i] = nodeBufs[in.id]
+				}
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execConcatenateInContext(node, inBufs, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypePad:
+				inBuf := nodeBufs[node.inputs[0].id]
+				fillBuf := nodeBufs[node.inputs[1].id]
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execPadInContext(node, inBuf, fillBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeIota:
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execIotaInContext(node, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeGather:
+				opBuf := nodeBufs[node.inputs[0].id]
+				idxBuf := nodeBufs[node.inputs[1].id]
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execGatherInContext(node, opBuf, idxBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeScatterSum || node.opType == compute.OpTypeScatterMax || node.opType == compute.OpTypeScatterMin:
+				outBuf := tryReuseInputLocked(step, node, node.inputs[0])
+				opBuf := nodeBufs[node.inputs[0].id]
+				idxBuf := nodeBufs[node.inputs[1].id]
+				updBuf := nodeBufs[node.inputs[2].id]
+				if outBuf == nil {
+					var err error
+					outBuf, err = b.newDeviceBufferLocked(deviceNum, node.shape)
+					if err != nil {
+						return err
+					}
+				}
+				if opBuf == nil {
+					opBuf = outBuf
+				}
+				if err := e.execScatterInContext(node, opBuf, idxBuf, updBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeDynamicSlice:
+				opBuf := nodeBufs[node.inputs[0].id]
+				startBufs := make([]*Buffer, len(node.inputs)-1)
+				for i := range startBufs {
+					startBufs[i] = nodeBufs[node.inputs[1+i].id]
+				}
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execDynamicSliceInContext(node, opBuf, startBufs, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeDynamicUpdateSlice:
+				outBuf := tryReuseInputLocked(step, node, node.inputs[0])
+				opBuf := nodeBufs[node.inputs[0].id]
+				updBuf := nodeBufs[node.inputs[1].id]
+				startBufs := make([]*Buffer, len(node.inputs)-2)
+				for i := range startBufs {
+					startBufs[i] = nodeBufs[node.inputs[2+i].id]
+				}
+				if outBuf == nil {
+					var err error
+					outBuf, err = b.newDeviceBufferLocked(deviceNum, node.shape)
+					if err != nil {
+						return err
+					}
+				}
+				if opBuf == nil {
+					opBuf = outBuf
+				}
+				if err := e.execDynamicUpdateSliceInContext(opBuf, updBuf, startBufs, outBuf, stream); err != nil {
 					_ = outBuf.finalizeLocked()
 					return err
 				}

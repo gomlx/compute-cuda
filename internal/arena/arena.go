@@ -18,7 +18,7 @@ const (
 	// MaxKernelArgs is the maximum number of arguments supported in a single KernelArgs container.
 	MaxKernelArgs = 24
 	// kernelArgSlabBytes holds aligned inline storage for all scalar and small-struct arguments.
-	kernelArgSlabBytes = 512
+	kernelArgSlabBytes = 1024
 	argAlignBytes      = 8
 )
 
