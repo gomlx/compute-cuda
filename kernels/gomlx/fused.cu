@@ -1,0 +1,1294 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+//
+// Core transformer fused kernels for GoMLX CUDA backend:
+// - FusedActivation / FusedActivationVJP (including SwiGLU)
+// - FusedDense bias+activation epilogue and dBias row-reduction
+// - FusedAttentionQKVProjection split+bias epilogue
+// - FusedSoftmax (arbitrary axis, FP32/FP64 accumulation)
+// - FusedLayerNorm / FusedLayerNormVJP (trailing contiguous rows, FP32/FP64 accumulation)
+// - FusedScaledDotProductAttention (FlashAttention-style online-softmax, BHSD/BSHD, GQA, masks, bias, seqlens)
+// - FusedTopK (all 12 sortable dtypes, lower-index tie-breaking)
+
+#include "common.cuh"
+
+// ActivationType enum values matching compute.ActivationType in github.com/gomlx/compute/ops_fused.go.
+#define ACT_NONE             0U
+#define ACT_RELU             1U
+#define ACT_SIGMOID          2U
+#define ACT_HARD_SIGMOID     3U
+#define ACT_LEAKY_RELU       4U
+#define ACT_SELU             5U
+#define ACT_SILU             6U
+#define ACT_HARD_SWISH       7U
+#define ACT_TANH             8U
+#define ACT_GELU             9U
+#define ACT_GELU_APPROX      10U
+#define ACT_SWIGLU           11U
+
+#define SELU_ALPHA_F32       1.6732632423543772848170429916717f
+#define SELU_SCALE_F32       1.0507009873554804934193349852946f
+#define SELU_ALPHA_F64       1.6732632423543772848170429916717
+#define SELU_SCALE_F64       1.0507009873554804934193349852946
+
+#define SQRT_2_OVER_PI_F32   0.79788456080286535587989211986876f
+#define SQRT_2_OVER_PI_F64   0.79788456080286535587989211986876
+#define INV_SQRT_2_F32       0.70710678118654752440084436210485f
+#define INV_SQRT_2_F64       0.70710678118654752440084436210485
+#define INV_SQRT_2PI_F32     0.39894228040143267793994605993438f
+#define INV_SQRT_2PI_F64     0.39894228040143267793994605993438
+
+// ============================================================================
+// Activation scalar math helpers
+// ============================================================================
+
+__device__ __forceinline__ float apply_act_f32(float x, uint32_t act) {
+    switch (act) {
+        case ACT_NONE:
+            return x;
+        case ACT_RELU:
+            return x > 0.0f ? x : 0.0f;
+        case ACT_SIGMOID:
+            return 1.0f / (1.0f + expf(-x));
+        case ACT_HARD_SIGMOID: {
+            float v = 0.2f * x + 0.5f;
+            return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+        }
+        case ACT_LEAKY_RELU:
+            return x >= 0.0f ? x : 0.3f * x;
+        case ACT_SELU:
+            return x > 0.0f ? SELU_SCALE_F32 * x : SELU_SCALE_F32 * SELU_ALPHA_F32 * expm1f(x);
+        case ACT_SILU:
+            return x / (1.0f + expf(-x));
+        case ACT_HARD_SWISH: {
+            float v = (x + 3.0f) * (1.0f / 6.0f);
+            float c = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+            return x * c;
+        }
+        case ACT_TANH:
+            return tanhf(x);
+        case ACT_GELU:
+            return 0.5f * x * (1.0f + erff(x * INV_SQRT_2_F32));
+        case ACT_GELU_APPROX: {
+            float inner = SQRT_2_OVER_PI_F32 * (x + 0.044715f * x * x * x);
+            return 0.5f * x * (1.0f + tanhf(inner));
+        }
+        default:
+            return x;
+    }
+}
+
+__device__ __forceinline__ double apply_act_f64(double x, uint32_t act) {
+    switch (act) {
+        case ACT_NONE:
+            return x;
+        case ACT_RELU:
+            return x > 0.0 ? x : 0.0;
+        case ACT_SIGMOID:
+            return 1.0 / (1.0 + exp(-x));
+        case ACT_HARD_SIGMOID: {
+            double v = 0.2 * x + 0.5;
+            return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+        }
+        case ACT_LEAKY_RELU:
+            return x >= 0.0 ? x : 0.3 * x;
+        case ACT_SELU:
+            return x > 0.0 ? SELU_SCALE_F64 * x : SELU_SCALE_F64 * SELU_ALPHA_F64 * expm1(x);
+        case ACT_SILU:
+            return x / (1.0 + exp(-x));
+        case ACT_HARD_SWISH: {
+            double v = (x + 3.0) / 6.0;
+            double c = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+            return x * c;
+        }
+        case ACT_TANH:
+            return tanh(x);
+        case ACT_GELU:
+            return 0.5 * x * (1.0 + erf(x * INV_SQRT_2_F64));
+        case ACT_GELU_APPROX: {
+            double inner = SQRT_2_OVER_PI_F64 * (x + 0.044715 * x * x * x);
+            return 0.5 * x * (1.0 + tanh(inner));
+        }
+        default:
+            return x;
+    }
+}
+
+__device__ __forceinline__ float apply_act_vjp_f32(float v, float dy, uint32_t act, uint32_t use_y) {
+    if (use_y) {
+        switch (act) {
+            case ACT_NONE:
+                return dy;
+            case ACT_RELU:
+                return v > 0.0f ? dy : 0.0f;
+            case ACT_SIGMOID:
+                return dy * v * (1.0f - v);
+            case ACT_HARD_SIGMOID:
+                return (v > 0.0f && v < 1.0f) ? (dy * 0.2f) : 0.0f;
+            case ACT_LEAKY_RELU:
+                return v >= 0.0f ? dy : (dy * 0.3f);
+            case ACT_SELU:
+                return v > 0.0f ? (dy * SELU_SCALE_F32) : (dy * (v + SELU_SCALE_F32 * SELU_ALPHA_F32));
+            case ACT_TANH:
+                return dy * (1.0f - v * v);
+            default:
+                return dy;
+        }
+    }
+    switch (act) {
+        case ACT_NONE:
+            return dy;
+        case ACT_RELU:
+            return v > 0.0f ? dy : 0.0f;
+        case ACT_SIGMOID: {
+            float s = 1.0f / (1.0f + expf(-v));
+            return dy * s * (1.0f - s);
+        }
+        case ACT_HARD_SIGMOID:
+            return (v > -2.5f && v < 2.5f) ? (dy * 0.2f) : 0.0f;
+        case ACT_LEAKY_RELU:
+            return v >= 0.0f ? dy : (dy * 0.3f);
+        case ACT_SELU:
+            return v > 0.0f ? (dy * SELU_SCALE_F32) : (dy * SELU_SCALE_F32 * SELU_ALPHA_F32 * expf(v));
+        case ACT_SILU: {
+            float s = 1.0f / (1.0f + expf(-v));
+            return dy * (s + v * s * (1.0f - s));
+        }
+        case ACT_HARD_SWISH:
+            if (v <= -3.0f) return 0.0f;
+            if (v >= 3.0f) return dy;
+            return dy * (v * (1.0f / 3.0f) + 0.5f);
+        case ACT_TANH: {
+            float t = tanhf(v);
+            return dy * (1.0f - t * t);
+        }
+        case ACT_GELU: {
+            float cdf = 0.5f * (1.0f + erff(v * INV_SQRT_2_F32));
+            float pdf = expf(-0.5f * v * v) * INV_SQRT_2PI_F32;
+            return dy * (cdf + v * pdf);
+        }
+        case ACT_GELU_APPROX: {
+            float u = SQRT_2_OVER_PI_F32 * (v + 0.044715f * v * v * v);
+            float th = tanhf(u);
+            float du = SQRT_2_OVER_PI_F32 * (1.0f + 3.0f * 0.044715f * v * v);
+            return dy * (0.5f * (1.0f + th) + 0.5f * v * (1.0f - th * th) * du);
+        }
+        default:
+            return dy;
+    }
+}
+
+__device__ __forceinline__ double apply_act_vjp_f64(double v, double dy, uint32_t act, uint32_t use_y) {
+    if (use_y) {
+        switch (act) {
+            case ACT_NONE:
+                return dy;
+            case ACT_RELU:
+                return v > 0.0 ? dy : 0.0;
+            case ACT_SIGMOID:
+                return dy * v * (1.0 - v);
+            case ACT_HARD_SIGMOID:
+                return (v > 0.0 && v < 1.0) ? (dy * 0.2) : 0.0;
+            case ACT_LEAKY_RELU:
+                return v >= 0.0 ? dy : (dy * 0.3);
+            case ACT_SELU:
+                return v > 0.0 ? (dy * SELU_SCALE_F64) : (dy * (v + SELU_SCALE_F64 * SELU_ALPHA_F64));
+            case ACT_TANH:
+                return dy * (1.0 - v * v);
+            default:
+                return dy;
+        }
+    }
+    switch (act) {
+        case ACT_NONE:
+            return dy;
+        case ACT_RELU:
+            return v > 0.0 ? dy : 0.0;
+        case ACT_SIGMOID: {
+            double s = 1.0 / (1.0 + exp(-v));
+            return dy * s * (1.0 - s);
+        }
+        case ACT_HARD_SIGMOID:
+            return (v > -2.5 && v < 2.5) ? (dy * 0.2) : 0.0;
+        case ACT_LEAKY_RELU:
+            return v >= 0.0 ? dy : (dy * 0.3);
+        case ACT_SELU:
+            return v > 0.0 ? (dy * SELU_SCALE_F64) : (dy * SELU_SCALE_F64 * SELU_ALPHA_F64 * exp(v));
+        case ACT_SILU: {
+            double s = 1.0 / (1.0 + exp(-v));
+            return dy * (s + v * s * (1.0 - s));
+        }
+        case ACT_HARD_SWISH:
+            if (v <= -3.0) return 0.0;
+            if (v >= 3.0) return dy;
+            return dy * (v / 3.0 + 0.5);
+        case ACT_TANH: {
+            double t = tanh(v);
+            return dy * (1.0 - t * t);
+        }
+        case ACT_GELU: {
+            double cdf = 0.5 * (1.0 + erf(v * INV_SQRT_2_F64));
+            double pdf = exp(-0.5 * v * v) * INV_SQRT_2PI_F64;
+            return dy * (cdf + v * pdf);
+        }
+        case ACT_GELU_APPROX: {
+            double u = SQRT_2_OVER_PI_F64 * (v + 0.044715 * v * v * v);
+            double th = tanh(u);
+            double du = SQRT_2_OVER_PI_F64 * (1.0 + 3.0 * 0.044715 * v * v);
+            return dy * (0.5 * (1.0 + th) + 0.5 * v * (1.0 - th * th) * du);
+        }
+        default:
+            return dy;
+    }
+}
+
+// Typed load/store helpers for float types.
+template <typename T>
+__device__ __forceinline__ float load_as_f32(const T* p, uint64_t i);
+template <>
+__device__ __forceinline__ float load_as_f32<float>(const float* p, uint64_t i) { return p[i]; }
+template <>
+__device__ __forceinline__ float load_as_f32<double>(const double* p, uint64_t i) { return static_cast<float>(p[i]); }
+
+// Tag types for Float16 and BFloat16 storage (both uint16_t in memory).
+struct F16Tag {};
+struct BF16Tag {};
+
+template <typename Tag>
+struct HalfIO;
+
+template <>
+struct HalfIO<F16Tag> {
+    __device__ __forceinline__ static float load(const uint16_t* p, uint64_t i) { return f16_to_f32(p[i]); }
+    __device__ __forceinline__ static void store(uint16_t* p, uint64_t i, float v) { p[i] = f32_to_f16(v); }
+};
+
+template <>
+struct HalfIO<BF16Tag> {
+    __device__ __forceinline__ static float load(const uint16_t* p, uint64_t i) { return bf16_to_f32(p[i]); }
+    __device__ __forceinline__ static void store(uint16_t* p, uint64_t i, float v) { p[i] = f32_to_bf16(v); }
+};
+
+// ============================================================================
+// 1. FusedActivation, FusedActivationVJP, SwiGLU, SwiGLUVJP
+// ============================================================================
+
+extern "C" __global__ void fused_act_f32(const float* x, float* out, uint64_t n, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = apply_act_f32(x[idx], act);
+}
+
+extern "C" __global__ void fused_act_f64(const double* x, double* out, uint64_t n, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = apply_act_f64(x[idx], act);
+}
+
+extern "C" __global__ void fused_act_f16(const uint16_t* x, uint16_t* out, uint64_t n, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = f32_to_f16(apply_act_f32(f16_to_f32(x[idx]), act));
+}
+
+extern "C" __global__ void fused_act_bf16(const uint16_t* x, uint16_t* out, uint64_t n, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = f32_to_bf16(apply_act_f32(bf16_to_f32(x[idx]), act));
+}
+
+extern "C" __global__ void fused_swiglu_f32(const float* x, float* out, uint64_t num_rows, uint64_t half_dim) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t total = num_rows * half_dim;
+    if (idx >= total) return;
+    uint64_t row = idx / half_dim;
+    uint64_t col = idx % half_dim;
+    uint64_t base = row * (half_dim * 2ULL);
+    float g = x[base + col];
+    float v = x[base + half_dim + col];
+    out[idx] = (g / (1.0f + expf(-g))) * v;
+}
+
+extern "C" __global__ void fused_swiglu_f64(const double* x, double* out, uint64_t num_rows, uint64_t half_dim) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t total = num_rows * half_dim;
+    if (idx >= total) return;
+    uint64_t row = idx / half_dim;
+    uint64_t col = idx % half_dim;
+    uint64_t base = row * (half_dim * 2ULL);
+    double g = x[base + col];
+    double v = x[base + half_dim + col];
+    out[idx] = (g / (1.0 + exp(-g))) * v;
+}
+
+extern "C" __global__ void fused_swiglu_f16(const uint16_t* x, uint16_t* out, uint64_t num_rows, uint64_t half_dim) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t total = num_rows * half_dim;
+    if (idx >= total) return;
+    uint64_t row = idx / half_dim;
+    uint64_t col = idx % half_dim;
+    uint64_t base = row * (half_dim * 2ULL);
+    float g = f16_to_f32(x[base + col]);
+    float v = f16_to_f32(x[base + half_dim + col]);
+    out[idx] = f32_to_f16((g / (1.0f + expf(-g))) * v);
+}
+
+extern "C" __global__ void fused_swiglu_bf16(const uint16_t* x, uint16_t* out, uint64_t num_rows, uint64_t half_dim) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t total = num_rows * half_dim;
+    if (idx >= total) return;
+    uint64_t row = idx / half_dim;
+    uint64_t col = idx % half_dim;
+    uint64_t base = row * (half_dim * 2ULL);
+    float g = bf16_to_f32(x[base + col]);
+    float v = bf16_to_f32(x[base + half_dim + col]);
+    out[idx] = f32_to_bf16((g / (1.0f + expf(-g))) * v);
+}
+
+extern "C" __global__ void fused_act_vjp_f32(const float* v, const float* dy, float* dx, uint64_t n, uint32_t act, uint32_t use_y) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) dx[idx] = apply_act_vjp_f32(v[idx], dy[idx], act, use_y);
+}
+
+extern "C" __global__ void fused_act_vjp_f64(const double* v, const double* dy, double* dx, uint64_t n, uint32_t act, uint32_t use_y) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) dx[idx] = apply_act_vjp_f64(v[idx], dy[idx], act, use_y);
+}
+
+extern "C" __global__ void fused_act_vjp_f16(const uint16_t* v, const uint16_t* dy, uint16_t* dx, uint64_t n, uint32_t act, uint32_t use_y) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) dx[idx] = f32_to_f16(apply_act_vjp_f32(f16_to_f32(v[idx]), f16_to_f32(dy[idx]), act, use_y));
+}
+
+extern "C" __global__ void fused_act_vjp_bf16(const uint16_t* v, const uint16_t* dy, uint16_t* dx, uint64_t n, uint32_t act, uint32_t use_y) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) dx[idx] = f32_to_bf16(apply_act_vjp_f32(bf16_to_f32(v[idx]), bf16_to_f32(dy[idx]), act, use_y));
+}
+
+extern "C" __global__ void fused_swiglu_vjp_f32(const float* x, const float* dy, float* dx, uint64_t num_rows, uint64_t half_dim) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t total = num_rows * half_dim;
+    if (idx >= total) return;
+    uint64_t row = idx / half_dim;
+    uint64_t col = idx % half_dim;
+    uint64_t base = row * (half_dim * 2ULL);
+    float g = x[base + col];
+    float v = x[base + half_dim + col];
+    float dout = dy[idx];
+    float s = 1.0f / (1.0f + expf(-g));
+    float sw = g * s;
+    float dsw = s + sw * (1.0f - s);
+    dx[base + col] = dout * v * dsw;
+    dx[base + half_dim + col] = dout * sw;
+}
+
+extern "C" __global__ void fused_swiglu_vjp_f64(const double* x, const double* dy, double* dx, uint64_t num_rows, uint64_t half_dim) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t total = num_rows * half_dim;
+    if (idx >= total) return;
+    uint64_t row = idx / half_dim;
+    uint64_t col = idx % half_dim;
+    uint64_t base = row * (half_dim * 2ULL);
+    double g = x[base + col];
+    double v = x[base + half_dim + col];
+    double dout = dy[idx];
+    double s = 1.0 / (1.0 + exp(-g));
+    double sw = g * s;
+    double dsw = s + sw * (1.0 - s);
+    dx[base + col] = dout * v * dsw;
+    dx[base + half_dim + col] = dout * sw;
+}
+
+extern "C" __global__ void fused_swiglu_vjp_f16(const uint16_t* x, const uint16_t* dy, uint16_t* dx, uint64_t num_rows, uint64_t half_dim) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t total = num_rows * half_dim;
+    if (idx >= total) return;
+    uint64_t row = idx / half_dim;
+    uint64_t col = idx % half_dim;
+    uint64_t base = row * (half_dim * 2ULL);
+    float g = f16_to_f32(x[base + col]);
+    float v = f16_to_f32(x[base + half_dim + col]);
+    float dout = f16_to_f32(dy[idx]);
+    float s = 1.0f / (1.0f + expf(-g));
+    float sw = g * s;
+    float dsw = s + sw * (1.0f - s);
+    dx[base + col] = f32_to_f16(dout * v * dsw);
+    dx[base + half_dim + col] = f32_to_f16(dout * sw);
+}
+
+extern "C" __global__ void fused_swiglu_vjp_bf16(const uint16_t* x, const uint16_t* dy, uint16_t* dx, uint64_t num_rows, uint64_t half_dim) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t total = num_rows * half_dim;
+    if (idx >= total) return;
+    uint64_t row = idx / half_dim;
+    uint64_t col = idx % half_dim;
+    uint64_t base = row * (half_dim * 2ULL);
+    float g = bf16_to_f32(x[base + col]);
+    float v = bf16_to_f32(x[base + half_dim + col]);
+    float dout = bf16_to_f32(dy[idx]);
+    float s = 1.0f / (1.0f + expf(-g));
+    float sw = g * s;
+    float dsw = s + sw * (1.0f - s);
+    dx[base + col] = f32_to_bf16(dout * v * dsw);
+    dx[base + half_dim + col] = f32_to_bf16(dout * sw);
+}
+
+// ============================================================================
+// 2. FusedDense Bias+Activation Epilogue, dBias Reduction, QKV Split+Bias
+// ============================================================================
+
+extern "C" __global__ void fused_bias_act_f32(float* out, const float* bias, uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t total = M * N;
+    if (idx >= total) return;
+    float v = out[idx];
+    if (has_bias) v += bias[idx % N];
+    out[idx] = apply_act_f32(v, act);
+}
+
+extern "C" __global__ void fused_bias_act_f64(double* out, const double* bias, uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t total = M * N;
+    if (idx >= total) return;
+    double v = out[idx];
+    if (has_bias) v += bias[idx % N];
+    out[idx] = apply_act_f64(v, act);
+}
+
+extern "C" __global__ void fused_bias_act_f16(uint16_t* out, const uint16_t* bias, uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t total = M * N;
+    if (idx >= total) return;
+    float v = f16_to_f32(out[idx]);
+    if (has_bias) v += f16_to_f32(bias[idx % N]);
+    out[idx] = f32_to_f16(apply_act_f32(v, act));
+}
+
+extern "C" __global__ void fused_bias_act_bf16(uint16_t* out, const uint16_t* bias, uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t total = M * N;
+    if (idx >= total) return;
+    float v = bf16_to_f32(out[idx]);
+    if (has_bias) v += bf16_to_f32(bias[idx % N]);
+    out[idx] = f32_to_bf16(apply_act_f32(v, act));
+}
+
+// Column sum reduction: dBias[n] = sum_{m=0..M-1} dZ[m*N + n], 1 block per column.
+template <typename Acc>
+__device__ __forceinline__ void block_sum_256(Acc* sdata, int tid) {
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void fused_sum_rows_f32(const float* dz, float* dbias, uint64_t M, uint64_t N) {
+    __shared__ float sdata[256];
+    int tid = threadIdx.x;
+    for (uint64_t col = blockIdx.x; col < N; col += gridDim.x) {
+        float acc = 0.0f;
+        for (uint64_t r = tid; r < M; r += 256) acc += dz[r * N + col];
+        sdata[tid] = acc;
+        block_sum_256(sdata, tid);
+        if (tid == 0) dbias[col] = sdata[0];
+    }
+}
+
+extern "C" __global__ void fused_sum_rows_f64(const double* dz, double* dbias, uint64_t M, uint64_t N) {
+    __shared__ double sdata[256];
+    int tid = threadIdx.x;
+    for (uint64_t col = blockIdx.x; col < N; col += gridDim.x) {
+        double acc = 0.0;
+        for (uint64_t r = tid; r < M; r += 256) acc += dz[r * N + col];
+        sdata[tid] = acc;
+        block_sum_256(sdata, tid);
+        if (tid == 0) dbias[col] = sdata[0];
+    }
+}
+
+extern "C" __global__ void fused_sum_rows_f16(const uint16_t* dz, uint16_t* dbias, uint64_t M, uint64_t N) {
+    __shared__ float sdata[256];
+    int tid = threadIdx.x;
+    for (uint64_t col = blockIdx.x; col < N; col += gridDim.x) {
+        float acc = 0.0f;
+        for (uint64_t r = tid; r < M; r += 256) acc += f16_to_f32(dz[r * N + col]);
+        sdata[tid] = acc;
+        block_sum_256(sdata, tid);
+        if (tid == 0) dbias[col] = f32_to_f16(sdata[0]);
+    }
+}
+
+extern "C" __global__ void fused_sum_rows_bf16(const uint16_t* dz, uint16_t* dbias, uint64_t M, uint64_t N) {
+    __shared__ float sdata[256];
+    int tid = threadIdx.x;
+    for (uint64_t col = blockIdx.x; col < N; col += gridDim.x) {
+        float acc = 0.0f;
+        for (uint64_t r = tid; r < M; r += 256) acc += bf16_to_f32(dz[r * N + col]);
+        sdata[tid] = acc;
+        block_sum_256(sdata, tid);
+        if (tid == 0) dbias[col] = f32_to_bf16(sdata[0]);
+    }
+}
+
+// QKV split + optional bias addition.
+extern "C" __global__ void fused_qkv_split_f32(
+    const float* combined, const float* bq, const float* bk, const float* bv,
+    float* q, float* k, float* v,
+    uint64_t M, uint64_t qDim, uint64_t kvDim,
+    uint32_t hasBQ, uint32_t hasBK, uint32_t hasBV
+) {
+    uint64_t totalN = qDim + 2ULL * kvDim;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= M * totalN) return;
+    uint64_t m = idx / totalN;
+    uint64_t col = idx % totalN;
+    float val = combined[idx];
+    if (col < qDim) {
+        if (hasBQ) val += bq[col];
+        q[m * qDim + col] = val;
+    } else if (col < qDim + kvDim) {
+        uint64_t c = col - qDim;
+        if (hasBK) val += bk[c];
+        k[m * kvDim + c] = val;
+    } else {
+        uint64_t c = col - qDim - kvDim;
+        if (hasBV) val += bv[c];
+        v[m * kvDim + c] = val;
+    }
+}
+
+extern "C" __global__ void fused_qkv_split_f64(
+    const double* combined, const double* bq, const double* bk, const double* bv,
+    double* q, double* k, double* v,
+    uint64_t M, uint64_t qDim, uint64_t kvDim,
+    uint32_t hasBQ, uint32_t hasBK, uint32_t hasBV
+) {
+    uint64_t totalN = qDim + 2ULL * kvDim;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= M * totalN) return;
+    uint64_t m = idx / totalN;
+    uint64_t col = idx % totalN;
+    double val = combined[idx];
+    if (col < qDim) {
+        if (hasBQ) val += bq[col];
+        q[m * qDim + col] = val;
+    } else if (col < qDim + kvDim) {
+        uint64_t c = col - qDim;
+        if (hasBK) val += bk[c];
+        k[m * kvDim + c] = val;
+    } else {
+        uint64_t c = col - qDim - kvDim;
+        if (hasBV) val += bv[c];
+        v[m * kvDim + c] = val;
+    }
+}
+
+extern "C" __global__ void fused_qkv_split_f16(
+    const uint16_t* combined, const uint16_t* bq, const uint16_t* bk, const uint16_t* bv,
+    uint16_t* q, uint16_t* k, uint16_t* v,
+    uint64_t M, uint64_t qDim, uint64_t kvDim,
+    uint32_t hasBQ, uint32_t hasBK, uint32_t hasBV
+) {
+    uint64_t totalN = qDim + 2ULL * kvDim;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= M * totalN) return;
+    uint64_t m = idx / totalN;
+    uint64_t col = idx % totalN;
+    float val = f16_to_f32(combined[idx]);
+    if (col < qDim) {
+        if (hasBQ) val += f16_to_f32(bq[col]);
+        q[m * qDim + col] = f32_to_f16(val);
+    } else if (col < qDim + kvDim) {
+        uint64_t c = col - qDim;
+        if (hasBK) val += f16_to_f32(bk[c]);
+        k[m * kvDim + c] = f32_to_f16(val);
+    } else {
+        uint64_t c = col - qDim - kvDim;
+        if (hasBV) val += f16_to_f32(bv[c]);
+        v[m * kvDim + c] = f32_to_f16(val);
+    }
+}
+
+extern "C" __global__ void fused_qkv_split_bf16(
+    const uint16_t* combined, const uint16_t* bq, const uint16_t* bk, const uint16_t* bv,
+    uint16_t* q, uint16_t* k, uint16_t* v,
+    uint64_t M, uint64_t qDim, uint64_t kvDim,
+    uint32_t hasBQ, uint32_t hasBK, uint32_t hasBV
+) {
+    uint64_t totalN = qDim + 2ULL * kvDim;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= M * totalN) return;
+    uint64_t m = idx / totalN;
+    uint64_t col = idx % totalN;
+    float val = bf16_to_f32(combined[idx]);
+    if (col < qDim) {
+        if (hasBQ) val += bf16_to_f32(bq[col]);
+        q[m * qDim + col] = f32_to_bf16(val);
+    } else if (col < qDim + kvDim) {
+        uint64_t c = col - qDim;
+        if (hasBK) val += bf16_to_f32(bk[c]);
+        k[m * kvDim + c] = f32_to_bf16(val);
+    } else {
+        uint64_t c = col - qDim - kvDim;
+        if (hasBV) val += bf16_to_f32(bv[c]);
+        v[m * kvDim + c] = f32_to_bf16(val);
+    }
+}
+
+// ============================================================================
+// 3. FusedSoftmax (1 block per slice, blockDim.x = 256)
+// ============================================================================
+
+template <typename Acc>
+__device__ __forceinline__ void block_max_256(Acc* sdata, int tid) {
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            Acc a = sdata[tid];
+            Acc b = sdata[tid + s];
+            sdata[tid] = (b > a || isnan(b)) ? b : a;
+        }
+        __syncthreads();
+    }
+}
+
+template <typename T, typename Acc, bool IsF16, bool IsBF16>
+__device__ __forceinline__ Acc load_norm_val(const T* p, uint64_t idx) {
+    if constexpr (IsF16) return static_cast<Acc>(f16_to_f32(p[idx]));
+    else if constexpr (IsBF16) return static_cast<Acc>(bf16_to_f32(p[idx]));
+    else return static_cast<Acc>(p[idx]);
+}
+
+template <typename T, typename Acc, bool IsF16, bool IsBF16>
+__device__ __forceinline__ void store_norm_val(T* p, uint64_t idx, Acc v) {
+    if constexpr (IsF16) p[idx] = f32_to_f16(static_cast<float>(v));
+    else if constexpr (IsBF16) p[idx] = f32_to_bf16(static_cast<float>(v));
+    else p[idx] = static_cast<T>(v);
+}
+
+template <typename T, typename Acc, bool IsF16, bool IsBF16>
+__device__ void softmax_impl(const T* x, T* out, uint64_t outer, uint64_t axis_dim, uint64_t inner) {
+    __shared__ Acc sdata[256];
+    int tid = threadIdx.x;
+    uint64_t total_slices = outer * inner;
+    for (uint64_t slice = blockIdx.x; slice < total_slices; slice += gridDim.x) {
+        uint64_t o = slice / inner;
+        uint64_t i = slice % inner;
+        uint64_t base = o * axis_dim * inner + i;
+
+        Acc local_max = static_cast<Acc>(-INFINITY);
+        for (uint64_t k = tid; k < axis_dim; k += 256) {
+            Acc v = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + k * inner);
+            if (v > local_max || isnan(v)) local_max = v;
+        }
+        sdata[tid] = local_max;
+        block_max_256(sdata, tid);
+        Acc row_max = sdata[0];
+
+        Acc local_sum = static_cast<Acc>(0);
+        for (uint64_t k = tid; k < axis_dim; k += 256) {
+            Acc v = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + k * inner);
+            local_sum += exp(v - row_max);
+        }
+        sdata[tid] = local_sum;
+        block_sum_256(sdata, tid);
+        Acc inv_sum = (sdata[0] > static_cast<Acc>(0)) ? (static_cast<Acc>(1) / sdata[0]) : static_cast<Acc>(0);
+
+        for (uint64_t k = tid; k < axis_dim; k += 256) {
+            Acc v = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + k * inner);
+            store_norm_val<T, Acc, IsF16, IsBF16>(out, base + k * inner, exp(v - row_max) * inv_sum);
+        }
+    }
+}
+
+extern "C" __global__ void fused_softmax_f32(const float* x, float* out, uint64_t outer, uint64_t axis_dim, uint64_t inner) {
+    softmax_impl<float, float, false, false>(x, out, outer, axis_dim, inner);
+}
+extern "C" __global__ void fused_softmax_f64(const double* x, double* out, uint64_t outer, uint64_t axis_dim, uint64_t inner) {
+    softmax_impl<double, double, false, false>(x, out, outer, axis_dim, inner);
+}
+extern "C" __global__ void fused_softmax_f16(const uint16_t* x, uint16_t* out, uint64_t outer, uint64_t axis_dim, uint64_t inner) {
+    softmax_impl<uint16_t, float, true, false>(x, out, outer, axis_dim, inner);
+}
+extern "C" __global__ void fused_softmax_bf16(const uint16_t* x, uint16_t* out, uint64_t outer, uint64_t axis_dim, uint64_t inner) {
+    softmax_impl<uint16_t, float, false, true>(x, out, outer, axis_dim, inner);
+}
+
+// ============================================================================
+// 4. FusedLayerNorm & FusedLayerNormVJP (contiguous trailing rows)
+// ============================================================================
+
+template <typename T, typename Acc, bool IsF16, bool IsBF16>
+__device__ void layernorm_fwd_impl(
+    const T* x, const T* gamma, const T* beta, T* out,
+    uint64_t outer, uint64_t norm_size, double eps,
+    uint32_t has_gamma, uint32_t has_beta
+) {
+    __shared__ Acc sdata[256];
+    int tid = threadIdx.x;
+    Acc inv_n = static_cast<Acc>(1.0 / static_cast<double>(norm_size));
+    Acc eps_acc = static_cast<Acc>(eps);
+
+    for (uint64_t row = blockIdx.x; row < outer; row += gridDim.x) {
+        uint64_t base = row * norm_size;
+
+        Acc sum = static_cast<Acc>(0);
+        for (uint64_t c = tid; c < norm_size; c += 256) {
+            sum += load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c);
+        }
+        sdata[tid] = sum;
+        block_sum_256(sdata, tid);
+        Acc mean = sdata[0] * inv_n;
+
+        Acc var_sum = static_cast<Acc>(0);
+        for (uint64_t c = tid; c < norm_size; c += 256) {
+            Acc d = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c) - mean;
+            var_sum += d * d;
+        }
+        sdata[tid] = var_sum;
+        block_sum_256(sdata, tid);
+        Acc inv_std = rsqrt(sdata[0] * inv_n + eps_acc);
+
+        for (uint64_t c = tid; c < norm_size; c += 256) {
+            Acc v = (load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c) - mean) * inv_std;
+            if (has_gamma) v *= load_norm_val<T, Acc, IsF16, IsBF16>(gamma, c);
+            if (has_beta) v += load_norm_val<T, Acc, IsF16, IsBF16>(beta, c);
+            store_norm_val<T, Acc, IsF16, IsBF16>(out, base + c, v);
+        }
+    }
+}
+
+extern "C" __global__ void fused_layernorm_f32(
+    const float* x, const float* gamma, const float* beta, float* out,
+    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma, uint32_t has_beta
+) {
+    layernorm_fwd_impl<float, float, false, false>(x, gamma, beta, out, outer, norm_size, eps, has_gamma, has_beta);
+}
+
+extern "C" __global__ void fused_layernorm_f64(
+    const double* x, const double* gamma, const double* beta, double* out,
+    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma, uint32_t has_beta
+) {
+    layernorm_fwd_impl<double, double, false, false>(x, gamma, beta, out, outer, norm_size, eps, has_gamma, has_beta);
+}
+
+extern "C" __global__ void fused_layernorm_f16(
+    const uint16_t* x, const uint16_t* gamma, const uint16_t* beta, uint16_t* out,
+    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma, uint32_t has_beta
+) {
+    layernorm_fwd_impl<uint16_t, float, true, false>(x, gamma, beta, out, outer, norm_size, eps, has_gamma, has_beta);
+}
+
+extern "C" __global__ void fused_layernorm_bf16(
+    const uint16_t* x, const uint16_t* gamma, const uint16_t* beta, uint16_t* out,
+    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma, uint32_t has_beta
+) {
+    layernorm_fwd_impl<uint16_t, float, false, true>(x, gamma, beta, out, outer, norm_size, eps, has_gamma, has_beta);
+}
+
+// LayerNorm VJP Stage 1: computes dx and saves per-row (mean, inv_std) for Stage 2 (dGamma/dBeta).
+template <typename T, typename Acc, bool IsF16, bool IsBF16>
+__device__ void layernorm_vjp_dx_impl(
+    const T* x, const T* dy, const T* gamma, T* dx,
+    double* row_mean, double* row_inv_std,
+    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma
+) {
+    __shared__ Acc sdata[256];
+    int tid = threadIdx.x;
+    Acc inv_n = static_cast<Acc>(1.0 / static_cast<double>(norm_size));
+    Acc eps_acc = static_cast<Acc>(eps);
+
+    for (uint64_t row = blockIdx.x; row < outer; row += gridDim.x) {
+        uint64_t base = row * norm_size;
+
+        Acc sum = static_cast<Acc>(0);
+        for (uint64_t c = tid; c < norm_size; c += 256) {
+            sum += load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c);
+        }
+        sdata[tid] = sum;
+        block_sum_256(sdata, tid);
+        Acc mean = sdata[0] * inv_n;
+
+        Acc var_sum = static_cast<Acc>(0);
+        for (uint64_t c = tid; c < norm_size; c += 256) {
+            Acc d = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c) - mean;
+            var_sum += d * d;
+        }
+        sdata[tid] = var_sum;
+        block_sum_256(sdata, tid);
+        Acc inv_std = rsqrt(sdata[0] * inv_n + eps_acc);
+
+        if (tid == 0 && row_mean != nullptr) {
+            row_mean[row] = static_cast<double>(mean);
+            row_inv_std[row] = static_cast<double>(inv_std);
+        }
+
+        Acc sum_g = static_cast<Acc>(0);
+        Acc sum_gd = static_cast<Acc>(0);
+        for (uint64_t c = tid; c < norm_size; c += 256) {
+            Acc g = load_norm_val<T, Acc, IsF16, IsBF16>(dy, base + c);
+            if (has_gamma) g *= load_norm_val<T, Acc, IsF16, IsBF16>(gamma, c);
+            Acc d = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c) - mean;
+            sum_g += g;
+            sum_gd += g * d;
+        }
+        sdata[tid] = sum_g;
+        block_sum_256(sdata, tid);
+        Acc mean_g = sdata[0] * inv_n;
+
+        sdata[tid] = sum_gd;
+        block_sum_256(sdata, tid);
+        Acc mean_ghat = (sdata[0] * inv_n) * inv_std;
+
+        for (uint64_t c = tid; c < norm_size; c += 256) {
+            Acc x_hat = (load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c) - mean) * inv_std;
+            Acc g = load_norm_val<T, Acc, IsF16, IsBF16>(dy, base + c);
+            if (has_gamma) g *= load_norm_val<T, Acc, IsF16, IsBF16>(gamma, c);
+            Acc val = inv_std * (g - mean_g - x_hat * mean_ghat);
+            store_norm_val<T, Acc, IsF16, IsBF16>(dx, base + c, val);
+        }
+    }
+}
+
+extern "C" __global__ void fused_layernorm_vjp_dx_f32(
+    const float* x, const float* dy, const float* gamma, float* dx,
+    double* row_mean, double* row_inv_std,
+    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma
+) {
+    layernorm_vjp_dx_impl<float, float, false, false>(x, dy, gamma, dx, row_mean, row_inv_std, outer, norm_size, eps, has_gamma);
+}
+
+extern "C" __global__ void fused_layernorm_vjp_dx_f64(
+    const double* x, const double* dy, const double* gamma, double* dx,
+    double* row_mean, double* row_inv_std,
+    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma
+) {
+    layernorm_vjp_dx_impl<double, double, false, false>(x, dy, gamma, dx, row_mean, row_inv_std, outer, norm_size, eps, has_gamma);
+}
+
+extern "C" __global__ void fused_layernorm_vjp_dx_f16(
+    const uint16_t* x, const uint16_t* dy, const uint16_t* gamma, uint16_t* dx,
+    double* row_mean, double* row_inv_std,
+    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma
+) {
+    layernorm_vjp_dx_impl<uint16_t, float, true, false>(x, dy, gamma, dx, row_mean, row_inv_std, outer, norm_size, eps, has_gamma);
+}
+
+extern "C" __global__ void fused_layernorm_vjp_dx_bf16(
+    const uint16_t* x, const uint16_t* dy, const uint16_t* gamma, uint16_t* dx,
+    double* row_mean, double* row_inv_std,
+    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma
+) {
+    layernorm_vjp_dx_impl<uint16_t, float, false, true>(x, dy, gamma, dx, row_mean, row_inv_std, outer, norm_size, eps, has_gamma);
+}
+
+// LayerNorm VJP Stage 2: computes dGamma and/or dBeta (1 block per feature c in [0, norm_size)).
+template <typename T, typename Acc, bool IsF16, bool IsBF16>
+__device__ void layernorm_vjp_gb_impl(
+    const T* x, const T* dy, const double* row_mean, const double* row_inv_std,
+    T* dGamma, T* dBeta, uint64_t outer, uint64_t norm_size,
+    uint32_t has_gamma, uint32_t has_beta
+) {
+    __shared__ Acc sdata_g[256];
+    __shared__ Acc sdata_b[256];
+    int tid = threadIdx.x;
+
+    for (uint64_t c = blockIdx.x; c < norm_size; c += gridDim.x) {
+        Acc acc_g = static_cast<Acc>(0);
+        Acc acc_b = static_cast<Acc>(0);
+        for (uint64_t r = tid; r < outer; r += 256) {
+            Acc dyv = load_norm_val<T, Acc, IsF16, IsBF16>(dy, r * norm_size + c);
+            if (has_beta) acc_b += dyv;
+            if (has_gamma) {
+                Acc xv = load_norm_val<T, Acc, IsF16, IsBF16>(x, r * norm_size + c);
+                Acc x_hat = (xv - static_cast<Acc>(row_mean[r])) * static_cast<Acc>(row_inv_std[r]);
+                acc_g += dyv * x_hat;
+            }
+        }
+        if (has_gamma) {
+            sdata_g[tid] = acc_g;
+            block_sum_256(sdata_g, tid);
+            if (tid == 0) store_norm_val<T, Acc, IsF16, IsBF16>(dGamma, c, sdata_g[0]);
+        }
+        if (has_beta) {
+            sdata_b[tid] = acc_b;
+            block_sum_256(sdata_b, tid);
+            if (tid == 0) store_norm_val<T, Acc, IsF16, IsBF16>(dBeta, c, sdata_b[0]);
+        }
+    }
+}
+
+extern "C" __global__ void fused_layernorm_vjp_gb_f32(
+    const float* x, const float* dy, const double* row_mean, const double* row_inv_std,
+    float* dGamma, float* dBeta, uint64_t outer, uint64_t norm_size, uint32_t has_gamma, uint32_t has_beta
+) {
+    layernorm_vjp_gb_impl<float, float, false, false>(x, dy, row_mean, row_inv_std, dGamma, dBeta, outer, norm_size, has_gamma, has_beta);
+}
+
+extern "C" __global__ void fused_layernorm_vjp_gb_f64(
+    const double* x, const double* dy, const double* row_mean, const double* row_inv_std,
+    double* dGamma, double* dBeta, uint64_t outer, uint64_t norm_size, uint32_t has_gamma, uint32_t has_beta
+) {
+    layernorm_vjp_gb_impl<double, double, false, false>(x, dy, row_mean, row_inv_std, dGamma, dBeta, outer, norm_size, has_gamma, has_beta);
+}
+
+extern "C" __global__ void fused_layernorm_vjp_gb_f16(
+    const uint16_t* x, const uint16_t* dy, const double* row_mean, const double* row_inv_std,
+    uint16_t* dGamma, uint16_t* dBeta, uint64_t outer, uint64_t norm_size, uint32_t has_gamma, uint32_t has_beta
+) {
+    layernorm_vjp_gb_impl<uint16_t, float, true, false>(x, dy, row_mean, row_inv_std, dGamma, dBeta, outer, norm_size, has_gamma, has_beta);
+}
+
+extern "C" __global__ void fused_layernorm_vjp_gb_bf16(
+    const uint16_t* x, const uint16_t* dy, const double* row_mean, const double* row_inv_std,
+    uint16_t* dGamma, uint16_t* dBeta, uint64_t outer, uint64_t norm_size, uint32_t has_gamma, uint32_t has_beta
+) {
+    layernorm_vjp_gb_impl<uint16_t, float, false, true>(x, dy, row_mean, row_inv_std, dGamma, dBeta, outer, norm_size, has_gamma, has_beta);
+}
+
+// ============================================================================
+// 5. FusedScaledDotProductAttention (FlashAttention-style online softmax)
+// ============================================================================
+
+#define SDPA_BLOCK_SIZE 128
+#define SDPA_MAX_HEAD_DIM 1024
+
+// Passed by value (184 bytes, 8-byte aligned). Must match ptx.SDPASpec.
+struct SDPASpec {
+    uint64_t batch_size;
+    uint64_t num_heads;
+    uint64_t num_kv_heads;
+    uint64_t seq_len;
+    uint64_t kv_len;
+    uint64_t head_dim;
+    uint64_t q_batch_stride;
+    uint64_t q_head_stride;
+    uint64_t q_seq_stride;
+    uint64_t kv_batch_stride;
+    uint64_t kv_head_stride;
+    uint64_t kv_seq_stride;
+    uint64_t mask_batch_stride;
+    uint64_t mask_head_stride;
+    uint64_t mask_seq_stride;
+    uint64_t mask_kv_stride;
+    uint64_t bias_batch_stride;
+    uint64_t bias_head_stride;
+    uint64_t bias_seq_stride;
+    uint64_t bias_kv_stride;
+    double scale;
+    uint32_t causal;
+    uint32_t mask_mode;   // 0=none, 1=bool, 2=additive
+    uint32_t has_bias;
+    uint32_t has_seqlens;
+};
+
+template <typename T, typename Acc, bool IsF16, bool IsBF16>
+__device__ void sdpa_impl(
+    const T* q, const T* k, const T* v,
+    const uint8_t* mask_raw, const T* bias,
+    const int32_t* q_lens, const int32_t* kv_lens,
+    T* out, SDPASpec spec
+) {
+    __shared__ Acc s_q[SDPA_MAX_HEAD_DIM];
+    __shared__ Acc s_out[SDPA_MAX_HEAD_DIM];
+    __shared__ Acc s_scores[SDPA_BLOCK_SIZE];
+    __shared__ Acc s_red[SDPA_BLOCK_SIZE];
+
+    int tid = threadIdx.x;
+    uint64_t total_rows = spec.batch_size * spec.num_heads * spec.seq_len;
+    uint64_t group_size = spec.num_heads / spec.num_kv_heads;
+    uint64_t head_dim = spec.head_dim;
+    Acc scale = static_cast<Acc>(spec.scale);
+    const T* mask_typed = reinterpret_cast<const T*>(mask_raw);
+
+    for (uint64_t row = blockIdx.x; row < total_rows; row += gridDim.x) {
+        uint64_t q_pos = row % spec.seq_len;
+        uint64_t tmp = row / spec.seq_len;
+        uint64_t h = tmp % spec.num_heads;
+        uint64_t b = tmp / spec.num_heads;
+        uint64_t kv_h = h / group_size;
+
+        uint64_t q_base = b * spec.q_batch_stride + h * spec.q_head_stride + q_pos * spec.q_seq_stride;
+        uint64_t kv_base = b * spec.kv_batch_stride + kv_h * spec.kv_head_stride;
+
+        // Determine active query/key bounds.
+        bool padded_q = false;
+        uint64_t kv_limit = spec.kv_len;
+        if (spec.has_seqlens) {
+            int32_t ql = q_lens[b];
+            int32_t kvl = kv_lens[b];
+            if (ql <= 0 || q_pos >= static_cast<uint64_t>(ql)) {
+                padded_q = true;
+            }
+            if (kvl <= 0) {
+                kv_limit = 0;
+            } else if (static_cast<uint64_t>(kvl) < kv_limit) {
+                kv_limit = static_cast<uint64_t>(kvl);
+            }
+        }
+        if (spec.causal && (q_pos + 1ULL) < kv_limit) {
+            kv_limit = q_pos + 1ULL;
+        }
+
+        if (padded_q || kv_limit == 0) {
+            for (uint64_t d = tid; d < head_dim; d += SDPA_BLOCK_SIZE) {
+                store_norm_val<T, Acc, IsF16, IsBF16>(out, q_base + d, static_cast<Acc>(0));
+            }
+            continue;
+        }
+
+        // Cache Q row and zero O accumulator in shared memory.
+        for (uint64_t d = tid; d < head_dim; d += SDPA_BLOCK_SIZE) {
+            s_q[d] = load_norm_val<T, Acc, IsF16, IsBF16>(q, q_base + d);
+            s_out[d] = static_cast<Acc>(0);
+        }
+        __syncthreads();
+
+        uint64_t mask_row_base = b * spec.mask_batch_stride + h * spec.mask_head_stride + q_pos * spec.mask_seq_stride;
+        uint64_t bias_row_base = b * spec.bias_batch_stride + h * spec.bias_head_stride + q_pos * spec.bias_seq_stride;
+
+        Acc running_max = static_cast<Acc>(-INFINITY);
+        Acc running_sum = static_cast<Acc>(0);
+
+        for (uint64_t tile_start = 0; tile_start < kv_limit; tile_start += SDPA_BLOCK_SIZE) {
+            uint64_t k_pos = tile_start + static_cast<uint64_t>(tid);
+            uint64_t tile_len = kv_limit - tile_start;
+            if (tile_len > SDPA_BLOCK_SIZE) tile_len = SDPA_BLOCK_SIZE;
+
+            Acc score = static_cast<Acc>(-INFINITY);
+            if (k_pos < kv_limit) {
+                bool valid = true;
+                if (spec.mask_mode == 1U) {
+                    valid = (mask_raw[mask_row_base + k_pos * spec.mask_kv_stride] != 0);
+                }
+                if (valid) {
+                    uint64_t k_off = kv_base + k_pos * spec.kv_seq_stride;
+                    Acc dot = static_cast<Acc>(0);
+                    for (uint64_t d = 0; d < head_dim; ++d) {
+                        dot += s_q[d] * load_norm_val<T, Acc, IsF16, IsBF16>(k, k_off + d);
+                    }
+                    score = dot * scale;
+                    if (spec.mask_mode == 2U) {
+                        score += load_norm_val<T, Acc, IsF16, IsBF16>(mask_typed, mask_row_base + k_pos * spec.mask_kv_stride);
+                    }
+                    if (spec.has_bias) {
+                        score += load_norm_val<T, Acc, IsF16, IsBF16>(bias, bias_row_base + k_pos * spec.bias_kv_stride);
+                    }
+                }
+            }
+            s_scores[tid] = score;
+            s_red[tid] = score;
+            __syncthreads();
+
+            for (int s = SDPA_BLOCK_SIZE / 2; s > 0; s >>= 1) {
+                if (tid < s) {
+                    Acc a = s_red[tid];
+                    Acc bval = s_red[tid + s];
+                    s_red[tid] = (bval > a || isnan(bval)) ? bval : a;
+                }
+                __syncthreads();
+            }
+            Acc tile_max = s_red[0];
+
+            if (tile_max == static_cast<Acc>(-INFINITY)) {
+                __syncthreads();
+                continue;
+            }
+
+            Acc new_max = (tile_max > running_max || isnan(tile_max)) ? tile_max : running_max;
+            Acc alpha = (running_max == static_cast<Acc>(-INFINITY)) ? static_cast<Acc>(0) : exp(running_max - new_max);
+
+            Acc p = (s_scores[tid] == static_cast<Acc>(-INFINITY)) ? static_cast<Acc>(0) : exp(s_scores[tid] - new_max);
+            s_scores[tid] = p;
+            s_red[tid] = p;
+            __syncthreads();
+
+            for (int s = SDPA_BLOCK_SIZE / 2; s > 0; s >>= 1) {
+                if (tid < s) s_red[tid] += s_red[tid + s];
+                __syncthreads();
+            }
+            Acc tile_sum = s_red[0];
+
+            for (uint64_t d = tid; d < head_dim; d += SDPA_BLOCK_SIZE) {
+                Acc acc = s_out[d] * alpha;
+                for (uint64_t j = 0; j < tile_len; ++j) {
+                    Acc w = s_scores[j];
+                    if (w != static_cast<Acc>(0)) {
+                        uint64_t v_off = kv_base + (tile_start + j) * spec.kv_seq_stride + d;
+                        acc += w * load_norm_val<T, Acc, IsF16, IsBF16>(v, v_off);
+                    }
+                }
+                s_out[d] = acc;
+            }
+            running_sum = running_sum * alpha + tile_sum;
+            running_max = new_max;
+            __syncthreads();
+        }
+
+        Acc inv_sum = (running_sum > static_cast<Acc>(0)) ? (static_cast<Acc>(1) / running_sum) : static_cast<Acc>(0);
+        for (uint64_t d = tid; d < head_dim; d += SDPA_BLOCK_SIZE) {
+            store_norm_val<T, Acc, IsF16, IsBF16>(out, q_base + d, s_out[d] * inv_sum);
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void fused_sdpa_f32(
+    const float* q, const float* k, const float* v,
+    const uint8_t* mask_raw, const float* bias,
+    const int32_t* q_lens, const int32_t* kv_lens,
+    float* out, SDPASpec spec
+) {
+    sdpa_impl<float, float, false, false>(q, k, v, mask_raw, bias, q_lens, kv_lens, out, spec);
+}
+
+extern "C" __global__ void fused_sdpa_f64(
+    const double* q, const double* k, const double* v,
+    const uint8_t* mask_raw, const double* bias,
+    const int32_t* q_lens, const int32_t* kv_lens,
+    double* out, SDPASpec spec
+) {
+    sdpa_impl<double, double, false, false>(q, k, v, mask_raw, bias, q_lens, kv_lens, out, spec);
+}
+
+extern "C" __global__ void fused_sdpa_f16(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v,
+    const uint8_t* mask_raw, const uint16_t* bias,
+    const int32_t* q_lens, const int32_t* kv_lens,
+    uint16_t* out, SDPASpec spec
+) {
+    sdpa_impl<uint16_t, float, true, false>(q, k, v, mask_raw, bias, q_lens, kv_lens, out, spec);
+}
+
+extern "C" __global__ void fused_sdpa_bf16(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v,
+    const uint8_t* mask_raw, const uint16_t* bias,
+    const int32_t* q_lens, const int32_t* kv_lens,
+    uint16_t* out, SDPASpec spec
+) {
+    sdpa_impl<uint16_t, float, false, true>(q, k, v, mask_raw, bias, q_lens, kv_lens, out, spec);
+}
+
+// ============================================================================
+// 6. FusedTopK (all 12 sortable dtypes, exact total order + lower-index ties)
+// ============================================================================
+
+#define TOPK_MAX_K 64
+
+template <typename T>
+__device__ __forceinline__ int cmp_sortable(T a, T b) {
+    return (a < b) ? -1 : ((a > b) ? 1 : 0);
+}
+
+__device__ __forceinline__ int cmp_f32_total(float a, float b) {
+    int32_t ka = total_order_f32(a);
+    int32_t kb = total_order_f32(b);
+    return (ka < kb) ? -1 : ((ka > kb) ? 1 : 0);
+}
+
+__device__ __forceinline__ int cmp_f64_total(double a, double b) {
+    int64_t ka = total_order_f64(a);
+    int64_t kb = total_order_f64(b);
+    return (ka < kb) ? -1 : ((ka > kb) ? 1 : 0);
+}
+
+__device__ __forceinline__ int cmp_u16f_total(uint16_t a, uint16_t b) {
+    int16_t ka = total_order_u16_float(a);
+    int16_t kb = total_order_u16_float(b);
+    return (ka < kb) ? -1 : ((ka > kb) ? 1 : 0);
+}
+
+template <typename T, int Mode>
+__device__ __forceinline__ bool topk_better(T va, int32_t ia, T vb, int32_t ib, uint32_t smallest) {
+    if (ia < 0) return false;
+    if (ib < 0) return true;
+    int c;
+    if constexpr (Mode == 1) c = cmp_f32_total(va, vb);
+    else if constexpr (Mode == 2) c = cmp_f64_total(va, vb);
+    else if constexpr (Mode == 3) c = cmp_u16f_total(va, vb);
+    else c = cmp_sortable(va, vb);
+    if (c != 0) return smallest ? (c < 0) : (c > 0);
+    return ia < ib;
+}
+
+template <typename T, int Mode>
+__device__ void topk_impl(
+    const T* in, T* out_vals, int32_t* out_idxs,
+    uint64_t outer, uint64_t axis_dim, uint64_t inner,
+    uint32_t k, uint32_t smallest
+) {
+    __shared__ T s_val[256];
+    __shared__ int32_t s_idx[256];
+    __shared__ int32_t chosen[TOPK_MAX_K];
+
+    int tid = threadIdx.x;
+    uint64_t total_slices = outer * inner;
+
+    for (uint64_t slice = blockIdx.x; slice < total_slices; slice += gridDim.x) {
+        uint64_t o = slice / inner;
+        uint64_t i = slice % inner;
+        uint64_t in_base = o * axis_dim * inner + i;
+        uint64_t out_base = o * static_cast<uint64_t>(k) * inner + i;
+
+        for (uint32_t p = 0; p < k; ++p) {
+            T best_v = T(0);
+            int32_t best_i = -1;
+
+            for (uint64_t j = tid; j < axis_dim; j += 256) {
+                int32_t j32 = static_cast<int32_t>(j);
+                bool skip = false;
+                for (uint32_t c = 0; c < p; ++c) {
+                    if (chosen[c] == j32) {
+                        skip = true;
+                        break;
+                    }
+                }
+                if (skip) continue;
+                T v = in[in_base + j * inner];
+                if (topk_better<T, Mode>(v, j32, best_v, best_i, smallest)) {
+                    best_v = v;
+                    best_i = j32;
+                }
+            }
+
+            s_val[tid] = best_v;
+            s_idx[tid] = best_i;
+            __syncthreads();
+
+            for (int s = 128; s > 0; s >>= 1) {
+                if (tid < s) {
+                    if (topk_better<T, Mode>(s_val[tid + s], s_idx[tid + s], s_val[tid], s_idx[tid], smallest)) {
+                        s_val[tid] = s_val[tid + s];
+                        s_idx[tid] = s_idx[tid + s];
+                    }
+                }
+                __syncthreads();
+            }
+
+            if (tid == 0) {
+                chosen[p] = s_idx[0];
+                out_vals[out_base + static_cast<uint64_t>(p) * inner] = s_val[0];
+                out_idxs[out_base + static_cast<uint64_t>(p) * inner] = s_idx[0];
+            }
+            __syncthreads();
+        }
+    }
+}
+
+#define DEFINE_TOPK(SUFFIX, CTYPE, MODE) \
+extern "C" __global__ void fused_topk_##SUFFIX( \
+    const CTYPE* in, CTYPE* out_vals, int32_t* out_idxs, \
+    uint64_t outer, uint64_t axis_dim, uint64_t inner, \
+    uint32_t k, uint32_t smallest \
+) { \
+    topk_impl<CTYPE, MODE>(in, out_vals, out_idxs, outer, axis_dim, inner, k, smallest); \
+}
+
+DEFINE_TOPK(f32, float, 1)
+DEFINE_TOPK(f64, double, 2)
+DEFINE_TOPK(f16, uint16_t, 3)
+DEFINE_TOPK(bf16, uint16_t, 3)
+DEFINE_TOPK(i8, int8_t, 0)
+DEFINE_TOPK(i16, int16_t, 0)
+DEFINE_TOPK(i32, int32_t, 0)
+DEFINE_TOPK(i64, int64_t, 0)
+DEFINE_TOPK(u8, uint8_t, 0)
+DEFINE_TOPK(u16, uint16_t, 0)
+DEFINE_TOPK(u32, uint32_t, 0)
+DEFINE_TOPK(u64, uint64_t, 0)

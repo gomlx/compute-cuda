@@ -27,7 +27,7 @@ echo "Building PTX with ${NVCC_BIN} (-arch=${ARCH})..."
 
 mkdir -p "${OUT_DIR}"
 
-MODULES=(bootstrap unary binary convert shape reduce dot conv_pool_bn)
+MODULES=(bootstrap unary binary convert shape reduce dot conv_pool_bn fused)
 
 for mod in "${MODULES[@]}"; do
     src="${ROOT_DIR}/kernels/gomlx/${mod}.cu"

@@ -71,10 +71,38 @@ func resolveConcreteShape(node *irNode, inBufs []*Buffer) (shapes.Shape, error) 
 		node.opType == compute.OpTypeDynamicUpdateSlice,
 		node.opType == compute.OpTypeSelectAndScatterMax,
 		node.opType == compute.OpTypeSelectAndScatterMin,
-		node.opType == compute.OpTypeBatchNormForInference:
+		node.opType == compute.OpTypeBatchNormForInference,
+		node.opType == compute.OpTypeFusedSoftmax,
+		node.opType == compute.OpTypeFusedLayerNorm,
+		node.opType == compute.OpTypeFusedScaledDotProductAttention:
 		s := inBufs[0].shape.Clone()
 		s.DType = node.shape.DType
 		return s, nil
+
+	case node.opType == compute.OpTypeFusedActivation:
+		return shapeinference.FusedActivation(inBufs[0].shape, node.data.(fusedActivationParams).cfg)
+
+	case node.opType == compute.OpTypeFusedActivationVJP:
+		p := node.data.(fusedActivationVJPParams)
+		yShape, xShape := shapes.Invalid(), shapes.Invalid()
+		idx := 0
+		if p.hasY {
+			yShape = inBufs[idx].shape
+			idx++
+		}
+		if p.hasX {
+			xShape = inBufs[idx].shape
+			idx++
+		}
+		return shapeinference.FusedActivationVJP(yShape, xShape, inBufs[idx].shape, p.cfg)
+
+	case node.opType == compute.OpTypeFusedDense:
+		p := node.data.(fusedDenseParams)
+		biasShape := shapes.Invalid()
+		if p.hasBias {
+			biasShape = inBufs[2].shape
+		}
+		return shapeinference.FusedDense(inBufs[0].shape, inBufs[1].shape, biasShape, p.options)
 
 	case isBinaryElementwiseOp(node.opType):
 		if node.opType == compute.OpTypeComplex {

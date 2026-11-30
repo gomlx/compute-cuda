@@ -248,20 +248,21 @@ Each sub-milestone unlocks specific compliance test suites in `compute/support/b
 * Implement `Functions` (`Capabilities.Functions = true`): `NewFunction`, `Closure`, `Call`, `If`, `While`, `Sort` (radix/bitonic GPU fast path for standard `<`/`>` comparators; general closure fallback or `ErrNotImplemented` for arbitrary comparators).
 * **Compliance Targets:** `TestDynamicOps`, `TestDataDependentOps`, `TestFunctions`, `TestSpecialOps/{DynamicReshape,DynamicBroadcastInDim,DynamicIota,DynamicPad}`.
 
-#### 6h. Fused & Quantized Macro-Ops (`compute.FusedOps`, `kernels/ggml/`)
-* Set up `kernels/ggml/` with provenance headers & `THIRD_PARTY_NOTICES.md` entries (see [`docs/LicenceAndAttributionPlan.md`](./LicenceAndAttributionPlan.md)).
-* Implement high-impact `FusedOps` (GoMLX automatically picks these up via `internal/graphbridge`, falling back cleanly on any unsupported option combination):
-  1. `FusedActivation` & `FusedActivationVJP` (`Relu`, `Sigmoid`, `HardSigmoid`, `LeakyRelu`, `Selu`, `Silu`, `HardSwish`, `Tanh`, `Gelu`, `GeluApproximate`, `SwiGLU`).
-  2. `FusedSoftmax` (warp-shuffle online softmax in FP32 accumulation for FP32/FP64/FP16/BF16).
-  3. `FusedLayerNorm` & `FusedLayerNormVJP` (Welford/two-pass warp-reduction kernel).
-  4. `FusedDense` & `FusedDenseVJP` (cuBLAS / cuBLASLt GEMM + fused bias & activation epilogue).
-  5. `FusedTopK` (warp/block top-k selection).
-  6. `FusedScaledDotProductAttention` & `FusedScaledDotProductAttentionVJP` (FlashAttention-style tiled online-softmax kernel supporting BHSD & BSHD, GQA, causal/padding/additive masks, FP32/FP16/BF16).
-  7. `QuantizedGather` & `FusedQuantizedDense` / `FusedQuantizedDenseVJP` — supporting:
-     * `QuantGGML` (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, paired `Q8_0`/`Q8_K` activations — leveraging `ggml-cuda` DP4A/MMVQ/MMQ kernels).
-     * `QuantLinear` (Int2/Uint2/Int4/Uint4/Int8/Uint8 + `PackedDType`, per-tensor / per-channel / block-wise scales & zero-points).
-     * `QuantNF4` (4-bit NormalFloat QLoRA table).
-* **Compliance Targets:** `TestFusedOps` (including `quantized_dense`, `quantized_dense_ggml`, `quantized_dense_vjp`, `quantized_gather`, `fused_activation`), `backendtest.RunAllBenchmarks`.
+#### 6h. Fused & Quantized Macro-Ops (`compute.FusedOps`)
+* **6h-1. Core Transformer Fused Ops ✅ (Done):**
+  1. `FusedActivation` & `FusedActivationVJP` (`None`, `Relu`, `Sigmoid`, `HardSigmoid`, `LeakyRelu`, `Selu`, `Silu`, `HardSwish`, `Tanh`, `Gelu`, `GeluApproximate`, `SwiGLU`).
+  2. `FusedSoftmax` (block-reduced FP32/FP64 online-safe softmax across arbitrary axis for `F32`/`F64`/`F16`/`BF16`).
+  3. `FusedLayerNorm` & `FusedLayerNormVJP` (two-pass block-reduction kernel for trailing axes + automatic transpose wrapper for non-trailing axes; optional `gamma`/`beta`).
+  4. `FusedDense` & `FusedDenseVJP` (cuBLAS GEMM + fused bias/activation epilogue & column-sum `dBias` reduction; both weight layouts, dynamic batch dims, pre-Ampere BF16 adaptation).
+  5. `FusedAttentionQKVProjection` (single cuBLAS GEMM + fused split-and-bias kernel for 2D/3D+ & dynamic shapes).
+  6. `FusedScaledDotProductAttention` (FlashAttention-style tiled online-softmax kernel supporting `BHSD`/`BSHD`, GQA, `Causal`, bool/additive `Mask`, `Bias`, `QuerySeqLen`/`KeyValueSeqLen`, `F32`/`F64`/`F16`/`BF16`; returns `statesForVJP = nil` so GoMLX differentiates via decomposed path).
+  7. `FusedTopK` (all 12 sortable dtypes with IEEE total-order & lower-index tie-breaking, dynamic shapes, GPU kernel for `k <= 64` + host fallback for large `k`).
+* **6h-2. Quantized Macro-Ops (In Progress):**
+  * `QuantizedGather`, `FusedQuantizedDense`, `FusedQuantizedDenseVJP` supporting:
+    * `QuantGGML` (all 12 formats: `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, paired `Q8_0`/`Q8_K` activations).
+    * `QuantLinear` (`Int2`/`Uint2`/`Int4`/`Uint4`/`Int8`/`Uint8` + `PackedDType`, per-tensor / per-channel / block-wise scales & zero-points, pre-quantized `XQuantization`, `OutputQuantization`).
+    * `QuantNF4` (4-bit NormalFloat QLoRA table) & `QuantNone`.
+* **Compliance Targets:** `TestFusedOps` (including `quantized_dense`, `quantized_dense_ggml`, `quantized_dense_vjp`, `quantized_gather`, `fused_activation`), `TestDataDependentOps/FusedTopK`, `backendtest.RunAllBenchmarks`.
 
 ---
 
@@ -397,6 +398,14 @@ Record non-trivial questions encountered during autonomous implementation, the o
   * Every compiled function precomputes a per-node `nodeHasDynamic` flag at `Compile()` time. Static nodes have zero runtime shape-inference overhead; dynamic nodes derive concrete output shapes directly from their input buffers' concrete runtime shapes via `shapeinference.*`, automatically enforcing runtime compatibility for distinct `#`-prefixed generated axes (`Add`, `Scatter`, `DynamicBroadcastInDim`, etc.) and zero-size dynamic folding without modifying any CUDA kernel.
   * `Builder.NewFunction` and `Function.Closure` support lexical captures through arbitrary nesting depths via `isCaptured` proxy nodes; `lastUse` tracks `closureCaptures` so captured parent VRAM stays alive until control-flow ops (`If`, `While`, `Sort`) finish.
   * `NonZero` and `Sort` currently synchronize to host for exact data-dependent compaction / sorting across all 15 dtypes (`Sort` detects single-op `<`/`>` key comparators for native speed and falls back to executing arbitrary comparator closures on GPU). GPU-native prefix-sum compaction and radix/bitonic sort can be added later if profiling shows either op hot in target models.
+
+### D15 (Milestone 6h-1): Core Transformer Fused Ops (`kernels/gomlx/fused.cu`)
+* **Question:** How should FlashAttention-style `FusedScaledDotProductAttention`, non-trailing `FusedLayerNorm`, `FusedScaledDotProductAttentionVJP`, and large-`k` `FusedTopK` be designed?
+* **Decision:**
+  * Implemented a single-pass online-softmax GPU kernel `fused_sdpa_<dtype>` (1 block of 128 threads per `(batch, head, q_pos)`, caching Q and O in shared memory for `headDim <= 1024`, streaming K/V in 128-token tiles with O(1) VRAM per query). Supports `BHSD` and `BSHD` natively via strides (zero transpose), GQA, `Causal`, bool/additive `Mask` (ranks 2/3/4), `Bias`, `QuerySeqLen`/`KeyValueSeqLen`, and `F32`/`F64`/`F16`/`BF16` with FP32/FP64 accumulation. Returns `statesForVJP = nil` and leaves `FusedScaledDotProductAttentionVJP` as `ErrNotImplemented` (matching `gobackend` so GoMLX differentiates the decomposed graph cleanly).
+  * `FusedLayerNorm` and `FusedLayerNormVJP` use a fast contiguous trailing-axis kernel (saving per-row `(mean, inv_std)` for deterministic non-atomic `dGamma`/`dBeta` reduction), and automatically permute non-trailing `axes` via `transposeTempInContext` so arbitrary axis subsets work uniformly.
+  * `FusedTopK` uses an exact IEEE-total-order GPU block-selection kernel (`fused_topk_<dtype>`, all 12 sortable dtypes, lower-index tie-breaking) for `k <= 64` (covering sampling, MoE routing, and compliance tests) with a clean host-assisted fallback for `k > 64`.
+
 
 
 

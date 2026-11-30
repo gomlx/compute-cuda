@@ -1012,6 +1012,176 @@ func (e *Executable) execFuncInContext(
 			}
 			e.assignMultiOutputs(cf, node, outs, nodeBufs, owned)
 
+		// --- Fused Transformer Ops ---
+		case node.opType == compute.OpTypeFusedActivation:
+			inBufs := gatherInputs(node)
+			outShape, sErr := nodeOutShape(step, node, inBufs)
+			if sErr != nil {
+				cleanupOnErr()
+				return nil, sErr
+			}
+			var outBuf *Buffer
+			if node.data.(fusedActivationParams).cfg.Type != compute.ActivationSwiGLU {
+				outBuf = tryReuseInputLocked(step, outShape, node.inputs[0])
+			}
+			inBuf := nodeBufs[node.inputs[0].id]
+			if outBuf == nil {
+				outBuf, err = b.newDeviceBufferLocked(deviceNum, outShape)
+				if err != nil {
+					cleanupOnErr()
+					return nil, err
+				}
+			}
+			if inBuf == nil {
+				inBuf = outBuf
+			}
+			if err = e.execFusedActivationInContext(node, inBuf, outBuf, stream); err != nil {
+				_ = outBuf.finalizeLocked()
+				cleanupOnErr()
+				return nil, err
+			}
+			nodeBufs[node.id] = outBuf
+			owned[node.id] = true
+
+		case node.opType == compute.OpTypeFusedActivationVJP:
+			inBufs := gatherInputs(node)
+			outShape, sErr := nodeOutShape(step, node, inBufs)
+			if sErr != nil {
+				cleanupOnErr()
+				return nil, sErr
+			}
+			outBuf, err := b.newDeviceBufferLocked(deviceNum, outShape)
+			if err != nil {
+				cleanupOnErr()
+				return nil, err
+			}
+			if err = e.execFusedActivationVJPInContext(node, inBufs, outBuf, stream); err != nil {
+				_ = outBuf.finalizeLocked()
+				cleanupOnErr()
+				return nil, err
+			}
+			nodeBufs[node.id] = outBuf
+			owned[node.id] = true
+
+		case node.opType == compute.OpTypeFusedSoftmax:
+			inBufs := gatherInputs(node)
+			outShape, sErr := nodeOutShape(step, node, inBufs)
+			if sErr != nil {
+				cleanupOnErr()
+				return nil, sErr
+			}
+			outBuf := tryReuseInputLocked(step, outShape, node.inputs[0])
+			inBuf := nodeBufs[node.inputs[0].id]
+			if outBuf == nil {
+				outBuf, err = b.newDeviceBufferLocked(deviceNum, outShape)
+				if err != nil {
+					cleanupOnErr()
+					return nil, err
+				}
+			}
+			if inBuf == nil {
+				inBuf = outBuf
+			}
+			if err = e.execFusedSoftmaxInContext(node, inBuf, outBuf, stream); err != nil {
+				_ = outBuf.finalizeLocked()
+				cleanupOnErr()
+				return nil, err
+			}
+			nodeBufs[node.id] = outBuf
+			owned[node.id] = true
+
+		case node.opType == compute.OpTypeFusedLayerNorm:
+			inBufs := gatherInputs(node)
+			outShape, sErr := nodeOutShape(step, node, inBufs)
+			if sErr != nil {
+				cleanupOnErr()
+				return nil, sErr
+			}
+			outBuf, err := b.newDeviceBufferLocked(deviceNum, outShape)
+			if err != nil {
+				cleanupOnErr()
+				return nil, err
+			}
+			if err = e.execFusedLayerNormInContext(node, inBufs, outBuf, deviceNum, stream); err != nil {
+				_ = outBuf.finalizeLocked()
+				cleanupOnErr()
+				return nil, err
+			}
+			nodeBufs[node.id] = outBuf
+			owned[node.id] = true
+
+		case node.opType == compute.OpTypeFusedLayerNormVJP:
+			outs, err := e.execFusedLayerNormVJPInContext(node, gatherInputs(node), deviceNum, stream)
+			if err != nil {
+				cleanupOnErr()
+				return nil, err
+			}
+			e.assignMultiOutputs(cf, node, outs, nodeBufs, owned)
+
+		case node.opType == compute.OpTypeFusedDense:
+			inBufs := gatherInputs(node)
+			outShape, sErr := nodeOutShape(step, node, inBufs)
+			if sErr != nil {
+				cleanupOnErr()
+				return nil, sErr
+			}
+			outBuf, err := b.newDeviceBufferLocked(deviceNum, outShape)
+			if err != nil {
+				cleanupOnErr()
+				return nil, err
+			}
+			if err = e.execFusedDenseInContext(node, inBufs, outBuf, deviceNum, stream); err != nil {
+				_ = outBuf.finalizeLocked()
+				cleanupOnErr()
+				return nil, err
+			}
+			nodeBufs[node.id] = outBuf
+			owned[node.id] = true
+
+		case node.opType == compute.OpTypeFusedDenseVJP:
+			outs, err := e.execFusedDenseVJPInContext(node, gatherInputs(node), deviceNum, stream)
+			if err != nil {
+				cleanupOnErr()
+				return nil, err
+			}
+			e.assignMultiOutputs(cf, node, outs, nodeBufs, owned)
+
+		case node.opType == compute.OpTypeFusedScaledDotProductAttention:
+			inBufs := gatherInputs(node)
+			outShape, sErr := nodeOutShape(step, node, inBufs)
+			if sErr != nil {
+				cleanupOnErr()
+				return nil, sErr
+			}
+			outBuf, err := b.newDeviceBufferLocked(deviceNum, outShape)
+			if err != nil {
+				cleanupOnErr()
+				return nil, err
+			}
+			if err = e.execFusedSDPAInContext(node, inBufs, outBuf, stream); err != nil {
+				_ = outBuf.finalizeLocked()
+				cleanupOnErr()
+				return nil, err
+			}
+			nodeBufs[node.id] = outBuf
+			owned[node.id] = true
+
+		case node.opType == compute.OpTypeFusedAttentionQKVProjection:
+			outs, err := e.execFusedQKVInContext(node, gatherInputs(node), deviceNum, stream)
+			if err != nil {
+				cleanupOnErr()
+				return nil, err
+			}
+			e.assignMultiOutputs(cf, node, outs, nodeBufs, owned)
+
+		case node.opType == compute.OpTypeFusedTopK:
+			outs, err := e.execFusedTopKInContext(node, nodeBufs[node.inputs[0].id], deviceNum, stream)
+			if err != nil {
+				cleanupOnErr()
+				return nil, err
+			}
+			e.assignMultiOutputs(cf, node, outs, nodeBufs, owned)
+
 		default:
 			cleanupOnErr()
 			return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: Executable.Execute op %s", BackendName, node.opType)
