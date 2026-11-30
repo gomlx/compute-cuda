@@ -105,19 +105,11 @@ func (e *Executable) execConvIm2ColGEMMInContext(p convGeneralParams, input, ker
 	N := cOutPerGroup
 
 	var temps []*Buffer
-	defer func() {
-		if len(temps) == 0 {
-			return
-		}
-		_ = e.backend.api.StreamSynchronize(stream)
-		for _, t := range temps {
-			_ = t.finalizeLocked()
-		}
-	}()
+	defer func() { e.freeTempsInContext(temps, stream) }()
 
 	// 1. Run im2col into col[gc, M, K].
 	colShape := shapes.Make(input.shape.DType, gc, M, K)
-	colBuf, err := e.backend.newDeviceBufferLocked(deviceNum, colShape)
+	colBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, colShape, stream)
 	if err != nil {
 		return err
 	}
@@ -176,7 +168,7 @@ func (e *Executable) execConvIm2ColGEMMInContext(p convGeneralParams, input, ker
 
 	gemmOut := out
 	if !directOut {
-		tmp, err := e.backend.newDeviceBufferLocked(deviceNum, shapes.Make(out.shape.DType, gc, M, N))
+		tmp, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, shapes.Make(out.shape.DType, gc, M, N), stream)
 		if err != nil {
 			return err
 		}

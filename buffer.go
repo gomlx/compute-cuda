@@ -89,11 +89,13 @@ func (t *bufferTracker) drainAll() []*bufferStorage {
 }
 
 // bufferStorage owns the underlying CUDA VRAM allocation independently of the Go *Buffer wrapper
-// so runtime.AddCleanup never retains the outer *Buffer.
+// so runtime.AddCleanup never retains the outer *Buffer. Multiple zero-copy *Buffer views
+// (Reshape, Bitcast, Identity, DynamicReshape) may share one bufferStorage via atomic refs.
 type bufferStorage struct {
 	backend   *Backend
 	deviceNum compute.DeviceNum
 	byteSize  uintptr
+	refs      atomic.Int32
 
 	mu      sync.Mutex
 	ptr     driver.DevicePtr
@@ -106,8 +108,15 @@ type bufferStorage struct {
 	next     *bufferStorage
 }
 
-// freeLocked frees the VRAM pointer while the caller already holds backend.lifecycle (Enter or Finalize).
+// freeLocked decrements the reference count and frees the VRAM pointer when it hits 0,
+// while the caller already holds backend.lifecycle (Enter or Finalize).
 func (s *bufferStorage) freeLocked() error {
+	if s.refs.Add(-1) > 0 {
+		return nil
+	}
+	if s.backend != nil {
+		s.backend.buffers.remove(s)
+	}
 	s.mu.Lock()
 	if s.freed {
 		s.mu.Unlock()
@@ -122,13 +131,44 @@ func (s *bufferStorage) freeLocked() error {
 		return nil
 	}
 	return s.backend.devCtx.WithContext(func() error {
+		if s.backend.useMemPool {
+			return s.backend.api.MemFreeAsync(ptr, s.backend.devCtx.ComputeStream())
+		}
 		return s.backend.api.MemFree(ptr)
 	})
 }
 
-// freeInsideContext frees the VRAM pointer assuming the CUDA primary context is already bound
-// to the current OS thread (used during Backend.Finalize bulk drain).
-func (s *bufferStorage) freeInsideContext(api *driver.API) {
+// releaseOnStreamInContextLocked decrements the reference count and frees the VRAM pointer
+// on stream without re-entering WithContext (caller MUST already be inside devCtx.WithContext).
+func (s *bufferStorage) releaseOnStreamInContextLocked(stream driver.Stream) error {
+	if s.refs.Add(-1) > 0 {
+		return nil
+	}
+	if s.backend != nil {
+		s.backend.buffers.remove(s)
+	}
+	s.mu.Lock()
+	if s.freed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.freed = true
+	ptr := s.ptr
+	s.ptr = 0
+	s.mu.Unlock()
+
+	if ptr == 0 || s.backend == nil || s.backend.api == nil {
+		return nil
+	}
+	if s.backend.useMemPool {
+		return s.backend.api.MemFreeAsync(ptr, stream)
+	}
+	return s.backend.api.MemFree(ptr)
+}
+
+// freeInsideContext unconditionally frees the VRAM pointer assuming the CUDA primary context is
+// already bound to the current OS thread (used exclusively during Backend.Finalize bulk drain).
+func (s *bufferStorage) freeInsideContext(api *driver.API, stream driver.Stream, useMemPool bool) {
 	s.mu.Lock()
 	if s.freed {
 		s.mu.Unlock()
@@ -140,7 +180,11 @@ func (s *bufferStorage) freeInsideContext(api *driver.API) {
 	s.mu.Unlock()
 
 	if ptr != 0 && api != nil {
-		_ = api.MemFree(ptr)
+		if useMemPool {
+			_ = api.MemFreeAsync(ptr, stream)
+		} else {
+			_ = api.MemFree(ptr)
+		}
 	}
 }
 
@@ -153,7 +197,6 @@ func cleanupBufferStorage(s *bufferStorage) {
 		return
 	}
 	defer s.backend.lifecycle.Leave()
-	s.backend.buffers.remove(s)
 	_ = s.freeLocked()
 }
 
@@ -171,9 +214,9 @@ type Buffer struct {
 
 var _ compute.Buffer = (*Buffer)(nil)
 
-// newDeviceBufferLocked allocates a new GPU buffer for shape on deviceNum.
-// Caller MUST already hold b.lifecycle.Enter().
-func (b *Backend) newDeviceBufferLocked(deviceNum compute.DeviceNum, shape shapes.Shape) (*Buffer, error) {
+// newDeviceBufferOnStreamInContextLocked allocates a new GPU buffer on stream while already
+// inside b.devCtx.WithContext and holding b.lifecycle.Enter().
+func (b *Backend) newDeviceBufferOnStreamInContextLocked(deviceNum compute.DeviceNum, shape shapes.Shape, stream driver.Stream) (*Buffer, error) {
 	if !shape.Ok() {
 		return nil, errors.Errorf("backend %q: invalid shape %s", BackendName, shape)
 	}
@@ -190,13 +233,14 @@ func (b *Backend) newDeviceBufferLocked(deviceNum compute.DeviceNum, shape shape
 	byteSize := uintptr(shape.ByteSize())
 	var ptr driver.DevicePtr
 	if byteSize > 0 {
-		err := b.devCtx.WithContext(func() error {
-			var allocErr error
+		var allocErr error
+		if b.useMemPool {
+			ptr, allocErr = b.api.MemAllocAsync(byteSize, stream)
+		} else {
 			ptr, allocErr = b.api.MemAlloc(byteSize)
-			return allocErr
-		})
-		if err != nil {
-			return nil, errors.Wrapf(err, "backend %q: allocating %d bytes for %s", BackendName, byteSize, shape)
+		}
+		if allocErr != nil {
+			return nil, errors.Wrapf(allocErr, "backend %q: allocating %d bytes for %s", BackendName, byteSize, shape)
 		}
 	}
 
@@ -206,6 +250,7 @@ func (b *Backend) newDeviceBufferLocked(deviceNum compute.DeviceNum, shape shape
 		byteSize:  byteSize,
 		ptr:       ptr,
 	}
+	storage.refs.Store(1)
 	if ptr != 0 {
 		b.buffers.add(storage)
 	}
@@ -220,6 +265,18 @@ func (b *Backend) newDeviceBufferLocked(deviceNum compute.DeviceNum, shape shape
 		buf.cleanup = runtime.AddCleanup(buf, cleanupBufferStorage, storage)
 	}
 	return buf, nil
+}
+
+// newDeviceBufferLocked allocates a new GPU buffer for shape on deviceNum.
+// Caller MUST already hold b.lifecycle.Enter().
+func (b *Backend) newDeviceBufferLocked(deviceNum compute.DeviceNum, shape shapes.Shape) (*Buffer, error) {
+	var buf *Buffer
+	err := b.devCtx.WithContext(func() error {
+		var allocErr error
+		buf, allocErr = b.newDeviceBufferOnStreamInContextLocked(deviceNum, shape, b.devCtx.ComputeStream())
+		return allocErr
+	})
+	return buf, err
 }
 
 // devicePtrLocked returns the underlying CUdeviceptr if the buffer is live.
@@ -310,7 +367,6 @@ func (buf *Buffer) Finalize() error {
 		return nil
 	}
 	defer buf.backend.lifecycle.Leave()
-	buf.backend.buffers.remove(storage)
 	return storage.freeLocked()
 }
 
@@ -333,8 +389,71 @@ func (buf *Buffer) finalizeLocked() error {
 	if storage == nil {
 		return nil
 	}
-	buf.backend.buffers.remove(storage)
 	return storage.freeLocked()
+}
+
+// finalizeOnStreamInContextLocked releases the buffer on stream when the caller is ALREADY
+// inside devCtx.WithContext and holds backend.lifecycle.Enter().
+func (buf *Buffer) finalizeOnStreamInContextLocked(stream driver.Stream) error {
+	if buf == nil {
+		return nil
+	}
+	buf.finMu.Lock()
+	if buf.finalized {
+		buf.finMu.Unlock()
+		return nil
+	}
+	buf.finalized = true
+	storage := buf.storage
+	buf.storage = nil
+	buf.cleanup.Stop()
+	buf.finMu.Unlock()
+
+	if storage == nil {
+		return nil
+	}
+	return storage.releaseOnStreamInContextLocked(stream)
+}
+
+// aliasWithShapeLocked returns a new *Buffer sharing buf's underlying VRAM storage with newShape
+// (zero allocation, zero D2D copy) by incrementing the atomic storage reference count.
+func (buf *Buffer) aliasWithShapeLocked(newShape shapes.Shape) (*Buffer, error) {
+	if buf == nil {
+		return nil, errors.Errorf("backend %q: nil buffer", BackendName)
+	}
+	buf.finMu.Lock()
+	if buf.finalized || buf.storage == nil {
+		buf.finMu.Unlock()
+		return nil, errors.Errorf("backend %q: buffer has already been finalized", BackendName)
+	}
+	storage := buf.storage
+	deviceNum := buf.deviceNum
+	b := buf.backend
+	storage.refs.Add(1)
+	buf.finMu.Unlock()
+
+	alias := &Buffer{
+		backend:   b,
+		shape:     newShape.Clone(),
+		deviceNum: deviceNum,
+		storage:   storage,
+	}
+	if storage.byteSize > 0 {
+		alias.cleanup = runtime.AddCleanup(alias, cleanupBufferStorage, storage)
+	}
+	return alias, nil
+}
+
+// isUniquelyOwnedLocked reports whether buf is the sole live handle referencing its storage.
+func (buf *Buffer) isUniquelyOwnedLocked() bool {
+	if buf == nil {
+		return false
+	}
+	buf.finMu.Lock()
+	s := buf.storage
+	fin := buf.finalized
+	buf.finMu.Unlock()
+	return !fin && s != nil && s.refs.Load() == 1
 }
 
 // adoptStorageLocked transfers ownership of buf's underlying GPU storage into a brand-new *Buffer
@@ -436,28 +555,35 @@ func (buf *Buffer) CopyToDevice(deviceNum compute.DeviceNum) (compute.Buffer, er
 	if err != nil {
 		return nil, err
 	}
-	dstBuf, err := b.newDeviceBufferLocked(deviceNum, buf.shape)
-	if err != nil {
-		return nil, err
-	}
-
+	var dstBuf *Buffer
 	byteSize := uintptr(buf.shape.ByteSize())
-	if byteSize > 0 {
-		dstPtr, err := dstBuf.devicePtrLocked()
-		if err != nil {
-			_ = dstBuf.finalizeLocked()
-			return nil, err
+	err = b.devCtx.WithContext(func() error {
+		copyStream := b.devCtx.CopyStream()
+		var allocErr error
+		dstBuf, allocErr = b.newDeviceBufferOnStreamInContextLocked(deviceNum, buf.shape, copyStream)
+		if allocErr != nil {
+			return allocErr
 		}
-		err = b.devCtx.WithContext(func() error {
-			if err := b.api.MemcpyDtoDAsync(dstPtr, srcPtr, byteSize, b.devCtx.CopyStream()); err != nil {
-				return err
-			}
-			return b.api.StreamSynchronize(b.devCtx.CopyStream())
-		})
-		if err != nil {
-			_ = dstBuf.finalizeLocked()
-			return nil, errors.Wrapf(err, "backend %q: Buffer.CopyToDevice(%d)", BackendName, deviceNum)
+		if byteSize == 0 {
+			return nil
 		}
+		dstPtr, ptrErr := dstBuf.devicePtrLocked()
+		if ptrErr != nil {
+			_ = dstBuf.finalizeOnStreamInContextLocked(copyStream)
+			return ptrErr
+		}
+		if err := b.api.MemcpyDtoDAsync(dstPtr, srcPtr, byteSize, copyStream); err != nil {
+			_ = dstBuf.finalizeOnStreamInContextLocked(copyStream)
+			return err
+		}
+		if err := b.api.StreamSynchronize(copyStream); err != nil {
+			_ = dstBuf.finalizeOnStreamInContextLocked(copyStream)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, errors.Wrapf(err, "backend %q: Buffer.CopyToDevice(%d)", BackendName, deviceNum)
 	}
 	return dstBuf, nil
 }

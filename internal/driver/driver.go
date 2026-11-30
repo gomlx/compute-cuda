@@ -55,8 +55,11 @@ type API struct {
 	cuMemsetD8Async   func(dst DevicePtr, uc byte, count uintptr, s Stream) Result
 	cuMemHostAlloc    func(pp *unsafe.Pointer, byteSize uintptr, flags uint32) Result
 	cuMemFreeHost     func(p unsafe.Pointer) Result
-	cuMemAllocAsync   func(dptr *DevicePtr, byteSize uintptr, s Stream) Result
-	cuMemFreeAsync    func(dptr DevicePtr, s Stream) Result
+	cuMemAllocAsync           func(dptr *DevicePtr, byteSize uintptr, s Stream) Result
+	cuMemFreeAsync            func(dptr DevicePtr, s Stream) Result
+	cuDeviceGetDefaultMemPool func(pool *MemPool, dev Device) Result
+	cuMemPoolSetAttribute     func(pool MemPool, attr MemPoolAttr, value unsafe.Pointer) Result
+	cuMemPoolTrimTo           func(pool MemPool, minBytesToKeep uintptr) Result
 
 	// Module and kernel launch symbols (bound in bindModuleSymbols).
 	cuModuleLoadData    func(mod *Module, image unsafe.Pointer) Result

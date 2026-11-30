@@ -37,9 +37,12 @@ func (a *API) bindMemorySymbols() error {
 		}
 	}
 
-	// Optional CUDA 11.2+ stream-ordered memory pool symbols (used in later optimization passes).
+	// Optional CUDA 11.2+ stream-ordered memory pool symbols.
 	_, _ = a.lib.RegisterFuncFallback(&a.cuMemAllocAsync, "cuMemAllocAsync")
 	_, _ = a.lib.RegisterFuncFallback(&a.cuMemFreeAsync, "cuMemFreeAsync")
+	_, _ = a.lib.RegisterFuncFallback(&a.cuDeviceGetDefaultMemPool, "cuDeviceGetDefaultMemPool")
+	_, _ = a.lib.RegisterFuncFallback(&a.cuMemPoolSetAttribute, "cuMemPoolSetAttribute")
+	_, _ = a.lib.RegisterFuncFallback(&a.cuMemPoolTrimTo, "cuMemPoolTrimTo")
 	return nil
 }
 
@@ -150,5 +153,49 @@ func (a *API) MemFreeHost(ptr unsafe.Pointer) error {
 
 // HasStreamOrderedAlloc reports whether cuMemAllocAsync / cuMemFreeAsync symbols were bound.
 func (a *API) HasStreamOrderedAlloc() bool {
-	return a.cuMemAllocAsync != nil && a.cuMemFreeAsync != nil
+	return a.cuMemAllocAsync != nil && a.cuMemFreeAsync != nil &&
+		a.cuDeviceGetDefaultMemPool != nil && a.cuMemPoolSetAttribute != nil && a.cuMemPoolTrimTo != nil
+}
+
+// DeviceGetDefaultMemPool returns the default CUDA memory pool for dev.
+func (a *API) DeviceGetDefaultMemPool(dev Device) (MemPool, error) {
+	var pool MemPool
+	if res := a.cuDeviceGetDefaultMemPool(&pool, dev); res != Success {
+		return 0, a.resultErr("cuDeviceGetDefaultMemPool", res)
+	}
+	return pool, nil
+}
+
+// MemPoolSetReleaseThreshold configures CU_MEMPOOL_ATTR_RELEASE_THRESHOLD on pool.
+func (a *API) MemPoolSetReleaseThreshold(pool MemPool, thresholdBytes uint64) error {
+	val := thresholdBytes
+	return a.resultErr("cuMemPoolSetAttribute", a.cuMemPoolSetAttribute(pool, MemPoolAttrReleaseThreshold, unsafe.Pointer(&val)))
+}
+
+// MemPoolTrimTo releases unused memory from pool back to the OS down to minBytesToKeep.
+func (a *API) MemPoolTrimTo(pool MemPool, minBytesToKeep uintptr) error {
+	if pool == 0 || a.cuMemPoolTrimTo == nil {
+		return nil
+	}
+	return a.resultErr("cuMemPoolTrimTo", a.cuMemPoolTrimTo(pool, minBytesToKeep))
+}
+
+// MemAllocAsync allocates byteSize bytes of stream-ordered VRAM on stream s.
+func (a *API) MemAllocAsync(byteSize uintptr, s Stream) (DevicePtr, error) {
+	if byteSize == 0 {
+		return 0, nil
+	}
+	var ptr DevicePtr
+	if res := a.cuMemAllocAsync(&ptr, byteSize, s); res != Success {
+		return 0, a.resultErr("cuMemAllocAsync", res)
+	}
+	return ptr, nil
+}
+
+// MemFreeAsync asynchronously frees stream-ordered VRAM ptr on stream s.
+func (a *API) MemFreeAsync(ptr DevicePtr, s Stream) error {
+	if ptr == 0 {
+		return nil
+	}
+	return a.resultErr("cuMemFreeAsync", a.cuMemFreeAsync(ptr, s))
 }

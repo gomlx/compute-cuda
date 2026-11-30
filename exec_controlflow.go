@@ -65,7 +65,7 @@ func (e *Executable) execWhileInContext(node *irNode, initBufs []*Buffer, capBuf
 	freeOwnedState := func() {
 		for i, b := range state {
 			if b != nil && stateOwned[i] {
-				_ = b.finalizeLocked()
+				_ = b.finalizeOnStreamInContextLocked(stream)
 				state[i] = nil
 				stateOwned[i] = false
 			}
@@ -79,7 +79,7 @@ func (e *Executable) execWhileInContext(node *irNode, initBufs []*Buffer, capBuf
 			return nil, err
 		}
 		keepGoing, err := e.readScalarBoolInContext(condOuts[0], stream)
-		_ = condOuts[0].finalizeLocked()
+		_ = condOuts[0].finalizeOnStreamInContextLocked(stream)
 		if err != nil {
 			freeOwnedState()
 			return nil, err
@@ -141,12 +141,12 @@ func (e *Executable) execSortInContext(node *irNode, inBufs []*Buffer, capBufs [
 	cleanupOut := func() {
 		for _, ob := range outBufs {
 			if ob != nil {
-				_ = ob.finalizeLocked()
+				_ = ob.finalizeOnStreamInContextLocked(stream)
 			}
 		}
 	}
 	for i, in := range inBufs {
-		ob, err := e.backend.newDeviceBufferLocked(deviceNum, in.shape)
+		ob, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, in.shape, stream)
 		if err != nil {
 			cleanupOut()
 			return nil, err
@@ -201,12 +201,12 @@ func (e *Executable) execSortInContext(node *irNode, inBufs []*Buffer, capBufs [
 		compScalars = make([]*Buffer, 2*len(inBufs))
 		for i, in := range inBufs {
 			var err error
-			compScalars[2*i], err = e.backend.newDeviceBufferLocked(deviceNum, shapes.Make(in.shape.DType))
+			compScalars[2*i], err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, shapes.Make(in.shape.DType), stream)
 			if err != nil {
 				cleanupOut()
 				return nil, err
 			}
-			compScalars[2*i+1], err = e.backend.newDeviceBufferLocked(deviceNum, shapes.Make(in.shape.DType))
+			compScalars[2*i+1], err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, shapes.Make(in.shape.DType), stream)
 			if err != nil {
 				cleanupOut()
 				return nil, err
@@ -215,7 +215,7 @@ func (e *Executable) execSortInContext(node *irNode, inBufs []*Buffer, capBufs [
 		defer func() {
 			for _, sb := range compScalars {
 				if sb != nil {
-					_ = sb.finalizeLocked()
+					_ = sb.finalizeOnStreamInContextLocked(stream)
 				}
 			}
 		}()
@@ -259,7 +259,7 @@ func (e *Executable) execSortInContext(node *irNode, inBufs []*Buffer, capBufs [
 					return false
 				}
 				res, err := e.readScalarBoolInContext(outs[0], stream)
-				_ = outs[0].finalizeLocked()
+				_ = outs[0].finalizeOnStreamInContextLocked(stream)
 				if err != nil {
 					sortErr = err
 					return false

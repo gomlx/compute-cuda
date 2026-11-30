@@ -402,19 +402,19 @@ func (e *Executable) execFusedQuantizedDenseVJPInContext(
 	dxDims := append(slices.Clone(batchDims), p.info.K)
 	dxShape := shapes.Make(dOutBuf.shape.DType, dxDims...)
 
-	dxBuf, err := e.backend.newDeviceBufferLocked(deviceNum, dxShape)
+	dxBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, dxShape, stream)
 	if err != nil {
 		return nil, err
 	}
 	outBufs := []*Buffer{dxBuf}
 	cleanupOuts := func() {
 		for _, ob := range outBufs {
-			_ = ob.finalizeLocked()
+			_ = ob.finalizeOnStreamInContextLocked(stream)
 		}
 	}
 	var dBiasBuf *Buffer
 	if p.biasIdx >= 0 {
-		dBiasBuf, err = e.backend.newDeviceBufferLocked(deviceNum, inBufs[p.biasIdx].shape)
+		dBiasBuf, err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, inBufs[p.biasIdx].shape, stream)
 		if err != nil {
 			cleanupOuts()
 			return nil, err
@@ -423,14 +423,7 @@ func (e *Executable) execFusedQuantizedDenseVJPInContext(
 	}
 
 	var temps []*Buffer
-	defer func() {
-		if len(temps) > 0 {
-			_ = e.backend.api.StreamSynchronize(stream)
-			for _, t := range temps {
-				_ = t.finalizeLocked()
-			}
-		}
-	}()
+	defer func() { e.freeTempsInContext(temps, stream) }()
 
 	K := uint64(p.info.K)
 	N := uint64(p.info.N)
@@ -440,7 +433,7 @@ func (e *Executable) execFusedQuantizedDenseVJPInContext(
 	dZBuf := dOutBuf
 	if p.activation.Type != compute.ActivationNone && !dOutBuf.shape.IsZeroSize() {
 		yBuf := inBufs[p.yIdx]
-		dZBuf, err = e.backend.newDeviceBufferLocked(deviceNum, dOutBuf.shape)
+		dZBuf, err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, dOutBuf.shape, stream)
 		if err != nil {
 			cleanupOuts()
 			return nil, err

@@ -194,30 +194,36 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 			node.constBuf = nil
 			continue
 		}
-		cb, err := b.backend.newDeviceBufferLocked(deviceNum, node.shape)
+		var cb *Buffer
+		err := b.backend.devCtx.WithContext(func() error {
+			copyStream := b.backend.devCtx.CopyStream()
+			var allocErr error
+			cb, allocErr = b.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, node.shape, copyStream)
+			if allocErr != nil {
+				return allocErr
+			}
+			if len(node.constBytes) == 0 {
+				return nil
+			}
+			dstPtr, ptrErr := cb.devicePtrLocked()
+			if ptrErr != nil {
+				_ = cb.finalizeOnStreamInContextLocked(copyStream)
+				return ptrErr
+			}
+			if err := b.backend.api.MemcpyHtoDAsync(dstPtr, unsafe.Pointer(unsafe.SliceData(node.constBytes)), uintptr(len(node.constBytes)), copyStream); err != nil {
+				_ = cb.finalizeOnStreamInContextLocked(copyStream)
+				return err
+			}
+			if err := b.backend.api.StreamSynchronize(copyStream); err != nil {
+				_ = cb.finalizeOnStreamInContextLocked(copyStream)
+				return err
+			}
+			return nil
+		})
+		runtime.KeepAlive(node.constBytes)
 		if err != nil {
 			cleanupConsts()
-			return nil, errors.Wrapf(err, "backend %q: Compile(%q): uploading constant %s", BackendName, b.name, node.shape)
-		}
-		if len(node.constBytes) > 0 {
-			dstPtr, err := cb.devicePtrLocked()
-			if err != nil {
-				_ = cb.finalizeLocked()
-				cleanupConsts()
-				return nil, err
-			}
-			err = b.backend.devCtx.WithContext(func() error {
-				if err := b.backend.api.MemcpyHtoDAsync(dstPtr, unsafe.Pointer(unsafe.SliceData(node.constBytes)), uintptr(len(node.constBytes)), b.backend.devCtx.CopyStream()); err != nil {
-					return err
-				}
-				return b.backend.api.StreamSynchronize(b.backend.devCtx.CopyStream())
-			})
-			runtime.KeepAlive(node.constBytes)
-			if err != nil {
-				_ = cb.finalizeLocked()
-				cleanupConsts()
-				return nil, errors.Wrapf(err, "backend %q: Compile(%q): H2D constant %s", BackendName, b.name, node.shape)
-			}
+			return nil, errors.Wrapf(err, "backend %q: Compile(%q): H2D constant %s", BackendName, b.name, node.shape)
 		}
 		node.constBytes = nil
 		constBufs[node.id] = cb
@@ -605,7 +611,7 @@ func (f *Function) ConstantFromBuffer(buf compute.Buffer, donate bool) (compute.
 	if donate {
 		constBuf, err = cudaBuf.adoptStorageLocked()
 	} else {
-		constBuf, err = b.copyBufferInContextLocked(cudaBuf, compute.DeviceNum(b.cfg.deviceOrdinal))
+		constBuf, err = cudaBuf.aliasWithShapeLocked(cudaBuf.shape)
 	}
 	if err != nil {
 		return nil, errors.Wrapf(err, "backend %q: ConstantFromBuffer", BackendName)

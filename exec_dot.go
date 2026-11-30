@@ -66,7 +66,7 @@ func (e *Executable) transposeTempInContext(in *Buffer, perm []int, deviceNum co
 		outDims[i] = in.shape.Dimensions[p]
 	}
 	outShape := shapes.Make(in.shape.DType, outDims...)
-	tmp, err := e.backend.newDeviceBufferLocked(deviceNum, outShape)
+	tmp, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +78,7 @@ func (e *Executable) transposeTempInContext(in *Buffer, perm []int, deviceNum co
 		spec.Strides[i] = int64(inStrides[p])
 	}
 	if err := e.launchStridedKernelInContext("strided_copy", in, tmp, uint64(outShape.Size()), spec, stream); err != nil {
-		_ = tmp.finalizeLocked()
+		_ = tmp.finalizeOnStreamInContextLocked(stream)
 		return nil, err
 	}
 	return tmp, nil
@@ -87,12 +87,12 @@ func (e *Executable) transposeTempInContext(in *Buffer, perm []int, deviceNum co
 func (e *Executable) convertTempInContext(in *Buffer, targetDT dtypes.DType, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
 	outShape := in.shape.Clone()
 	outShape.DType = targetDT
-	tmp, err := e.backend.newDeviceBufferLocked(deviceNum, outShape)
+	tmp, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 	if err != nil {
 		return nil, err
 	}
 	if err := e.execConvertDTypeInContext(in, tmp, stream); err != nil {
-		_ = tmp.finalizeLocked()
+		_ = tmp.finalizeOnStreamInContextLocked(stream)
 		return nil, err
 	}
 	return tmp, nil
@@ -145,17 +145,9 @@ func (e *Executable) execDotGeneralInContext(node *irNode, lhs, rhs, out *Buffer
 		return e.backend.api.MemsetD8Async(outPtr, 0, uintptr(out.shape.ByteSize()), stream)
 	}
 
-	// Track temporary GPU buffers to free on return (wait on stream if any temps were created before MemFree).
+	// Track temporary GPU buffers to free on return (stream-ordered async when mempool is active).
 	var temps []*Buffer
-	defer func() {
-		if len(temps) == 0 {
-			return
-		}
-		_ = e.backend.api.StreamSynchronize(stream)
-		for _, t := range temps {
-			_ = t.finalizeLocked()
-		}
-	}()
+	defer func() { e.freeTempsInContext(temps, stream) }()
 
 	// Canonicalize lhs into either [B, M, K] (lhsTrans=false) or [B, K, M] (lhsTrans=true).
 	lhsPermN := make([]int, 0, lhs.shape.Rank())
@@ -250,7 +242,7 @@ func (e *Executable) execDotGeneralInContext(node *irNode, lhs, rhs, out *Buffer
 			cShape := out.shape.Clone()
 			cShape.DType = workDT
 			var err error
-			if cBuf, err = e.backend.newDeviceBufferLocked(deviceNum, cShape); err != nil {
+			if cBuf, err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, cShape, stream); err != nil {
 				return err
 			}
 			temps = append(temps, cBuf)
@@ -318,7 +310,7 @@ func (e *Executable) execDotGeneralInContext(node *irNode, lhs, rhs, out *Buffer
 		cShape := out.shape.Clone()
 		cShape.DType = workDT
 		var err error
-		if cBuf, err = e.backend.newDeviceBufferLocked(deviceNum, cShape); err != nil {
+		if cBuf, err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, cShape, stream); err != nil {
 			return err
 		}
 		temps = append(temps, cBuf)

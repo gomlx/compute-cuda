@@ -269,30 +269,33 @@ Each sub-milestone unlocks specific compliance test suites in `compute/support/b
 ### Milestone 7 — Real Model Parity & Performance Optimization (`../go-huggingface/modeltests`)
 **Goal:** Run real Transformer, GGUF quantized, and Time-Series models end-to-end on `"cuda"`, verify numerical parity against PyTorch and `llama.cpp` golden references in `../go-huggingface/modeltests`, and optimize throughput & latency against `xla:cuda` and `onnx:cuda`.
 
-#### 7a. Model Parity Progression
-Run `go-huggingface/modeltests` incrementally (using `-backends="cuda"` and comparing side-by-side with `-backends="cuda;xla:cuda;go"`):
+#### 7a. Model Parity Progression ✅ (Done)
+Verified all 21 model variants in `go-huggingface/modeltests` on `"cuda"` (RTX 5090, `sm_120`, CUDA 13.4) against PyTorch and `llama.cpp` golden references:
 1. **Small FP32 SafeTensors Embedders (`-max_tier=small -tag=safetensors`):**
-   * `baai-bge-small-en-v1.5` & `sentence-transformers-all-minilm-l6-v2` (`embed_single`, `embed_batch` with dynamic sequence lengths & padding masks).
+   * `baai-bge-small-en-v1.5`: PASS (`min_cos=1.00000`, `max_diff=1.49e-07`, dynamic sequence lengths).
+   * `sentence-transformers-all-minilm-l6-v2`: PASS (`min_cos=1.00000`, `max_diff=1.08e-07`).
 2. **Small GGUF Quantized Embedders (`-tag=gguf`):**
-   * `bge-base-en-v1.5-gguf` (`Q4_0`) and `minilm-l6-v2-gguf` (all 13 quants: `Q2_K`, `Q3_K_*`, `Q4_0`, `Q4_K_*`, `Q5_0`, `Q5_K_*`, `Q6_K`, `Q8_0`, `F16`) — verifies quantized CUDA kernels match `llama.cpp` within cosine similarity & max-abs tolerances.
+   * `bge-base-en-v1.5-gguf` (`Q4_0`): PASS (`min_cos=0.99984`, `max_diff=2.37e-03`).
+   * `minilm-l6-v2-gguf` (all 13 variants: `Q2_K`, `Q3_K_L/M/S`, `Q4_0`, `Q4_K_M/S`, `Q5_0`, `Q5_K_M/S`, `Q6_K`, `Q8_0`, `F16`): ALL 13 PASS (`min_cos=0.99957..1.00000`).
 3. **Time-Series Forecasting (`-tag=timeseries`):**
-   * `timestral` (`28m`, `123m`).
+   * `timestral` (`28m`, `123m`): BOTH PASS (`max_diff=0.00e+00`).
 4. **Medium/Large BF16 Generative LLMs & Embedders:**
-   * `qwen3.5-4b` (BF16, hybrid Gated DeltaNet + full attention: `prefill_logits`, `kvcache_parity`, `teacher_forced_generate`).
-   * `gemma4-e4b` (BF16, sliding-window attention, logit softcap).
-   * `kalm-gemma3-12b` (large BF16 embedder — stress-tests VRAM usage and weight residency).
+   * `qwen3.5-4b` (BF16, hybrid Gated DeltaNet + full attention): PASS (`tf=288/288 toks`, `kvcache_parity` PASS).
+   * `gemma4-e4b` (BF16, sliding-window attention, logit softcap): PASS (`tf=273/274 toks`, `kvcache_parity` PASS).
+   * `kalm-gemma3-12b` (12B BF16 embedder): PASS (`min_cos=0.99804`, `max_diff=9.58e-03`, load=`10.1s`, infer=`1.7s`).
 
-#### 7b. Performance Optimization Passes
-Guided by `backendtest.RunAllBenchmarks`, `modeltests` timing/memory summary tables, and `nsys` / CUDA event profiling:
-1. **VRAM Memory Pool (`internal/mempool`):** Replace raw per-op `cuMemAlloc_v2`/`cuMemFree_v2` (which globally synchronize the GPU!) with CUDA's stream-ordered allocator (`cuMemAllocAsync` / `cuMemFreeAsync` + `cuMemPoolSetAttribute` release threshold) or a size-bucketed caching sub-allocator, plus a pinned host staging pool for H2D/D2H transfers.
-2. **CUDA Graph Capture & Replay:** For executables invoked repeatedly with the same concrete input shapes (especially autoregressive LLM decode steps where batch=1, seq=1), capture the `computeStream` launch sequence via `cuStreamBeginCapture_v2` → `cuGraphInstantiateWithFlags` → `cuGraphLaunch` (caching graphs per shape key and invalidating cleanly on `Executable.Finalize()`). Eliminates Go-to-driver launch overhead on dozens of small glue ops.
-3. **Buffer Aliasing & In-Place Ops:** Zero-copy `Reshape` / `Bitcast` / `Identity` / trivial `Slice` views (with ref-counted underlying `CUdeviceptr`), and in-place execution on donated buffers (`donate[i] == true`) or dead intermediates.
-4. **Hot-Path Kernel Tuning:**
-   * Upgrade `FusedDense` to `cublasLtMatmul` with fused bias + activation epilogues where supported.
-   * Tune `FusedQuantizedDense` split between low-batch decode (GGML `mmvq` warp-specialized matvec) and prefill (GGML `mmq` Tensor Core DP4A/MMA tiled matmul).
-   * Tune FlashAttention tile sizes and BF16/FP16 Tensor Core paths for prefill vs. single-token KV-cache decode.
-   * Enable `Capabilities.PreferConstantsForVariables` / `SharedConstants` evaluation where beneficial so model weights stay pinned in VRAM without redundant copies across dynamic-shape graphs.
-5. **Dual-Stream Overlap & Weight Offloading Prep:** Verify async H2D prefetching on `copyStream` overlapped with compute on `computeStream` using events, preparing the clean hook for future host-RAM/SSD streaming of >VRAM models.
+#### 7b. Performance Optimization Passes (In Progress)
+Guided by `backendtest.RunAllBenchmarks` and `modeltests` timing/memory summary tables:
+1. **7b-1: Stream-Ordered VRAM Pool, Zero-Copy Ref-Counted Views & Sync-Free Temp Reclamation ✅ (Done):**
+   * Bound CUDA 11.2+ stream-ordered memory pool API (`cuDeviceGetDefaultMemPool`, `cuMemPoolSetAttribute` [`MemPoolAttrReleaseThreshold = ^uint64(0)`], `cuMemPoolTrimTo`, `cuMemAllocAsync`, `cuMemFreeAsync`) in `internal/driver` and wired `useMemPool` into `Backend` (trimming pool to `0` on `Backend.Finalize()`).
+   * Added atomic reference counting (`refs atomic.Int32`) to `bufferStorage` for zero-copy `Reshape`, `Bitcast`, `Identity`, `OptimizationBarrier`, `SchedulingBarrier`, `DynamicReshape`, shared `ConstantFromBuffer`, and multi-output aliasing (while guarding in-place reuse with `isUniquelyOwnedLocked()`).
+   * Eliminated nested `WithContext` lock/unlock calls and mid-graph `StreamSynchronize` stalls before freeing temporary buffers (`freeTempsInContext`).
+   * **Measured Impact (RTX 5090):** `qwen3.5-4b` load `8.1s → 2.1s`, infer `14.2s → 4.6s` (3.1× faster); `gemma4-e4b` infer `22.2s → 7.8s` (2.85× faster, RSS `15.0 GiB → 9.8 GiB`); `baai-bge-small-en-v1.5` infer `183.8ms → 129.6ms`; `bge-base-en-v1.5-gguf` infer `285ms → 219.8ms`.
+2. **7b-2: Hot-Path Kernel & Launch Optimizations (Next):**
+   * Eliminate host syncs in `DynamicShape` / `DynamicDimensionSize` via an inline GPU write kernel.
+   * Accelerate `FusedQuantizedDense(QuantGGML)` prefill/batching (`M >= 16`) via GPU dequantization + cuBLAS Tensor Core GEMM + fused bias/act epilogue, and hoist block headers in decode kernels.
+   * Parallelize `ArgMinMax` (vocab-size greedy decoding) and profile/optimize remaining hot ops in `qwen3.5-4b` / `gemma4-e4b` (plus evaluate CUDA Graph capture/replay for static decode steps).
+   * Capture final `backendtest.RunAllBenchmarks` and `modeltests` summary table comparing `"cuda"` vs `"xla:cuda"`.
 
 **Verification / Exit Criteria:**
 * All targeted `go-huggingface/modeltests` pass numerical parity checks on `"cuda"`.
@@ -411,6 +414,13 @@ Record non-trivial questions encountered during autonomous implementation, the o
 * **Decision:**
   * Authored clean, native Apache-2.0 CUDA kernels in `kernels/gomlx/quant.cu` featuring O(1) per-element GGML block decoding for all 12 formats (`Q4_0`..`Q8_K`) and warp-per-output (32-lane shuffle-reduced) on-the-fly register dequantization for `QuantizedGather`, `FusedQuantizedDense`, and `FusedQuantizedDenseVJP` (zero `[K, N]` float materialization, zero third-party license sprawl). If Milestone 7b profiling reveals specific GGML prefill/decode formats where `ggml-cuda`'s specialized `mmq`/`mmvq` DP4A kernels provide a major speedup, they can be added selectively under `kernels/ggml/` per `docs/LicenceAndAttributionPlan.md`.
   * Kept `Capabilities.DTypes` to the 15 standard byte-addressable dtypes (matching `go-xla` and `compute-onnx`); sub-byte packed tables are supported natively via `Quantization.PackedDType` on `Uint8` tensors (avoiding sub-byte storage complexity across all standard ops).
+
+### D17 (Milestone 7b-1): Stream-Ordered CUDA Memory Pool, Ref-Counted Zero-Copy Views & Async Temp Frees
+* **Question:** Raw `cuMemAlloc_v2`/`cuMemFree_v2` and mid-graph `StreamSynchronize` before freeing scratch buffers caused global GPU stalls on every op, while `Reshape`/`Bitcast`/`Identity`/shared `ConstantFromBuffer` performed redundant D2D copies. Should we build a custom Go sub-allocator (`internal/mempool`) or use CUDA 11.2+'s built-in stream-ordered memory pool (`cuMemAllocAsync`/`cuMemFreeAsync`)?
+* **Options:**
+  1. Build a custom size-bucketed caching sub-allocator in Go (`internal/mempool`) wrapping `cuMemAlloc_v2` + stream events.
+  2. Use CUDA's native stream-ordered memory pool (`cuDeviceGetDefaultMemPool`, `cuMemPoolSetAttribute(RELEASE_THRESHOLD = ^uint64(0))`, `cuMemAllocAsync`, `cuMemFreeAsync`, `cuMemPoolTrimTo(0)` on `Backend.Finalize()`), with graceful fallback to `cuMemAlloc_v2`/`cuMemFree_v2` on drivers/devices without `MemoryPoolsSupported`.
+* **Decision:** Option 2. CUDA's stream-ordered allocator natively tracks stream ordering across async allocations and frees with zero host synchronization, zero Go fragmentation/lock complexity, and immediate VRAM reclamation via `cuMemPoolTrimTo(0)` on finalize. Combined with atomic reference counting (`refs atomic.Int32`) on `bufferStorage` for zero-copy view ops (`Reshape`, `Bitcast`, `Identity`, barriers, `DynamicReshape`, shared `ConstantFromBuffer`) and in-context alloc/free helpers (`freeTempsInContext`), this cut `qwen3.5-4b` inference time 3.1× (`14.2s → 4.6s`), `qwen3.5-4b` weight load 3.9× (`8.1s → 2.1s`), and `gemma4-e4b` inference time 2.85× (`22.2s → 7.8s`, RSS `15.0 GiB → 9.8 GiB`).
 
 
 

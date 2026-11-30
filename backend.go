@@ -92,6 +92,8 @@ type Backend struct {
 	cublasHandle cublas.Handle
 	deviceInfos  []driver.DeviceInfo
 	capabilities compute.Capabilities
+	useMemPool   bool
+	memPool      driver.MemPool
 
 	lifecycle   xsync.Lifecycle
 	execTracker xsync.WeakTracker[Executable]
@@ -307,6 +309,19 @@ func New(config string) (compute.Backend, error) {
 		},
 	}
 
+	var useMemPool bool
+	var memPool driver.MemPool
+	if devCtx.Info().MemoryPoolsSupported && api.HasStreamOrderedAlloc() {
+		if pool, poolErr := api.DeviceGetDefaultMemPool(devCtx.Info().Handle); poolErr == nil && pool != 0 {
+			// Keep freed VRAM cached in CUDA's stream-ordered pool across Execute calls to eliminate
+			// per-op driver synchronization stalls; Finalize() trims the pool back to 0.
+			if setErr := api.MemPoolSetReleaseThreshold(pool, ^uint64(0)); setErr == nil {
+				useMemPool = true
+				memPool = pool
+			}
+		}
+	}
+
 	return &Backend{
 		config:       config,
 		cfg:          cfg,
@@ -315,6 +330,8 @@ func New(config string) (compute.Backend, error) {
 		ptxReg:       ptx.NewRegistry(devCtx),
 		deviceInfos:  deviceInfos,
 		capabilities: caps,
+		useMemPool:   useMemPool,
+		memPool:      memPool,
 	}, nil
 }
 
@@ -373,29 +390,35 @@ func (b *Backend) BufferFromFlatData(deviceNum compute.DeviceNum, flat any, shap
 		return nil, errors.Wrapf(err, "backend %q: BufferFromFlatData(%s)", BackendName, shape)
 	}
 
-	buf, err := b.newDeviceBufferLocked(deviceNum, shape)
-	if err != nil {
-		return nil, err
-	}
-	if len(srcBytes) == 0 {
-		return buf, nil
-	}
-
-	dstPtr, err := buf.devicePtrLocked()
-	if err != nil {
-		_ = buf.finalizeLocked()
-		return nil, err
-	}
+	var buf *Buffer
 	err = b.devCtx.WithContext(func() error {
-		if err := b.api.MemcpyHtoDAsync(dstPtr, unsafe.Pointer(unsafe.SliceData(srcBytes)), uintptr(len(srcBytes)), b.devCtx.CopyStream()); err != nil {
+		copyStream := b.devCtx.CopyStream()
+		var allocErr error
+		buf, allocErr = b.newDeviceBufferOnStreamInContextLocked(deviceNum, shape, copyStream)
+		if allocErr != nil {
+			return allocErr
+		}
+		if len(srcBytes) == 0 {
+			return nil
+		}
+		dstPtr, ptrErr := buf.devicePtrLocked()
+		if ptrErr != nil {
+			_ = buf.finalizeOnStreamInContextLocked(copyStream)
+			return ptrErr
+		}
+		if err := b.api.MemcpyHtoDAsync(dstPtr, unsafe.Pointer(unsafe.SliceData(srcBytes)), uintptr(len(srcBytes)), copyStream); err != nil {
+			_ = buf.finalizeOnStreamInContextLocked(copyStream)
 			return err
 		}
-		return b.api.StreamSynchronize(b.devCtx.CopyStream())
+		if err := b.api.StreamSynchronize(copyStream); err != nil {
+			_ = buf.finalizeOnStreamInContextLocked(copyStream)
+			return err
+		}
+		return nil
 	})
 	runtime.KeepAlive(srcBytes)
 	runtime.KeepAlive(flat)
 	if err != nil {
-		_ = buf.finalizeLocked()
 		return nil, errors.Wrapf(err, "backend %q: BufferFromFlatData(%s)", BackendName, shape)
 	}
 	return buf, nil
@@ -443,10 +466,18 @@ func (b *Backend) Finalize() {
 			b.ptxReg = nil
 		}
 		liveBufs := b.buffers.drainAll()
-		if len(liveBufs) > 0 && b.devCtx != nil {
+		if b.devCtx != nil {
 			_ = b.devCtx.WithContext(func() error {
+				compStream := b.devCtx.ComputeStream()
+				copyStream := b.devCtx.CopyStream()
+				_ = b.api.StreamSynchronize(compStream)
+				_ = b.api.StreamSynchronize(copyStream)
 				for _, s := range liveBufs {
-					s.freeInsideContext(b.api)
+					s.freeInsideContext(b.api, compStream, b.useMemPool)
+				}
+				if b.useMemPool && b.memPool != 0 {
+					_ = b.api.StreamSynchronize(compStream)
+					_ = b.api.MemPoolTrimTo(b.memPool, 0)
 				}
 				return nil
 			})

@@ -75,6 +75,18 @@ type Module uintptr
 // Function corresponds to CUfunction (opaque pointer).
 type Function uintptr
 
+// MemPool corresponds to CUmemoryPool (opaque pointer).
+type MemPool uintptr
+
+// MemPoolAttr corresponds to CUmemPool_attribute.
+type MemPoolAttr uint32
+
+const (
+	// MemPoolAttrReleaseThreshold (CU_MEMPOOL_ATTR_RELEASE_THRESHOLD) controls the amount of
+	// reserved memory in bytes that a pool holds onto before trying to release memory back to the OS.
+	MemPoolAttrReleaseThreshold MemPoolAttr = 4
+)
+
 // DeviceAttribute corresponds to CUdevice_attribute.
 type DeviceAttribute int32
 
