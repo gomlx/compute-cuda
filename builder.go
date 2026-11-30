@@ -9,7 +9,6 @@ import (
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/notimplemented"
-	"github.com/gomlx/compute/shapeinference"
 	"github.com/gomlx/compute/shapes"
 	"github.com/pkg/errors"
 )
@@ -384,49 +383,5 @@ func (f *Function) ConstantFromBuffer(buf compute.Buffer, donate bool) (compute.
 		opType:   compute.OpTypeConstant,
 		shape:    constBuf.shape.Clone(),
 		constBuf: constBuf,
-	}), nil
-}
-
-// Add performs element-wise addition (with compile-time scalar / dim-1 broadcasting).
-func (f *Function) Add(lhs, rhs compute.Value) (compute.Value, error) {
-	if err := f.checkWritable("Add"); err != nil {
-		return nil, err
-	}
-	lNode, err := f.unwrapNode(lhs, "Add(lhs)")
-	if err != nil {
-		return nil, err
-	}
-	rNode, err := f.unwrapNode(rhs, "Add(rhs)")
-	if err != nil {
-		return nil, err
-	}
-	outShape, err := shapeinference.BinaryOp(compute.OpTypeAdd, lNode.shape, rNode.shape)
-	if err != nil {
-		return nil, errors.Wrapf(err, "backend %q: Add(%s, %s)", BackendName, lNode.shape, rNode.shape)
-	}
-	return f.addNode(&irNode{
-		opType: compute.OpTypeAdd,
-		shape:  outShape,
-		inputs: []*irNode{lNode, rNode},
-	}), nil
-}
-
-// Neg performs element-wise negation (-x).
-func (f *Function) Neg(x compute.Value) (compute.Value, error) {
-	if err := f.checkWritable("Neg"); err != nil {
-		return nil, err
-	}
-	xNode, err := f.unwrapNode(x, "Neg")
-	if err != nil {
-		return nil, err
-	}
-	outShape, err := shapeinference.UnaryOp(compute.OpTypeNeg, xNode.shape)
-	if err != nil {
-		return nil, errors.Wrapf(err, "backend %q: Neg(%s)", BackendName, xNode.shape)
-	}
-	return f.addNode(&irNode{
-		opType: compute.OpTypeNeg,
-		shape:  outShape,
-		inputs: []*irNode{xNode},
 	}), nil
 }

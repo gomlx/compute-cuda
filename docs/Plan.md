@@ -206,12 +206,11 @@ Each milestone is independently testable with `CGO_ENABLED=0 go test ./...` and 
 
 Each sub-milestone unlocks specific compliance test suites in `compute/support/backendtest/` and can be merged/verified independently:
 
-#### 6a. Kernel Build Pipeline & `candle-kernels` Provenance Setup
-* Set up reproducible `nvcc` build tooling (`Makefile` / `scripts/build_kernels.sh` + CI workflow) compiling `.cu` → fatbin/PTX (targeting `compute_75`/`compute_80` PTX + optional native SASS) into `internal/ptx/`.
-* Establish `kernels/candle/` (with upstream `LICENSE`, per-file derivative headers, and `THIRD_PARTY_NOTICES.md` updates strictly following [`docs/LicenceAndAttributionPlan.md`](./LicenceAndAttributionPlan.md)).
-* Standardize Go kernel dispatch helpers (dtype → kernel symbol mapping, strided/broadcast metadata packing, grid/block calculation).
+#### 6a. Kernel Build Pipeline & Provenance Setup ✅ (Done)
+* Set up reproducible `nvcc` build tooling (`scripts/build_kernels.sh`, `go generate ./internal/ptx`) compiling `kernels/gomlx/*.cu` → `compute_75` PTX (using CUDA 12.x `nvcc` when available for broad driver compatibility) into `internal/ptx/`.
+* Standardized Go kernel dispatch helpers (`internal/ptx/opcodes.go`, dtype → suffix/opcode mapping, inline `BroadcastSpec` / `TernaryBroadcastSpec`, grid/block helpers).
 
-#### 6b. Unary, Binary, Cast, Bitcast & Barrier Ops
+#### 6b. Unary, Binary, Cast, Bitcast & Barrier Ops ✅ (Done)
 * **Ops:**
   * Unary: `Abs`, `Ceil`, `Clz`, `Cos`, `Erf`, `Exp`, `Expm1`, `Floor`, `Log`, `Log1p`, `Logistic`, `Neg`, `Round`, `Rsqrt`, `Sign`, `Sin`, `Sqrt`, `Tanh`, `LogicalNot`, `BitwiseNot`, `BitCount`, `IsFinite`, `IsNaN`, `Conj`, `Real`, `Imag`.
   * Binary (including compile-time scalar & dim-1 broadcasting): `Add`, `Sub`, `Mul`, `Div`, `Pow`, `Rem`, `Atan2`, `Min`, `Max`, `Clamp`, `Complex`, `Equal`/`NotEqual`/`Greater*`/`Less*` (+ `*TotalOrder` variants handling `-0.0` and `NaN` bit-order!), `LogicalAnd/Or/Xor`, `BitwiseAnd/Or/Xor`, `ShiftLeft`, `ShiftRightArithmetic`, `ShiftRightLogical`.
@@ -364,6 +363,14 @@ Record non-trivial questions encountered during autonomous implementation, the o
   * Host `Constant` payloads are uploaded to VRAM once during `Builder.Compile()` and freed in `Executable.Finalize()`, so repeated `Execute()` calls perform zero H2D copies.
   * `ConstantFromBuffer(buf, donate=true)` adopts `buf`'s underlying `bufferStorage` zero-copy (marking caller's `*Buffer` finalized so subsequent `buf.Finalize()` is a safe no-op); `donate=false` makes an independent D2D copy so caller lifetime is completely decoupled.
   * During `Execute()`, element-wise ops whose operand is a dead owned intermediate or a donated input of identical shape reuse that exact `CUdeviceptr` in-place via `adoptStorageLocked()`.
+
+### D10 (Milestone 6a–6b): GoMLX-Native Uniform-Opcode Kernels (`kernels/gomlx/`) vs. `candle-kernels`
+* **Question:** Should standard unary/binary/comparison/cast/ternary ops be adapted from `candle-kernels` or authored cleanly under `kernels/gomlx/` (Apache-2.0)?
+* **Options:**
+  1. Adapt `candle-kernels` `.cu` files (requires porting + adding many missing ops/dtypes: `Complex64/128`, `Int8/16`, `Uint16/32/64`, `Clz`, `BitCount`, `ShiftRight*`, `*TotalOrder`, `Atan2`, `Rem`, 3-operand broadcasted `Where`/`Clamp`).
+  2. Author compact, parameterized uniform-opcode CUDA kernels directly under `kernels/gomlx/` (`common.cuh`, `unary.cu`, `binary.cu`, `convert.cu`), emitting one kernel per dtype (with a uniform `uint32_t op` argument → zero warp divergence, tiny PTX, fast JIT) and matching GoMLX/XLA semantics 1:1.
+* **Decision:** Option 2 for standard `compute.StandardOps` kernels (keeps PTX compact, avoids third-party semantic mismatches, and gives native Apache-2.0 provenance), while reserving `kernels/ggml/` for Milestone 6h's hand-tuned quantized GGML and FlashAttention kernels where `llama.cpp` shines.
+
 
 
 

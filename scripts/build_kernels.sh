@@ -27,8 +27,13 @@ echo "Building PTX with ${NVCC_BIN} (-arch=${ARCH})..."
 
 mkdir -p "${OUT_DIR}"
 
-"${NVCC_BIN}" --ptx -arch="${ARCH}" -O3 \
-    "${ROOT_DIR}/kernels/gomlx/bootstrap.cu" \
-    -o "${OUT_DIR}/gen_bootstrap.ptx"
+MODULES=(bootstrap unary binary convert)
 
-echo "Generated ${OUT_DIR}/gen_bootstrap.ptx ($(wc -c < "${OUT_DIR}/gen_bootstrap.ptx") bytes)"
+for mod in "${MODULES[@]}"; do
+    src="${ROOT_DIR}/kernels/gomlx/${mod}.cu"
+    dst="${OUT_DIR}/gen_${mod}.ptx"
+    "${NVCC_BIN}" --ptx -arch="${ARCH}" -O3 \
+        -I"${ROOT_DIR}/kernels/gomlx" \
+        "${src}" -o "${dst}"
+    echo "Generated ${dst} ($(wc -c < "${dst}") bytes)"
+done

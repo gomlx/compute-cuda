@@ -96,8 +96,8 @@ func TestLifecycleAndNotImplemented(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parameter failed: %+v", err)
 	}
-	if _, err := builder.Main().Sin(p); !compute.IsNotImplemented(err) {
-		t.Errorf("Sin before implementation: expected ErrNotImplemented, got %v", err)
+	if _, err := builder.Main().FFT(p, compute.FFTForward, []int{4}); !compute.IsNotImplemented(err) {
+		t.Errorf("FFT before implementation: expected ErrNotImplemented, got %v", err)
 	}
 	if err := builder.Main().Return([]compute.Value{p}, nil); err != nil {
 		t.Fatalf("Return failed: %+v", err)

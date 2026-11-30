@@ -3,12 +3,7 @@
 package cudabackend
 
 import (
-	"runtime"
-
 	"github.com/gomlx/compute"
-	"github.com/gomlx/compute-cuda/internal/arena"
-	"github.com/gomlx/compute-cuda/internal/driver"
-	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/compute/support/xsync"
 	"github.com/pkg/errors"
@@ -166,46 +161,20 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 		stream := b.devCtx.ComputeStream()
 
 		for step, node := range e.nodes {
-			switch node.opType {
-			case compute.OpTypeParameter:
+			switch {
+			case node.opType == compute.OpTypeParameter:
 				nodeBufs[node.id] = cudaInputs[node.paramIdx]
 				owned[node.id] = false
 
-			case compute.OpTypeConstant:
+			case node.opType == compute.OpTypeConstant:
 				nodeBufs[node.id] = e.constBufs[node.id]
 				owned[node.id] = false
 
-			case compute.OpTypeAdd:
+			case isUnaryElementwiseOp(node.opType):
 				var outBuf *Buffer
-				if node.inputs[0].shape.EqualDimensions(node.inputs[1].shape) {
-					outBuf = tryReuseInputLocked(step, node, node.inputs[0], node.inputs[1])
+				if node.inputs[0].shape.DType == node.shape.DType {
+					outBuf = tryReuseInputLocked(step, node, node.inputs[0])
 				}
-				lhsBuf := nodeBufs[node.inputs[0].id]
-				rhsBuf := nodeBufs[node.inputs[1].id]
-				if outBuf == nil {
-					var err error
-					outBuf, err = b.newDeviceBufferLocked(deviceNum, node.shape)
-					if err != nil {
-						return err
-					}
-				}
-				// If outBuf reused an owned intermediate, nodeBufs[in.id] was cleared to nil;
-				// point the reused operand back to outBuf (safe for element-wise in-place ops).
-				if lhsBuf == nil {
-					lhsBuf = outBuf
-				}
-				if rhsBuf == nil {
-					rhsBuf = outBuf
-				}
-				if err := e.execAddInContext(lhsBuf, rhsBuf, outBuf, stream); err != nil {
-					_ = outBuf.finalizeLocked()
-					return err
-				}
-				nodeBufs[node.id] = outBuf
-				owned[node.id] = true
-
-			case compute.OpTypeNeg:
-				outBuf := tryReuseInputLocked(step, node, node.inputs[0])
 				inBuf := nodeBufs[node.inputs[0].id]
 				if outBuf == nil {
 					var err error
@@ -217,7 +186,120 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 				if inBuf == nil {
 					inBuf = outBuf
 				}
-				if err := e.execNegInContext(inBuf, outBuf, stream); err != nil {
+				if err := e.execUnaryInContext(node.opType, inBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case isBinaryElementwiseOp(node.opType):
+				var outBuf *Buffer
+				if node.inputs[0].shape.EqualDimensions(node.inputs[1].shape) && node.inputs[0].shape.DType == node.shape.DType {
+					outBuf = tryReuseInputLocked(step, node, node.inputs[0], node.inputs[1])
+				}
+				lhsBuf := nodeBufs[node.inputs[0].id]
+				rhsBuf := nodeBufs[node.inputs[1].id]
+				if outBuf == nil {
+					var err error
+					outBuf, err = b.newDeviceBufferLocked(deviceNum, node.shape)
+					if err != nil {
+						return err
+					}
+				}
+				if lhsBuf == nil {
+					lhsBuf = outBuf
+				}
+				if rhsBuf == nil {
+					rhsBuf = outBuf
+				}
+				if err := e.execBinaryInContext(node.opType, lhsBuf, rhsBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeWhere:
+				var outBuf *Buffer
+				if node.inputs[1].shape.EqualDimensions(node.shape) && node.inputs[2].shape.EqualDimensions(node.shape) && node.inputs[0].shape.EqualDimensions(node.shape) {
+					outBuf = tryReuseInputLocked(step, node, node.inputs[1], node.inputs[2])
+				}
+				cBuf := nodeBufs[node.inputs[0].id]
+				tBuf := nodeBufs[node.inputs[1].id]
+				fBuf := nodeBufs[node.inputs[2].id]
+				if outBuf == nil {
+					var err error
+					outBuf, err = b.newDeviceBufferLocked(deviceNum, node.shape)
+					if err != nil {
+						return err
+					}
+				}
+				if tBuf == nil {
+					tBuf = outBuf
+				}
+				if fBuf == nil {
+					fBuf = outBuf
+				}
+				if err := e.execWhereInContext(cBuf, tBuf, fBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeClamp:
+				var outBuf *Buffer
+				if node.inputs[0].shape.EqualDimensions(node.shape) && node.inputs[1].shape.EqualDimensions(node.shape) && node.inputs[2].shape.EqualDimensions(node.shape) {
+					outBuf = tryReuseInputLocked(step, node, node.inputs[1], node.inputs[0], node.inputs[2])
+				}
+				minBuf := nodeBufs[node.inputs[0].id]
+				xBuf := nodeBufs[node.inputs[1].id]
+				maxBuf := nodeBufs[node.inputs[2].id]
+				if outBuf == nil {
+					var err error
+					outBuf, err = b.newDeviceBufferLocked(deviceNum, node.shape)
+					if err != nil {
+						return err
+					}
+				}
+				if minBuf == nil {
+					minBuf = outBuf
+				}
+				if xBuf == nil {
+					xBuf = outBuf
+				}
+				if maxBuf == nil {
+					maxBuf = outBuf
+				}
+				if err := e.execClampInContext(minBuf, xBuf, maxBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeConvertDType:
+				inBuf := nodeBufs[node.inputs[0].id]
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execConvertDTypeInContext(inBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeBitcast || node.opType == compute.OpTypeIdentity ||
+				node.opType == compute.OpTypeOptimizationBarrier || node.opType == compute.OpTypeSchedulingBarrier:
+				inBuf := nodeBufs[node.inputs[0].id]
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execCopyBytesInContext(inBuf, outBuf, stream); err != nil {
 					_ = outBuf.finalizeLocked()
 					return err
 				}
@@ -328,95 +410,4 @@ func (b *Backend) copyBufferInContextLocked(src *Buffer, deviceNum compute.Devic
 		}
 	}
 	return dst, nil
-}
-
-func (e *Executable) execAddInContext(lhs, rhs, out *Buffer, stream driver.Stream) error {
-	n := uint64(out.shape.Size())
-	if n == 0 {
-		return nil
-	}
-
-	suffix, ok := ptx.DTypeSuffix(out.shape.DType)
-	if !ok {
-		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: Add unsupported dtype %s", BackendName, out.shape.DType)
-	}
-
-	lhsPtr, err := lhs.devicePtrLocked()
-	if err != nil {
-		return err
-	}
-	rhsPtr, err := rhs.devicePtrLocked()
-	if err != nil {
-		return err
-	}
-	outPtr, err := out.devicePtrLocked()
-	if err != nil {
-		return err
-	}
-
-	spec, needsBcast, err := ptx.BuildBroadcastSpec(lhs.shape, rhs.shape, out.shape)
-	if err != nil {
-		return err
-	}
-
-	kernelName := "add_" + suffix
-	if needsBcast {
-		kernelName = "add_bcast_" + suffix
-	}
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleBootstrap, kernelName)
-	if err != nil {
-		return err
-	}
-
-	ka := arena.GetKernelArgs()
-	defer arena.PutKernelArgs(ka)
-	ka.PushUint64(uint64(lhsPtr))
-	ka.PushUint64(uint64(rhsPtr))
-	ka.PushUint64(uint64(outPtr))
-	ka.PushUint64(n)
-	if needsBcast {
-		arena.PushValue(ka, spec)
-	}
-
-	grid := ptx.Grid1D(n, ptx.DefaultBlockSize)
-	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
-	runtime.KeepAlive(ka)
-	return err
-}
-
-func (e *Executable) execNegInContext(in, out *Buffer, stream driver.Stream) error {
-	n := uint64(out.shape.Size())
-	if n == 0 {
-		return nil
-	}
-
-	suffix, ok := ptx.DTypeSuffix(out.shape.DType)
-	if !ok {
-		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: Neg unsupported dtype %s", BackendName, out.shape.DType)
-	}
-
-	inPtr, err := in.devicePtrLocked()
-	if err != nil {
-		return err
-	}
-	outPtr, err := out.devicePtrLocked()
-	if err != nil {
-		return err
-	}
-
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleBootstrap, "neg_"+suffix)
-	if err != nil {
-		return err
-	}
-
-	ka := arena.GetKernelArgs()
-	defer arena.PutKernelArgs(ka)
-	ka.PushUint64(uint64(inPtr))
-	ka.PushUint64(uint64(outPtr))
-	ka.PushUint64(n)
-
-	grid := ptx.Grid1D(n, ptx.DefaultBlockSize)
-	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
-	runtime.KeepAlive(ka)
-	return err
 }
