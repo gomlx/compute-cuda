@@ -40,6 +40,23 @@ type API struct {
 	cuEventSynchronize      func(hEvent Event) Result
 	cuEventDestroy          func(hEvent Event) Result
 	cuEventElapsedTime      func(pMilliseconds *float32, hStart, hEnd Event) Result
+
+	// Memory API symbols (bound in bindMemorySymbols).
+	cuMemAlloc        func(dptr *DevicePtr, byteSize uintptr) Result
+	cuMemFree         func(dptr DevicePtr) Result
+	cuMemGetInfo      func(free, total *uintptr) Result
+	cuMemcpyHtoD      func(dst DevicePtr, src unsafe.Pointer, byteSize uintptr) Result
+	cuMemcpyDtoH      func(dst unsafe.Pointer, src DevicePtr, byteSize uintptr) Result
+	cuMemcpyDtoD      func(dst, src DevicePtr, byteSize uintptr) Result
+	cuMemcpyHtoDAsync func(dst DevicePtr, src unsafe.Pointer, byteSize uintptr, s Stream) Result
+	cuMemcpyDtoHAsync func(dst unsafe.Pointer, src DevicePtr, byteSize uintptr, s Stream) Result
+	cuMemcpyDtoDAsync func(dst, src DevicePtr, byteSize uintptr, s Stream) Result
+	cuMemsetD8        func(dst DevicePtr, uc byte, count uintptr) Result
+	cuMemsetD8Async   func(dst DevicePtr, uc byte, count uintptr, s Stream) Result
+	cuMemHostAlloc    func(pp *unsafe.Pointer, byteSize uintptr, flags uint32) Result
+	cuMemFreeHost     func(p unsafe.Pointer) Result
+	cuMemAllocAsync   func(dptr *DevicePtr, byteSize uintptr, s Stream) Result
+	cuMemFreeAsync    func(dptr DevicePtr, s Stream) Result
 }
 
 var (
@@ -76,6 +93,10 @@ func loadInternal() (*API, error) {
 	if err := api.bindCoreSymbols(); err != nil {
 		_ = lib.Close()
 		return nil, errors.Wrap(err, "binding CUDA driver symbols")
+	}
+	if err := api.bindMemorySymbols(); err != nil {
+		_ = lib.Close()
+		return nil, errors.Wrap(err, "binding CUDA memory symbols")
 	}
 
 	if res := api.cuInit(0); res != Success {

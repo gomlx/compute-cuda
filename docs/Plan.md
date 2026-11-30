@@ -138,7 +138,7 @@ Each milestone is independently testable with `CGO_ENABLED=0 go test ./...` and 
 
 ---
 
-### Milestone 3 — Host ↔ GPU Buffer Transfers & Residency-Aware Memory Lifecycle
+### Milestone 3 — Host ↔ GPU Buffer Transfers & Residency-Aware Memory Lifecycle ✅ (Done)
 **Goal:** Allocate, transfer, copy, and safely free GPU buffers (`compute.DataInterface` and `compute.Buffer`) across all supported dtypes and edge cases (scalars, zero-size tensors, multi-dimensional shapes, half-precision types, GC cleanup, and backend finalization).
 
 **Deliverables:**
@@ -342,5 +342,10 @@ Record non-trivial questions encountered during autonomous implementation, the o
 ### D5 (Milestone 2): Symbol Resolution & `purego` Error Handling in `internal/dynlib`
 * **Question:** `purego.RegisterLibFunc` panics on missing symbols, and CUDA Driver API exports legacy 32-bit symbols alongside `_v2` 64-bit symbols (`cuDeviceTotalMem_v2`, `cuStreamDestroy_v2`, etc.).
 * **Decision:** `internal/dynlib` always calls `Sym` before `purego.RegisterFunc` (returning errors instead of panicking), provides `RegisterFuncFallback` for versioned ABI symbols across CUDA 11/12/13 drivers, and keeps `github.com/ebitengine/purego` (`v0.11.3`) imported **only** inside `internal/dynlib`.
+
+### D6 (Milestone 3): Pre-Context VRAM Buffer Tracking (`bufferTracker` Sharded Intrusive List)
+* **Question:** CUDA device allocations (`CUdeviceptr`) should be freed before `cuDevicePrimaryCtxRelease_v2` on `Backend.Finalize()`, without hurting hot-path buffer creation with `weak.Pointer` / map allocations or preventing Go GC of unfinalized `*Buffer`s.
+* **Decision:** Adopted the 32-shard intrusive doubly-linked list pattern from `compute/docs/BackendsObjectsTracking.md` (`go-xla/pjrt`): separate outer `*Buffer` from inner `*bufferStorage` (which holds no back-pointer to `*Buffer`), attach `runtime.AddCleanup` to `*Buffer`, and drain all shards inside a single `devCtx.WithContext` during `Backend.Finalize()` before releasing the primary context. Zero `weak.Pointer` overhead and clean `-race` safety.
+
 
 

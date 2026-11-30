@@ -16,7 +16,7 @@ go test -race ./...
 
 ### Package Layout
 
-- Root package `cudabackend` (`backend.go`, `builder.go`, `executable.go`, `backend_test.go`): implements `compute.Backend`, registers `"cuda"` in `init()`, embeds `notimplemented.Builder`/`Function`, and coordinates teardown via `xsync.Lifecycle` and `xsync.WeakTracker`.
+- Root package `cudabackend` (`backend.go`, `buffer.go`, `builder.go`, `executable.go`, `backend_test.go`, `buffer_test.go`): implements `compute.Backend`, `compute.Buffer`, and `compute.DataInterface`, registers `"cuda"` in `init()`, embeds `notimplemented.Builder`/`Function`, coordinates teardown via `xsync.Lifecycle` + `xsync.WeakTracker`, and tracks live VRAM allocations in a 32-shard intrusive list so `Backend.Finalize()` frees all GPU memory before releasing the primary context.
 - `internal/dynlib`: isolates all `github.com/ebitengine/purego` dynamic-loading usage behind a minimal internal wrapper (`Open`, `Sym`, `RegisterFunc`, `RegisterFuncFallback`, `Close`) so it can be swapped cleanly for a future Go standard FFI mechanism.
 - `internal/driver`: Pure-Go CUDA Driver API bindings (`libcuda.so.1` / `nvcuda.dll`) loaded via `internal/dynlib`, explicit `_v2` 64-bit symbols, `DeviceInfo` capability queries (`SupportsNativeBF16`, `SupportsNativeFP16`, `SupportsDP4A`), and `DeviceContext` (retained primary context, `computeStream`/`copyStream`, and `WithContext` OS-thread affinity).
 

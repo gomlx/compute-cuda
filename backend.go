@@ -14,8 +14,10 @@ package cudabackend
 
 import (
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute-cuda/internal/driver"
@@ -86,6 +88,7 @@ type Backend struct {
 
 	lifecycle   xsync.Lifecycle
 	execTracker xsync.WeakTracker[Executable]
+	buffers     bufferTracker
 }
 
 var _ compute.Backend = (*Backend)(nil)
@@ -129,7 +132,23 @@ func New(config string) (compute.Backend, error) {
 
 	caps := compute.Capabilities{
 		Operations: make(map[compute.OpType]bool),
-		DTypes:     make(map[dtypes.DType]bool),
+		DTypes: map[dtypes.DType]bool{
+			dtypes.Bool:       true,
+			dtypes.Int8:       true,
+			dtypes.Int16:      true,
+			dtypes.Int32:      true,
+			dtypes.Int64:      true,
+			dtypes.Uint8:      true,
+			dtypes.Uint16:     true,
+			dtypes.Uint32:     true,
+			dtypes.Uint64:     true,
+			dtypes.Float16:    true,
+			dtypes.BFloat16:   true,
+			dtypes.Float32:    true,
+			dtypes.Float64:    true,
+			dtypes.Complex64:  true,
+			dtypes.Complex128: true,
+		},
 	}
 
 	return &Backend{
@@ -182,13 +201,47 @@ func (b *Backend) Builder(name string) compute.Builder {
 	return newBuilder(b, name)
 }
 
-// BufferFromFlatData transfers host flat data into a device buffer.
+// BufferFromFlatData transfers host flat data into a GPU VRAM buffer.
 func (b *Backend) BufferFromFlatData(deviceNum compute.DeviceNum, flat any, shape shapes.Shape) (compute.Buffer, error) {
 	if !b.lifecycle.Enter() {
 		return nil, errors.Wrapf(compute.ErrBackendFinalized, "backend %q: BufferFromFlatData", BackendName)
 	}
 	defer b.lifecycle.Leave()
-	return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: BufferFromFlatData not yet implemented", BackendName)
+
+	if !shape.Ok() {
+		return nil, errors.Errorf("backend %q: BufferFromFlatData: invalid shape %s", BackendName, shape)
+	}
+	srcBytes, err := dtypes.CheckAnySlice(flat, shape.DType, shape.Size())
+	if err != nil {
+		return nil, errors.Wrapf(err, "backend %q: BufferFromFlatData(%s)", BackendName, shape)
+	}
+
+	buf, err := b.newDeviceBufferLocked(deviceNum, shape)
+	if err != nil {
+		return nil, err
+	}
+	if len(srcBytes) == 0 {
+		return buf, nil
+	}
+
+	dstPtr, err := buf.devicePtrLocked()
+	if err != nil {
+		_ = buf.finalizeLocked()
+		return nil, err
+	}
+	err = b.devCtx.WithContext(func() error {
+		if err := b.api.MemcpyHtoDAsync(dstPtr, unsafe.Pointer(unsafe.SliceData(srcBytes)), uintptr(len(srcBytes)), b.devCtx.CopyStream()); err != nil {
+			return err
+		}
+		return b.api.StreamSynchronize(b.devCtx.CopyStream())
+	})
+	runtime.KeepAlive(srcBytes)
+	runtime.KeepAlive(flat)
+	if err != nil {
+		_ = buf.finalizeLocked()
+		return nil, errors.Wrapf(err, "backend %q: BufferFromFlatData(%s)", BackendName, shape)
+	}
+	return buf, nil
 }
 
 // HasSharedBuffers returns false because discrete GPU VRAM is not directly CPU-addressable
@@ -215,6 +268,16 @@ func (b *Backend) Finalize() {
 	b.lifecycle.Finalize(func() {
 		for _, exec := range b.execTracker.Drain() {
 			exec.Finalize()
+		}
+		// Free all live GPU buffers BEFORE releasing the CUDA primary context.
+		liveBufs := b.buffers.drainAll()
+		if len(liveBufs) > 0 && b.devCtx != nil {
+			_ = b.devCtx.WithContext(func() error {
+				for _, s := range liveBufs {
+					s.freeInsideContext(b.api)
+				}
+				return nil
+			})
 		}
 		if b.devCtx != nil {
 			_ = b.devCtx.Release()

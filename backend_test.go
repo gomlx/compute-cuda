@@ -77,8 +77,12 @@ func TestLifecycleAndNotImplemented(t *testing.T) {
 	}
 
 	shape := shapes.Make(dtypes.Float32, 4)
-	if _, err := b.BufferFromFlatData(0, []float32{1, 2, 3, 4}, shape); !compute.IsNotImplemented(err) {
-		t.Errorf("BufferFromFlatData before finalize: expected ErrNotImplemented, got %v", err)
+	buf, err := b.BufferFromFlatData(0, []float32{1, 2, 3, 4}, shape)
+	if err != nil {
+		t.Fatalf("BufferFromFlatData before finalize failed: %+v", err)
+	}
+	if err := buf.Finalize(); err != nil {
+		t.Fatalf("buf.Finalize() failed: %+v", err)
 	}
 	if _, _, err := b.NewSharedBuffer(0, shape); !compute.IsNotImplemented(err) {
 		t.Errorf("NewSharedBuffer before finalize: expected ErrNotImplemented, got %v", err)
