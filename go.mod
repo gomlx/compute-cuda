@@ -1,6 +1,6 @@
 module github.com/gomlx/compute-cuda
 
-go 1.27.4
+go 1.27
 
 require (
 	github.com/ebitengine/purego v0.11.3
