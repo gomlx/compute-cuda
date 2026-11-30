@@ -1,0 +1,83 @@
+# AGENTS.md — project documentation for AI coding agents
+
+## Project Overview
+
+`github.com/gomlx/compute-cuda` provides a Pure-Go (`CGO_ENABLED=0`) direct **CUDA** compute backend implementation for [GoMLX](https://github.com/gomlx/gomlx) / [`github.com/gomlx/compute`](https://github.com/gomlx/compute).
+
+See [`docs/Plan.md`](../docs/Plan.md) for the high-level architecture brief and [`docs/LicenceAndAttributionPlan.md`](../docs/LicenceAndAttributionPlan.md) for licensing and third-party kernel attribution rules.
+
+### Related Repositories (including this one)
+
+- **[`github.com/gomlx/gomlx`](https://github.com/gomlx/gomlx)**: High-level ML framework in Go (tensors, layers, automatic differentiation, optimizers, model training loops). GoMLX delegates lower-level graph compilation and execution to a `compute.Backend`.
+- **[`github.com/gomlx/compute`](https://github.com/gomlx/compute)**: Foundational execution and backend abstraction interface (`compute.Backend`, `compute.Builder`, `compute.Function`, `compute.Executable`, `compute.Buffer`), shared `dtypes`, `shapes`, `shapeinference`, and backend compliance tests (`compute/support/backendtest`). It also includes the pure-Go `"go"` backend.
+- **[`github.com/gomlx/go-xla`](https://github.com/gomlx/go-xla)**: Go binding to OpenXLA/PJRT and the `"xla"` backend (`xla:cpu`, `xla:cuda`, `xla:tpu`). Depends **only** on `github.com/gomlx/compute`.
+- **[`github.com/gomlx/compute-onnx`](https://github.com/gomlx/compute-onnx)**: ONNX Runtime (ORT) backend (`onnx:cpu`, `onnx:cuda`, `onnx:rocm`, `onnx:wasm`, `onnx:webgpu`). Supports dynamic shapes. Depends **only** on `github.com/gomlx/compute`.
+- **[`github.com/gomlx/go-darwinml`](https://github.com/gomlx/go-darwinml)**: Apple Silicon hardware acceleration backends (`mps` via Apple MPSGraph and `mlx` via Apple MLX). Depends **only** on `github.com/gomlx/compute`.
+- **`github.com/gomlx/compute-cuda` (This Repository)**: Pure-Go direct CUDA backend using NVIDIA's Driver API (`libcuda.so.1`), cuBLAS (`libcublas.so`), and precompiled embedded PTX/fatbin kernels. Depends **only** on `github.com/gomlx/compute` (never on `github.com/gomlx/gomlx`, to avoid circular dependencies).
+- **[`github.com/gomlx/onnx-gomlx`](https://github.com/gomlx/onnx-gomlx)**: Converts `.onnx` models to GoMLX models.
+- **[`github.com/gomlx/go-huggingface`](https://github.com/gomlx/go-huggingface)**: Hugging Face tools to download model files, iterate datasets, tokenize, and run model implementations in GoMLX.
+
+When navigating the codebase of any related project, read its `.agents/AGENTS.md` file for its directory layout and specific conventions.
+
+---
+
+## Documentation & Git Workflow Conventions
+
+- **Always update `docs/CHANGELOG.md`**: Record every meaningful change in `docs/CHANGELOG.md` with an entry arranged by date of the change (`YYYY-MM-DD`), newest first.
+- **Always update `.agents/AGENTS.md`**: Keep `.agents/AGENTS.md` (commonly symlinked to `GEMINI.md` or `CLAUDE.md`) up to date whenever architecture, directory structure, build steps, conventions, or non-obvious nuances change.
+- **Never commit or push without explicit approval**: Never run `git commit` or `git push` unless explicitly asked by the user. Leave modified and new files uncommitted in the working tree for review.
+
+---
+
+## Licensing & Attribution Conventions
+
+Follow [`docs/LicenceAndAttributionPlan.md`](../docs/LicenceAndAttributionPlan.md) strictly whenever importing, copying, adapting, or porting code from upstream projects:
+
+1. **Inspect upstream headers first** before copying any `.cu` or `.cuh` file to catch nested third-party attributions (e.g., BSD-3-Clause, FlashAttention, CUTLASS).
+2. **Never strip upstream notices** — preserve all original copyright lines and license identifiers.
+3. **Isolate derived kernels by provenance** under `kernels/candle/` (`candle-kernels`) and `kernels/ggml/` (`ggml-cuda`).
+4. **Prepend the required derivative header** (see Section 3 of `docs/LicenceAndAttributionPlan.md`) to every copied, adapted, or ported file.
+5. **Keep `THIRD_PARTY_NOTICES.md` updated** whenever a new upstream source or nested license is added.
+6. **Avoid GPL / AGPL / proprietary code** — never copy kernels from GPL-licensed projects or NVIDIA proprietary sources.
+
+---
+
+## Go Coding Style & Conventions
+
+### Minimal External Dependencies (No Testify)
+
+- Keep external dependencies minimal, especially for tests.
+- **Do NOT use or import `github.com/stretchr/testify`** (`assert`, `require`, etc.) anywhere in this repository.
+- Use standard Go `testing` primitives (`t.Fatalf`, `t.Errorf`, `t.Run`) and `github.com/gomlx/compute/support/testutil`.
+- Never depend on `github.com/gomlx/gomlx` (depend only on `github.com/gomlx/compute`) to avoid circular module dependencies.
+
+### Error Handling
+
+- Wrap errors with stack traces using `github.com/pkg/errors` (`errors.Errorf`, `errors.Wrapf`, `errors.WithMessagef`).
+- Format errors with `"%+v"` when logging or printing stack traces.
+- Wrap unsupported operations, dtypes, or option combinations with `compute.ErrNotImplemented` so GoMLX and `backendtest` can fall back or skip cleanly.
+
+### Modern Go Style
+
+- Use modern `for range` constructs where applicable.
+- Use generics where appropriate.
+- Use standard library `slices` and `maps` packages for slice and map operations.
+
+### Follow Existing Patterns & Avoid Large Files
+
+- Before writing new code, read neighboring files in the same package to match established conventions (buffer/stream management, residency handles, dtype dispatch, error wrapping).
+- **Avoid monolithic files**: Keep source files focused and scannable. Split per-op (or op-family) implementations larger than ~200 lines into their own dedicated files.
+
+### Copyright Headers
+
+- Normal original Go source files start with:
+  ```go
+  // Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+  ```
+- Files derived from or porting upstream CUDA kernels must use the per-file attribution headers specified in [`docs/LicenceAndAttributionPlan.md`](../docs/LicenceAndAttributionPlan.md).
+- Auto-generated files (`gen_*`) omit the copyright header and instead carry a comment identifying the generator tool.
+
+### Compliance Tests & Benchmarks
+
+- Generic backend tests and benchmarks belong in `github.com/gomlx/compute/support/backendtest` (`backendtest.RunAll` and `backendtest.RunAllBenchmarks`), rather than duplicating generic tests inside this repository.
+- Backend tests should gracefully skip missing capabilities or dtypes (`testutil.SkipIfMissing`, `testutil.SkipIfMissingDType`, `testutil.SkipIfMissingDynamicShapes`, or `compute.IsNotImplemented(err)`).
