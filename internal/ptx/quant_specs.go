@@ -1,0 +1,117 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+package ptx
+
+import "github.com/gomlx/compute/dtypes"
+
+// QuantWarpBlockSize is the block size (4 warps = 128 threads) used by warp-per-output quantized dense kernels.
+const QuantWarpBlockSize uint32 = 128
+
+// QuantDTypeCode maps compute dtypes to the QDT_* constants in kernels/gomlx/quant.cu.
+func QuantDTypeCode(dt dtypes.DType) (uint32, bool) {
+	switch dt {
+	case dtypes.Float32:
+		return 0, true
+	case dtypes.Float16:
+		return 1, true
+	case dtypes.BFloat16:
+		return 2, true
+	case dtypes.Int8:
+		return 3, true
+	case dtypes.Uint8:
+		return 4, true
+	case dtypes.Int16:
+		return 5, true
+	case dtypes.Uint16:
+		return 6, true
+	case dtypes.Int32:
+		return 7, true
+	case dtypes.Uint32:
+		return 8, true
+	case dtypes.Int64:
+		return 9, true
+	case dtypes.Uint64:
+		return 10, true
+	case dtypes.Int4:
+		return 11, true
+	case dtypes.Uint4:
+		return 12, true
+	case dtypes.Int2:
+		return 13, true
+	case dtypes.Uint2:
+		return 14, true
+	default:
+		return 0, false
+	}
+}
+
+// QuantGatherSpec matches struct QuantGatherSpec in kernels/gomlx/quant.cu (104 bytes, 8-byte aligned).
+type QuantGatherSpec struct {
+	NumRowsOut      uint64
+	VocabSize       uint64
+	K               uint64
+	ScaleRowBlk     uint64
+	ScaleColBlk     uint64
+	ScaleNumColBlks uint64
+	ZPRowBlk        uint64
+	ZPColBlk        uint64
+	ZPNumColBlks    uint64
+	Scheme          uint32
+	XDT             uint32
+	IdxDT           uint32
+	ScaleDT         uint32
+	ZPDT            uint32
+	OutDT           uint32
+	HasZP           uint32
+	_               uint32
+}
+
+// QuantDenseSpec matches struct QuantDenseSpec in kernels/gomlx/quant.cu (264 bytes, 8-byte aligned).
+type QuantDenseSpec struct {
+	M            uint64
+	K            uint64
+	N            uint64
+	WSRowBlk     uint64
+	WSColBlk     uint64
+	WSNumColBlks uint64
+	WZRowBlk     uint64
+	WZColBlk     uint64
+	WZNumColBlks uint64
+	XSColBlk     uint64
+	XSNumColBlks uint64
+	XZColBlk     uint64
+	XZNumColBlks uint64
+	OSColBlk     uint64
+	OSNumColBlks uint64
+	OZColBlk     uint64
+	OZNumColBlks uint64
+	WBytesPerRow uint64
+	XBytesPerRow uint64
+	Scheme       uint32
+	GGMLWType    uint32
+	GGMLXType    uint32
+	VPB          uint32
+	BPBW         uint32
+	BPBX         uint32
+	WeightLayout uint32
+	XDT          uint32
+	WDT          uint32
+	WSDT         uint32
+	WZDT         uint32
+	XSDT         uint32
+	XZDT         uint32
+	BiasDT       uint32
+	OSDT         uint32
+	OZDT         uint32
+	OutDT        uint32
+	ActType      uint32
+	HasWZP       uint32
+	XSKind       uint32
+	XZKind       uint32
+	HasBias      uint32
+	BiasIsI32    uint32
+	HasOutQuant  uint32
+	OSKind       uint32
+	OZKind       uint32
+	_            uint32
+}

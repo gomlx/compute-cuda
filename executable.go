@@ -1182,6 +1182,54 @@ func (e *Executable) execFuncInContext(
 			}
 			e.assignMultiOutputs(cf, node, outs, nodeBufs, owned)
 
+		case node.opType == compute.OpTypeQuantizedGather:
+			inBufs := gatherInputs(node)
+			outShape, sErr := nodeOutShape(step, node, inBufs)
+			if sErr != nil {
+				cleanupOnErr()
+				return nil, sErr
+			}
+			outBuf, err := b.newDeviceBufferLocked(deviceNum, outShape)
+			if err != nil {
+				cleanupOnErr()
+				return nil, err
+			}
+			if err = e.execQuantizedGatherInContext(node, inBufs, outBuf, stream); err != nil {
+				_ = outBuf.finalizeLocked()
+				cleanupOnErr()
+				return nil, err
+			}
+			nodeBufs[node.id] = outBuf
+			owned[node.id] = true
+
+		case node.opType == compute.OpTypeFusedQuantizedDense:
+			inBufs := gatherInputs(node)
+			outShape, sErr := nodeOutShape(step, node, inBufs)
+			if sErr != nil {
+				cleanupOnErr()
+				return nil, sErr
+			}
+			outBuf, err := b.newDeviceBufferLocked(deviceNum, outShape)
+			if err != nil {
+				cleanupOnErr()
+				return nil, err
+			}
+			if err = e.execFusedQuantizedDenseInContext(node, inBufs, outBuf, stream); err != nil {
+				_ = outBuf.finalizeLocked()
+				cleanupOnErr()
+				return nil, err
+			}
+			nodeBufs[node.id] = outBuf
+			owned[node.id] = true
+
+		case node.opType == compute.OpTypeFusedQuantizedDenseVJP:
+			outs, err := e.execFusedQuantizedDenseVJPInContext(node, gatherInputs(node), deviceNum, stream)
+			if err != nil {
+				cleanupOnErr()
+				return nil, err
+			}
+			e.assignMultiOutputs(cf, node, outs, nodeBufs, owned)
+
 		default:
 			cleanupOnErr()
 			return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: Executable.Execute op %s", BackendName, node.opType)

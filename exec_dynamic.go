@@ -104,6 +104,19 @@ func resolveConcreteShape(node *irNode, inBufs []*Buffer) (shapes.Shape, error) 
 		}
 		return shapeinference.FusedDense(inBufs[0].shape, inBufs[1].shape, biasShape, p.options)
 
+	case node.opType == compute.OpTypeQuantizedGather:
+		p := node.data.(quantGatherParams)
+		idxDims := inBufs[1].shape.Dimensions
+		outDims := slices.Clone(idxDims)
+		outDims[len(outDims)-1] = p.info.K
+		return shapes.Make(node.shape.DType, outDims...), nil
+
+	case node.opType == compute.OpTypeFusedQuantizedDense:
+		p := node.data.(fusedQuantizedDenseParams)
+		xDims := inBufs[0].shape.Dimensions
+		outDims := append(slices.Clone(xDims[:len(xDims)-1]), p.info.N)
+		return shapes.Make(node.shape.DType, outDims...), nil
+
 	case isBinaryElementwiseOp(node.opType):
 		if node.opType == compute.OpTypeComplex {
 			s, err := shapeinference.BinaryOp(compute.OpTypeAdd, inBufs[0].shape, inBufs[1].shape)

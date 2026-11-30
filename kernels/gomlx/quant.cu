@@ -1,0 +1,883 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+//
+// Quantized gather, quantized dense forward, and quantized dense VJP CUDA kernels
+// supporting QuantNone, QuantLinear, QuantNF4, and all 12 QuantGGML block formats
+// (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K).
+
+#include "common.cuh"
+
+// DType codes matching ptx.QuantDTypeCode in internal/ptx/quant_specs.go.
+#define QDT_FLOAT32  0U
+#define QDT_FLOAT16  1U
+#define QDT_BFLOAT16 2U
+#define QDT_INT8     3U
+#define QDT_UINT8    4U
+#define QDT_INT16    5U
+#define QDT_UINT16   6U
+#define QDT_INT32    7U
+#define QDT_UINT32   8U
+#define QDT_INT64    9U
+#define QDT_UINT64   10U
+#define QDT_INT4     11U
+#define QDT_UINT4    12U
+#define QDT_INT2     13U
+#define QDT_UINT2    14U
+
+// Quantization scheme codes matching compute.QuantizationScheme.
+#define QSCHEME_NONE   0U
+#define QSCHEME_LINEAR 1U
+#define QSCHEME_NF4    2U
+#define QSCHEME_GGML   3U
+
+// GGMLQuantType codes matching compute.GGMLQuantType in github.com/gomlx/compute/ops_fused.go.
+#define GGML_Q4_0   0U
+#define GGML_Q8_0   1U
+#define GGML_IQ4_NL 2U
+#define GGML_Q2_K   3U
+#define GGML_Q3_K   4U
+#define GGML_Q4_K   5U
+#define GGML_Q5_K   6U
+#define GGML_Q6_K   7U
+#define GGML_Q8_K   8U
+#define GGML_Q4_1   9U
+#define GGML_Q5_0   10U
+#define GGML_Q5_1   11U
+
+// ActivationType codes matching compute.ActivationType.
+#define ACT_NONE         0U
+#define ACT_RELU         1U
+#define ACT_SIGMOID      2U
+#define ACT_HARD_SIGMOID 3U
+#define ACT_LEAKY_RELU   4U
+#define ACT_SELU         5U
+#define ACT_SILU         6U
+#define ACT_HARD_SWISH   7U
+#define ACT_TANH         8U
+#define ACT_GELU         9U
+#define ACT_GELU_APPROX  10U
+
+// ActivationParamKind matching shapeinference.ActivationParamKind.
+#define ACT_PARAM_NONE          0U
+#define ACT_PARAM_PER_TENSOR    1U
+#define ACT_PARAM_PER_COL_BLOCK 2U
+#define ACT_PARAM_PER_ROW       3U
+#define ACT_PARAM_PER_ROW_COL   4U
+
+#define SELU_ALPHA_F32     1.6732632423543772848170429916717f
+#define SELU_SCALE_F32     1.0507009873554804934193349852946f
+#define SQRT_2_OVER_PI_F32 0.79788456080286535587989211986876f
+#define INV_SQRT_2_F32     0.70710678118654752440084436210485f
+
+__device__ __constant__ float kNF4LUT[16] = {
+    -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+    -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+    0.07958029955625534f, 0.16093020141124725f, 0.24611230194568634f, 0.33791524171829224f,
+    0.44070982933044434f, 0.5626170039176941f, 0.7229568362236023f, 1.0f
+};
+
+__device__ __constant__ int8_t kIQ4NLLUT[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+    1, 13, 25, 38, 53, 69, 89, 113
+};
+
+// ============================================================================
+// Typed load / store / activation / output-quantization helpers
+// ============================================================================
+
+__device__ __forceinline__ uint16_t read_u16_le(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+__device__ __forceinline__ uint32_t read_u32_le(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+__device__ __forceinline__ float read_f32_le(const uint8_t* p) {
+    return __uint_as_float(read_u32_le(p));
+}
+
+__device__ __forceinline__ int32_t load_int_elem(const uint8_t* ptr, uint64_t idx, uint32_t dt) {
+    switch (dt) {
+        case QDT_INT8:
+            return static_cast<int32_t>(reinterpret_cast<const int8_t*>(ptr)[idx]);
+        case QDT_UINT8:
+            return static_cast<int32_t>(ptr[idx]);
+        case QDT_INT32:
+            return reinterpret_cast<const int32_t*>(ptr)[idx];
+        case QDT_INT4: {
+            uint8_t b = ptr[idx >> 1];
+            uint32_t v = (idx & 1ULL) ? (b >> 4) : (b & 0x0FU);
+            return (v >= 8U) ? (static_cast<int32_t>(v) - 16) : static_cast<int32_t>(v);
+        }
+        case QDT_UINT4: {
+            uint8_t b = ptr[idx >> 1];
+            return static_cast<int32_t>((idx & 1ULL) ? (b >> 4) : (b & 0x0FU));
+        }
+        case QDT_INT2: {
+            uint8_t b = ptr[idx >> 2];
+            uint32_t v = (b >> ((idx & 3ULL) * 2ULL)) & 0x03U;
+            return (v >= 2U) ? (static_cast<int32_t>(v) - 4) : static_cast<int32_t>(v);
+        }
+        case QDT_UINT2: {
+            uint8_t b = ptr[idx >> 2];
+            return static_cast<int32_t>((b >> ((idx & 3ULL) * 2ULL)) & 0x03U);
+        }
+        default:
+            return 0;
+    }
+}
+
+__device__ __forceinline__ float load_any_f32(const uint8_t* ptr, uint64_t idx, uint32_t dt) {
+    switch (dt) {
+        case QDT_FLOAT32:
+            return reinterpret_cast<const float*>(ptr)[idx];
+        case QDT_FLOAT16:
+            return f16_to_f32(reinterpret_cast<const uint16_t*>(ptr)[idx]);
+        case QDT_BFLOAT16:
+            return bf16_to_f32(reinterpret_cast<const uint16_t*>(ptr)[idx]);
+        default:
+            return static_cast<float>(load_int_elem(ptr, idx, dt));
+    }
+}
+
+__device__ __forceinline__ int64_t load_index_i64(const uint8_t* ptr, uint64_t idx, uint32_t dt) {
+    switch (dt) {
+        case QDT_INT8:   return static_cast<int64_t>(reinterpret_cast<const int8_t*>(ptr)[idx]);
+        case QDT_UINT8:  return static_cast<int64_t>(ptr[idx]);
+        case QDT_INT16:  return static_cast<int64_t>(reinterpret_cast<const int16_t*>(ptr)[idx]);
+        case QDT_UINT16: return static_cast<int64_t>(reinterpret_cast<const uint16_t*>(ptr)[idx]);
+        case QDT_INT32:  return static_cast<int64_t>(reinterpret_cast<const int32_t*>(ptr)[idx]);
+        case QDT_UINT32: return static_cast<int64_t>(reinterpret_cast<const uint32_t*>(ptr)[idx]);
+        case QDT_INT64:  return reinterpret_cast<const int64_t*>(ptr)[idx];
+        case QDT_UINT64: return static_cast<int64_t>(reinterpret_cast<const uint64_t*>(ptr)[idx]);
+        default:         return 0;
+    }
+}
+
+__device__ __forceinline__ void store_float_elem(uint8_t* ptr, uint64_t idx, uint32_t dt, float v) {
+    switch (dt) {
+        case QDT_FLOAT32:
+            reinterpret_cast<float*>(ptr)[idx] = v;
+            break;
+        case QDT_FLOAT16:
+            reinterpret_cast<uint16_t*>(ptr)[idx] = f32_to_f16(v);
+            break;
+        case QDT_BFLOAT16:
+            reinterpret_cast<uint16_t*>(ptr)[idx] = f32_to_bf16(v);
+            break;
+        default:
+            break;
+    }
+}
+
+__device__ __forceinline__ float q_apply_act(float x, uint32_t act) {
+    switch (act) {
+        case ACT_NONE:         return x;
+        case ACT_RELU:         return x > 0.0f ? x : 0.0f;
+        case ACT_SIGMOID:      return 1.0f / (1.0f + expf(-x));
+        case ACT_HARD_SIGMOID: {
+            float v = 0.2f * x + 0.5f;
+            return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+        }
+        case ACT_LEAKY_RELU:   return x >= 0.0f ? x : 0.3f * x;
+        case ACT_SELU:         return x > 0.0f ? SELU_SCALE_F32 * x : SELU_SCALE_F32 * SELU_ALPHA_F32 * expm1f(x);
+        case ACT_SILU:         return x / (1.0f + expf(-x));
+        case ACT_HARD_SWISH: {
+            float v = (x + 3.0f) * (1.0f / 6.0f);
+            float c = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+            return x * c;
+        }
+        case ACT_TANH:         return tanhf(x);
+        case ACT_GELU:         return 0.5f * x * (1.0f + erff(x * INV_SQRT_2_F32));
+        case ACT_GELU_APPROX: {
+            float inner = SQRT_2_OVER_PI_F32 * (x + 0.044715f * x * x * x);
+            return 0.5f * x * (1.0f + tanhf(inner));
+        }
+        default: return x;
+    }
+}
+
+__device__ __forceinline__ uint64_t act_param_index(uint32_t kind, uint64_t col_blk, uint64_t num_col_blks, uint64_t m, uint64_t col) {
+    switch (kind) {
+        case ACT_PARAM_PER_TENSOR:    return 0ULL;
+        case ACT_PARAM_PER_COL_BLOCK: return col / col_blk;
+        case ACT_PARAM_PER_ROW:       return m;
+        case ACT_PARAM_PER_ROW_COL:   return m * num_col_blks + (col / col_blk);
+        default:                      return 0ULL;
+    }
+}
+
+__device__ __forceinline__ float warp_sum_f32(float v) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xffffffffU, v, offset);
+    }
+    return v;
+}
+
+__device__ __forceinline__ int32_t warp_sum_i32(int32_t v) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xffffffffU, v, offset);
+    }
+    return v;
+}
+
+// ============================================================================
+// GGML K-quant scale unpacking & O(1) per-element dequantization (all 12 types)
+// ============================================================================
+
+__device__ __forceinline__ void get_scale_min_k4(uint32_t j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4U) {
+        d = q[j] & 63U;
+        m = q[j + 4U] & 63U;
+    } else {
+        d = (q[j + 4U] & 0x0FU) | ((q[j - 4U] >> 6) << 4);
+        m = (q[j + 4U] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+__device__ __forceinline__ int32_t get_scale_q3k(uint32_t idx, const uint8_t* scales) {
+    // 16 6-bit unsigned scales packed into 12 bytes (see packTestQ3KScales in backendtest).
+    uint32_t grp = idx >> 2;  // 0..3
+    uint32_t i = idx & 3U;
+    uint8_t lo4;
+    if (grp == 0U)      lo4 = scales[i] & 0x0FU;
+    else if (grp == 1U) lo4 = scales[4U + i] & 0x0FU;
+    else if (grp == 2U) lo4 = scales[i] >> 4;
+    else                lo4 = scales[4U + i] >> 4;
+    uint8_t hi2 = (scales[8U + i] >> (grp * 2U)) & 3U;
+    return static_cast<int32_t>(lo4 | (hi2 << 4)) - 32;
+}
+
+// Dequantizes element i (0 <= i < valuesPerBlock) from one GGML block.
+__device__ __forceinline__ float ggml_dequant_elem(uint32_t ggml_type, const uint8_t* blk, uint32_t i) {
+    switch (ggml_type) {
+        case GGML_Q4_0: {
+            float d = f16_to_f32(read_u16_le(blk));
+            uint8_t b = blk[2U + (i & 15U)];
+            uint32_t nib = (i < 16U) ? (b & 0x0FU) : (b >> 4);
+            return d * static_cast<float>(static_cast<int32_t>(nib) - 8);
+        }
+        case GGML_Q4_1: {
+            float d = f16_to_f32(read_u16_le(blk));
+            float m = f16_to_f32(read_u16_le(blk + 2U));
+            uint8_t b = blk[4U + (i & 15U)];
+            uint32_t nib = (i < 16U) ? (b & 0x0FU) : (b >> 4);
+            return d * static_cast<float>(nib) + m;
+        }
+        case GGML_Q5_0: {
+            float d = f16_to_f32(read_u16_le(blk));
+            uint32_t qh = read_u32_le(blk + 2U);
+            uint32_t idx = i & 15U;
+            uint8_t b = blk[6U + idx];
+            uint32_t nib = (i < 16U) ? (b & 0x0FU) : (b >> 4);
+            uint32_t xh = (i < 16U) ? (((qh >> idx) << 4) & 0x10U) : ((qh >> (idx + 12U)) & 0x10U);
+            return d * static_cast<float>(static_cast<int32_t>(nib | xh) - 16);
+        }
+        case GGML_Q5_1: {
+            float d = f16_to_f32(read_u16_le(blk));
+            float m = f16_to_f32(read_u16_le(blk + 2U));
+            uint32_t qh = read_u32_le(blk + 4U);
+            uint32_t idx = i & 15U;
+            uint8_t b = blk[8U + idx];
+            uint32_t nib = (i < 16U) ? (b & 0x0FU) : (b >> 4);
+            uint32_t xh = (i < 16U) ? (((qh >> idx) << 4) & 0x10U) : ((qh >> (idx + 12U)) & 0x10U);
+            return d * static_cast<float>(nib | xh) + m;
+        }
+        case GGML_Q8_0: {
+            float d = f16_to_f32(read_u16_le(blk));
+            return d * static_cast<float>(static_cast<int8_t>(blk[2U + i]));
+        }
+        case GGML_IQ4_NL: {
+            float d = f16_to_f32(read_u16_le(blk));
+            uint8_t b = blk[2U + (i & 15U)];
+            uint32_t nib = (i < 16U) ? (b & 0x0FU) : (b >> 4);
+            return d * static_cast<float>(kIQ4NLLUT[nib]);
+        }
+        case GGML_Q2_K: {
+            float d = f16_to_f32(read_u16_le(blk + 80U));
+            float dmin = f16_to_f32(read_u16_le(blk + 82U));
+            uint32_t half = i >> 7;
+            uint32_t rem = i & 127U;
+            uint32_t j = rem >> 5;
+            uint32_t sub = (rem >> 4) & 1U;
+            uint32_t l = rem & 15U;
+            uint32_t is = half * 8U + j * 2U + sub;
+            uint8_t sc = blk[is];
+            float dl = d * static_cast<float>(sc & 0x0FU);
+            float ml = dmin * static_cast<float>(sc >> 4);
+            uint32_t q = (blk[16U + half * 32U + sub * 16U + l] >> (j * 2U)) & 3U;
+            return dl * static_cast<float>(q) - ml;
+        }
+        case GGML_Q3_K: {
+            float d_all = f16_to_f32(read_u16_le(blk + 108U));
+            uint32_t half = i >> 7;
+            uint32_t rem = i & 127U;
+            uint32_t j = rem >> 5;
+            uint32_t sub = (rem >> 4) & 1U;
+            uint32_t l = rem & 15U;
+            uint32_t is = half * 8U + j * 2U + sub;
+            int32_t sc = get_scale_q3k(is, blk + 96U);
+            uint8_t m_bit = static_cast<uint8_t>(1U << (half * 4U + j));
+            int32_t q = static_cast<int32_t>((blk[32U + half * 32U + sub * 16U + l] >> (j * 2U)) & 3U);
+            if ((blk[sub * 16U + l] & m_bit) == 0U) q -= 4;
+            return d_all * static_cast<float>(sc) * static_cast<float>(q);
+        }
+        case GGML_Q4_K: {
+            float d = f16_to_f32(read_u16_le(blk));
+            float dmin = f16_to_f32(read_u16_le(blk + 2U));
+            uint32_t chunk = i >> 6;
+            uint32_t half = (i >> 5) & 1U;
+            uint32_t l = i & 31U;
+            uint32_t is = chunk * 2U + half;
+            uint8_t sc, mn;
+            get_scale_min_k4(is, blk + 4U, sc, mn);
+            uint8_t b = blk[16U + chunk * 32U + l];
+            uint32_t q = half ? (b >> 4) : (b & 0x0FU);
+            return d * static_cast<float>(sc) * static_cast<float>(q) - dmin * static_cast<float>(mn);
+        }
+        case GGML_Q5_K: {
+            float d = f16_to_f32(read_u16_le(blk));
+            float dmin = f16_to_f32(read_u16_le(blk + 2U));
+            uint32_t chunk = i >> 6;
+            uint32_t half = (i >> 5) & 1U;
+            uint32_t l = i & 31U;
+            uint32_t is = chunk * 2U + half;
+            uint8_t sc, mn;
+            get_scale_min_k4(is, blk + 4U, sc, mn);
+            uint8_t b = blk[48U + chunk * 32U + l];
+            uint32_t q = half ? (b >> 4) : (b & 0x0FU);
+            uint8_t hb_mask = static_cast<uint8_t>(1U << (chunk * 2U + half));
+            if (blk[16U + l] & hb_mask) q += 16U;
+            return d * static_cast<float>(sc) * static_cast<float>(q) - dmin * static_cast<float>(mn);
+        }
+        case GGML_Q6_K: {
+            float d = f16_to_f32(read_u16_le(blk + 208U));
+            uint32_t half = i >> 7;
+            uint32_t rem = i & 127U;
+            uint32_t q_grp = rem >> 5;
+            uint32_t l = rem & 31U;
+            uint32_t is = half * 8U + (l >> 4) + q_grp * 2U;
+            uint8_t ql_b = blk[half * 64U + (q_grp & 1U) * 32U + l];
+            uint32_t lo4 = (q_grp >= 2U) ? (ql_b >> 4) : (ql_b & 0x0FU);
+            uint32_t hi2 = (blk[128U + half * 32U + l] >> (q_grp * 2U)) & 3U;
+            int32_t q = static_cast<int32_t>(lo4 | (hi2 << 4)) - 32;
+            int8_t sc = static_cast<int8_t>(blk[192U + is]);
+            return d * static_cast<float>(sc) * static_cast<float>(q);
+        }
+        case GGML_Q8_K: {
+            float d = read_f32_le(blk);
+            return d * static_cast<float>(static_cast<int8_t>(blk[4U + i]));
+        }
+        default:
+            return 0.0f;
+    }
+}
+
+// ============================================================================
+// 1. QuantizedGather Kernels (GGML, QuantNone, QuantLinear, QuantNF4)
+// ============================================================================
+
+extern "C" __global__ void quant_gather_ggml(
+    const uint8_t* table, const uint8_t* indices, float* out,
+    uint64_t num_rows_out, uint64_t vocab_size, uint64_t K,
+    uint64_t bytes_per_row, uint32_t ggml_type,
+    uint32_t vpb, uint32_t bpb, uint32_t idx_dt
+) {
+    uint64_t total = num_rows_out * K;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    uint64_t out_row = idx / K;
+    uint64_t k = idx % K;
+    int64_t row = load_index_i64(indices, out_row, idx_dt);
+    if (row < 0) row = 0;
+    if (static_cast<uint64_t>(row) >= vocab_size) row = static_cast<int64_t>(vocab_size - 1ULL);
+
+    uint64_t blk_idx = k / vpb;
+    uint32_t elem_in_blk = static_cast<uint32_t>(k % vpb);
+    const uint8_t* blk_ptr = table + static_cast<uint64_t>(row) * bytes_per_row + blk_idx * bpb;
+    out[idx] = ggml_dequant_elem(ggml_type, blk_ptr, elem_in_blk);
+}
+
+// Descriptor for QuantizedGather (QuantNone / QuantLinear / QuantNF4), passed by value.
+struct QuantGatherSpec {
+    uint64_t num_rows_out;
+    uint64_t vocab_size;
+    uint64_t K;
+    uint64_t scale_row_blk;
+    uint64_t scale_col_blk;
+    uint64_t scale_num_col_blks;
+    uint64_t zp_row_blk;
+    uint64_t zp_col_blk;
+    uint64_t zp_num_col_blks;
+    uint32_t scheme;
+    uint32_t x_dt;
+    uint32_t idx_dt;
+    uint32_t scale_dt;
+    uint32_t zp_dt;
+    uint32_t out_dt;
+    uint32_t has_zp;
+    uint32_t _pad;
+};
+
+extern "C" __global__ void quant_gather_linear_nf4(
+    const uint8_t* table, const uint8_t* indices,
+    const uint8_t* scale, const uint8_t* zp,
+    uint8_t* out, QuantGatherSpec spec
+) {
+    uint64_t total = spec.num_rows_out * spec.K;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    uint64_t out_row = idx / spec.K;
+    uint64_t k = idx % spec.K;
+    int64_t row = load_index_i64(indices, out_row, spec.idx_dt);
+    if (row < 0) row = 0;
+    if (static_cast<uint64_t>(row) >= spec.vocab_size) row = static_cast<int64_t>(spec.vocab_size - 1ULL);
+
+    uint64_t table_elem_idx = static_cast<uint64_t>(row) * spec.K + k;
+    int32_t q = load_int_elem(table, table_elem_idx, spec.x_dt);
+
+    if (spec.scheme == QSCHEME_NONE) {
+        if (spec.out_dt == QDT_INT8) {
+            reinterpret_cast<int8_t*>(out)[idx] = static_cast<int8_t>(q);
+        } else {
+            out[idx] = static_cast<uint8_t>(q);
+        }
+        return;
+    }
+
+    uint64_t s_idx = (static_cast<uint64_t>(row) / spec.scale_row_blk) * spec.scale_num_col_blks + (k / spec.scale_col_blk);
+    float s = load_any_f32(scale, s_idx, spec.scale_dt);
+    float val;
+    if (spec.scheme == QSCHEME_NF4) {
+        val = kNF4LUT[q & 0x0F] * s;
+    } else {
+        float z = 0.0f;
+        if (spec.has_zp) {
+            uint64_t z_idx = (static_cast<uint64_t>(row) / spec.zp_row_blk) * spec.zp_num_col_blks + (k / spec.zp_col_blk);
+            z = load_any_f32(zp, z_idx, spec.zp_dt);
+        }
+        val = (static_cast<float>(q) - z) * s;
+    }
+    store_float_elem(out, idx, spec.out_dt, val);
+}
+
+// ============================================================================
+// 2. Output Epilogue Helper (Bias + Activation + Optional OutputQuantization)
+// ============================================================================
+
+struct QuantDenseSpec {
+    uint64_t M;
+    uint64_t K;
+    uint64_t N;
+    // Weight block layouts ([D0, D1] where D0=K,D1=N for IO or D0=N,D1=K for OI)
+    uint64_t ws_row_blk;
+    uint64_t ws_col_blk;
+    uint64_t ws_num_col_blks;
+    uint64_t wz_row_blk;
+    uint64_t wz_col_blk;
+    uint64_t wz_num_col_blks;
+    // X quantization layout
+    uint64_t xs_col_blk;
+    uint64_t xs_num_col_blks;
+    uint64_t xz_col_blk;
+    uint64_t xz_num_col_blks;
+    // Output quantization layout
+    uint64_t os_col_blk;
+    uint64_t os_num_col_blks;
+    uint64_t oz_col_blk;
+    uint64_t oz_num_col_blks;
+    // GGML specifics
+    uint64_t w_bytes_per_row;
+    uint64_t x_bytes_per_row;
+    uint32_t scheme;
+    uint32_t ggml_w_type;
+    uint32_t ggml_x_type;
+    uint32_t vpb;
+    uint32_t bpb_w;
+    uint32_t bpb_x;
+    uint32_t weight_layout; // 0=InputOutputs [K,N], 1=OutputsInput [N,K]
+    uint32_t x_dt;
+    uint32_t w_dt;
+    uint32_t ws_dt;
+    uint32_t wz_dt;
+    uint32_t xs_dt;
+    uint32_t xz_dt;
+    uint32_t bias_dt;
+    uint32_t os_dt;
+    uint32_t oz_dt;
+    uint32_t out_dt;
+    uint32_t act_type;
+    uint32_t has_w_zp;
+    uint32_t xs_kind;
+    uint32_t xz_kind;
+    uint32_t has_bias;
+    uint32_t bias_is_i32;
+    uint32_t has_out_quant;
+    uint32_t os_kind;
+    uint32_t oz_kind;
+    uint32_t _pad;
+};
+
+__device__ __forceinline__ void store_qd_output(
+    uint8_t* out, uint64_t m, uint64_t n, float val,
+    const uint8_t* out_scale, const uint8_t* out_zp,
+    const QuantDenseSpec& spec
+) {
+    val = q_apply_act(val, spec.act_type);
+    uint64_t out_idx = m * spec.N + n;
+    if (!spec.has_out_quant) {
+        store_float_elem(out, out_idx, spec.out_dt, val);
+        return;
+    }
+    uint64_t os_idx = act_param_index(spec.os_kind, spec.os_col_blk, spec.os_num_col_blks, m, n);
+    float s = load_any_f32(out_scale, os_idx, spec.os_dt);
+    float z = 0.0f;
+    if (spec.oz_kind != ACT_PARAM_NONE) {
+        uint64_t oz_idx = act_param_index(spec.oz_kind, spec.oz_col_blk, spec.oz_num_col_blks, m, n);
+        z = load_any_f32(out_zp, oz_idx, spec.oz_dt);
+    }
+    float q = rintf(val / s) + z;
+    if (spec.out_dt == QDT_UINT8) {
+        q = fminf(255.0f, fmaxf(0.0f, q));
+        out[out_idx] = static_cast<uint8_t>(static_cast<int32_t>(rintf(q)));
+    } else {
+        q = fminf(127.0f, fmaxf(-128.0f, q));
+        reinterpret_cast<int8_t*>(out)[out_idx] = static_cast<int8_t>(static_cast<int32_t>(rintf(q)));
+    }
+}
+
+// ============================================================================
+// 3. FusedQuantizedDense — QuantLinear & QuantNF4 (Float X)
+//    1 warp (32 threads) per (m, n), 4 warps = 128 threads per block.
+// ============================================================================
+
+extern "C" __global__ void quant_dense_linear_nf4_float(
+    const uint8_t* x, const uint8_t* w,
+    const uint8_t* w_scale, const uint8_t* w_zp,
+    const uint8_t* bias,
+    const uint8_t* out_scale, const uint8_t* out_zp,
+    uint8_t* out, QuantDenseSpec spec
+) {
+    uint64_t total_out = spec.M * spec.N;
+    uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    uint32_t lane = threadIdx.x & 31U;
+    uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;
+
+    for (uint64_t mn = warp_id; mn < total_out; mn += num_warps) {
+        uint64_t m = mn / spec.N;
+        uint64_t n = mn % spec.N;
+        float acc = 0.0f;
+
+        for (uint64_t k = lane; k < spec.K; k += 32ULL) {
+            float xv = load_any_f32(x, m * spec.K + k, spec.x_dt);
+            uint64_t d0 = spec.weight_layout ? n : k;
+            uint64_t d1 = spec.weight_layout ? k : n;
+            uint64_t w_idx = spec.weight_layout ? (n * spec.K + k) : (k * spec.N + n);
+            int32_t q = load_int_elem(w, w_idx, spec.w_dt);
+            uint64_t ws_idx = (d0 / spec.ws_row_blk) * spec.ws_num_col_blks + (d1 / spec.ws_col_blk);
+            float ws = load_any_f32(w_scale, ws_idx, spec.ws_dt);
+            float wv;
+            if (spec.scheme == QSCHEME_NF4) {
+                wv = kNF4LUT[q & 0x0F] * ws;
+            } else {
+                float wz = 0.0f;
+                if (spec.has_w_zp) {
+                    uint64_t wz_idx = (d0 / spec.wz_row_blk) * spec.wz_num_col_blks + (d1 / spec.wz_col_blk);
+                    wz = load_any_f32(w_zp, wz_idx, spec.wz_dt);
+                }
+                wv = (static_cast<float>(q) - wz) * ws;
+            }
+            acc += xv * wv;
+        }
+
+        acc = warp_sum_f32(acc);
+        if (lane == 0U) {
+            if (spec.has_bias) {
+                acc += load_any_f32(bias, n, spec.bias_dt);
+            }
+            store_qd_output(out, m, n, acc, out_scale, out_zp, spec);
+        }
+    }
+}
+
+// ============================================================================
+// 4. FusedQuantizedDense — QuantLinear Pre-Quantized X (Int8/Uint8 x Int8/Uint8)
+// ============================================================================
+
+extern "C" __global__ void quant_dense_linear_prequant(
+    const uint8_t* x, const uint8_t* w,
+    const uint8_t* w_scale, const uint8_t* w_zp,
+    const uint8_t* x_scale, const uint8_t* x_zp,
+    const uint8_t* bias,
+    const uint8_t* out_scale, const uint8_t* out_zp,
+    uint8_t* out, QuantDenseSpec spec
+) {
+    uint64_t total_out = spec.M * spec.N;
+    uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    uint32_t lane = threadIdx.x & 31U;
+    uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;
+
+    uint64_t w_k_blk = spec.weight_layout ? spec.ws_col_blk : spec.ws_row_blk;
+    uint64_t x_k_blk = (spec.xs_col_blk > 0ULL) ? spec.xs_col_blk : spec.K;
+    uint64_t step_k = (w_k_blk < x_k_blk) ? w_k_blk : x_k_blk;
+    if (step_k == 0ULL || step_k > spec.K) step_k = spec.K;
+
+    for (uint64_t mn = warp_id; mn < total_out; mn += num_warps) {
+        uint64_t m = mn / spec.N;
+        uint64_t n = mn % spec.N;
+
+        if (step_k >= spec.K) {
+            // Single unblocked-K accumulation in exact Int32 (supports Int32 or float bias).
+            int32_t acc = 0;
+            for (uint64_t k = lane; k < spec.K; k += 32ULL) {
+                int32_t xv = load_int_elem(x, m * spec.K + k, spec.x_dt);
+                int32_t xzp = 0;
+                if (spec.xz_kind != ACT_PARAM_NONE) {
+                    uint64_t xz_idx = act_param_index(spec.xz_kind, spec.xz_col_blk, spec.xz_num_col_blks, m, k);
+                    xzp = load_int_elem(x_zp, xz_idx, spec.xz_dt);
+                }
+                uint64_t d0 = spec.weight_layout ? n : k;
+                uint64_t d1 = spec.weight_layout ? k : n;
+                uint64_t w_idx = spec.weight_layout ? (n * spec.K + k) : (k * spec.N + n);
+                int32_t wv = load_int_elem(w, w_idx, spec.w_dt);
+                int32_t wzp = 0;
+                if (spec.has_w_zp) {
+                    uint64_t wz_idx = (d0 / spec.wz_row_blk) * spec.wz_num_col_blks + (d1 / spec.wz_col_blk);
+                    wzp = load_int_elem(w_zp, wz_idx, spec.wz_dt);
+                }
+                acc += (xv - xzp) * (wv - wzp);
+            }
+            acc = warp_sum_i32(acc);
+            if (lane == 0U) {
+                if (spec.has_bias && spec.bias_is_i32) {
+                    acc += reinterpret_cast<const int32_t*>(bias)[n];
+                }
+                uint64_t xs_idx = act_param_index(spec.xs_kind, spec.xs_col_blk, spec.xs_num_col_blks, m, 0ULL);
+                float xs = load_any_f32(x_scale, xs_idx, spec.xs_dt);
+                uint64_t d0 = spec.weight_layout ? n : 0ULL;
+                uint64_t d1 = spec.weight_layout ? 0ULL : n;
+                uint64_t ws_idx = (d0 / spec.ws_row_blk) * spec.ws_num_col_blks + (d1 / spec.ws_col_blk);
+                float ws = load_any_f32(w_scale, ws_idx, spec.ws_dt);
+                float val = static_cast<float>(acc) * (xs * ws);
+                if (spec.has_bias && !spec.bias_is_i32) {
+                    val += load_any_f32(bias, n, spec.bias_dt);
+                }
+                store_qd_output(out, m, n, val, out_scale, out_zp, spec);
+            }
+        } else {
+            // Sub-blocked K: accumulate Int32 per K-block and scale into Float32.
+            float sum = 0.0f;
+            for (uint64_t k0 = 0ULL; k0 < spec.K; k0 += step_k) {
+                uint64_t k1 = k0 + step_k;
+                if (k1 > spec.K) k1 = spec.K;
+                int32_t blk_acc = 0;
+                for (uint64_t k = k0 + lane; k < k1; k += 32ULL) {
+                    int32_t xv = load_int_elem(x, m * spec.K + k, spec.x_dt);
+                    int32_t xzp = 0;
+                    if (spec.xz_kind != ACT_PARAM_NONE) {
+                        uint64_t xz_idx = act_param_index(spec.xz_kind, spec.xz_col_blk, spec.xz_num_col_blks, m, k);
+                        xzp = load_int_elem(x_zp, xz_idx, spec.xz_dt);
+                    }
+                    uint64_t d0 = spec.weight_layout ? n : k;
+                    uint64_t d1 = spec.weight_layout ? k : n;
+                    uint64_t w_idx = spec.weight_layout ? (n * spec.K + k) : (k * spec.N + n);
+                    int32_t wv = load_int_elem(w, w_idx, spec.w_dt);
+                    int32_t wzp = 0;
+                    if (spec.has_w_zp) {
+                        uint64_t wz_idx = (d0 / spec.wz_row_blk) * spec.wz_num_col_blks + (d1 / spec.wz_col_blk);
+                        wzp = load_int_elem(w_zp, wz_idx, spec.wz_dt);
+                    }
+                    blk_acc += (xv - xzp) * (wv - wzp);
+                }
+                blk_acc = warp_sum_i32(blk_acc);
+                if (lane == 0U) {
+                    uint64_t xs_idx = act_param_index(spec.xs_kind, spec.xs_col_blk, spec.xs_num_col_blks, m, k0);
+                    float xs = load_any_f32(x_scale, xs_idx, spec.xs_dt);
+                    uint64_t d0 = spec.weight_layout ? n : k0;
+                    uint64_t d1 = spec.weight_layout ? k0 : n;
+                    uint64_t ws_idx = (d0 / spec.ws_row_blk) * spec.ws_num_col_blks + (d1 / spec.ws_col_blk);
+                    float ws = load_any_f32(w_scale, ws_idx, spec.ws_dt);
+                    sum += static_cast<float>(blk_acc) * (xs * ws);
+                }
+            }
+            if (lane == 0U) {
+                if (spec.has_bias) {
+                    sum += load_any_f32(bias, n, spec.bias_dt);
+                }
+                store_qd_output(out, m, n, sum, out_scale, out_zp, spec);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 5. FusedQuantizedDense — QuantGGML (Float X & Pre-Quantized Q8_0 / Q8_K X)
+//    1 warp (32 threads) per (m, n), on-the-fly register dequantization.
+// ============================================================================
+
+extern "C" __global__ void quant_dense_ggml_float(
+    const uint8_t* x, const uint8_t* w,
+    const uint8_t* bias,
+    const uint8_t* out_scale, const uint8_t* out_zp,
+    uint8_t* out, QuantDenseSpec spec
+) {
+    uint64_t total_out = spec.M * spec.N;
+    uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    uint32_t lane = threadIdx.x & 31U;
+    uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;
+    uint64_t num_blocks = spec.K / spec.vpb;
+
+    for (uint64_t mn = warp_id; mn < total_out; mn += num_warps) {
+        uint64_t m = mn / spec.N;
+        uint64_t n = mn % spec.N;
+        float acc = 0.0f;
+        const uint8_t* w_row = w + n * spec.w_bytes_per_row;
+        uint64_t x_row_base = m * spec.K;
+
+        for (uint64_t blk = 0ULL; blk < num_blocks; ++blk) {
+            const uint8_t* w_blk = w_row + blk * spec.bpb_w;
+            uint64_t k_base = blk * spec.vpb;
+            // Distribute the block's elements across all 32 warp lanes (1 elem/lane for vpb=32, 8 elems/lane for vpb=256)!
+            for (uint32_t i = lane; i < spec.vpb; i += 32U) {
+                float xv = load_any_f32(x, x_row_base + k_base + i, spec.x_dt);
+                float wv = ggml_dequant_elem(spec.ggml_w_type, w_blk, i);
+                acc += xv * wv;
+            }
+        }
+
+        acc = warp_sum_f32(acc);
+        if (lane == 0U) {
+            if (spec.has_bias) {
+                acc += load_any_f32(bias, n, spec.bias_dt);
+            }
+            store_qd_output(out, m, n, acc, out_scale, out_zp, spec);
+        }
+    }
+}
+
+extern "C" __global__ void quant_dense_ggml_q8(
+    const uint8_t* x, const uint8_t* w,
+    const uint8_t* bias,
+    const uint8_t* out_scale, const uint8_t* out_zp,
+    uint8_t* out, QuantDenseSpec spec
+) {
+    uint64_t total_out = spec.M * spec.N;
+    uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    uint32_t lane = threadIdx.x & 31U;
+    uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;
+    uint64_t num_blocks = spec.K / spec.vpb;
+
+    for (uint64_t mn = warp_id; mn < total_out; mn += num_warps) {
+        uint64_t m = mn / spec.N;
+        uint64_t n = mn % spec.N;
+        float acc = 0.0f;
+        const uint8_t* x_row = x + m * spec.x_bytes_per_row;
+        const uint8_t* w_row = w + n * spec.w_bytes_per_row;
+
+        for (uint64_t blk = 0ULL; blk < num_blocks; ++blk) {
+            const uint8_t* x_blk = x_row + blk * spec.bpb_x;
+            const uint8_t* w_blk = w_row + blk * spec.bpb_w;
+            float dx = (spec.ggml_x_type == GGML_Q8_0) ? f16_to_f32(read_u16_le(x_blk)) : read_f32_le(x_blk);
+            if (dx == 0.0f) continue;
+            const int8_t* x_qs = reinterpret_cast<const int8_t*>(x_blk + ((spec.ggml_x_type == GGML_Q8_0) ? 2U : 4U));
+
+            float blk_acc = 0.0f;
+            for (uint32_t i = lane; i < spec.vpb; i += 32U) {
+                float xv = dx * static_cast<float>(x_qs[i]);
+                float wv = ggml_dequant_elem(spec.ggml_w_type, w_blk, i);
+                blk_acc += xv * wv;
+            }
+            acc += blk_acc;
+        }
+
+        acc = warp_sum_f32(acc);
+        if (lane == 0U) {
+            if (spec.has_bias) {
+                acc += load_any_f32(bias, n, spec.bias_dt);
+            }
+            store_qd_output(out, m, n, acc, out_scale, out_zp, spec);
+        }
+    }
+}
+
+// ============================================================================
+// 6. FusedQuantizedDenseVJP — dx[M, K] = dZ[M, N] @ dequant(W)^T
+//    1 warp (32 threads) per (m, k), never materializing [K, N] FP32 weights!
+// ============================================================================
+
+extern "C" __global__ void quant_dense_vjp_linear_nf4(
+    const uint8_t* dz, const uint8_t* w,
+    const uint8_t* w_scale, const uint8_t* w_zp,
+    uint8_t* dx, QuantDenseSpec spec
+) {
+    uint64_t total_dx = spec.M * spec.K;
+    uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    uint32_t lane = threadIdx.x & 31U;
+    uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;
+
+    for (uint64_t mk = warp_id; mk < total_dx; mk += num_warps) {
+        uint64_t m = mk / spec.K;
+        uint64_t k = mk % spec.K;
+        float acc = 0.0f;
+
+        for (uint64_t n = lane; n < spec.N; n += 32ULL) {
+            float dzv = load_any_f32(dz, m * spec.N + n, spec.out_dt);
+            uint64_t d0 = spec.weight_layout ? n : k;
+            uint64_t d1 = spec.weight_layout ? k : n;
+            uint64_t w_idx = spec.weight_layout ? (n * spec.K + k) : (k * spec.N + n);
+            int32_t q = load_int_elem(w, w_idx, spec.w_dt);
+            uint64_t ws_idx = (d0 / spec.ws_row_blk) * spec.ws_num_col_blks + (d1 / spec.ws_col_blk);
+            float ws = load_any_f32(w_scale, ws_idx, spec.ws_dt);
+            float wv;
+            if (spec.scheme == QSCHEME_NF4) {
+                wv = kNF4LUT[q & 0x0F] * ws;
+            } else {
+                float wz = 0.0f;
+                if (spec.has_w_zp) {
+                    uint64_t wz_idx = (d0 / spec.wz_row_blk) * spec.wz_num_col_blks + (d1 / spec.wz_col_blk);
+                    wz = load_any_f32(w_zp, wz_idx, spec.wz_dt);
+                }
+                wv = (static_cast<float>(q) - wz) * ws;
+            }
+            acc += dzv * wv;
+        }
+
+        acc = warp_sum_f32(acc);
+        if (lane == 0U) {
+            store_float_elem(dx, mk, spec.out_dt, acc);
+        }
+    }
+}
+
+extern "C" __global__ void quant_dense_vjp_ggml(
+    const uint8_t* dz, const uint8_t* w,
+    uint8_t* dx, QuantDenseSpec spec
+) {
+    uint64_t total_dx = spec.M * spec.K;
+    uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    uint32_t lane = threadIdx.x & 31U;
+    uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;
+
+    for (uint64_t mk = warp_id; mk < total_dx; mk += num_warps) {
+        uint64_t m = mk / spec.K;
+        uint64_t k = mk % spec.K;
+        uint64_t blk = k / spec.vpb;
+        uint32_t elem_in_blk = static_cast<uint32_t>(k % spec.vpb);
+        float acc = 0.0f;
+
+        for (uint64_t n = lane; n < spec.N; n += 32ULL) {
+            float dzv = load_any_f32(dz, m * spec.N + n, spec.out_dt);
+            const uint8_t* w_blk = w + n * spec.w_bytes_per_row + blk * spec.bpb_w;
+            float wv = ggml_dequant_elem(spec.ggml_w_type, w_blk, elem_in_blk);
+            acc += dzv * wv;
+        }
+
+        acc = warp_sum_f32(acc);
+        if (lane == 0U) {
+            store_float_elem(dx, mk, spec.out_dt, acc);
+        }
+    }
+}

@@ -201,7 +201,7 @@ Each milestone is independently testable with `CGO_ENABLED=0 go test ./...` and 
 
 ---
 
-### Milestone 6 — Iterative Compliance Bring-Up (`../compute/support/backendtest`)
+### Milestone 6 — Iterative Compliance Bring-Up (`../compute/support/backendtest`) ✅ (Done)
 **Goal:** Incrementally implement all standard, dynamic, and fused operations until `backendtest.RunAll(t, backend, nil)` passes across all target dtypes (`Float32`, `Float64`, `Float16`, `BFloat16`, `Int8/16/32/64`, `Uint8/16/32/64`, `Bool`, and `Complex64/128` where applicable).
 
 Each sub-milestone unlocks specific compliance test suites in `compute/support/backendtest/` and can be merged/verified independently:
@@ -248,7 +248,7 @@ Each sub-milestone unlocks specific compliance test suites in `compute/support/b
 * Implement `Functions` (`Capabilities.Functions = true`): `NewFunction`, `Closure`, `Call`, `If`, `While`, `Sort` (radix/bitonic GPU fast path for standard `<`/`>` comparators; general closure fallback or `ErrNotImplemented` for arbitrary comparators).
 * **Compliance Targets:** `TestDynamicOps`, `TestDataDependentOps`, `TestFunctions`, `TestSpecialOps/{DynamicReshape,DynamicBroadcastInDim,DynamicIota,DynamicPad}`.
 
-#### 6h. Fused & Quantized Macro-Ops (`compute.FusedOps`)
+#### 6h. Fused & Quantized Macro-Ops (`compute.FusedOps`) ✅ (Done)
 * **6h-1. Core Transformer Fused Ops ✅ (Done):**
   1. `FusedActivation` & `FusedActivationVJP` (`None`, `Relu`, `Sigmoid`, `HardSigmoid`, `LeakyRelu`, `Selu`, `Silu`, `HardSwish`, `Tanh`, `Gelu`, `GeluApproximate`, `SwiGLU`).
   2. `FusedSoftmax` (block-reduced FP32/FP64 online-safe softmax across arbitrary axis for `F32`/`F64`/`F16`/`BF16`).
@@ -257,12 +257,12 @@ Each sub-milestone unlocks specific compliance test suites in `compute/support/b
   5. `FusedAttentionQKVProjection` (single cuBLAS GEMM + fused split-and-bias kernel for 2D/3D+ & dynamic shapes).
   6. `FusedScaledDotProductAttention` (FlashAttention-style tiled online-softmax kernel supporting `BHSD`/`BSHD`, GQA, `Causal`, bool/additive `Mask`, `Bias`, `QuerySeqLen`/`KeyValueSeqLen`, `F32`/`F64`/`F16`/`BF16`; returns `statesForVJP = nil` so GoMLX differentiates via decomposed path).
   7. `FusedTopK` (all 12 sortable dtypes with IEEE total-order & lower-index tie-breaking, dynamic shapes, GPU kernel for `k <= 64` + host fallback for large `k`).
-* **6h-2. Quantized Macro-Ops (In Progress):**
-  * `QuantizedGather`, `FusedQuantizedDense`, `FusedQuantizedDenseVJP` supporting:
-    * `QuantGGML` (all 12 formats: `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, paired `Q8_0`/`Q8_K` activations).
-    * `QuantLinear` (`Int2`/`Uint2`/`Int4`/`Uint4`/`Int8`/`Uint8` + `PackedDType`, per-tensor / per-channel / block-wise scales & zero-points, pre-quantized `XQuantization`, `OutputQuantization`).
+* **6h-2. Quantized Macro-Ops ✅ (Done):**
+  * `QuantizedGather`, `FusedQuantizedDense`, `FusedQuantizedDenseVJP` (`kernels/gomlx/quant.cu` → `internal/ptx/gen_quant.ptx`, `ops_quant.go`, `exec_quant.go`) supporting:
+    * `QuantGGML` (all 12 formats: `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`; float `F32`/`F16`/`BF16` and pre-quantized `Q8_0`/`Q8_K` activations; dynamic batch shapes; VJP without materializing float weights).
+    * `QuantLinear` (`Int8`/`Uint8` and `PackedDType` `Int2`/`Uint2`/`Int4`/`Uint4`, per-tensor / per-channel / 2D block-wise scales & zero-points including non-divisible tails, pre-quantized `XQuantization` with `Int32`/float bias and per-K-block scales, `OutputQuantization` with IEEE round-to-nearest-even).
     * `QuantNF4` (4-bit NormalFloat QLoRA table) & `QuantNone`.
-* **Compliance Targets:** `TestFusedOps` (including `quantized_dense`, `quantized_dense_ggml`, `quantized_dense_vjp`, `quantized_gather`, `fused_activation`), `TestDataDependentOps/FusedTopK`, `backendtest.RunAllBenchmarks`.
+* **Compliance Targets:** Full `backendtest.RunAll` passes with zero failures (`TestFusedOps`, `TestDataDependentOps/FusedTopK`, all 12 GGML formats).
 
 ---
 
@@ -405,6 +405,13 @@ Record non-trivial questions encountered during autonomous implementation, the o
   * Implemented a single-pass online-softmax GPU kernel `fused_sdpa_<dtype>` (1 block of 128 threads per `(batch, head, q_pos)`, caching Q and O in shared memory for `headDim <= 1024`, streaming K/V in 128-token tiles with O(1) VRAM per query). Supports `BHSD` and `BSHD` natively via strides (zero transpose), GQA, `Causal`, bool/additive `Mask` (ranks 2/3/4), `Bias`, `QuerySeqLen`/`KeyValueSeqLen`, and `F32`/`F64`/`F16`/`BF16` with FP32/FP64 accumulation. Returns `statesForVJP = nil` and leaves `FusedScaledDotProductAttentionVJP` as `ErrNotImplemented` (matching `gobackend` so GoMLX differentiates the decomposed graph cleanly).
   * `FusedLayerNorm` and `FusedLayerNormVJP` use a fast contiguous trailing-axis kernel (saving per-row `(mean, inv_std)` for deterministic non-atomic `dGamma`/`dBeta` reduction), and automatically permute non-trailing `axes` via `transposeTempInContext` so arbitrary axis subsets work uniformly.
   * `FusedTopK` uses an exact IEEE-total-order GPU block-selection kernel (`fused_topk_<dtype>`, all 12 sortable dtypes, lower-index tie-breaking) for `k <= 64` (covering sampling, MoE routing, and compliance tests) with a clean host-assisted fallback for `k > 64`.
+
+### D16 (Milestone 6h-2): Native Apache-2.0 Quantized Kernels & Byte-Addressable DType Scope
+* **Question:** Should GGML dequantization/GEMV kernels be ported from `ggml-cuda` (MIT/third-party attribution) or authored cleanly under `kernels/gomlx/quant.cu` (Apache-2.0), and should sub-byte packed dtypes (`Int2`/`Uint2`/`Int4`/`Uint4`) be advertised in `Capabilities.DTypes`?
+* **Decision:**
+  * Authored clean, native Apache-2.0 CUDA kernels in `kernels/gomlx/quant.cu` featuring O(1) per-element GGML block decoding for all 12 formats (`Q4_0`..`Q8_K`) and warp-per-output (32-lane shuffle-reduced) on-the-fly register dequantization for `QuantizedGather`, `FusedQuantizedDense`, and `FusedQuantizedDenseVJP` (zero `[K, N]` float materialization, zero third-party license sprawl). If Milestone 7b profiling reveals specific GGML prefill/decode formats where `ggml-cuda`'s specialized `mmq`/`mmvq` DP4A kernels provide a major speedup, they can be added selectively under `kernels/ggml/` per `docs/LicenceAndAttributionPlan.md`.
+  * Kept `Capabilities.DTypes` to the 15 standard byte-addressable dtypes (matching `go-xla` and `compute-onnx`); sub-byte packed tables are supported natively via `Quantization.PackedDType` on `Uint8` tensors (avoiding sub-byte storage complexity across all standard ops).
+
 
 
 
