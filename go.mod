@@ -3,6 +3,7 @@ module github.com/gomlx/compute-cuda
 go 1.27.4
 
 require (
+	github.com/ebitengine/purego v0.11.3
 	github.com/gomlx/compute v0.1.36
 	github.com/pkg/errors v0.9.1
 )

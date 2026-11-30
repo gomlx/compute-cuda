@@ -9,7 +9,7 @@
 //
 // Configuration options can be passed via GOMLX_BACKEND="cuda:<opt1>,<opt2>=<val>" or
 // compute.NewWithConfig("cuda:..."). Supported options:
-//   - device=<N>: CUDA device ordinal to target (default: 0).
+//   - device=<N>: default CUDA device ordinal to target (default: 0).
 package cudabackend
 
 import (
@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/gomlx/compute"
+	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/compute/support/xsync"
@@ -78,6 +79,9 @@ func parseConfig(raw string) (backendConfig, error) {
 type Backend struct {
 	config       string
 	cfg          backendConfig
+	api          *driver.API
+	devCtx       *driver.DeviceContext
+	deviceInfos  []driver.DeviceInfo
 	capabilities compute.Capabilities
 
 	lifecycle   xsync.Lifecycle
@@ -93,6 +97,36 @@ func New(config string) (compute.Backend, error) {
 		return nil, err
 	}
 
+	api, err := driver.Load()
+	if err != nil {
+		return nil, err
+	}
+
+	devCount, err := api.DeviceCount()
+	if err != nil {
+		return nil, err
+	}
+	if devCount == 0 {
+		return nil, errors.Wrap(driver.ErrDriverUnavailable, "no CUDA devices found")
+	}
+	if cfg.deviceOrdinal >= devCount {
+		return nil, errors.Errorf("cuda backend: requested device=%d, but only %d CUDA device(s) available", cfg.deviceOrdinal, devCount)
+	}
+
+	deviceInfos := make([]driver.DeviceInfo, devCount)
+	for i := range devCount {
+		info, err := api.QueryDeviceInfo(i)
+		if err != nil {
+			return nil, errors.Wrapf(err, "querying CUDA device %d", i)
+		}
+		deviceInfos[i] = info
+	}
+
+	devCtx, err := driver.RetainDeviceContext(api, cfg.deviceOrdinal)
+	if err != nil {
+		return nil, errors.Wrapf(err, "retaining CUDA primary context for device %d", cfg.deviceOrdinal)
+	}
+
 	caps := compute.Capabilities{
 		Operations: make(map[compute.OpType]bool),
 		DTypes:     make(map[dtypes.DType]bool),
@@ -101,6 +135,9 @@ func New(config string) (compute.Backend, error) {
 	return &Backend{
 		config:       config,
 		cfg:          cfg,
+		api:          api,
+		devCtx:       devCtx,
+		deviceInfos:  deviceInfos,
 		capabilities: caps,
 	}, nil
 }
@@ -117,17 +154,22 @@ func (b *Backend) String() string {
 
 // Description returns a human-readable description of the backend.
 func (b *Backend) Description() string {
-	return fmt.Sprintf("Pure-Go CUDA backend (dummy skeleton, device=%d)", b.cfg.deviceOrdinal)
+	return fmt.Sprintf("Pure-Go CUDA backend (CUDA %s, %s)",
+		b.api.DriverVersionString(), b.devCtx.Info().String())
 }
 
 // NumDevices returns the number of CUDA devices exposed by this backend.
 func (b *Backend) NumDevices() int {
-	return 1
+	return len(b.deviceInfos)
 }
 
 // DeviceDescription returns a description of the given device ordinal.
 func (b *Backend) DeviceDescription(deviceNum compute.DeviceNum) string {
-	return fmt.Sprintf("CUDA Device %d (uninitialized skeleton)", deviceNum)
+	idx := int(deviceNum)
+	if idx < 0 || idx >= len(b.deviceInfos) {
+		return fmt.Sprintf("CUDA Device %d (out of range)", deviceNum)
+	}
+	return b.deviceInfos[idx].String()
 }
 
 // Capabilities returns the operations, data types, and features supported by this backend.
@@ -173,6 +215,10 @@ func (b *Backend) Finalize() {
 	b.lifecycle.Finalize(func() {
 		for _, exec := range b.execTracker.Drain() {
 			exec.Finalize()
+		}
+		if b.devCtx != nil {
+			_ = b.devCtx.Release()
+			b.devCtx = nil
 		}
 	})
 }

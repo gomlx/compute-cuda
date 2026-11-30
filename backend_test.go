@@ -3,15 +3,30 @@
 package cudabackend_test
 
 import (
+	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gomlx/compute"
 	cudabackend "github.com/gomlx/compute-cuda"
+	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/compute/support/backendtest"
 )
+
+func newBackendOrSkip(t testing.TB, cfg string) compute.Backend {
+	t.Helper()
+	b, err := cudabackend.New(cfg)
+	if err != nil {
+		if errors.Is(err, driver.ErrDriverUnavailable) {
+			t.Skipf("skipping CUDA backend test: %v", err)
+		}
+		t.Fatalf("cudabackend.New(%q) failed: %+v", cfg, err)
+	}
+	return b
+}
 
 func TestBackendRegistrationAndConfig(t *testing.T) {
 	if !slices.Contains(compute.List(), cudabackend.BackendName) {
@@ -20,6 +35,9 @@ func TestBackendRegistrationAndConfig(t *testing.T) {
 
 	b, err := compute.NewWithConfig("cuda")
 	if err != nil {
+		if errors.Is(err, driver.ErrDriverUnavailable) {
+			t.Skipf("skipping CUDA backend test: %v", err)
+		}
 		t.Fatalf("compute.NewWithConfig(\"cuda\") failed: %+v", err)
 	}
 	defer b.Finalize()
@@ -36,27 +54,24 @@ func TestBackendRegistrationAndConfig(t *testing.T) {
 	if b.HasSharedBuffers() {
 		t.Errorf("HasSharedBuffers() = true, want false")
 	}
+	if !strings.Contains(b.Description(), "CUDA") {
+		t.Errorf("unexpected Description(): %q", b.Description())
+	}
 	t.Logf("Backend description: %s", b.Description())
 	t.Logf("Device 0: %s", b.DeviceDescription(0))
 
-	bDev0, err := compute.NewWithConfig("cuda:device=0")
-	if err != nil {
-		t.Fatalf("compute.NewWithConfig(\"cuda:device=0\") failed: %+v", err)
-	}
+	bDev0 := newBackendOrSkip(t, "device=0")
 	bDev0.Finalize()
 
-	for _, badCfg := range []string{"unknown_opt", "device=", "device=-1", "device=abc"} {
+	for _, badCfg := range []string{"unknown_opt", "device=", "device=-1", "device=abc", "device=99"} {
 		if _, err := cudabackend.New(badCfg); err == nil {
 			t.Errorf("New(%q): expected error, got nil", badCfg)
 		}
 	}
 }
 
-func TestDummyLifecycleAndNotImplemented(t *testing.T) {
-	b, err := cudabackend.New("")
-	if err != nil {
-		t.Fatalf("New(\"\") failed: %+v", err)
-	}
+func TestLifecycleAndNotImplemented(t *testing.T) {
+	b := newBackendOrSkip(t, "")
 	if b.IsFinalized() {
 		t.Fatalf("fresh backend reported IsFinalized() == true")
 	}
@@ -69,15 +84,15 @@ func TestDummyLifecycleAndNotImplemented(t *testing.T) {
 		t.Errorf("NewSharedBuffer before finalize: expected ErrNotImplemented, got %v", err)
 	}
 
-	builder := b.Builder("dummy_test")
-	if builder.Name() != "dummy_test" {
-		t.Errorf("Builder.Name() = %q, want %q", builder.Name(), "dummy_test")
+	builder := b.Builder("lifecycle_test")
+	if builder.Name() != "lifecycle_test" {
+		t.Errorf("Builder.Name() = %q, want %q", builder.Name(), "lifecycle_test")
 	}
 	if _, err := builder.Main().Parameter("x", shape, nil); !compute.IsNotImplemented(err) {
-		t.Errorf("Parameter on dummy skeleton: expected ErrNotImplemented, got %v", err)
+		t.Errorf("Parameter before implementation: expected ErrNotImplemented, got %v", err)
 	}
 	if _, err := builder.Compile(); !compute.IsNotImplemented(err) {
-		t.Errorf("Compile on dummy skeleton: expected ErrNotImplemented, got %v", err)
+		t.Errorf("Compile before implementation: expected ErrNotImplemented, got %v", err)
 	}
 
 	// Finalize must be idempotent and subsequent operations must report ErrBackendFinalized.
@@ -98,10 +113,7 @@ func TestDummyLifecycleAndNotImplemented(t *testing.T) {
 }
 
 func TestCompliance(t *testing.T) {
-	b, err := cudabackend.New("")
-	if err != nil {
-		t.Fatalf("cudabackend.New failed: %+v", err)
-	}
+	b := newBackendOrSkip(t, "")
 	defer b.Finalize()
 
 	if !b.Capabilities().Operations[compute.OpTypeParameter] {
@@ -111,16 +123,17 @@ func TestCompliance(t *testing.T) {
 }
 
 func TestFinalize(t *testing.T) {
+	// Skip cleanly if no CUDA driver is available.
+	b := newBackendOrSkip(t, "")
+	b.Finalize()
+
 	backendtest.TestFinalize(t, func() (compute.Backend, error) {
 		return cudabackend.New("")
 	})
 }
 
 func BenchmarkCompliance(b *testing.B) {
-	backend, err := cudabackend.New("")
-	if err != nil {
-		b.Fatalf("cudabackend.New failed: %+v", err)
-	}
+	backend := newBackendOrSkip(b, "")
 	defer backend.Finalize()
 
 	backendtest.RunAllBenchmarks(b, backend)

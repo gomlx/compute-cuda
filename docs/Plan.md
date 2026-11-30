@@ -116,7 +116,7 @@ Each milestone is independently testable with `CGO_ENABLED=0 go test ./...` and 
 
 ---
 
-### Milestone 2 — Pure-Go CUDA Driver API Loading & Context Smoke Test (`internal/dynlib`, `internal/driver`)
+### Milestone 2 — Pure-Go CUDA Driver API Loading & Context Smoke Test (`internal/dynlib`, `internal/driver`) ✅ (Done)
 **Goal:** Dynamically load `libcuda.so.1` (and define platform lookup paths) in Pure Go (`CGO_ENABLED=0`, minimal dependencies isolated inside `internal/dynlib`), initialize the driver, query GPU hardware & compute capability, and manage contexts/streams cleanly across Go goroutines.
 
 **Deliverables:**
@@ -331,4 +331,16 @@ Record non-trivial questions encountered during autonomous implementation, the o
 * **Question:** What config format should `New(config string)` accept?
 * **Options:** Bare integer (`"0"`), key-value pairs (`"device=0"`), or matching sibling backends (`compute-onnx` / `go-darwinml` comma/semicolon-separated options).
 * **Decision:** Comma/semicolon-separated `key=value` options (starting with `device=<N>`, default `0`), tolerating an optional leading `"cuda:"` prefix and rejecting unknown keys with a clear usage error.
+
+### D4 (Milestone 2): CUDA Context Thread-Affinity Model (`WithContext` vs. Worker Goroutine)
+* **Question:** CUDA Driver API contexts are OS-thread-local, while Go goroutines migrate across OS threads (`M`s). Should we route calls through a single dedicated `runtime.LockOSThread()` worker goroutine via channels, or lock the calling goroutine's OS thread with `runtime.LockOSThread()` + `cuCtxSetCurrent(primaryCtx)`?
+* **Options:**
+  1. Single dedicated OS-thread worker goroutine per device receiving closures over a channel.
+  2. `DeviceContext.WithContext(fn)` locking the caller's OS thread (`runtime.LockOSThread()`), binding the shared primary context (`cuCtxSetCurrent`), running the entire batch/graph inside one `WithContext` call, and unlocking on return.
+* **Decision:** Option 2 (`WithContext` on the device's primary context). Primary CUDA contexts are natively thread-safe across OS threads, `WithContext` avoids channel send/recv round-trips (~300–800 ns) and enables true multi-goroutine concurrency on separate streams, and amortizes `cuCtxSetCurrent` to once per `Execute()` or transfer batch rather than once per kernel launch.
+
+### D5 (Milestone 2): Symbol Resolution & `purego` Error Handling in `internal/dynlib`
+* **Question:** `purego.RegisterLibFunc` panics on missing symbols, and CUDA Driver API exports legacy 32-bit symbols alongside `_v2` 64-bit symbols (`cuDeviceTotalMem_v2`, `cuStreamDestroy_v2`, etc.).
+* **Decision:** `internal/dynlib` always calls `Sym` before `purego.RegisterFunc` (returning errors instead of panicking), provides `RegisterFuncFallback` for versioned ABI symbols across CUDA 11/12/13 drivers, and keeps `github.com/ebitengine/purego` (`v0.11.3`) imported **only** inside `internal/dynlib`.
+
 
