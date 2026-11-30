@@ -161,7 +161,7 @@ Each milestone is independently testable with `CGO_ENABLED=0 go test ./...` and 
 
 ---
 
-### Milestone 4 — First Real GPU Op via Embedded PTX & `cuLaunchKernel`
+### Milestone 4 — First Real GPU Op via Embedded PTX & `cuLaunchKernel` ✅ (Done)
 **Goal:** Prove the full end-to-end Pure-Go kernel pipeline: compile a `.cu` kernel to PTX, embed it with `//go:embed`, load it into CUDA via `cuModuleLoadData`, launch it via `cuLaunchKernel` (11 args via `internal/dynlib`) using pooled scratch arenas for zero-alloc argument packing, and verify GPU-computed results back on CPU.
 
 **Deliverables:**
@@ -346,6 +346,18 @@ Record non-trivial questions encountered during autonomous implementation, the o
 ### D6 (Milestone 3): Pre-Context VRAM Buffer Tracking (`bufferTracker` Sharded Intrusive List)
 * **Question:** CUDA device allocations (`CUdeviceptr`) should be freed before `cuDevicePrimaryCtxRelease_v2` on `Backend.Finalize()`, without hurting hot-path buffer creation with `weak.Pointer` / map allocations or preventing Go GC of unfinalized `*Buffer`s.
 * **Decision:** Adopted the 32-shard intrusive doubly-linked list pattern from `compute/docs/BackendsObjectsTracking.md` (`go-xla/pjrt`): separate outer `*Buffer` from inner `*bufferStorage` (which holds no back-pointer to `*Buffer`), attach `runtime.AddCleanup` to `*Buffer`, and drain all shards inside a single `devCtx.WithContext` during `Backend.Finalize()` before releasing the primary context. Zero `weak.Pointer` overhead and clean `-race` safety.
+
+### D7 (Milestone 4): Zero-Allocation `cuLaunchKernel` Parameter Packing (`arena.KernelArgs`)
+* **Question:** `cuLaunchKernel` takes `void **kernelParams` (an array of pointers to each argument), and allocating a slice of pointers + argument boxes per kernel launch would create significant GC overhead on multi-hundred-op graphs.
+* **Options:**
+  1. Allocate C/pinned host memory per arena (like `go-xla/pjrt/arena.go`).
+  2. Pool a fixed-layout Pure-Go struct (`arena.KernelArgs` holding `[24]unsafe.Pointer` + `[512]byte` aligned slab) inside a per-P lock-free `internal/pool.Pool`, taking advantage of the CUDA Driver API guarantee that `cuLaunchKernel` synchronously copies parameter bytes before returning.
+* **Decision:** Option 2 for `KernelArgs` (plus `arena.Scratch` power-of-2 pooled arenas for variable-size host metadata). Benchmarked at **13 ns/op, 0 B/op, 0 allocs/op**, 100% Pure-Go, portable, and passes `go test -race` (`checkptr`) cleanly.
+
+### D8 (Milestone 4): Inline By-Value `BroadcastSpec` & Software `BFloat16` on `compute_75` PTX
+* **Question:** How should broadcasting metadata and `BFloat16` work so the same baseline `compute_75` PTX runs on RTX 2080 Ti (`sm_75`, no hardware BF16) and RTX 5090 (`sm_120`) without extra H2D shape copies?
+* **Decision:** Pass a 200-byte `BroadcastSpec` (up to rank 8) by value directly inside `cuLaunchKernel`'s parameter slab (0 extra GPU mallocs or H2D copies, with a fast contiguous 1D kernel when shapes match), and implement IEEE round-to-nearest-even software `bf16 ↔ f32` helpers in `compute_75` PTX so `BFloat16` works everywhere out of the box (with native `sm_80+` Tensor Core paths reserved for GEMM/FlashAttention).
+
 
 
 

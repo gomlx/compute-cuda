@@ -3,7 +3,12 @@
 package cudabackend
 
 import (
+	"runtime"
+
 	"github.com/gomlx/compute"
+	"github.com/gomlx/compute-cuda/internal/arena"
+	"github.com/gomlx/compute-cuda/internal/driver"
+	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/compute/support/xsync"
 	"github.com/pkg/errors"
@@ -13,9 +18,13 @@ import (
 type Executable struct {
 	backend      *Backend
 	name         string
+	nodes        []*irNode
 	inputNames   []string
 	inputShapes  []shapes.Shape
+	outputIDs    []int
 	outputShapes []shapes.Shape
+	lastUse      []int
+	isOutput     []bool
 
 	lifecycle   xsync.Lifecycle
 	trackHandle *xsync.WeakHandle[Executable]
@@ -57,5 +66,246 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 		return nil, errors.Wrapf(compute.ErrBackendFinalized, "backend %q: Executable %q is finalized", BackendName, e.name)
 	}
 	defer e.lifecycle.Leave()
-	return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: Executable.Execute not yet implemented", BackendName)
+
+	// Helper to finalize all donated input buffers even if validation or execution fails
+	// (required by compute.Executable contract).
+	finalizeDonated := func(consumed []bool) {
+		for i, in := range inputs {
+			if i < len(donate) && donate[i] && (consumed == nil || !consumed[i]) {
+				if buf, ok := in.(*Buffer); ok && buf != nil {
+					_ = buf.finalizeLocked()
+				}
+			}
+		}
+	}
+
+	if len(inputs) != len(e.inputShapes) {
+		finalizeDonated(nil)
+		return nil, errors.Errorf("backend %q: Executable %q expected %d inputs, got %d",
+			BackendName, e.name, len(e.inputShapes), len(inputs))
+	}
+
+	cudaInputs := make([]*Buffer, len(inputs))
+	for i, in := range inputs {
+		buf, ok := in.(*Buffer)
+		if !ok || buf == nil {
+			finalizeDonated(nil)
+			return nil, errors.Errorf("backend %q: Executable %q input %d is not a CUDA buffer (%T)", BackendName, e.name, i, in)
+		}
+		if buf.backend != e.backend {
+			finalizeDonated(nil)
+			return nil, errors.Errorf("backend %q: Executable %q input %d belongs to a different backend", BackendName, e.name, i)
+		}
+		if _, err := buf.devicePtrLocked(); err != nil {
+			finalizeDonated(nil)
+			return nil, errors.Wrapf(err, "backend %q: Executable %q input %d", BackendName, e.name, i)
+		}
+		if !buf.shape.Equal(e.inputShapes[i]) {
+			finalizeDonated(nil)
+			return nil, errors.Errorf("backend %q: Executable %q input %d (%q) shape mismatch: got %s, want %s",
+				BackendName, e.name, i, e.inputNames[i], buf.shape, e.inputShapes[i])
+		}
+		cudaInputs[i] = buf
+	}
+
+	b := e.backend
+	deviceNum := compute.DeviceNum(b.cfg.deviceOrdinal)
+	nodeBufs := make([]*Buffer, len(e.nodes))
+	// owned[id] is true if nodeBufs[id] was allocated during this Execute() (not a borrowed input).
+	owned := make([]bool, len(e.nodes))
+	consumedDonate := make([]bool, len(inputs))
+
+	cleanupOnErr := func() {
+		for id, buf := range nodeBufs {
+			if buf != nil && owned[id] {
+				_ = buf.finalizeLocked()
+				nodeBufs[id] = nil
+			}
+		}
+		finalizeDonated(consumedDonate)
+	}
+
+	// Execute the entire graph inside a single OS-thread-pinned WithContext call.
+	execErr := b.devCtx.WithContext(func() error {
+		stream := b.devCtx.ComputeStream()
+
+		for step, node := range e.nodes {
+			switch node.opType {
+			case compute.OpTypeParameter:
+				nodeBufs[node.id] = cudaInputs[node.paramIdx]
+				owned[node.id] = false
+
+			case compute.OpTypeAdd:
+				lhsBuf := nodeBufs[node.inputs[0].id]
+				rhsBuf := nodeBufs[node.inputs[1].id]
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execAddInContext(lhsBuf, rhsBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			default:
+				return errors.Wrapf(compute.ErrNotImplemented, "backend %q: Executable.Execute op %s", BackendName, node.opType)
+			}
+
+			// Eagerly release intermediate buffers whose last consumer was this step.
+			for _, in := range node.inputs {
+				if owned[in.id] && !e.isOutput[in.id] && e.lastUse[in.id] == step && nodeBufs[in.id] != nil {
+					_ = nodeBufs[in.id].finalizeLocked()
+					nodeBufs[in.id] = nil
+				}
+			}
+		}
+
+		return b.api.StreamSynchronize(stream)
+	})
+	if execErr != nil {
+		cleanupOnErr()
+		return nil, execErr
+	}
+
+	// Assemble output buffers; if an output directly aliases a non-donated input parameter,
+	// return an independent copy so caller finalizing input does not invalidate output.
+	outputs := make([]compute.Buffer, len(e.outputIDs))
+	usedAsOutput := make(map[int]bool, len(e.outputIDs))
+	for i, outID := range e.outputIDs {
+		buf := nodeBufs[outID]
+		needsCopy := !owned[outID] || usedAsOutput[outID]
+		if !owned[outID] && e.nodes[outID].opType == compute.OpTypeParameter {
+			pIdx := e.nodes[outID].paramIdx
+			if pIdx < len(donate) && donate[pIdx] && !consumedDonate[pIdx] && !usedAsOutput[outID] {
+				// Transfer ownership of the donated input buffer directly to the output!
+				// Make a fresh wrapper around the same storage so caller's old handle is finalized.
+				copyBuf, err := b.copyBufferInContextLocked(buf, deviceNum)
+				if err != nil {
+					for j := range i {
+						if ob, ok := outputs[j].(*Buffer); ok {
+							_ = ob.finalizeLocked()
+						}
+					}
+					cleanupOnErr()
+					return nil, err
+				}
+				outputs[i] = copyBuf
+				usedAsOutput[outID] = true
+				continue
+			}
+		}
+		if needsCopy {
+			copyBuf, err := b.copyBufferInContextLocked(buf, deviceNum)
+			if err != nil {
+				for j := range i {
+					if ob, ok := outputs[j].(*Buffer); ok {
+						_ = ob.finalizeLocked()
+					}
+				}
+				cleanupOnErr()
+				return nil, err
+			}
+			outputs[i] = copyBuf
+		} else {
+			outputs[i] = buf
+			owned[outID] = false // ownership transferred to caller
+		}
+		usedAsOutput[outID] = true
+	}
+
+	// Free any remaining owned intermediates and finalize donated input buffers.
+	for id, buf := range nodeBufs {
+		if buf != nil && owned[id] {
+			_ = buf.finalizeLocked()
+		}
+	}
+	finalizeDonated(consumedDonate)
+
+	return outputs, nil
+}
+
+func (b *Backend) copyBufferInContextLocked(src *Buffer, deviceNum compute.DeviceNum) (*Buffer, error) {
+	srcPtr, err := src.devicePtrLocked()
+	if err != nil {
+		return nil, err
+	}
+	dst, err := b.newDeviceBufferLocked(deviceNum, src.shape)
+	if err != nil {
+		return nil, err
+	}
+	byteSize := uintptr(src.shape.ByteSize())
+	if byteSize > 0 {
+		dstPtr, err := dst.devicePtrLocked()
+		if err != nil {
+			_ = dst.finalizeLocked()
+			return nil, err
+		}
+		err = b.devCtx.WithContext(func() error {
+			if err := b.api.MemcpyDtoDAsync(dstPtr, srcPtr, byteSize, b.devCtx.ComputeStream()); err != nil {
+				return err
+			}
+			return b.api.StreamSynchronize(b.devCtx.ComputeStream())
+		})
+		if err != nil {
+			_ = dst.finalizeLocked()
+			return nil, err
+		}
+	}
+	return dst, nil
+}
+
+func (e *Executable) execAddInContext(lhs, rhs, out *Buffer, stream driver.Stream) error {
+	n := uint64(out.shape.Size())
+	if n == 0 {
+		return nil
+	}
+
+	suffix, ok := ptx.DTypeSuffix(out.shape.DType)
+	if !ok {
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: Add unsupported dtype %s", BackendName, out.shape.DType)
+	}
+
+	lhsPtr, err := lhs.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	rhsPtr, err := rhs.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	outPtr, err := out.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+
+	spec, needsBcast, err := ptx.BuildBroadcastSpec(lhs.shape, rhs.shape, out.shape)
+	if err != nil {
+		return err
+	}
+
+	kernelName := "add_" + suffix
+	if needsBcast {
+		kernelName = "add_bcast_" + suffix
+	}
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleBootstrap, kernelName)
+	if err != nil {
+		return err
+	}
+
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(lhsPtr))
+	ka.PushUint64(uint64(rhsPtr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(n)
+	if needsBcast {
+		arena.PushValue(ka, spec)
+	}
+
+	grid := ptx.Grid1D(n, ptx.DefaultBlockSize)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
 }

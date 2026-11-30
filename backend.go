@@ -21,6 +21,7 @@ import (
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute-cuda/internal/driver"
+	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/compute/support/xsync"
@@ -83,6 +84,7 @@ type Backend struct {
 	cfg          backendConfig
 	api          *driver.API
 	devCtx       *driver.DeviceContext
+	ptxReg       *ptx.Registry
 	deviceInfos  []driver.DeviceInfo
 	capabilities compute.Capabilities
 
@@ -131,7 +133,10 @@ func New(config string) (compute.Backend, error) {
 	}
 
 	caps := compute.Capabilities{
-		Operations: make(map[compute.OpType]bool),
+		Operations: map[compute.OpType]bool{
+			compute.OpTypeParameter: true,
+			compute.OpTypeAdd:       true,
+		},
 		DTypes: map[dtypes.DType]bool{
 			dtypes.Bool:       true,
 			dtypes.Int8:       true,
@@ -156,6 +161,7 @@ func New(config string) (compute.Backend, error) {
 		cfg:          cfg,
 		api:          api,
 		devCtx:       devCtx,
+		ptxReg:       ptx.NewRegistry(devCtx),
 		deviceInfos:  deviceInfos,
 		capabilities: caps,
 	}, nil
@@ -269,7 +275,11 @@ func (b *Backend) Finalize() {
 		for _, exec := range b.execTracker.Drain() {
 			exec.Finalize()
 		}
-		// Free all live GPU buffers BEFORE releasing the CUDA primary context.
+		// Unload cached CUDA modules and free all live GPU buffers BEFORE releasing the primary context.
+		if b.ptxReg != nil {
+			b.ptxReg.UnloadAll()
+			b.ptxReg = nil
+		}
 		liveBufs := b.buffers.drainAll()
 		if len(liveBufs) > 0 && b.devCtx != nil {
 			_ = b.devCtx.WithContext(func() error {

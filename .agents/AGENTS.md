@@ -18,7 +18,9 @@ go test -race ./...
 
 - Root package `cudabackend` (`backend.go`, `buffer.go`, `builder.go`, `executable.go`, `backend_test.go`, `buffer_test.go`): implements `compute.Backend`, `compute.Buffer`, and `compute.DataInterface`, registers `"cuda"` in `init()`, embeds `notimplemented.Builder`/`Function`, coordinates teardown via `xsync.Lifecycle` + `xsync.WeakTracker`, and tracks live VRAM allocations in a 32-shard intrusive list so `Backend.Finalize()` frees all GPU memory before releasing the primary context.
 - `internal/dynlib`: isolates all `github.com/ebitengine/purego` dynamic-loading usage behind a minimal internal wrapper (`Open`, `Sym`, `RegisterFunc`, `RegisterFuncFallback`, `Close`) so it can be swapped cleanly for a future Go standard FFI mechanism.
-- `internal/driver`: Pure-Go CUDA Driver API bindings (`libcuda.so.1` / `nvcuda.dll`) loaded via `internal/dynlib`, explicit `_v2` 64-bit symbols, `DeviceInfo` capability queries (`SupportsNativeBF16`, `SupportsNativeFP16`, `SupportsDP4A`), and `DeviceContext` (retained primary context, `computeStream`/`copyStream`, and `WithContext` OS-thread affinity).
+- `internal/driver`: Pure-Go CUDA Driver API bindings (`libcuda.so.1` / `nvcuda.dll`) loaded via `internal/dynlib`, explicit `_v2` 64-bit symbols, `DeviceInfo` capability queries (`SupportsNativeBF16`, `SupportsNativeFP16`, `SupportsDP4A`), `DeviceContext` (retained primary context, `computeStream`/`copyStream`, `WithContext` OS-thread affinity), memory transfers (`memory.go`), and module/kernel launch (`module.go`).
+- `internal/pool` & `internal/arena`: per-P lock-free object pool (modeled after `go-xla/internal/pool`) and zero-allocation `KernelArgs` / power-of-2 `Scratch` arenas for hot-path `cuLaunchKernel` parameter packing.
+- `kernels/gomlx/` & `internal/ptx`: CUDA `.cu` kernel sources compiled via `scripts/build_kernels.sh` (`go generate ./internal/ptx`) to `compute_75` PTX (using CUDA 12.x `nvcc` when available for broad driver compatibility) and embedded via `//go:embed` with per-context module/function caching in `ptx.Registry`.
 
 ### Related Repositories (including this one)
 

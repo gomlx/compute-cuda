@@ -57,6 +57,21 @@ type API struct {
 	cuMemFreeHost     func(p unsafe.Pointer) Result
 	cuMemAllocAsync   func(dptr *DevicePtr, byteSize uintptr, s Stream) Result
 	cuMemFreeAsync    func(dptr DevicePtr, s Stream) Result
+
+	// Module and kernel launch symbols (bound in bindModuleSymbols).
+	cuModuleLoadData    func(mod *Module, image unsafe.Pointer) Result
+	cuModuleLoadDataEx  func(mod *Module, image unsafe.Pointer, numOptions uint32, options, optionValues unsafe.Pointer) Result
+	cuModuleUnload      func(mod Module) Result
+	cuModuleGetFunction func(fn *Function, mod Module, name *byte) Result
+	cuLaunchKernel      func(
+		fn Function,
+		gridX, gridY, gridZ uint32,
+		blockX, blockY, blockZ uint32,
+		sharedMemBytes uint32,
+		stream Stream,
+		kernelParams unsafe.Pointer,
+		extra unsafe.Pointer,
+	) Result
 }
 
 var (
@@ -97,6 +112,10 @@ func loadInternal() (*API, error) {
 	if err := api.bindMemorySymbols(); err != nil {
 		_ = lib.Close()
 		return nil, errors.Wrap(err, "binding CUDA memory symbols")
+	}
+	if err := api.bindModuleSymbols(); err != nil {
+		_ = lib.Close()
+		return nil, errors.Wrap(err, "binding CUDA module/launch symbols")
 	}
 
 	if res := api.cuInit(0); res != Success {

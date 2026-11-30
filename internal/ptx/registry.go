@@ -1,0 +1,221 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+// Package ptx manages embedded precompiled CUDA PTX/fatbin modules and caches loaded
+// CUmodule / CUfunction handles per CUDA DeviceContext.
+package ptx
+
+//go:generate ../../scripts/build_kernels.sh
+
+import (
+	_ "embed"
+	"sync"
+
+	"github.com/gomlx/compute-cuda/internal/driver"
+	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/shapes"
+	"github.com/pkg/errors"
+)
+
+// Module names registered in embeddedModules.
+const (
+	ModuleBootstrap = "bootstrap"
+)
+
+//go:embed gen_bootstrap.ptx
+var bootstrapPTX []byte
+
+var embeddedModules = map[string][]byte{
+	ModuleBootstrap: bootstrapPTX,
+}
+
+// MaxBroadcastRank is the maximum tensor rank supported by inline value-passed BroadcastSpec.
+// Must stay synchronized with MAX_BCAST_RANK in kernels/gomlx/*.cu.
+const MaxBroadcastRank = 8
+
+// BroadcastSpec matches struct BroadcastSpec in kernels/gomlx/bootstrap.cu (200 bytes, 8-byte aligned).
+type BroadcastSpec struct {
+	Dims       [MaxBroadcastRank]uint64
+	LHSStrides [MaxBroadcastRank]uint64
+	RHSStrides [MaxBroadcastRank]uint64
+	Rank       uint32
+	_          uint32
+}
+
+// BuildBroadcastSpec builds a BroadcastSpec for binary broadcasting between lhs and rhs into out.
+// Returns needsBcast=false when lhs, rhs, and out have identical dimensions (contiguous fast path).
+func BuildBroadcastSpec(lhs, rhs, out shapes.Shape) (BroadcastSpec, bool, error) {
+	var spec BroadcastSpec
+	if lhs.EqualDimensions(rhs) && lhs.EqualDimensions(out) {
+		return spec, false, nil
+	}
+	rank := out.Rank()
+	if rank > MaxBroadcastRank {
+		return spec, false, errors.Errorf("broadcast rank %d exceeds maximum supported rank %d", rank, MaxBroadcastRank)
+	}
+	spec.Rank = uint32(rank)
+	for i := range rank {
+		spec.Dims[i] = uint64(out.Dimensions[i])
+	}
+
+	fillStrides := func(s shapes.Shape, dst *[MaxBroadcastRank]uint64) {
+		sRank := s.Rank()
+		if sRank == 0 {
+			return // scalar broadcasts with all-zero strides
+		}
+		// Compute contiguous row-major strides for s.
+		var raw [MaxBroadcastRank]uint64
+		stride := uint64(1)
+		for i := sRank - 1; i >= 0; i-- {
+			raw[i] = stride
+			stride *= uint64(s.Dimensions[i])
+		}
+		// Right-align onto out axes; size-1 axes get stride 0.
+		offset := rank - sRank
+		for i := range sRank {
+			if s.Dimensions[i] == 1 {
+				dst[offset+i] = 0
+			} else {
+				dst[offset+i] = raw[i]
+			}
+		}
+	}
+
+	fillStrides(lhs, &spec.LHSStrides)
+	fillStrides(rhs, &spec.RHSStrides)
+	return spec, true, nil
+}
+
+// DTypeSuffix returns the kernel symbol suffix for a compute dtype (e.g., Float32 -> "f32").
+func DTypeSuffix(dt dtypes.DType) (string, bool) {
+	switch dt {
+	case dtypes.Bool:
+		return "bool", true
+	case dtypes.Int8:
+		return "i8", true
+	case dtypes.Int16:
+		return "i16", true
+	case dtypes.Int32:
+		return "i32", true
+	case dtypes.Int64:
+		return "i64", true
+	case dtypes.Uint8:
+		return "u8", true
+	case dtypes.Uint16:
+		return "u16", true
+	case dtypes.Uint32:
+		return "u32", true
+	case dtypes.Uint64:
+		return "u64", true
+	case dtypes.Float16:
+		return "f16", true
+	case dtypes.BFloat16:
+		return "bf16", true
+	case dtypes.Float32:
+		return "f32", true
+	case dtypes.Float64:
+		return "f64", true
+	case dtypes.Complex64:
+		return "c64", true
+	case dtypes.Complex128:
+		return "c128", true
+	default:
+		return "", false
+	}
+}
+
+// DefaultBlockSize is the default 1D CUDA thread block size for element-wise kernels.
+const DefaultBlockSize uint32 = 256
+
+// Grid1D computes ceil(n / blockSize) as a uint32 grid dimension.
+func Grid1D(n uint64, blockSize uint32) uint32 {
+	if n == 0 {
+		return 0
+	}
+	bs := uint64(blockSize)
+	return uint32((n + bs - 1) / bs)
+}
+
+// Registry lazily loads embedded PTX modules into a single CUDA DeviceContext and caches
+// CUmodule and CUfunction handles for fast lookup.
+type Registry struct {
+	devCtx *driver.DeviceContext
+
+	mu      sync.RWMutex
+	modules map[string]driver.Module
+	funcs   map[string]driver.Function
+}
+
+// NewRegistry creates a new PTX module/function cache bound to devCtx.
+func NewRegistry(devCtx *driver.DeviceContext) *Registry {
+	return &Registry{
+		devCtx:  devCtx,
+		modules: make(map[string]driver.Module),
+		funcs:   make(map[string]driver.Function),
+	}
+}
+
+// GetFunctionInContext returns the cached CUfunction for (moduleName, kernelName), lazily loading
+// the module if needed. Caller MUST already be executing inside devCtx.WithContext.
+func (r *Registry) GetFunctionInContext(moduleName, kernelName string) (driver.Function, error) {
+	key := moduleName + ":" + kernelName
+
+	r.mu.RLock()
+	fn, ok := r.funcs[key]
+	r.mu.RUnlock()
+	if ok {
+		return fn, nil
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if fn, ok := r.funcs[key]; ok {
+		return fn, nil
+	}
+
+	mod, ok := r.modules[moduleName]
+	if !ok {
+		img, exists := embeddedModules[moduleName]
+		if !exists {
+			return 0, errors.Errorf("ptx: unknown embedded module %q", moduleName)
+		}
+		var err error
+		mod, err = r.devCtx.API().ModuleLoadData(img)
+		if err != nil {
+			return 0, errors.Wrapf(err, "ptx: loading module %q", moduleName)
+		}
+		r.modules[moduleName] = mod
+	}
+
+	fn, err := r.devCtx.API().ModuleGetFunction(mod, kernelName)
+	if err != nil {
+		return 0, errors.Wrapf(err, "ptx: resolving %s in module %q", kernelName, moduleName)
+	}
+	r.funcs[key] = fn
+	return fn, nil
+}
+
+// UnloadAll unloads every loaded CUmodule from the CUDA context.
+// Must be called before DeviceContext.Release().
+func (r *Registry) UnloadAll() {
+	if r == nil || r.devCtx == nil {
+		return
+	}
+	r.mu.Lock()
+	mods := make([]driver.Module, 0, len(r.modules))
+	for _, m := range r.modules {
+		mods = append(mods, m)
+	}
+	clear(r.modules)
+	clear(r.funcs)
+	r.mu.Unlock()
+
+	if len(mods) == 0 {
+		return
+	}
+	_ = r.devCtx.WithContext(func() error {
+		for _, m := range mods {
+			_ = r.devCtx.API().ModuleUnload(m)
+		}
+		return nil
+	})
+}

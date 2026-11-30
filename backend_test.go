@@ -92,11 +92,15 @@ func TestLifecycleAndNotImplemented(t *testing.T) {
 	if builder.Name() != "lifecycle_test" {
 		t.Errorf("Builder.Name() = %q, want %q", builder.Name(), "lifecycle_test")
 	}
-	if _, err := builder.Main().Parameter("x", shape, nil); !compute.IsNotImplemented(err) {
-		t.Errorf("Parameter before implementation: expected ErrNotImplemented, got %v", err)
+	p, err := builder.Main().Parameter("x", shape, nil)
+	if err != nil {
+		t.Fatalf("Parameter failed: %+v", err)
 	}
-	if _, err := builder.Compile(); !compute.IsNotImplemented(err) {
-		t.Errorf("Compile before implementation: expected ErrNotImplemented, got %v", err)
+	if _, err := builder.Main().Sin(p); !compute.IsNotImplemented(err) {
+		t.Errorf("Sin before implementation: expected ErrNotImplemented, got %v", err)
+	}
+	if err := builder.Main().Return([]compute.Value{p}, nil); err != nil {
+		t.Fatalf("Return failed: %+v", err)
 	}
 
 	// Finalize must be idempotent and subsequent operations must report ErrBackendFinalized.
@@ -113,6 +117,63 @@ func TestLifecycleAndNotImplemented(t *testing.T) {
 	}
 	if _, err := builder.Compile(); !compute.IsBackendFinalized(err) {
 		t.Errorf("Builder.Compile after Finalize: expected ErrBackendFinalized, got %v", err)
+	}
+}
+
+func TestSingleOpAddEndToEnd(t *testing.T) {
+	b := newBackendOrSkip(t, "")
+	defer b.Finalize()
+
+	shape := shapes.Make(dtypes.Float32, 4)
+	builder := b.Builder("add_f32")
+	fn := builder.Main()
+	x, err := fn.Parameter("x", shape, nil)
+	if err != nil {
+		t.Fatalf("Parameter(x) failed: %+v", err)
+	}
+	y, err := fn.Parameter("y", shape, nil)
+	if err != nil {
+		t.Fatalf("Parameter(y) failed: %+v", err)
+	}
+	z, err := fn.Add(x, y)
+	if err != nil {
+		t.Fatalf("Add failed: %+v", err)
+	}
+	if err := fn.Return([]compute.Value{z}, nil); err != nil {
+		t.Fatalf("Return failed: %+v", err)
+	}
+	exec, err := builder.Compile()
+	if err != nil {
+		t.Fatalf("Compile failed: %+v", err)
+	}
+	defer exec.Finalize()
+
+	bx, err := b.BufferFromFlatData(0, []float32{1, 2.5, -3, 4}, shape)
+	if err != nil {
+		t.Fatalf("BufferFromFlatData(x) failed: %+v", err)
+	}
+	defer func() { _ = bx.Finalize() }()
+	by, err := b.BufferFromFlatData(0, []float32{10, 0.5, 3, -100}, shape)
+	if err != nil {
+		t.Fatalf("BufferFromFlatData(y) failed: %+v", err)
+	}
+	defer func() { _ = by.Finalize() }()
+
+	outs, err := exec.Execute([]compute.Buffer{bx, by}, []bool{false, false}, 0)
+	if err != nil {
+		t.Fatalf("Execute failed: %+v", err)
+	}
+	defer func() { _ = outs[0].Finalize() }()
+
+	got := make([]float32, 4)
+	if err := outs[0].ToFlatData(got); err != nil {
+		t.Fatalf("ToFlatData failed: %+v", err)
+	}
+	want := []float32{11, 3, 0, -96}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("got[%d] = %v, want %v", i, got[i], want[i])
+		}
 	}
 }
 
