@@ -3,7 +3,11 @@
 package cudabackend
 
 import (
+	"runtime"
+	"unsafe"
+
 	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/notimplemented"
 	"github.com/gomlx/compute/shapeinference"
 	"github.com/gomlx/compute/shapes"
@@ -12,12 +16,14 @@ import (
 
 // irNode represents a single SSA operation recorded during graph building.
 type irNode struct {
-	id        int
-	opType    compute.OpType
-	shape     shapes.Shape
-	inputs    []*irNode
-	paramIdx  int
-	paramName string
+	id         int
+	opType     compute.OpType
+	shape      shapes.Shape
+	inputs     []*irNode
+	paramIdx   int
+	paramName  string
+	constBytes []byte  // host copy of constant payload (uploaded once at Compile)
+	constBuf   *Buffer // pre-uploaded GPU buffer (e.g., from ConstantFromBuffer)
 }
 
 // Builder implements compute.Builder for the CUDA backend.
@@ -125,10 +131,57 @@ func (b *Builder) Compile() (compute.Executable, error) {
 		lastUse[outID] = len(b.mainFn.nodes) // outputs live past the final node
 	}
 
+	// Upload host-backed constants to GPU VRAM once at Compile() time so Execute() performs zero H2D copies.
+	deviceNum := compute.DeviceNum(b.backend.cfg.deviceOrdinal)
+	constBufs := make(map[int]*Buffer)
+	cleanupConsts := func() {
+		for _, cb := range constBufs {
+			_ = cb.finalizeLocked()
+		}
+	}
+	for _, node := range b.mainFn.nodes {
+		if node.opType != compute.OpTypeConstant {
+			continue
+		}
+		if node.constBuf != nil {
+			constBufs[node.id] = node.constBuf
+			node.constBuf = nil
+			continue
+		}
+		cb, err := b.backend.newDeviceBufferLocked(deviceNum, node.shape)
+		if err != nil {
+			cleanupConsts()
+			return nil, errors.Wrapf(err, "backend %q: Compile(%q): uploading constant %s", BackendName, b.name, node.shape)
+		}
+		if len(node.constBytes) > 0 {
+			dstPtr, err := cb.devicePtrLocked()
+			if err != nil {
+				_ = cb.finalizeLocked()
+				cleanupConsts()
+				return nil, err
+			}
+			err = b.backend.devCtx.WithContext(func() error {
+				if err := b.backend.api.MemcpyHtoDAsync(dstPtr, unsafe.Pointer(unsafe.SliceData(node.constBytes)), uintptr(len(node.constBytes)), b.backend.devCtx.CopyStream()); err != nil {
+					return err
+				}
+				return b.backend.api.StreamSynchronize(b.backend.devCtx.CopyStream())
+			})
+			runtime.KeepAlive(node.constBytes)
+			if err != nil {
+				_ = cb.finalizeLocked()
+				cleanupConsts()
+				return nil, errors.Wrapf(err, "backend %q: Compile(%q): H2D constant %s", BackendName, b.name, node.shape)
+			}
+		}
+		node.constBytes = nil // release host copy once resident in VRAM
+		constBufs[node.id] = cb
+	}
+
 	exec := &Executable{
 		backend:      b.backend,
 		name:         b.name,
 		nodes:        b.mainFn.nodes,
+		constBufs:    constBufs,
 		inputNames:   inputNames,
 		inputShapes:  inputShapes,
 		outputIDs:    outputIDs,
@@ -266,6 +319,74 @@ func (f *Function) Return(outputs []compute.Value, shardings []*compute.Sharding
 	return nil
 }
 
+// Constant creates a constant node backed by flat host slice data copied into the graph.
+func (f *Function) Constant(flat any, dims ...int) (compute.Value, error) {
+	if err := f.checkWritable("Constant"); err != nil {
+		return nil, err
+	}
+	dt, _, err := dtypes.FromAnySlice(flat)
+	if err != nil {
+		return nil, errors.Wrapf(err, "backend %q: Constant", BackendName)
+	}
+	if !f.builder.backend.capabilities.DTypes[dt] {
+		return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: Constant unsupported dtype %s", BackendName, dt)
+	}
+	shape := shapes.Make(dt, dims...)
+	srcBytes, err := dtypes.CheckAnySlice(flat, dt, shape.Size())
+	if err != nil {
+		return nil, errors.Wrapf(err, "backend %q: Constant(%s)", BackendName, shape)
+	}
+	copied := make([]byte, len(srcBytes))
+	copy(copied, srcBytes)
+	return f.addNode(&irNode{
+		opType:     compute.OpTypeConstant,
+		shape:      shape,
+		constBytes: copied,
+	}), nil
+}
+
+// ConstantFromBuffer creates a constant node backed by an existing CUDA buffer.
+// When donate is true, ownership of buf's VRAM is adopted with zero copy.
+// When donate is false, an independent GPU copy is created so the caller retains buf safely.
+func (f *Function) ConstantFromBuffer(buf compute.Buffer, donate bool) (compute.Value, error) {
+	if err := f.checkWritable("ConstantFromBuffer"); err != nil {
+		return nil, err
+	}
+	b := f.builder.backend
+	if !b.lifecycle.Enter() {
+		return nil, errors.Wrapf(compute.ErrBackendFinalized, "backend %q: ConstantFromBuffer", BackendName)
+	}
+	defer b.lifecycle.Leave()
+
+	cudaBuf, ok := buf.(*Buffer)
+	if !ok || cudaBuf == nil {
+		return nil, errors.Errorf("backend %q: ConstantFromBuffer: expected *cudabackend.Buffer, got %T", BackendName, buf)
+	}
+	if cudaBuf.backend != b {
+		return nil, errors.Errorf("backend %q: ConstantFromBuffer: buffer belongs to a different backend", BackendName)
+	}
+	if _, err := cudaBuf.devicePtrLocked(); err != nil {
+		return nil, errors.Wrapf(err, "backend %q: ConstantFromBuffer", BackendName)
+	}
+
+	var constBuf *Buffer
+	var err error
+	if donate {
+		constBuf, err = cudaBuf.adoptStorageLocked()
+	} else {
+		constBuf, err = b.copyBufferInContextLocked(cudaBuf, compute.DeviceNum(b.cfg.deviceOrdinal))
+	}
+	if err != nil {
+		return nil, errors.Wrapf(err, "backend %q: ConstantFromBuffer", BackendName)
+	}
+
+	return f.addNode(&irNode{
+		opType:   compute.OpTypeConstant,
+		shape:    constBuf.shape.Clone(),
+		constBuf: constBuf,
+	}), nil
+}
+
 // Add performs element-wise addition (with compile-time scalar / dim-1 broadcasting).
 func (f *Function) Add(lhs, rhs compute.Value) (compute.Value, error) {
 	if err := f.checkWritable("Add"); err != nil {
@@ -287,5 +408,25 @@ func (f *Function) Add(lhs, rhs compute.Value) (compute.Value, error) {
 		opType: compute.OpTypeAdd,
 		shape:  outShape,
 		inputs: []*irNode{lNode, rNode},
+	}), nil
+}
+
+// Neg performs element-wise negation (-x).
+func (f *Function) Neg(x compute.Value) (compute.Value, error) {
+	if err := f.checkWritable("Neg"); err != nil {
+		return nil, err
+	}
+	xNode, err := f.unwrapNode(x, "Neg")
+	if err != nil {
+		return nil, err
+	}
+	outShape, err := shapeinference.UnaryOp(compute.OpTypeNeg, xNode.shape)
+	if err != nil {
+		return nil, errors.Wrapf(err, "backend %q: Neg(%s)", BackendName, xNode.shape)
+	}
+	return f.addNode(&irNode{
+		opType: compute.OpTypeNeg,
+		shape:  outShape,
+		inputs: []*irNode{xNode},
 	}), nil
 }

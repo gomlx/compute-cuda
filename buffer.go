@@ -337,6 +337,40 @@ func (buf *Buffer) finalizeLocked() error {
 	return storage.freeLocked()
 }
 
+// adoptStorageLocked transfers ownership of buf's underlying GPU storage into a brand-new *Buffer
+// wrapper and marks the original buf handle as finalized (without freeing the VRAM).
+// Used for zero-copy ConstantFromBuffer(buf, donate=true) and donated-buffer reuse in Execute().
+// Caller MUST already hold backend.lifecycle.Enter().
+func (buf *Buffer) adoptStorageLocked() (*Buffer, error) {
+	if buf == nil {
+		return nil, errors.Errorf("backend %q: nil buffer", BackendName)
+	}
+	buf.finMu.Lock()
+	if buf.finalized || buf.storage == nil {
+		buf.finMu.Unlock()
+		return nil, errors.Errorf("backend %q: buffer has already been finalized", BackendName)
+	}
+	storage := buf.storage
+	shape := buf.shape.Clone()
+	deviceNum := buf.deviceNum
+	b := buf.backend
+	buf.finalized = true
+	buf.storage = nil
+	buf.cleanup.Stop()
+	buf.finMu.Unlock()
+
+	adopted := &Buffer{
+		backend:   b,
+		shape:     shape,
+		deviceNum: deviceNum,
+		storage:   storage,
+	}
+	if storage.byteSize > 0 {
+		adopted.cleanup = runtime.AddCleanup(adopted, cleanupBufferStorage, storage)
+	}
+	return adopted, nil
+}
+
 // ToFlatData transfers the GPU buffer contents into a Go flat slice matching the buffer's dtype and size.
 func (buf *Buffer) ToFlatData(flat any) error {
 	if buf == nil || buf.backend == nil {

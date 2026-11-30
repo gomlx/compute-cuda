@@ -19,6 +19,7 @@ type Executable struct {
 	backend      *Backend
 	name         string
 	nodes        []*irNode
+	constBufs    map[int]*Buffer // constant node ID -> VRAM buffer owned by this Executable
 	inputNames   []string
 	inputShapes  []shapes.Shape
 	outputIDs    []int
@@ -43,6 +44,11 @@ func (e *Executable) Finalize() {
 			e.trackHandle.Untrack()
 			e.trackHandle = nil
 		}
+		for id, cb := range e.constBufs {
+			_ = cb.Finalize()
+			delete(e.constBufs, id)
+		}
+		e.constBufs = nil
 	})
 }
 
@@ -125,6 +131,36 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 		finalizeDonated(consumedDonate)
 	}
 
+	// tryReuseInputLocked checks if any operand of node is a dead owned intermediate or a
+	// donated input buffer with identical shape that can be overwritten in-place.
+	tryReuseInputLocked := func(step int, node *irNode, candidates ...*irNode) *Buffer {
+		for _, in := range candidates {
+			if e.lastUse[in.id] != step || !in.shape.Equal(node.shape) {
+				continue
+			}
+			// Reuse a dead owned intermediate buffer in-place.
+			if owned[in.id] && !e.isOutput[in.id] && nodeBufs[in.id] != nil {
+				reused := nodeBufs[in.id]
+				nodeBufs[in.id] = nil
+				owned[in.id] = false
+				return reused
+			}
+			// Reuse a donated input parameter buffer in-place (zero VRAM alloc/free!).
+			if in.opType == compute.OpTypeParameter && !e.isOutput[in.id] {
+				pIdx := in.paramIdx
+				if pIdx < len(donate) && donate[pIdx] && !consumedDonate[pIdx] {
+					adopted, err := cudaInputs[pIdx].adoptStorageLocked()
+					if err == nil {
+						consumedDonate[pIdx] = true
+						nodeBufs[in.id] = adopted
+						return adopted
+					}
+				}
+			}
+		}
+		return nil
+	}
+
 	// Execute the entire graph inside a single OS-thread-pinned WithContext call.
 	execErr := b.devCtx.WithContext(func() error {
 		stream := b.devCtx.ComputeStream()
@@ -135,14 +171,53 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 				nodeBufs[node.id] = cudaInputs[node.paramIdx]
 				owned[node.id] = false
 
+			case compute.OpTypeConstant:
+				nodeBufs[node.id] = e.constBufs[node.id]
+				owned[node.id] = false
+
 			case compute.OpTypeAdd:
+				var outBuf *Buffer
+				if node.inputs[0].shape.EqualDimensions(node.inputs[1].shape) {
+					outBuf = tryReuseInputLocked(step, node, node.inputs[0], node.inputs[1])
+				}
 				lhsBuf := nodeBufs[node.inputs[0].id]
 				rhsBuf := nodeBufs[node.inputs[1].id]
-				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
-				if err != nil {
-					return err
+				if outBuf == nil {
+					var err error
+					outBuf, err = b.newDeviceBufferLocked(deviceNum, node.shape)
+					if err != nil {
+						return err
+					}
+				}
+				// If outBuf reused an owned intermediate, nodeBufs[in.id] was cleared to nil;
+				// point the reused operand back to outBuf (safe for element-wise in-place ops).
+				if lhsBuf == nil {
+					lhsBuf = outBuf
+				}
+				if rhsBuf == nil {
+					rhsBuf = outBuf
 				}
 				if err := e.execAddInContext(lhsBuf, rhsBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case compute.OpTypeNeg:
+				outBuf := tryReuseInputLocked(step, node, node.inputs[0])
+				inBuf := nodeBufs[node.inputs[0].id]
+				if outBuf == nil {
+					var err error
+					outBuf, err = b.newDeviceBufferLocked(deviceNum, node.shape)
+					if err != nil {
+						return err
+					}
+				}
+				if inBuf == nil {
+					inBuf = outBuf
+				}
+				if err := e.execNegInContext(inBuf, outBuf, stream); err != nil {
 					_ = outBuf.finalizeLocked()
 					return err
 				}
@@ -179,9 +254,7 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 		if !owned[outID] && e.nodes[outID].opType == compute.OpTypeParameter {
 			pIdx := e.nodes[outID].paramIdx
 			if pIdx < len(donate) && donate[pIdx] && !consumedDonate[pIdx] && !usedAsOutput[outID] {
-				// Transfer ownership of the donated input buffer directly to the output!
-				// Make a fresh wrapper around the same storage so caller's old handle is finalized.
-				copyBuf, err := b.copyBufferInContextLocked(buf, deviceNum)
+				adopted, err := cudaInputs[pIdx].adoptStorageLocked()
 				if err != nil {
 					for j := range i {
 						if ob, ok := outputs[j].(*Buffer); ok {
@@ -191,7 +264,8 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 					cleanupOnErr()
 					return nil, err
 				}
-				outputs[i] = copyBuf
+				consumedDonate[pIdx] = true
+				outputs[i] = adopted
 				usedAsOutput[outID] = true
 				continue
 			}
@@ -303,6 +377,43 @@ func (e *Executable) execAddInContext(lhs, rhs, out *Buffer, stream driver.Strea
 	if needsBcast {
 		arena.PushValue(ka, spec)
 	}
+
+	grid := ptx.Grid1D(n, ptx.DefaultBlockSize)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
+func (e *Executable) execNegInContext(in, out *Buffer, stream driver.Stream) error {
+	n := uint64(out.shape.Size())
+	if n == 0 {
+		return nil
+	}
+
+	suffix, ok := ptx.DTypeSuffix(out.shape.DType)
+	if !ok {
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: Neg unsupported dtype %s", BackendName, out.shape.DType)
+	}
+
+	inPtr, err := in.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	outPtr, err := out.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleBootstrap, "neg_"+suffix)
+	if err != nil {
+		return err
+	}
+
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(inPtr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(n)
 
 	grid := ptx.Grid1D(n, ptx.DefaultBlockSize)
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())

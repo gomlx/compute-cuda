@@ -180,7 +180,7 @@ Each milestone is independently testable with `CGO_ENABLED=0 go test ./...` and 
 
 ---
 
-### Milestone 5 — Multi-Op Graph Execution on GPU (2+ Ops, Constants, Intermediates & Donation)
+### Milestone 5 — Multi-Op Graph Execution on GPU (2+ Ops, Constants, Intermediates & Donation) ✅ (Done)
 **Goal:** Execute a complete multi-op computation graph entirely on GPU (keeping intermediate buffers in VRAM with zero host round-trips between ops), with constants, multi-output returns, parameter validation, buffer donation, and automatic intermediate reclamation.
 
 **Deliverables:**
@@ -357,6 +357,14 @@ Record non-trivial questions encountered during autonomous implementation, the o
 ### D8 (Milestone 4): Inline By-Value `BroadcastSpec` & Software `BFloat16` on `compute_75` PTX
 * **Question:** How should broadcasting metadata and `BFloat16` work so the same baseline `compute_75` PTX runs on RTX 2080 Ti (`sm_75`, no hardware BF16) and RTX 5090 (`sm_120`) without extra H2D shape copies?
 * **Decision:** Pass a 200-byte `BroadcastSpec` (up to rank 8) by value directly inside `cuLaunchKernel`'s parameter slab (0 extra GPU mallocs or H2D copies, with a fast contiguous 1D kernel when shapes match), and implement IEEE round-to-nearest-even software `bf16 ↔ f32` helpers in `compute_75` PTX so `BFloat16` works everywhere out of the box (with native `sm_80+` Tensor Core paths reserved for GEMM/FlashAttention).
+
+### D9 (Milestone 5): Compile-Time Constant Upload & In-Place Buffer Donation Reuse
+* **Question:** When should `Function.Constant` payloads be uploaded to VRAM, and how should `ConstantFromBuffer(buf, donate)` and `Execute(..., donate)` handle ownership?
+* **Decision:**
+  * Host `Constant` payloads are uploaded to VRAM once during `Builder.Compile()` and freed in `Executable.Finalize()`, so repeated `Execute()` calls perform zero H2D copies.
+  * `ConstantFromBuffer(buf, donate=true)` adopts `buf`'s underlying `bufferStorage` zero-copy (marking caller's `*Buffer` finalized so subsequent `buf.Finalize()` is a safe no-op); `donate=false` makes an independent D2D copy so caller lifetime is completely decoupled.
+  * During `Execute()`, element-wise ops whose operand is a dead owned intermediate or a donated input of identical shape reuse that exact `CUdeviceptr` in-place via `adoptStorageLocked()`.
+
 
 
 

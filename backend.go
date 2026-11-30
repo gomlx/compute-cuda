@@ -135,7 +135,9 @@ func New(config string) (compute.Backend, error) {
 	caps := compute.Capabilities{
 		Operations: map[compute.OpType]bool{
 			compute.OpTypeParameter: true,
+			compute.OpTypeConstant:  true,
 			compute.OpTypeAdd:       true,
+			compute.OpTypeNeg:       true,
 		},
 		DTypes: map[dtypes.DType]bool{
 			dtypes.Bool:       true,
