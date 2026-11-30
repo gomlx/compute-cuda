@@ -221,7 +221,7 @@ Each sub-milestone unlocks specific compliance test suites in `compute/support/b
 * **Ops:** `Reshape` (zero-copy alias or D2D copy), `Transpose`, `BroadcastInDim`, `Slice`, `Concatenate`, `Pad` (edge, interior, and negative cropping), `Reverse`, `Iota`, `Gather`, `ScatterSum`, `ScatterMax`, `ScatterMin`, `DynamicSlice`, `DynamicUpdateSlice`.
 * **Compliance Targets:** `TestSpecialOps/{Reshape,Transpose,BroadcastInDim,Slice,Concatenate,Pad,Reverse,Iota,Gather,Scatter,DynamicSlice,DynamicUpdateSlice}`.
 
-#### 6d. Reductions, Scans & Random Number Generation
+#### 6d. Reductions, Scans & Random Number Generation ✅ (Done)
 * **Ops:** `ReduceSum`, `ReduceMax`, `ReduceMin`, `ReduceProduct`, `ReduceBitwiseAnd/Or/Xor`, `ReduceLogicalAnd/Or/Xor`, `ArgMinMax`, `CumSum`, `CumMax`, `RNGBitGenerator` (portable `RNGPhilox` / `RNGThreeFry` / `RNGSplitMix64` CUDA kernels matching `compute`'s bit-exact state shapes).
 * **Compliance Targets:** `TestSpecialOps/{Reduce,ReduceBitwise,ReduceLogical,ArgMinMax,CumSum,CumMax,RNGBitsGenerator}`.
 
@@ -370,6 +370,12 @@ Record non-trivial questions encountered during autonomous implementation, the o
   1. Adapt `candle-kernels` `.cu` files (requires porting + adding many missing ops/dtypes: `Complex64/128`, `Int8/16`, `Uint16/32/64`, `Clz`, `BitCount`, `ShiftRight*`, `*TotalOrder`, `Atan2`, `Rem`, 3-operand broadcasted `Where`/`Clamp`).
   2. Author compact, parameterized uniform-opcode CUDA kernels directly under `kernels/gomlx/` (`common.cuh`, `unary.cu`, `binary.cu`, `convert.cu`), emitting one kernel per dtype (with a uniform `uint32_t op` argument → zero warp divergence, tiny PTX, fast JIT) and matching GoMLX/XLA semantics 1:1.
 * **Decision:** Option 2 for standard `compute.StandardOps` kernels (keeps PTX compact, avoids third-party semantic mismatches, and gives native Apache-2.0 provenance), while reserving `kernels/ggml/` for Milestone 6h's hand-tuned quantized GGML and FlashAttention kernels where `llama.cpp` shines.
+
+### D11 (Milestone 6d): Multi-Output IR Projection Nodes & Portable GPU RNG
+* **Question:** How should multi-output operations (`RNGBitGenerator`, and later `BatchNormForTraining`, `BatchNormGradient`, `FusedTopK`, `Fused*VJP`, `Call`/`If`/`While`/`Sort`) be modeled in the IR, and which `RNGAlgorithm` should `RNGDefault` map to?
+* **Decision:**
+  * Added parent+projection multi-output support directly to `irNode` (`addMultiOutputNode`): a parent node holds the op/inputs/params and spawns lightweight projection nodes (one per output shape) that downstream ops reference normally, giving automatic `lastUse` tracking and immediate reclamation of unused outputs.
+  * Implemented `RNGPhilox` (default for `RNGDefault`), `RNGThreeFry`, and `RNGSplitMix64` natively on GPU matching `compute`'s bit-exact golden vectors across `Uint8/16/32/64`, scalars, empty tensors, and 128-bit counter carries. Note: `outState` is allocated separately from `inState` to avoid any race between thread 0 updating state and parallel blocks reading `inState`.
 
 
 

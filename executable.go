@@ -161,6 +161,10 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 		stream := b.devCtx.ComputeStream()
 
 		for step, node := range e.nodes {
+			if node.parentNode != nil {
+				// Projection node already populated by its multi-output parent node.
+				continue
+			}
 			switch {
 			case node.opType == compute.OpTypeParameter:
 				nodeBufs[node.id] = cudaInputs[node.paramIdx]
@@ -478,6 +482,73 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 				}
 				nodeBufs[node.id] = outBuf
 				owned[node.id] = true
+
+			case isReduceOp(node.opType):
+				inBuf := nodeBufs[node.inputs[0].id]
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execReduceInContext(node, inBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeArgMinMax:
+				inBuf := nodeBufs[node.inputs[0].id]
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execArgMinMaxInContext(node, inBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeCumSum || node.opType == compute.OpTypeCumMax:
+				inBuf := nodeBufs[node.inputs[0].id]
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execScanInContext(node, inBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeRNGBitGenerator:
+				inStateBuf := nodeBufs[node.inputs[0].id]
+				outStateProj := node.multiOutputs[0]
+				valuesProj := node.multiOutputs[1]
+				outStateBuf, err := b.newDeviceBufferLocked(deviceNum, outStateProj.shape)
+				if err != nil {
+					return err
+				}
+				valuesBuf, err := b.newDeviceBufferLocked(deviceNum, valuesProj.shape)
+				if err != nil {
+					_ = outStateBuf.finalizeLocked()
+					return err
+				}
+				if err := e.execRNGBitGeneratorInContext(node, inStateBuf, outStateBuf, valuesBuf, stream); err != nil {
+					_ = outStateBuf.finalizeLocked()
+					_ = valuesBuf.finalizeLocked()
+					return err
+				}
+				outBufs := []*Buffer{outStateBuf, valuesBuf}
+				for i, proj := range node.multiOutputs {
+					if !e.isOutput[proj.id] && e.lastUse[proj.id] < 0 {
+						_ = outBufs[i].finalizeLocked()
+						continue
+					}
+					nodeBufs[proj.id] = outBufs[i]
+					owned[proj.id] = true
+				}
 
 			default:
 				return errors.Wrapf(compute.ErrNotImplemented, "backend %q: Executable.Execute op %s", BackendName, node.opType)

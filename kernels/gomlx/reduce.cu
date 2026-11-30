@@ -1,0 +1,493 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+//
+// Reductions, ArgMinMax, CumSum/CumMax scans, and counter-based RNG (Philox, ThreeFry, SplitMix64)
+// CUDA kernels for GoMLX. Compiled to compute_75 PTX.
+
+#include "common.cuh"
+#include <limits.h>
+
+// ============================================================================
+// 1. Multi-axis Reductions (Sum, Product, Max, Min, Bitwise*, Logical*)
+// ============================================================================
+
+enum ReduceOp : uint32_t {
+    RED_SUM      = 0,
+    RED_PROD     = 1,
+    RED_MAX      = 2,
+    RED_MIN      = 3,
+    RED_BIT_AND  = 4,
+    RED_BIT_OR   = 5,
+    RED_BIT_XOR  = 6,
+    RED_LOG_AND  = 7,
+    RED_LOG_OR   = 8,
+    RED_LOG_XOR  = 9,
+};
+
+struct ReduceSpec {
+    uint64_t out_dims[MAX_BCAST_RANK];
+    uint64_t out_in_strides[MAX_BCAST_RANK];
+    uint64_t red_dims[MAX_BCAST_RANK];
+    uint64_t red_in_strides[MAX_BCAST_RANK];
+    uint64_t red_size;
+    uint32_t out_rank;
+    uint32_t red_rank;
+};
+
+__device__ __forceinline__ uint64_t decode_base_off(uint64_t idx, const uint64_t* dims, const uint64_t* strides, uint32_t rank) {
+    uint64_t off = 0;
+    uint64_t rem = idx;
+    for (int d = static_cast<int>(rank) - 1; d >= 0; --d) {
+        uint64_t dim = dims[d];
+        uint64_t coord = rem % dim;
+        rem /= dim;
+        off += coord * strides[d];
+    }
+    return off;
+}
+
+__device__ __forceinline__ float red_init_f32(uint32_t op) {
+    switch (op) {
+        case RED_SUM:  return 0.0f;
+        case RED_PROD: return 1.0f;
+        case RED_MAX:  return -INFINITY;
+        case RED_MIN:  return INFINITY;
+        default:       return 0.0f;
+    }
+}
+
+__device__ __forceinline__ float red_combine_f32(float a, float b, uint32_t op) {
+    switch (op) {
+        case RED_SUM:  return a + b;
+        case RED_PROD: return a * b;
+        case RED_MAX:  return (isnan(a) || isnan(b)) ? NAN : (a > b ? a : b);
+        case RED_MIN:  return (isnan(a) || isnan(b)) ? NAN : (a < b ? a : b);
+        default:       return a;
+    }
+}
+
+__device__ __forceinline__ double red_init_f64(uint32_t op) {
+    switch (op) {
+        case RED_SUM:  return 0.0;
+        case RED_PROD: return 1.0;
+        case RED_MAX:  return -static_cast<double>(INFINITY);
+        case RED_MIN:  return static_cast<double>(INFINITY);
+        default:       return 0.0;
+    }
+}
+
+__device__ __forceinline__ double red_combine_f64(double a, double b, uint32_t op) {
+    switch (op) {
+        case RED_SUM:  return a + b;
+        case RED_PROD: return a * b;
+        case RED_MAX:  return (isnan(a) || isnan(b)) ? static_cast<double>(NAN) : (a > b ? a : b);
+        case RED_MIN:  return (isnan(a) || isnan(b)) ? static_cast<double>(NAN) : (a < b ? a : b);
+        default:       return a;
+    }
+}
+
+template <typename T, typename U, T MIN_V, T MAX_V>
+__device__ __forceinline__ T red_init_int(uint32_t op) {
+    switch (op) {
+        case RED_SUM:     return static_cast<T>(0);
+        case RED_PROD:    return static_cast<T>(1);
+        case RED_MAX:     return MIN_V;
+        case RED_MIN:     return MAX_V;
+        case RED_BIT_AND: return static_cast<T>(~static_cast<U>(0));
+        case RED_BIT_OR:  return static_cast<T>(0);
+        case RED_BIT_XOR: return static_cast<T>(0);
+        default:          return static_cast<T>(0);
+    }
+}
+
+template <typename T, typename U>
+__device__ __forceinline__ T red_combine_int(T a, T b, uint32_t op) {
+    switch (op) {
+        case RED_SUM:     return static_cast<T>(a + b);
+        case RED_PROD:    return static_cast<T>(a * b);
+        case RED_MAX:     return a > b ? a : b;
+        case RED_MIN:     return a < b ? a : b;
+        case RED_BIT_AND: return static_cast<T>(static_cast<U>(a) & static_cast<U>(b));
+        case RED_BIT_OR:  return static_cast<T>(static_cast<U>(a) | static_cast<U>(b));
+        case RED_BIT_XOR: return static_cast<T>(static_cast<U>(a) ^ static_cast<U>(b));
+        default:          return a;
+    }
+}
+
+// Block-per-output-element parallel reduction (blockDim.x == 256, power of 2).
+#define DEFINE_REDUCE_BLOCK(SUFFIX, IN_T, ACC_T, LOAD_EXPR, STORE_EXPR, INIT_FN, COMBINE_FN)                     \
+    extern "C" __global__ void reduce_##SUFFIX(                                                                  \
+        const IN_T* in, IN_T* out, uint64_t out_size, uint32_t op, ReduceSpec spec) {                            \
+        uint64_t out_idx = static_cast<uint64_t>(blockIdx.x);                                                    \
+        if (out_idx >= out_size) return;                                                                         \
+        __shared__ ACC_T smem[256];                                                                              \
+        uint64_t out_base = decode_base_off(out_idx, spec.out_dims, spec.out_in_strides, spec.out_rank);         \
+        ACC_T acc = INIT_FN(op);                                                                                 \
+        for (uint64_t r = threadIdx.x; r < spec.red_size; r += blockDim.x) {                                     \
+            uint64_t red_off = decode_base_off(r, spec.red_dims, spec.red_in_strides, spec.red_rank);            \
+            ACC_T v = LOAD_EXPR(in[out_base + red_off]);                                                         \
+            acc = COMBINE_FN(acc, v, op);                                                                        \
+        }                                                                                                        \
+        smem[threadIdx.x] = acc;                                                                                 \
+        __syncthreads();                                                                                         \
+        for (uint32_t s = blockDim.x / 2; s > 0; s >>= 1) {                                                      \
+            if (threadIdx.x < s) {                                                                               \
+                smem[threadIdx.x] = COMBINE_FN(smem[threadIdx.x], smem[threadIdx.x + s], op);                    \
+            }                                                                                                    \
+            __syncthreads();                                                                                     \
+        }                                                                                                        \
+        if (threadIdx.x == 0) {                                                                                  \
+            out[out_idx] = STORE_EXPR(smem[0]);                                                                  \
+        }                                                                                                        \
+    }
+
+#define IDENTITY_CAST(x) (x)
+
+DEFINE_REDUCE_BLOCK(f32,  float,    float,  IDENTITY_CAST, IDENTITY_CAST, red_init_f32, red_combine_f32)
+DEFINE_REDUCE_BLOCK(f64,  double,   double, IDENTITY_CAST, IDENTITY_CAST, red_init_f64, red_combine_f64)
+DEFINE_REDUCE_BLOCK(f16,  uint16_t, float,  f16_to_f32,    f32_to_f16,    red_init_f32, red_combine_f32)
+DEFINE_REDUCE_BLOCK(bf16, uint16_t, float,  bf16_to_f32,   f32_to_bf16,   red_init_f32, red_combine_f32)
+
+__device__ __forceinline__ int8_t   init_i8(uint32_t op)  { return red_init_int<int8_t,   uint8_t,  SCHAR_MIN, SCHAR_MAX>(op); }
+__device__ __forceinline__ int16_t  init_i16(uint32_t op) { return red_init_int<int16_t,  uint16_t, SHRT_MIN,  SHRT_MAX>(op); }
+__device__ __forceinline__ int32_t  init_i32(uint32_t op) { return red_init_int<int32_t,  uint32_t, INT_MIN,   INT_MAX>(op); }
+__device__ __forceinline__ int64_t  init_i64(uint32_t op) { return red_init_int<int64_t,  uint64_t, LLONG_MIN, LLONG_MAX>(op); }
+__device__ __forceinline__ uint8_t  init_u8(uint32_t op)  { return red_init_int<uint8_t,  uint8_t,  0,         UCHAR_MAX>(op); }
+__device__ __forceinline__ uint16_t init_u16(uint32_t op) { return red_init_int<uint16_t, uint16_t, 0,         USHRT_MAX>(op); }
+__device__ __forceinline__ uint32_t init_u32(uint32_t op) { return red_init_int<uint32_t, uint32_t, 0,         UINT_MAX>(op); }
+__device__ __forceinline__ uint64_t init_u64(uint32_t op) { return red_init_int<uint64_t, uint64_t, 0,         ULLONG_MAX>(op); }
+
+__device__ __forceinline__ int8_t   comb_i8(int8_t a, int8_t b, uint32_t op)     { return red_combine_int<int8_t, uint8_t>(a, b, op); }
+__device__ __forceinline__ int16_t  comb_i16(int16_t a, int16_t b, uint32_t op)  { return red_combine_int<int16_t, uint16_t>(a, b, op); }
+__device__ __forceinline__ int32_t  comb_i32(int32_t a, int32_t b, uint32_t op)  { return red_combine_int<int32_t, uint32_t>(a, b, op); }
+__device__ __forceinline__ int64_t  comb_i64(int64_t a, int64_t b, uint32_t op)  { return red_combine_int<int64_t, uint64_t>(a, b, op); }
+__device__ __forceinline__ uint8_t  comb_u8(uint8_t a, uint8_t b, uint32_t op)   { return red_combine_int<uint8_t, uint8_t>(a, b, op); }
+__device__ __forceinline__ uint16_t comb_u16(uint16_t a, uint16_t b, uint32_t op){ return red_combine_int<uint16_t, uint16_t>(a, b, op); }
+__device__ __forceinline__ uint32_t comb_u32(uint32_t a, uint32_t b, uint32_t op){ return red_combine_int<uint32_t, uint32_t>(a, b, op); }
+__device__ __forceinline__ uint64_t comb_u64(uint64_t a, uint64_t b, uint32_t op){ return red_combine_int<uint64_t, uint64_t>(a, b, op); }
+
+DEFINE_REDUCE_BLOCK(i8,  int8_t,   int8_t,   IDENTITY_CAST, IDENTITY_CAST, init_i8,  comb_i8)
+DEFINE_REDUCE_BLOCK(i16, int16_t,  int16_t,  IDENTITY_CAST, IDENTITY_CAST, init_i16, comb_i16)
+DEFINE_REDUCE_BLOCK(i32, int32_t,  int32_t,  IDENTITY_CAST, IDENTITY_CAST, init_i32, comb_i32)
+DEFINE_REDUCE_BLOCK(i64, int64_t,  int64_t,  IDENTITY_CAST, IDENTITY_CAST, init_i64, comb_i64)
+DEFINE_REDUCE_BLOCK(u8,  uint8_t,  uint8_t,  IDENTITY_CAST, IDENTITY_CAST, init_u8,  comb_u8)
+DEFINE_REDUCE_BLOCK(u16, uint16_t, uint16_t, IDENTITY_CAST, IDENTITY_CAST, init_u16, comb_u16)
+DEFINE_REDUCE_BLOCK(u32, uint32_t, uint32_t, IDENTITY_CAST, IDENTITY_CAST, init_u32, comb_u32)
+DEFINE_REDUCE_BLOCK(u64, uint64_t, uint64_t, IDENTITY_CAST, IDENTITY_CAST, init_u64, comb_u64)
+
+__device__ __forceinline__ uint8_t init_bool(uint32_t op) {
+    return (op == RED_LOG_AND || op == RED_BIT_AND || op == RED_MIN) ? 1 : 0;
+}
+__device__ __forceinline__ uint8_t comb_bool(uint8_t a, uint8_t b, uint32_t op) {
+    bool ba = a != 0, bb = b != 0;
+    switch (op) {
+        case RED_LOG_AND: case RED_BIT_AND: case RED_MIN: return (ba && bb) ? 1 : 0;
+        case RED_LOG_OR:  case RED_BIT_OR:  case RED_MAX: return (ba || bb) ? 1 : 0;
+        case RED_LOG_XOR: case RED_BIT_XOR:               return (ba != bb) ? 1 : 0;
+        default: return a;
+    }
+}
+DEFINE_REDUCE_BLOCK(bool, uint8_t, uint8_t, IDENTITY_CAST, IDENTITY_CAST, init_bool, comb_bool)
+
+__device__ __forceinline__ float2 init_c64(uint32_t op) {
+    return (op == RED_PROD) ? make_float2(1.0f, 0.0f) : make_float2(0.0f, 0.0f);
+}
+__device__ __forceinline__ float2 comb_c64(float2 a, float2 b, uint32_t op) {
+    if (op == RED_PROD) return make_float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+    return make_float2(a.x + b.x, a.y + b.y);
+}
+DEFINE_REDUCE_BLOCK(c64, float2, float2, IDENTITY_CAST, IDENTITY_CAST, init_c64, comb_c64)
+
+__device__ __forceinline__ double2 init_c128(uint32_t op) {
+    return (op == RED_PROD) ? make_double2(1.0, 0.0) : make_double2(0.0, 0.0);
+}
+__device__ __forceinline__ double2 comb_c128(double2 a, double2 b, uint32_t op) {
+    if (op == RED_PROD) return make_double2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+    return make_double2(a.x + b.x, a.y + b.y);
+}
+DEFINE_REDUCE_BLOCK(c128, double2, double2, IDENTITY_CAST, IDENTITY_CAST, init_c128, comb_c128)
+
+// ============================================================================
+// 2. ArgMinMax (NaN wins; ties break to smallest index)
+// ============================================================================
+
+__device__ __forceinline__ void store_index_at(void* dst, uint64_t idx, uint64_t val, uint32_t out_dt) {
+    switch (out_dt) {
+        case 1: reinterpret_cast<int8_t*>(dst)[idx]   = static_cast<int8_t>(val); break;
+        case 2: reinterpret_cast<int16_t*>(dst)[idx]  = static_cast<int16_t>(val); break;
+        case 3: reinterpret_cast<int32_t*>(dst)[idx]  = static_cast<int32_t>(val); break;
+        case 4: reinterpret_cast<int64_t*>(dst)[idx]  = static_cast<int64_t>(val); break;
+        case 5: reinterpret_cast<uint8_t*>(dst)[idx]  = static_cast<uint8_t>(val); break;
+        case 6: reinterpret_cast<uint16_t*>(dst)[idx] = static_cast<uint16_t>(val); break;
+        case 7: reinterpret_cast<uint32_t*>(dst)[idx] = static_cast<uint32_t>(val); break;
+        case 8: reinterpret_cast<uint64_t*>(dst)[idx] = val; break;
+    }
+}
+
+#define DEFINE_ARGMINMAX_FLOAT(SUFFIX, IN_T, F_T, LOAD_EXPR)                                                     \
+    extern "C" __global__ void argminmax_##SUFFIX(                                                               \
+        const IN_T* in, void* out, uint64_t num_slices, uint64_t axis_dim, uint64_t inner_stride,                \
+        uint32_t is_min, uint32_t out_dt) {                                                                      \
+        uint64_t s = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                               \
+        if (s >= num_slices || axis_dim == 0) return;                                                            \
+        uint64_t outer = s / inner_stride;                                                                       \
+        uint64_t inner = s % inner_stride;                                                                       \
+        uint64_t base = outer * axis_dim * inner_stride + inner;                                                 \
+        F_T best_v = LOAD_EXPR(in[base]);                                                                        \
+        uint64_t best_i = 0;                                                                                     \
+        if (!isnan(best_v)) {                                                                                    \
+            for (uint64_t k = 1; k < axis_dim; ++k) {                                                            \
+                F_T v = LOAD_EXPR(in[base + k * inner_stride]);                                                  \
+                if (isnan(v)) { best_i = k; break; }                                                             \
+                if (is_min ? (v < best_v) : (v > best_v)) { best_v = v; best_i = k; }                            \
+            }                                                                                                    \
+        }                                                                                                        \
+        store_index_at(out, s, best_i, out_dt);                                                                  \
+    }
+
+#define DEFINE_ARGMINMAX_INT(SUFFIX, T)                                                                          \
+    extern "C" __global__ void argminmax_##SUFFIX(                                                               \
+        const T* in, void* out, uint64_t num_slices, uint64_t axis_dim, uint64_t inner_stride,                   \
+        uint32_t is_min, uint32_t out_dt) {                                                                      \
+        uint64_t s = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                               \
+        if (s >= num_slices || axis_dim == 0) return;                                                            \
+        uint64_t outer = s / inner_stride;                                                                       \
+        uint64_t inner = s % inner_stride;                                                                       \
+        uint64_t base = outer * axis_dim * inner_stride + inner;                                                 \
+        T best_v = in[base];                                                                                     \
+        uint64_t best_i = 0;                                                                                     \
+        for (uint64_t k = 1; k < axis_dim; ++k) {                                                                \
+            T v = in[base + k * inner_stride];                                                                   \
+            if (is_min ? (v < best_v) : (v > best_v)) { best_v = v; best_i = k; }                                \
+        }                                                                                                        \
+        store_index_at(out, s, best_i, out_dt);                                                                  \
+    }
+
+DEFINE_ARGMINMAX_FLOAT(f32,  float,    float,  IDENTITY_CAST)
+DEFINE_ARGMINMAX_FLOAT(f64,  double,   double, IDENTITY_CAST)
+DEFINE_ARGMINMAX_FLOAT(f16,  uint16_t, float,  f16_to_f32)
+DEFINE_ARGMINMAX_FLOAT(bf16, uint16_t, float,  bf16_to_f32)
+DEFINE_ARGMINMAX_INT(bool, uint8_t)
+DEFINE_ARGMINMAX_INT(i8,   int8_t)
+DEFINE_ARGMINMAX_INT(i16,  int16_t)
+DEFINE_ARGMINMAX_INT(i32,  int32_t)
+DEFINE_ARGMINMAX_INT(i64,  int64_t)
+DEFINE_ARGMINMAX_INT(u8,   uint8_t)
+DEFINE_ARGMINMAX_INT(u16,  uint16_t)
+DEFINE_ARGMINMAX_INT(u32,  uint32_t)
+DEFINE_ARGMINMAX_INT(u64,  uint64_t)
+
+// ============================================================================
+// 3. CumSum & CumMax Scans (exclusive / reverse options)
+// ============================================================================
+
+// scan_op: 0 = CumSum, 1 = CumMax
+#define DEFINE_SCAN_KERNEL(SUFFIX, IN_T, ACC_T, LOAD_EXPR, STORE_EXPR, INIT_FN, COMB_FN)                         \
+    extern "C" __global__ void scan_##SUFFIX(                                                                    \
+        const IN_T* in, IN_T* out, uint64_t num_slices, uint64_t axis_dim, uint64_t inner_stride,                \
+        uint32_t scan_op, uint32_t exclusive, uint32_t reverse) {                                                \
+        uint64_t s = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                               \
+        if (s >= num_slices || axis_dim == 0) return;                                                            \
+        uint64_t outer = s / inner_stride;                                                                       \
+        uint64_t inner = s % inner_stride;                                                                       \
+        uint64_t base = outer * axis_dim * inner_stride + inner;                                                 \
+        uint32_t red_op = (scan_op == 0) ? RED_SUM : RED_MAX;                                                    \
+        ACC_T acc = INIT_FN(red_op);                                                                             \
+        for (uint64_t step = 0; step < axis_dim; ++step) {                                                       \
+            uint64_t k = reverse ? (axis_dim - 1 - step) : step;                                                 \
+            uint64_t pos = base + k * inner_stride;                                                              \
+            ACC_T v = LOAD_EXPR(in[pos]);                                                                        \
+            if (exclusive) {                                                                                     \
+                out[pos] = STORE_EXPR(acc);                                                                      \
+                acc = COMB_FN(acc, v, red_op);                                                                   \
+            } else {                                                                                             \
+                acc = (step == 0) ? v : COMB_FN(acc, v, red_op);                                                 \
+                out[pos] = STORE_EXPR(acc);                                                                      \
+            }                                                                                                    \
+        }                                                                                                        \
+    }
+
+DEFINE_SCAN_KERNEL(f32,  float,    float,  IDENTITY_CAST, IDENTITY_CAST, red_init_f32, red_combine_f32)
+DEFINE_SCAN_KERNEL(f64,  double,   double, IDENTITY_CAST, IDENTITY_CAST, red_init_f64, red_combine_f64)
+DEFINE_SCAN_KERNEL(f16,  uint16_t, float,  f16_to_f32,    f32_to_f16,    red_init_f32, red_combine_f32)
+DEFINE_SCAN_KERNEL(bf16, uint16_t, float,  bf16_to_f32,   f32_to_bf16,   red_init_f32, red_combine_f32)
+DEFINE_SCAN_KERNEL(i8,   int8_t,   int8_t,   IDENTITY_CAST, IDENTITY_CAST, init_i8,  comb_i8)
+DEFINE_SCAN_KERNEL(i16,  int16_t,  int16_t,  IDENTITY_CAST, IDENTITY_CAST, init_i16, comb_i16)
+DEFINE_SCAN_KERNEL(i32,  int32_t,  int32_t,  IDENTITY_CAST, IDENTITY_CAST, init_i32, comb_i32)
+DEFINE_SCAN_KERNEL(i64,  int64_t,  int64_t,  IDENTITY_CAST, IDENTITY_CAST, init_i64, comb_i64)
+DEFINE_SCAN_KERNEL(u8,   uint8_t,  uint8_t,  IDENTITY_CAST, IDENTITY_CAST, init_u8,  comb_u8)
+DEFINE_SCAN_KERNEL(u16,  uint16_t, uint16_t, IDENTITY_CAST, IDENTITY_CAST, init_u16, comb_u16)
+DEFINE_SCAN_KERNEL(u32,  uint32_t, uint32_t, IDENTITY_CAST, IDENTITY_CAST, init_u32, comb_u32)
+DEFINE_SCAN_KERNEL(u64,  uint64_t, uint64_t, IDENTITY_CAST, IDENTITY_CAST, init_u64, comb_u64)
+
+// ============================================================================
+// 4. Counter-Based RNG (Philox-4x32-10, ThreeFry-2x32-20, SplitMix64)
+//    Matches compute/internal/gobackend/ops/rngbitgenerator_kernels.go bit-for-bit.
+// ============================================================================
+
+__device__ __forceinline__ void write_u32_block(void* out, uint64_t block_idx, uint32_t block_words, const uint32_t* words, uint64_t num_elems, uint32_t elem_bytes) {
+    if (elem_bytes == 8) {
+        uint64_t* dst = reinterpret_cast<uint64_t*>(out);
+        uint32_t elems_per_block = block_words / 2;
+        uint64_t start = block_idx * elems_per_block;
+        for (uint32_t j = 0; j < elems_per_block && start + j < num_elems; ++j) {
+            dst[start + j] = static_cast<uint64_t>(words[2 * j]) | (static_cast<uint64_t>(words[2 * j + 1]) << 32);
+        }
+    } else if (elem_bytes == 4) {
+        uint32_t* dst = reinterpret_cast<uint32_t*>(out);
+        uint64_t start = block_idx * block_words;
+        for (uint32_t j = 0; j < block_words && start + j < num_elems; ++j) {
+            dst[start + j] = words[j];
+        }
+    } else if (elem_bytes == 2) {
+        uint16_t* dst = reinterpret_cast<uint16_t*>(out);
+        uint64_t start = block_idx * block_words;
+        for (uint32_t j = 0; j < block_words && start + j < num_elems; ++j) {
+            dst[start + j] = static_cast<uint16_t>(words[j]);
+        }
+    } else if (elem_bytes == 1) {
+        uint8_t* dst = reinterpret_cast<uint8_t*>(out);
+        uint64_t start = block_idx * block_words;
+        for (uint32_t j = 0; j < block_words && start + j < num_elems; ++j) {
+            dst[start + j] = static_cast<uint8_t>(words[j]);
+        }
+    }
+}
+
+__device__ __forceinline__ void add_u128(uint64_t lo, uint64_t hi, uint64_t delta, uint64_t& new_lo, uint64_t& new_hi) {
+    new_lo = lo + delta;
+    new_hi = hi + (new_lo < lo ? 1ULL : 0ULL);
+}
+
+extern "C" __global__ void rng_philox(
+    const uint64_t* in_state,
+    uint64_t* out_state,
+    void* out,
+    uint64_t num_elems,
+    uint64_t num_blocks,
+    uint32_t elem_bytes
+) {
+    uint64_t b = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t key = in_state[0];
+    uint64_t base_lo = in_state[1];
+    uint64_t base_hi = in_state[2];
+
+    if (b == 0) {
+        uint64_t next_lo, next_hi;
+        add_u128(base_lo, base_hi, num_blocks, next_lo, next_hi);
+        out_state[0] = key;
+        out_state[1] = next_lo;
+        out_state[2] = next_hi;
+    }
+    if (b >= num_blocks) return;
+
+    uint64_t ctr_lo, ctr_hi;
+    add_u128(base_lo, base_hi, b, ctr_lo, ctr_hi);
+    uint32_t c0 = static_cast<uint32_t>(ctr_lo);
+    uint32_t c1 = static_cast<uint32_t>(ctr_lo >> 32);
+    uint32_t c2 = static_cast<uint32_t>(ctr_hi);
+    uint32_t c3 = static_cast<uint32_t>(ctr_hi >> 32);
+    uint32_t k0 = static_cast<uint32_t>(key);
+    uint32_t k1 = static_cast<uint32_t>(key >> 32);
+
+    const uint32_t w0 = 0x9E3779B9U;
+    const uint32_t w1 = 0xBB67AE85U;
+    const uint64_t m0 = 0xD2511F53ULL;
+    const uint64_t m1 = 0xCD9E8D57ULL;
+
+    #pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        uint64_t p0 = m0 * static_cast<uint64_t>(c0);
+        uint64_t p1 = m1 * static_cast<uint64_t>(c2);
+        uint32_t lo0 = static_cast<uint32_t>(p0), hi0 = static_cast<uint32_t>(p0 >> 32);
+        uint32_t lo1 = static_cast<uint32_t>(p1), hi1 = static_cast<uint32_t>(p1 >> 32);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += w0;
+        k1 += w1;
+    }
+
+    uint32_t words[4] = {c0, c1, c2, c3};
+    write_u32_block(out, b, 4, words, num_elems, elem_bytes);
+}
+
+__device__ __forceinline__ uint32_t rotl32(uint32_t x, int s) {
+    return (x << s) | (x >> (32 - s));
+}
+
+extern "C" __global__ void rng_threefry(
+    const uint64_t* in_state,
+    uint64_t* out_state,
+    void* out,
+    uint64_t num_elems,
+    uint64_t num_blocks,
+    uint32_t elem_bytes
+) {
+    uint64_t b = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t key = in_state[0];
+    uint64_t base_ctr = in_state[1];
+
+    if (b == 0) {
+        out_state[0] = key;
+        out_state[1] = base_ctr + num_blocks;
+    }
+    if (b >= num_blocks) return;
+
+    const int rots[8] = {13, 15, 26, 6, 17, 29, 16, 24};
+    uint32_t k0 = static_cast<uint32_t>(key);
+    uint32_t k1 = static_cast<uint32_t>(key >> 32);
+    uint32_t k2 = k0 ^ k1 ^ 0x1BD11BDAU;
+    uint32_t ks[3] = {k0, k1, k2};
+
+    uint64_t ctr = base_ctr + b;
+    uint32_t x0 = static_cast<uint32_t>(ctr) + ks[0];
+    uint32_t x1 = static_cast<uint32_t>(ctr >> 32) + ks[1];
+
+    #pragma unroll
+    for (int r = 0; r < 20; ++r) {
+        x0 += x1;
+        x1 = rotl32(x1, rots[r & 7]);
+        x1 ^= x0;
+        if (((r + 1) & 3) == 0) {
+            int inj = (r + 1) / 4;
+            x0 += ks[inj % 3];
+            x1 += ks[(inj + 1) % 3] + static_cast<uint32_t>(inj);
+        }
+    }
+
+    uint32_t words[2] = {x0, x1};
+    write_u32_block(out, b, 2, words, num_elems, elem_bytes);
+}
+
+extern "C" __global__ void rng_splitmix64(
+    const uint64_t* in_state,
+    uint64_t* out_state,
+    void* out,
+    uint64_t num_elems,
+    uint32_t elem_bytes
+) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t key = in_state[0];
+    uint64_t base_ctr = in_state[1];
+
+    if (i == 0) {
+        out_state[0] = key;
+        out_state[1] = base_ctr + num_elems;
+    }
+    if (i >= num_elems) return;
+
+    const uint64_t gamma = 0x9e3779b97f4a7c15ULL;
+    const uint64_t c1    = 0xbf58476d1ce4e5b9ULL;
+    const uint64_t c2    = 0x94d049bb133111ebULL;
+
+    uint64_t z = key + (base_ctr + i + 1ULL) * gamma;
+    z = (z ^ (z >> 30)) * c1;
+    z = (z ^ (z >> 27)) * c2;
+    z = z ^ (z >> 31);
+
+    if (elem_bytes == 8) reinterpret_cast<uint64_t*>(out)[i] = z;
+    else if (elem_bytes == 4) reinterpret_cast<uint32_t*>(out)[i] = static_cast<uint32_t>(z);
+    else if (elem_bytes == 2) reinterpret_cast<uint16_t*>(out)[i] = static_cast<uint16_t>(z);
+    else if (elem_bytes == 1) reinterpret_cast<uint8_t*>(out)[i] = static_cast<uint8_t>(z);
+}

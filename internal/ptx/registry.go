@@ -23,6 +23,7 @@ const (
 	ModuleBinary    = "binary"
 	ModuleConvert   = "convert"
 	ModuleShape     = "shape"
+	ModuleReduce    = "reduce"
 )
 
 //go:embed gen_bootstrap.ptx
@@ -40,12 +41,16 @@ var convertPTX []byte
 //go:embed gen_shape.ptx
 var shapePTX []byte
 
+//go:embed gen_reduce.ptx
+var reducePTX []byte
+
 var embeddedModules = map[string][]byte{
 	ModuleBootstrap: bootstrapPTX,
 	ModuleUnary:     unaryPTX,
 	ModuleBinary:    binaryPTX,
 	ModuleConvert:   convertPTX,
 	ModuleShape:     shapePTX,
+	ModuleReduce:    reducePTX,
 }
 
 // MaxBroadcastRank is the maximum tensor rank supported by inline value-passed BroadcastSpec.

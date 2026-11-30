@@ -15,15 +15,19 @@ import (
 
 // irNode represents a single SSA operation recorded during graph building.
 type irNode struct {
-	id         int
-	opType     compute.OpType
-	shape      shapes.Shape
-	inputs     []*irNode
-	paramIdx   int
-	paramName  string
-	constBytes []byte  // host copy of constant payload (uploaded once at Compile)
-	constBuf   *Buffer // pre-uploaded GPU buffer (e.g., from ConstantFromBuffer)
-	data       any     // op-specific immutable parameter struct
+	id            int
+	opType        compute.OpType
+	shape         shapes.Shape
+	inputs        []*irNode
+	paramIdx      int
+	paramName     string
+	constBytes    []byte    // host copy of constant payload (uploaded once at Compile)
+	constBuf      *Buffer   // pre-uploaded GPU buffer (e.g., from ConstantFromBuffer)
+	data          any       // op-specific immutable parameter struct
+	isMultiOutput bool      // true for parent node producing multiple outputs
+	multiOutputs  []*irNode // projection nodes referencing this parent node
+	parentNode    *irNode   // non-nil for projection nodes of a multi-output op
+	outputIdx     int       // output index within parentNode.multiOutputs
 }
 
 // Builder implements compute.Builder for the CUDA backend.
@@ -263,6 +267,26 @@ func (f *Function) addNode(n *irNode) *irNode {
 	n.id = len(f.nodes)
 	f.nodes = append(f.nodes, n)
 	return n
+}
+
+func (f *Function) addMultiOutputNode(opType compute.OpType, outShapes []shapes.Shape, inputs []*irNode, data any) []*irNode {
+	parent := f.addNode(&irNode{
+		opType:        opType,
+		inputs:        inputs,
+		data:          data,
+		isMultiOutput: true,
+	})
+	projs := make([]*irNode, len(outShapes))
+	for i, s := range outShapes {
+		projs[i] = f.addNode(&irNode{
+			opType:     compute.OpTypeInvalid,
+			shape:      s.Clone(),
+			parentNode: parent,
+			outputIdx:  i,
+		})
+	}
+	parent.multiOutputs = projs
+	return projs
 }
 
 // Shape returns the inferred shape of value v.
