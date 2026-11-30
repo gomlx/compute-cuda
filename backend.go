@@ -1,0 +1,186 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+// Package cudabackend implements a Pure-Go (CGO_ENABLED=0) direct CUDA compute backend
+// for GoMLX (github.com/gomlx/compute).
+//
+// Importing this package registers the "cuda" backend with github.com/gomlx/compute:
+//
+//	import _ "github.com/gomlx/compute-cuda"
+//
+// Configuration options can be passed via GOMLX_BACKEND="cuda:<opt1>,<opt2>=<val>" or
+// compute.NewWithConfig("cuda:..."). Supported options:
+//   - device=<N>: CUDA device ordinal to target (default: 0).
+package cudabackend
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/shapes"
+	"github.com/gomlx/compute/support/xsync"
+	"github.com/pkg/errors"
+)
+
+// BackendName is the name registered with github.com/gomlx/compute.
+const BackendName = "cuda"
+
+func init() {
+	compute.Register(BackendName, New)
+}
+
+type backendConfig struct {
+	deviceOrdinal int
+}
+
+func parseConfig(raw string) (backendConfig, error) {
+	cfg := backendConfig{
+		deviceOrdinal: 0,
+	}
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, BackendName+":")
+	if trimmed == "" || trimmed == BackendName {
+		return cfg, nil
+	}
+
+	fields := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == ',' || r == ';'
+	})
+	for _, field := range fields {
+		opt := strings.TrimSpace(field)
+		if opt == "" {
+			continue
+		}
+		key, val, hasVal := strings.Cut(opt, "=")
+		key = strings.ToLower(strings.TrimSpace(key))
+		val = strings.TrimSpace(val)
+
+		switch key {
+		case "device":
+			if !hasVal || val == "" {
+				return cfg, errors.Errorf("cuda backend: option %q requires a non-negative integer value (e.g., device=0)", opt)
+			}
+			ord, err := strconv.Atoi(val)
+			if err != nil || ord < 0 {
+				return cfg, errors.Errorf("cuda backend: invalid device ordinal %q (must be a non-negative integer)", val)
+			}
+			cfg.deviceOrdinal = ord
+		default:
+			return cfg, errors.Errorf("cuda backend: unknown config option %q (supported: device=<N>)", opt)
+		}
+	}
+	return cfg, nil
+}
+
+// Backend implements compute.Backend using NVIDIA's CUDA Driver API and cuBLAS in Pure Go.
+type Backend struct {
+	config       string
+	cfg          backendConfig
+	capabilities compute.Capabilities
+
+	lifecycle   xsync.Lifecycle
+	execTracker xsync.WeakTracker[Executable]
+}
+
+var _ compute.Backend = (*Backend)(nil)
+
+// New constructs a new CUDA compute.Backend using the given configuration string.
+func New(config string) (compute.Backend, error) {
+	cfg, err := parseConfig(config)
+	if err != nil {
+		return nil, err
+	}
+
+	caps := compute.Capabilities{
+		Operations: make(map[compute.OpType]bool),
+		DTypes:     make(map[dtypes.DType]bool),
+	}
+
+	return &Backend{
+		config:       config,
+		cfg:          cfg,
+		capabilities: caps,
+	}, nil
+}
+
+// Name returns the short name of the backend ("cuda").
+func (b *Backend) Name() string {
+	return BackendName
+}
+
+// String returns the same as Name.
+func (b *Backend) String() string {
+	return b.Name()
+}
+
+// Description returns a human-readable description of the backend.
+func (b *Backend) Description() string {
+	return fmt.Sprintf("Pure-Go CUDA backend (dummy skeleton, device=%d)", b.cfg.deviceOrdinal)
+}
+
+// NumDevices returns the number of CUDA devices exposed by this backend.
+func (b *Backend) NumDevices() int {
+	return 1
+}
+
+// DeviceDescription returns a description of the given device ordinal.
+func (b *Backend) DeviceDescription(deviceNum compute.DeviceNum) string {
+	return fmt.Sprintf("CUDA Device %d (uninitialized skeleton)", deviceNum)
+}
+
+// Capabilities returns the operations, data types, and features supported by this backend.
+func (b *Backend) Capabilities() compute.Capabilities {
+	return b.capabilities.Clone()
+}
+
+// Builder creates a new computation builder.
+func (b *Backend) Builder(name string) compute.Builder {
+	return newBuilder(b, name)
+}
+
+// BufferFromFlatData transfers host flat data into a device buffer.
+func (b *Backend) BufferFromFlatData(deviceNum compute.DeviceNum, flat any, shape shapes.Shape) (compute.Buffer, error) {
+	if !b.lifecycle.Enter() {
+		return nil, errors.Wrapf(compute.ErrBackendFinalized, "backend %q: BufferFromFlatData", BackendName)
+	}
+	defer b.lifecycle.Leave()
+	return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: BufferFromFlatData not yet implemented", BackendName)
+}
+
+// HasSharedBuffers returns false because discrete GPU VRAM is not directly CPU-addressable
+// without Unified Memory page-fault overhead.
+func (b *Backend) HasSharedBuffers() bool {
+	return false
+}
+
+// NewSharedBuffer is not supported by the CUDA backend.
+func (b *Backend) NewSharedBuffer(deviceNum compute.DeviceNum, shape shapes.Shape) (compute.Buffer, any, error) {
+	if !b.lifecycle.Enter() {
+		return nil, nil, errors.Wrapf(compute.ErrBackendFinalized, "backend %q: NewSharedBuffer", BackendName)
+	}
+	defer b.lifecycle.Leave()
+	return nil, nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: shared buffers are not supported", BackendName)
+}
+
+// Finalize releases all backend resources immediately and waits for in-flight operations to finish.
+// Finalize is goroutine-safe and idempotent.
+func (b *Backend) Finalize() {
+	if b == nil {
+		return
+	}
+	b.lifecycle.Finalize(func() {
+		for _, exec := range b.execTracker.Drain() {
+			exec.Finalize()
+		}
+	})
+}
+
+// IsFinalized reports whether Finalize has been called on this backend.
+func (b *Backend) IsFinalized() bool {
+	if b == nil {
+		return true
+	}
+	return b.lifecycle.IsFinalized()
+}

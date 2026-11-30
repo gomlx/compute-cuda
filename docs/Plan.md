@@ -1,42 +1,334 @@
-# Pure-Go CUDA Backend for GoMLX — Architecture Brief
+# Pure-Go CUDA Backend for GoMLX — Architecture & Implementation Plan
 
-## Goal
-Build a `CGO_ENABLED=0` direct CUDA backend for GoMLX (`gomlx/compute`) that dynamically loads NVIDIA's runtime libraries in Pure Go, runs precompiled CUDA kernels directly via the Driver API, and complements the existing `xla:cuda` backend.
+> **Living Document:** Keep this plan updated as milestones are completed, design choices are refined, and edge cases are discovered.
 
-## Why Build This Alongside `xla:cuda`
-* **Deployment & startup:** Zero build-time CUDA Toolkit dependency, small binaries (no PJRT/XLA runtime), fast startup, and native support for dynamic shapes without recompilation stalls.
-* **Closing the XLA / Pallas gap:** Directly invoke hand-tuned kernels (FlashAttention, quantized int4/int8 MatMul, MoE routing) behind `gomlx/compute`'s fused op API without wrestling with XLA FFI/CustomCall.
-* **Future memory offloading:** Direct control over VRAM allocation and CUDA streams makes dynamic weight streaming (models larger than VRAM) feasible—something XLA's static buffer assignment makes very difficult.
+## 1. Goal
 
----
+Build a `CGO_ENABLED=0` direct CUDA compute backend (`github.com/gomlx/compute-cuda`, registered as `"cuda"`) for [GoMLX](https://github.com/gomlx/gomlx) / [`github.com/gomlx/compute`](https://github.com/gomlx/compute) that dynamically loads NVIDIA's runtime libraries in Pure Go, runs precompiled CUDA kernels directly via the Driver API and cuBLAS, supports native dynamic shapes, and complements the existing `xla:cuda` and `onnx:cuda` backends.
 
-## Core Architecture
-
-### 1. Pure-Go NVIDIA Bindings (`purego` / `dlopen`)
-* **`libcuda.so.1` (CUDA Driver API):** Contexts, streams, events, device/pinned memory, `cuModuleLoadData`, `cuLaunchKernel`, and CUDA Graph capture/replay.
-* **`libcublas.so` (C ABI):** All dense GEMM / `DotGeneral` operations (do not reimplement dense GEMM).
-* **`libnvrtc.so` (Optional / Deferred):** Not needed for v1 if we rely on precompiled kernels + fused ops; keep as an optional escape hatch for future runtime fusion.
-
-### 2. Hybrid Kernel Strategy (`//go:embed` PTX / Fatbin)
-Precompile `.cu` sources to PTX/fatbin in CI and embed them directly in the Go package:
-* **General-purpose base ops:** Adapt **HuggingFace `candle-kernels`** (MIT / Apache-2.0) for unary, binary, reduce, cast, indexing, and standard ops. These are already structured for PTX + Driver API execution.
-* **Fused & quantized hot paths:** Implement the macro-ops in `gomlx/compute/ops_fused.go` (`FusedDense`, `FusedLayerNorm`, `FusedScaledDotProductAttention`, etc.) using hand-tuned kernels cherry-picked from **`llama.cpp` (`ggml-cuda`, MIT)**, FlashAttention, or CUTLASS.
-
-### 3. Execution & Launch Overhead
-* **Skip JIT fusion in v1:** Rely on `ops_fused.go` to capture the majority of memory-bandwidth wins.
-* **Use CUDA Graphs for glue ops:** Use `cuStreamBeginCapture` / `cuGraphLaunch` via `libcuda` to record and replay sequences of small unfused ops (residuals, masks, casts) in a single driver call, eliminating low-batch launch overhead.
+### Why Build This Alongside `xla:cuda`
+* **Deployment & startup:** Zero build-time CUDA Toolkit or C compiler dependency (`CGO_ENABLED=0`), small binaries (no PJRT/XLA runtime), fast startup, and native support for dynamic shapes (`compute.DynamicShapesNative`) without JIT recompilation stalls.
+* **Closing the XLA / Pallas gap:** Directly invoke hand-tuned CUDA kernels (FlashAttention, GGML/INT4/INT8 quantized MatMul, fused LayerNorm/Softmax/Activations, MoE routing) behind `compute.FusedOps` without wrestling with XLA FFI/CustomCall.
+* **Future memory offloading:** Direct control over VRAM allocation, pinned host memory, and CUDA streams makes dynamic weight streaming (running models larger than VRAM) feasible—something XLA's static buffer assignment makes very difficult.
 
 ---
 
-## Future-Proofing: Dynamic Weight Streaming (Host RAM / SSD → VRAM)
-Keep two lightweight abstractions in v1 so offloading can be added later without a rewrite:
-1. **Residency-aware weight handles:** Do not assume every constant/weight tensor permanently owns a `CUdeviceptr`. Represent weights with a residency state (VRAM, pinned host RAM, or `mmap`'d file) so a double-buffered VRAM ring buffer can be plugged in later.
-2. **Dual-stream execution model:** Keep the backend stream-aware from day one—plan for a compute stream and an async H2D copy stream (`cuMemcpyHtoDAsync`, `cuEventRecord`, `cuStreamWaitEvent`, and pinned host memory via `cuMemHostRegister`) to overlap PCIe prefetching of layer $N+1$ with compute on layer $N$.
+## 2. Core Architecture & Key Technical Decisions
+
+### 2.1 Pure-Go NVIDIA Bindings (`CGO_ENABLED=0`, Contained Behind `internal/dynlib`)
+Isolate **all** dynamic-loading / FFI code inside a single small internal package (`internal/dynlib`), initially backed by [`github.com/ebitengine/purego`](https://github.com/ebitengine/purego) (`v0.11+`, supporting up to 32 arguments on 64-bit platforms via register + stack spilling—required for `cuLaunchKernel` [11 args] and `cublasGemmStridedBatchedEx` [17 args]):
+* **Future-Proof Swappability:** `internal/dynlib` exposes a tiny internal interface (`Open(candidates []string) (Library, error)`, `RegisterFunc(fnPtr any, symbol string) error`, `Sym(symbol string) (uintptr, error)`). Neither `internal/driver`, `internal/cublas`, nor top-level `cudabackend` imports `purego` directly—making it straightforward to swap in an upcoming Go standard FFI/dynamic-call mechanism later by replacing only `internal/dynlib`.
+* **`libcuda.so.1` (Linux) / `nvcuda.dll` (Windows) — CUDA Driver API (`internal/driver`):**
+  * Initialization, device enumeration, primary context management (`cuInit`, `cuDeviceGetCount`, `cuDeviceGet`, `cuDeviceGetName`, `cuDeviceGetAttribute`, `cuDeviceTotalMem_v2`, `cuDevicePrimaryCtxRetain`, `cuDevicePrimaryCtxRelease_v2`, `cuCtxSetCurrent`).
+  * Memory & streams (`cuMemAlloc_v2`, `cuMemFree_v2`, `cuMemAllocAsync`, `cuMemFreeAsync`, `cuMemHostAlloc`, `cuMemFreeHost`, `cuMemHostRegister_v2`, `cuMemcpyHtoDAsync_v2`, `cuMemcpyDtoHAsync_v2`, `cuMemcpyDtoDAsync_v2`, `cuMemsetD8Async`, `cuStreamCreate`, `cuStreamSynchronize`, `cuStreamDestroy_v2`, `cuEventCreate`, `cuEventRecord`, `cuStreamWaitEvent`, `cuEventDestroy_v2`).
+  * Kernel modules & execution (`cuModuleLoadData`, `cuModuleLoadDataEx`, `cuModuleUnload`, `cuModuleGetFunction`, `cuLaunchKernel`).
+  * CUDA Graphs (`cuStreamBeginCapture_v2`, `cuStreamEndCapture`, `cuGraphInstantiateWithFlags`, `cuGraphLaunch`, `cuGraphExecDestroy`, `cuGraphDestroy`).
+  * **ABI Versioning Guardrail:** In `libcuda.so.1`, unversioned symbol names like `cuMemAlloc` point to legacy 32-bit v1 functions. Always bind explicit `_v2` symbols (or resolve via `cuGetProcAddress_v2` on CUDA 12+) so 64-bit `CUdeviceptr` and `size_t` ABIs are guaranteed.
+  * **Linux `CGO_ENABLED=0` Note:** `purego` builds cleanly with `CGO_ENABLED=0` and zero C compiler/toolchain; at runtime it dynamically resolves `libc`/`libdl` to `dlopen` `libcuda.so.1` (already expected on any host with NVIDIA drivers installed).
+* **`libcublas.so` (`libcublas.so.13` → `libcublas.so.12` → `libcublas.so`) & `libcublasLt.so` (`internal/cublas`):**
+  * Dense GEMM and batched GEMM (`cublasCreate_v2`, `cublasDestroy_v2`, `cublasSetStream_v2`, `cublasSetMathMode`, `cublasGemmEx`, `cublasGemmStridedBatchedEx`) for `DotGeneral`, `FusedDense`, and `im2col`-based `ConvGeneral`. Do not hand-roll dense FP32/FP16/BF16 GEMM.
+  * Optionally bind `libcublasLt.so` in Milestone 6h/7d for fused epilogues (`bias + ReLU/GELU`).
+* **`libnvrtc.so` (Optional / Deferred):** Not required in v1; precompiled embedded PTX/fatbins + fused ops cover v1. Keep as a future escape hatch for runtime fusion if profiling shows a gap.
+
+### 2.2 CUDA Contexts, Threading & Low-Latency Call Arenas
+CUDA Driver API contexts are **OS-thread-local**, whereas Go goroutines freely migrate between OS threads (`M`s). Additionally, cuBLAS operates on the device's **primary context**.
+* **Use Primary Contexts (`cuDevicePrimaryCtxRetain`)** rather than `cuCtxCreate`, so Driver API kernels and cuBLAS share a single CUDA context per device (avoiding ~300 MB duplicate context overhead and context-mismatch errors).
+* **Thread Affinity:** Bind Driver API / cuBLAS calls either on a dedicated `runtime.LockOSThread()`-pinned device/stream worker goroutine (zero per-call `cuCtxSetCurrent` overhead, serialized submission per stream) or via a lightweight `withContext(fn)` helper using `runtime.LockOSThread()` + `cuCtxSetCurrent`. Validate thread safety under `go test -race` from Milestone 2 onward.
+* **Fast Per-P Scratch Arena Pools (`internal/pool` & `internal/arena`):** Because a single graph execution may dispatch dozens or hundreds of individual `cuLaunchKernel` / `cublasGemm*` calls (unlike XLA's single call per graph), adopt the lock-free per-P pool + power-of-2 bump-allocator arena pattern proven in `../go-xla/internal/pool` + `../go-xla/pjrt/arena.go` (and `../compute-onnx/internal/pool`):
+  * Pre-allocated, reusable scratch slabs hold `cuLaunchKernel`'s `kernelParams` (`void**` array + packed scalar arguments, or `CU_LAUNCH_PARAM_BUFFER_POINTER` packed parameter buffer) and cuBLAS `alpha`/`beta` host pointers with **zero heap allocations per kernel launch** and minimal GC pressure.
+  * The same pooling mechanism manages pinned host staging buffers (`cuMemHostAlloc`) for fast async H2D/D2H transfers.
+
+### 2.3 Hybrid Kernel Strategy (`//go:embed` PTX / Fatbin) & GPU Compatibility
+Precompile `.cu` sources to PTX/fatbin offline and in CI (via `nvcc`), embedding the compiled artifacts directly in Go via `//go:embed` (zero runtime `nvcc` requirement for end users):
+* **Broad GPU Compatibility (Turing `sm_75` / RTX 2080 Ti through Blackwell `sm_120`+):**
+  * **Baseline target (`compute_75`, Turing RTX 2080 Ti / T4+):** Has native `Float16` (ALU + Tensor Cores) and native `Int8` DP4A (`__dp4a`, supporting GGML quantized kernels natively), but **lacks hardware `BFloat16`** (introduced in Ampere `sm_80`).
+  * **Graceful Adaptation on Older GPUs:** Query device compute capability (`cc = major*10 + minor`) at backend initialization:
+    * On `cc >= 80` (Ampere / Ada / Hopper / Blackwell): use native `BFloat16` hardware instructions, BF16 cuBLAS Tensor Cores, and native BF16 FlashAttention kernels.
+    * On `cc == 75` (Turing, e.g., RTX 2080 Ti) and older (`sm_60`/`sm_61`/`sm_70` if compiled with CUDA 12.x): adapt `BFloat16` transparently via fast software `bf16 ↔ f32` bit-shift conversion inside kernels (computing in `Float32` and converting back, plus F32 upcast/downcast around cuBLAS GEMM for `DotGeneral`), and fall back or return `compute.ErrNotImplemented` for any Ampere+-only specialized kernel (e.g., `mma.sync` Tensor Core fused paths). Similarly, on pre-Volta GPUs lacking fast FP16 ALU (`sm_61`), compute FP16 kernels via F32 accumulation.
+  * **PTX ISA Compatibility Note:** `nvcc 13.3` drops targets below `sm_75` and emits CUDA 13 PTX ISA; `nvcc 12.4` supports `sm_50`–`sm_90` and emits CUDA 12 PTX ISA that runs on **both** CUDA 12.x drivers (older GPUs) and forward-JITs cleanly on CUDA 13.x drivers (including Blackwell `sm_120` RTX 5090). Build baseline `compute_75` (or `compute_61`/`compute_70` if needed) PTX with CUDA 12.x `nvcc` for broad driver compatibility, and optionally bundle native SASS (`sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_120`) in fatbins to avoid first-launch JIT latency.
+* **Strict Provenance Isolation** (see [`docs/LicenceAndAttributionPlan.md`](./LicenceAndAttributionPlan.md)):
+  * `kernels/gomlx/` — Original GoMLX CUDA kernels (Apache-2.0) for bootstrap tests and GoMLX-specific ops.
+  * `kernels/candle/` — General-purpose unary, binary, broadcast, reduce, cast, indexing, and affine kernels adapted from **HuggingFace `candle-kernels`** (Apache-2.0 / MIT, used under Apache-2.0).
+  * `kernels/ggml/` — Hand-tuned quantized matmul (GGML Q4_0–Q8_0, K-quants Q2_K–Q6_K), RMSNorm/LayerNorm, RoPE, Softmax, and FlashAttention kernels adapted from **`llama.cpp` (`ggml-cuda`, MIT)** (preserving any nested BSD-3-Clause notices).
+
+### 2.4 Compute Backend Semantics & Lifecycle
+* **Interface Embedding:** Embed `notimplemented.Builder` / `notimplemented.Function` (`github.com/gomlx/compute/notimplemented`) from Milestone 1 so every unimplemented op returns a wrapped `compute.ErrNotImplemented` with stack trace, allowing `backendtest` to skip unimplemented ops cleanly and GoMLX to fall back to decomposed graphs for unimplemented `FusedOps`.
+* **Safe Concurrent Teardown (`compute/support/xsync`):** Follow [`compute/docs/BackendsObjectsTracking.md`](../../compute/docs/BackendsObjectsTracking.md):
+  * `xsync.Lifecycle` on `Backend` (and `Executable`) for goroutine-safe, idempotent `Finalize()` that drains in-flight work and returns `compute.ErrBackendFinalized` afterward (strictly respecting the non-reentrancy rule: acquire `lifecycle.Enter()` only at public entry points).
+  * `xsync.WeakTracker` for cold objects (`Executable`s, cached CUDA Graphs, loaded modules).
+  * Deterministic pre-context teardown for live GPU buffers (32-shard intrusive wrapper list, like `go-xla/pjrt`, or allocator-owned pool release) so every `CUdeviceptr` is freed before `cuDevicePrimaryCtxRelease_v2`—with zero `weak.Pointer` overhead on hot-path buffers.
+* **Shared Buffers (`HasSharedBuffers`):** Return `false` in v1 (discrete GPU VRAM is not directly host-addressable without Unified Memory page-fault overhead). Optimize `BufferFromFlatData` / `ToFlatData` using a small pool of pinned host staging buffers (`cuMemHostAlloc`) instead.
+* **Dynamic Shapes & Zero-Size Tensors:** Build a lightweight graph IR (`Builder` → `Function` → topological `Node` list) using `compute/shapeinference` at build time and concrete shape resolution at `Execute()` time, enabling `Capabilities.DynamicShapes = compute.DynamicShapesNative` (with zero-size tensor short-circuiting and runtime axis-name validation).
+* **Execution & Launch Overhead:**
+  * Skip JIT kernel fusion in v1; rely on `compute.FusedOps` to capture the main memory-bandwidth wins.
+  * Add **stream-ordered / pooled VRAM allocation** (`cuMemAllocAsync` / caching allocator) and **CUDA Graphs** (`cuStreamBeginCapture` / `cuGraphLaunch`) keyed by concrete input shapes to eliminate driver launch overhead on glue ops and autoregressive decode loops.
+
+### 2.5 Future-Proofing Note (Out of Scope for Now)
+Memory offloading / dynamic weight streaming (Host RAM / SSD → VRAM) is **explicitly deferred** as future work. Keep buffer and stream abstractions clean and simple for now without adding premature offloading machinery.
+
+### 2.6 Package Layout (Root Package `cudabackend`)
+```text
+compute-cuda/                   # package cudabackend — registers "cuda" in init()
+├── backend.go                  # Public Backend, New(config), Register("cuda", New), Capabilities
+├── buffer.go                   # Residency-aware compute.Buffer & DataInterface (H2D/D2H/D2D)
+├── builder.go                  # compute.Builder & compute.Function IR recording + shape inference
+├── executable.go               # compute.Executable: dynamic shape resolution, stream dispatch, CUDA Graph cache
+├── backend_test.go             # Unit tests + backendtest.RunAll / TestFinalize / RunAllBenchmarks
+├── kernels/                    # Upstream & original .cu sources (isolated by provenance)
+│   ├── gomlx/                  # Original bootstrap & GoMLX-specific .cu kernels
+│   ├── candle/                 # Adapted from HuggingFace candle-kernels (Apache-2.0)
+│   └── ggml/                   # Adapted from llama.cpp ggml-cuda (MIT)
+└── internal/
+    ├── dynlib/                 # Contained purego wrapper (single swap point for future stdlib FFI)
+    ├── pool/                   # Per-P lock-free object pool (adapted from go-xla/internal/pool)
+    ├── arena/                  # Reusable scratch arenas for zero-alloc kernelParams & C call args
+    ├── driver/                 # CUDA Driver API bindings via internal/dynlib + context/stream/event wrappers
+    ├── cublas/                 # cuBLAS / cuBLASLt bindings via internal/dynlib
+    ├── mempool/                # Caching / stream-ordered VRAM allocator + pinned host staging pool
+    ├── ptx/                    # //go:embed compiled .ptx/.fatbin assets + per-context CUmodule/CUfunction cache
+    └── ops/                    # Per-op-family CUDA kernel launchers (unary, binary, reduce, indexing, dot, conv, fused...)
+```
 
 ---
 
-## Immediate Next Steps (for `agy`)
-1. Inspect `gomlx/compute` backend interfaces (`backend.go` and `ops_fused.go`) to map required capabilities and buffer lifecycles.
-2. Scaffold the Pure-Go `libcuda` and `libcublas` wrapper package (`dlopen` / `purego`) and verify `cuInit`, device/context creation, and `cuLaunchKernel` with a minimal PTX vector-add kernel.
-3. Define the CI/build pipeline for compiling `candle-kernels` `.cu` files into embedded PTX/fatbins.
-4. Implement the minimal backend skeleton (buffer management, `DotGeneral` via cuBLAS, and a handful of base ops) and run GoMLX's backend conformance tests.
+## 3. Phased, Testable Implementation Roadmap
+
+Each milestone is independently testable with `CGO_ENABLED=0 go test ./...` and builds incrementally on the previous one.
+
+---
+
+### Milestone 1 — Dummy `compute.Backend` Skeleton & Compliance Harness ✅ (Done)
+**Goal:** Establish the Go module, package structure, backend registration, lifecycle contract, and test harness before touching CUDA at all.
+
+**Deliverables:**
+* Update `go.mod` to depend on `github.com/gomlx/compute` and `github.com/pkg/errors` (minimal dependencies; no `testify`).
+* Implement minimal `Backend` (`Name() == "cuda"`, `Description()`, `NumDevices()`, `DeviceDescription()`, `Capabilities()`, `Finalize()`, `IsFinalized()`) using `xsync.Lifecycle` and `xsync.WeakTracker`.
+* Register `"cuda"` in `init()` via `compute.Register("cuda", New)` (with config string parsing, e.g., `device=0`).
+* Implement stub `Builder` and `Function` embedding `notimplemented.Builder` and `notimplemented.Function`, returning wrapped `compute.ErrNotImplemented` for all ops and `compute.ErrBackendFinalized` after `Backend.Finalize()`.
+* Wire up `backend_test.go` calling:
+  * `backendtest.RunAll(t, backend, nil)`
+  * `backendtest.TestFinalize(t, func() (compute.Backend, error) { return New("") })`
+  * `backendtest.RunAllBenchmarks(b, backend)`
+
+**Verification / Exit Criteria:**
+* `CGO_ENABLED=0 go test -v ./...` compiles and passes completely (all `backendtest` subtests skip cleanly via `SkipIfMissing` / `ErrNotImplemented` with **zero failures and zero panics**).
+* Unit tests verify `compute.NewWithConfig("cuda")`, `Backend.Name()`, `Capabilities()`, idempotent `Backend.Finalize()`, and `compute.IsBackendFinalized(err)` on post-finalize calls.
+
+---
+
+### Milestone 2 — Pure-Go CUDA Driver API Loading & Context Smoke Test (`internal/dynlib`, `internal/driver`)
+**Goal:** Dynamically load `libcuda.so.1` (and define platform lookup paths) in Pure Go (`CGO_ENABLED=0`, minimal dependencies isolated inside `internal/dynlib`), initialize the driver, query GPU hardware & compute capability, and manage contexts/streams cleanly across Go goroutines.
+
+**Deliverables:**
+* Add `github.com/ebitengine/purego` (`v0.11+`) to `go.mod`, imported **only** by `internal/dynlib`.
+* Implement `internal/dynlib` wrapping library open/fallback search, symbol lookup, and typed function registration so `purego` can be swapped out cleanly when Go gains standard FFI support.
+* Implement `internal/driver` (using `internal/dynlib`) with lazy, thread-safe library loading (`sync.Once`), clean error wrapping (`CUDAError` mapping `CUresult` codes via `cuGetErrorName` / `cuGetErrorString`), and explicit `_v2` 64-bit ABI symbol bindings:
+  * Driver & device query: `cuInit`, `cuDriverGetVersion`, `cuDeviceGetCount`, `cuDeviceGet`, `cuDeviceGetName`, `cuDeviceTotalMem_v2`, `cuDeviceGetAttribute` (compute capability major/minor, multiprocessor count, max threads/block, shared memory, memory pool support).
+  * Context lifecycle: `cuDevicePrimaryCtxRetain`, `cuDevicePrimaryCtxRelease_v2`, `cuCtxSetCurrent`, `cuCtxSynchronize`.
+  * Streams & events: `cuStreamCreate`, `cuStreamSynchronize`, `cuStreamDestroy_v2`, `cuEventCreate`, `cuEventRecord`, `cuStreamWaitEvent`, `cuEventDestroy_v2`.
+* Implement and validate the **goroutine-to-OS-thread CUDA context affinity** mechanism (primary context bound safely across concurrent goroutines).
+* Wire real device discovery into `Backend`: `NumDevices()`, `DeviceDescription(dev)` (e.g., `"NVIDIA GeForce RTX 5090 (sm_120, 32.0 GiB)"`), and `Backend.Description()` (including CUDA driver version).
+
+**Verification / Exit Criteria:**
+* `CGO_ENABLED=0 go test -v -race ./internal/dynlib ./internal/driver` passes on a CUDA host (and skips cleanly with an informative message on hosts without `libcuda.so.1` or GPUs):
+  * Prints driver version, device count, GPU name, compute capability (`sm_120` on RTX 5090), and VRAM size.
+  * Retains primary context, creates/destroys both `computeStream` and `copyStream`, records and waits on an event across streams, and releases context cleanly.
+  * Concurrent goroutine stress test (`go test -race`) verifies safe context binding and clean teardown across multiple goroutines.
+* `New("device=99")` returns a clear out-of-range error; `New("")` initializes device 0 and populates `Description()` / `DeviceDescription(0)`.
+
+---
+
+### Milestone 3 — Host ↔ GPU Buffer Transfers & Residency-Aware Memory Lifecycle
+**Goal:** Allocate, transfer, copy, and safely free GPU buffers (`compute.DataInterface` and `compute.Buffer`) across all supported dtypes and edge cases (scalars, zero-size tensors, multi-dimensional shapes, half-precision types, GC cleanup, and backend finalization).
+
+**Deliverables:**
+* Add Driver API memory bindings to `internal/driver`: `cuMemAlloc_v2`, `cuMemFree_v2`, `cuMemcpyHtoD_v2`, `cuMemcpyDtoH_v2`, `cuMemcpyHtoDAsync_v2`, `cuMemcpyDtoHAsync_v2`, `cuMemcpyDtoDAsync_v2`, `cuMemsetD8Async`, `cuMemHostAlloc`, `cuMemFreeHost`, `cuMemGetInfo_v2`.
+* Implement residency-aware `Buffer` in `buffer.go`:
+  * Holds `shape`, `deviceNum`, `residency` (`ResidencyVRAM`, extensible for future host/mmap), `devicePtr` (`CUdeviceptr`), `byteSize`, and finalization state.
+  * Implements `BufferFromFlatData`, `ToFlatData`, `CopyToDevice`, `Shape`, `DeviceNum`, `Backend`, `Finalize` (idempotent + `runtime.AddCleanup` safety net), and `HasSharedBuffers() == false` (with `NewSharedBuffer` returning `ErrNotImplemented`).
+  * Tracks live VRAM allocations via a low-overhead intrusive list (or allocator registry) so `Backend.Finalize()` frees all outstanding device allocations *before* releasing the CUDA primary context.
+  * Handle **zero-size tensors** (`shape.IsZeroSize()`): valid buffer with `devicePtr == 0` and zero driver allocation/copy calls.
+  * Handle **scalar (0D)** and **packed/half dtypes** (`Float16`, `BFloat16`, `Bool`, `Int*`, `Uint*`, `Float32/64`, `Complex64/128`) byte-accurately via `dtypes` slice utilities.
+  * Use async copies on `copyStream` with synchronization guarantees (and optional pinned staging buffer for large transfers).
+
+**Verification / Exit Criteria:**
+* `CGO_ENABLED=0 go test -v -race ./...` passes comprehensive buffer round-trip tests:
+  * CPU → GPU → CPU byte-exact round-trip across all supported dtypes (`Float32`, `Float64`, `Float16`, `BFloat16`, `Int8/16/32/64`, `Uint8/16/32/64`, `Bool`), scalars, 1D–4D tensors, multi-MB buffers, and zero-size tensors.
+  * GPU → GPU `CopyToDevice` (same-device deep copy; cross-device when `NumDevices() > 1`) verifying buffer independence after mutating/freeing source.
+  * Shape/dtype mismatch validation in `BufferFromFlatData` / `ToFlatData` returns clear errors.
+  * Memory-leak check using `cuMemGetInfo_v2` across 1,000+ alloc/transfer/finalize cycles (and GC cleanup test without explicit `Finalize()`).
+  * `Buffer.ToFlatData` after `Buffer.Finalize()` or `Backend.Finalize()` returns clean error (`ErrBackendFinalized` after backend finalize); `Buffer.Finalize()` after `Backend.Finalize()` is a safe no-op.
+
+---
+
+### Milestone 4 — First Real GPU Op via Embedded PTX & `cuLaunchKernel`
+**Goal:** Prove the full end-to-end Pure-Go kernel pipeline: compile a `.cu` kernel to PTX, embed it with `//go:embed`, load it into CUDA via `cuModuleLoadData`, launch it via `cuLaunchKernel` (11 args via `internal/dynlib`) using pooled scratch arenas for zero-alloc argument packing, and verify GPU-computed results back on CPU.
+
+**Deliverables:**
+* Add Driver API module/launch bindings to `internal/driver`: `cuModuleLoadData`, `cuModuleLoadDataEx` (capturing JIT error log buffer!), `cuModuleUnload`, `cuModuleGetFunction`, `cuLaunchKernel`.
+* Add `internal/pool` (per-P lock-free pool adapted from `go-xla/internal/pool`) and `internal/arena` (power-of-2 bump-allocator scratch arenas adapted from `go-xla/pjrt/arena.go`) to pack `cuLaunchKernel` parameter buffers / `kernelParams` arrays with zero heap allocations on the hot path.
+* Create initial bootstrap kernel in `kernels/gomlx/bootstrap.cu` (e.g., `add_f32` and `neg_f32`, Apache-2.0) and a simple `go generate` / shell script invoking `nvcc --ptx -arch=compute_75` (using CUDA 12.x `nvcc` when available for maximum driver backward compatibility) to emit `internal/ptx/gen_bootstrap.ptx`.
+* Implement `internal/ptx` module/function cache (lazily loads embedded PTX once per device context, caches `CUfunction` handles, unloads `CUmodule`s on `Backend.Finalize()`).
+* Implement the first single-op kernel launcher (e.g., `Add` for `Float32` — same-shape element-wise) and wire it into `Builder` / `Function` / `Executable` for a 1-op computation (`Parameter` + `Add` + `Return`).
+
+**Verification / Exit Criteria:**
+* `CGO_ENABLED=0 go test -v -race ./internal/pool ./internal/arena ./internal/ptx ./...` passes:
+  * Direct kernel test launches `add_f32` on vectors of various sizes (1, 7, 255, 256, 257, 1M elements — verifying grid/block boundary math and tail guards).
+  * Benchmark confirms `internal/arena` kernel-param packing does 0 allocs/op.
+  * End-to-end `Builder` → `Compile()` → `Execute()` computes `y = Add(x0, x1)` on GPU and matches expected CPU values.
+  * **`backendtest.TestFinalize`** now executes *without skipping* (it uses `Add` on `Float32`) and passes both `PostFinalizeErrors` and `ConcurrentExecuteAndFinalize` under `-race`!
+
+---
+
+### Milestone 5 — Multi-Op Graph Execution on GPU (2+ Ops, Constants, Intermediates & Donation)
+**Goal:** Execute a complete multi-op computation graph entirely on GPU (keeping intermediate buffers in VRAM with zero host round-trips between ops), with constants, multi-output returns, parameter validation, buffer donation, and automatic intermediate reclamation.
+
+**Deliverables:**
+* Complete the core graph IR & runtime executor (`builder.go`, `executable.go`):
+  * Graph nodes for `Parameter`, `Constant`, `ConstantFromBuffer` (`donate` and `share` modes), plus at least 2 real GPU ops (e.g., `Add` and `Neg`, plus `Mul` or `Identity`).
+  * Shape inference via `compute/shapeinference` during graph build (`Builder.OpShape`, `Function.Shape`).
+  * Reference-counted / liveness-planned intermediate VRAM lifetime management: intermediate GPU buffers produced by op 1 and consumed by op 2 stay on GPU, are never copied to host, and are freed (or returned to pool) immediately after their last consumer finishes on `computeStream`.
+  * Proper input validation (`WrongNumberOfParameters`, `IncompatibleParameters` shape/dtype mismatch).
+  * Input buffer donation (`donate []bool`): donated input buffers are marked consumed/invalidated after `Execute()` (even on error, per `compute.Executable` contract) and eligible for in-place reuse when shapes/dtypes match and no other node reads them.
+  * Constants uploaded to VRAM once (or lazily cached per device on `Executable`) rather than re-uploaded on every `Execute()`.
+  * Single stream synchronization at output materialization / `ToFlatData` (multiple ops enqueue asynchronously back-to-back onto `computeStream`).
+
+**Verification / Exit Criteria:**
+* Multi-op graph tests pass (`y = Neg(Add(x, c))`, diamond DAGs, multi-output graphs, repeated `Execute()` calls reusing one `Executable`, donated input reuse loops).
+* **`backendtest.TestExec`** passes completely (`CompileAndExecute`, `WrongNumberOfParameters`, `IncompatibleParameters`, `ConstantFromBuffer` share & donate).
+* **`backendtest.TestFinalize`** passes under `-race`.
+* Memory-leak check over repeated multi-op executions confirms zero VRAM growth (all intermediates freed).
+
+---
+
+### Milestone 6 — Iterative Compliance Bring-Up (`../compute/support/backendtest`)
+**Goal:** Incrementally implement all standard, dynamic, and fused operations until `backendtest.RunAll(t, backend, nil)` passes across all target dtypes (`Float32`, `Float64`, `Float16`, `BFloat16`, `Int8/16/32/64`, `Uint8/16/32/64`, `Bool`, and `Complex64/128` where applicable).
+
+Each sub-milestone unlocks specific compliance test suites in `compute/support/backendtest/` and can be merged/verified independently:
+
+#### 6a. Kernel Build Pipeline & `candle-kernels` Provenance Setup
+* Set up reproducible `nvcc` build tooling (`Makefile` / `scripts/build_kernels.sh` + CI workflow) compiling `.cu` → fatbin/PTX (targeting `compute_75`/`compute_80` PTX + optional native SASS) into `internal/ptx/`.
+* Establish `kernels/candle/` (with upstream `LICENSE`, per-file derivative headers, and `THIRD_PARTY_NOTICES.md` updates strictly following [`docs/LicenceAndAttributionPlan.md`](./LicenceAndAttributionPlan.md)).
+* Standardize Go kernel dispatch helpers (dtype → kernel symbol mapping, strided/broadcast metadata packing, grid/block calculation).
+
+#### 6b. Unary, Binary, Cast, Bitcast & Barrier Ops
+* **Ops:**
+  * Unary: `Abs`, `Ceil`, `Clz`, `Cos`, `Erf`, `Exp`, `Expm1`, `Floor`, `Log`, `Log1p`, `Logistic`, `Neg`, `Round`, `Rsqrt`, `Sign`, `Sin`, `Sqrt`, `Tanh`, `LogicalNot`, `BitwiseNot`, `BitCount`, `IsFinite`, `IsNaN`, `Conj`, `Real`, `Imag`.
+  * Binary (including compile-time scalar & dim-1 broadcasting): `Add`, `Sub`, `Mul`, `Div`, `Pow`, `Rem`, `Atan2`, `Min`, `Max`, `Clamp`, `Complex`, `Equal`/`NotEqual`/`Greater*`/`Less*` (+ `*TotalOrder` variants handling `-0.0` and `NaN` bit-order!), `LogicalAnd/Or/Xor`, `BitwiseAnd/Or/Xor`, `ShiftLeft`, `ShiftRightArithmetic`, `ShiftRightLogical`.
+  * Type & control: `ConvertDType`, `Bitcast`, `Identity`, `Where`, `OptimizationBarrier`, `SchedulingBarrier`.
+* **Compliance Targets:** `TestUnaryOps`, `TestBinaryOps`, `TestConvertDType`, `TestBitcast`, `TestBarriers`, `TestSpecialOps/{Identity,Where,Clamp}`.
+
+#### 6c. Shape Manipulation, Slicing & Indexing Ops
+* **Ops:** `Reshape` (zero-copy alias or D2D copy), `Transpose`, `BroadcastInDim`, `Slice`, `Concatenate`, `Pad` (edge, interior, and negative cropping), `Reverse`, `Iota`, `Gather`, `ScatterSum`, `ScatterMax`, `ScatterMin`, `DynamicSlice`, `DynamicUpdateSlice`.
+* **Compliance Targets:** `TestSpecialOps/{Reshape,Transpose,BroadcastInDim,Slice,Concatenate,Pad,Reverse,Iota,Gather,Scatter,DynamicSlice,DynamicUpdateSlice}`.
+
+#### 6d. Reductions, Scans & Random Number Generation
+* **Ops:** `ReduceSum`, `ReduceMax`, `ReduceMin`, `ReduceProduct`, `ReduceBitwiseAnd/Or/Xor`, `ReduceLogicalAnd/Or/Xor`, `ArgMinMax`, `CumSum`, `CumMax`, `RNGBitGenerator` (portable `RNGPhilox` / `RNGThreeFry` / `RNGSplitMix64` CUDA kernels matching `compute`'s bit-exact state shapes).
+* **Compliance Targets:** `TestSpecialOps/{Reduce,ReduceBitwise,ReduceLogical,ArgMinMax,CumSum,CumMax,RNGBitsGenerator}`.
+
+#### 6e. Linear Algebra (`DotGeneral`) via Pure-Go `libcublas.so`
+* Implement `internal/cublas` loading `libcublas.so.13` / `libcublas.so.12` / `libcublas.so` via `internal/dynlib`:
+  * `cublasCreate_v2`, `cublasDestroy_v2`, `cublasSetStream_v2`, `cublasGemmEx`, `cublasGemmStridedBatchedEx` (and `cublasCgemm`/`cublasZgemm` or `GemmEx` for complex types).
+* Implement `DotGeneral` canonicalization:
+  * Collapse/transpose batch, cross, and contracting axes into `[B, M, K] × [B, K, N] → [B, M, N]` (avoiding copies whenever operands are already contiguous or simple 2D transposes, using row-major ↔ column-major identity $C^T = B^T A^T$).
+  * Support `Float32`, `Float64`, `Float16`, `BFloat16` (with `CUBLAS_COMPUTE_32F` accumulation for numerical stability and Tensor Core throughput), plus integer fallback kernel when `DotGeneral` is invoked on integer dtypes.
+* **Compliance Targets:** `TestDotGeneral`, `BenchmarkDotGeneral`.
+
+#### 6f. Convolutions, Windowing, BatchNorm & FFT
+* **Ops:**
+  * `ConvGeneral` (1D/2D/3D, strides, dilations, padding, feature/batch groups): implement via GPU `im2col` / `col2im` + cuBLAS GEMM (fast, general, clean); optimize common 1×1 / direct cases later.
+  * `ReduceWindow` (Max/Min/Sum/Product pooling), `SelectAndScatterMax`, `SelectAndScatterMin`.
+  * `BatchNormForInference`, `BatchNormForTraining`, `BatchNormGradient`.
+  * `FFT` (either via Pure-Go `libcufft.so` binding or custom radix-2/Bluestein CUDA kernel; cleanly return `ErrNotImplemented` if deferred).
+* **Compliance Targets:** `TestConvGeneral`, `TestSpecialOps/{ReduceWindow,SelectAndScatter,BatchNorm}`, `BenchmarkConvGeneral`.
+
+#### 6g. Dynamic Shapes & Functions / Control Flow
+* Enable `Capabilities.DynamicShapes = compute.DynamicShapesNative`, `DynamicAxes = true`, `DynamicDimDType = dtypes.Int64`.
+* Implement runtime axis binding & validation (including `#`-prefixed generated axis unification and zero-size dynamic folding):
+  * `DynamicShape`, `DynamicDimensionSize`, `DynamicReshape`, `DynamicBroadcastInDim`, `DynamicIota`, `DynamicPad`, `NonZero`.
+* Implement `Functions` (`Capabilities.Functions = true`): `NewFunction`, `Closure`, `Call`, `If`, `While`, `Sort` (radix/bitonic GPU fast path for standard `<`/`>` comparators; general closure fallback or `ErrNotImplemented` for arbitrary comparators).
+* **Compliance Targets:** `TestDynamicOps`, `TestDataDependentOps`, `TestFunctions`, `TestSpecialOps/{DynamicReshape,DynamicBroadcastInDim,DynamicIota,DynamicPad}`.
+
+#### 6h. Fused & Quantized Macro-Ops (`compute.FusedOps`, `kernels/ggml/`)
+* Set up `kernels/ggml/` with provenance headers & `THIRD_PARTY_NOTICES.md` entries (see [`docs/LicenceAndAttributionPlan.md`](./LicenceAndAttributionPlan.md)).
+* Implement high-impact `FusedOps` (GoMLX automatically picks these up via `internal/graphbridge`, falling back cleanly on any unsupported option combination):
+  1. `FusedActivation` & `FusedActivationVJP` (`Relu`, `Sigmoid`, `HardSigmoid`, `LeakyRelu`, `Selu`, `Silu`, `HardSwish`, `Tanh`, `Gelu`, `GeluApproximate`, `SwiGLU`).
+  2. `FusedSoftmax` (warp-shuffle online softmax in FP32 accumulation for FP32/FP64/FP16/BF16).
+  3. `FusedLayerNorm` & `FusedLayerNormVJP` (Welford/two-pass warp-reduction kernel).
+  4. `FusedDense` & `FusedDenseVJP` (cuBLAS / cuBLASLt GEMM + fused bias & activation epilogue).
+  5. `FusedTopK` (warp/block top-k selection).
+  6. `FusedScaledDotProductAttention` & `FusedScaledDotProductAttentionVJP` (FlashAttention-style tiled online-softmax kernel supporting BHSD & BSHD, GQA, causal/padding/additive masks, FP32/FP16/BF16).
+  7. `QuantizedGather` & `FusedQuantizedDense` / `FusedQuantizedDenseVJP` — supporting:
+     * `QuantGGML` (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, paired `Q8_0`/`Q8_K` activations — leveraging `ggml-cuda` DP4A/MMVQ/MMQ kernels).
+     * `QuantLinear` (Int2/Uint2/Int4/Uint4/Int8/Uint8 + `PackedDType`, per-tensor / per-channel / block-wise scales & zero-points).
+     * `QuantNF4` (4-bit NormalFloat QLoRA table).
+* **Compliance Targets:** `TestFusedOps` (including `quantized_dense`, `quantized_dense_ggml`, `quantized_dense_vjp`, `quantized_gather`, `fused_activation`), `backendtest.RunAllBenchmarks`.
+
+---
+
+### Milestone 7 — Real Model Parity & Performance Optimization (`../go-huggingface/modeltests`)
+**Goal:** Run real Transformer, GGUF quantized, and Time-Series models end-to-end on `"cuda"`, verify numerical parity against PyTorch and `llama.cpp` golden references in `../go-huggingface/modeltests`, and optimize throughput & latency against `xla:cuda` and `onnx:cuda`.
+
+#### 7a. Model Parity Progression
+Run `go-huggingface/modeltests` incrementally (using `-backends="cuda"` and comparing side-by-side with `-backends="cuda;xla:cuda;go"`):
+1. **Small FP32 SafeTensors Embedders (`-max_tier=small -tag=safetensors`):**
+   * `baai-bge-small-en-v1.5` & `sentence-transformers-all-minilm-l6-v2` (`embed_single`, `embed_batch` with dynamic sequence lengths & padding masks).
+2. **Small GGUF Quantized Embedders (`-tag=gguf`):**
+   * `bge-base-en-v1.5-gguf` (`Q4_0`) and `minilm-l6-v2-gguf` (all 13 quants: `Q2_K`, `Q3_K_*`, `Q4_0`, `Q4_K_*`, `Q5_0`, `Q5_K_*`, `Q6_K`, `Q8_0`, `F16`) — verifies quantized CUDA kernels match `llama.cpp` within cosine similarity & max-abs tolerances.
+3. **Time-Series Forecasting (`-tag=timeseries`):**
+   * `timestral` (`28m`, `123m`).
+4. **Medium/Large BF16 Generative LLMs & Embedders:**
+   * `qwen3.5-4b` (BF16, hybrid Gated DeltaNet + full attention: `prefill_logits`, `kvcache_parity`, `teacher_forced_generate`).
+   * `gemma4-e4b` (BF16, sliding-window attention, logit softcap).
+   * `kalm-gemma3-12b` (large BF16 embedder — stress-tests VRAM usage and weight residency).
+
+#### 7b. Performance Optimization Passes
+Guided by `backendtest.RunAllBenchmarks`, `modeltests` timing/memory summary tables, and `nsys` / CUDA event profiling:
+1. **VRAM Memory Pool (`internal/mempool`):** Replace raw per-op `cuMemAlloc_v2`/`cuMemFree_v2` (which globally synchronize the GPU!) with CUDA's stream-ordered allocator (`cuMemAllocAsync` / `cuMemFreeAsync` + `cuMemPoolSetAttribute` release threshold) or a size-bucketed caching sub-allocator, plus a pinned host staging pool for H2D/D2H transfers.
+2. **CUDA Graph Capture & Replay:** For executables invoked repeatedly with the same concrete input shapes (especially autoregressive LLM decode steps where batch=1, seq=1), capture the `computeStream` launch sequence via `cuStreamBeginCapture_v2` → `cuGraphInstantiateWithFlags` → `cuGraphLaunch` (caching graphs per shape key and invalidating cleanly on `Executable.Finalize()`). Eliminates Go-to-driver launch overhead on dozens of small glue ops.
+3. **Buffer Aliasing & In-Place Ops:** Zero-copy `Reshape` / `Bitcast` / `Identity` / trivial `Slice` views (with ref-counted underlying `CUdeviceptr`), and in-place execution on donated buffers (`donate[i] == true`) or dead intermediates.
+4. **Hot-Path Kernel Tuning:**
+   * Upgrade `FusedDense` to `cublasLtMatmul` with fused bias + activation epilogues where supported.
+   * Tune `FusedQuantizedDense` split between low-batch decode (GGML `mmvq` warp-specialized matvec) and prefill (GGML `mmq` Tensor Core DP4A/MMA tiled matmul).
+   * Tune FlashAttention tile sizes and BF16/FP16 Tensor Core paths for prefill vs. single-token KV-cache decode.
+   * Enable `Capabilities.PreferConstantsForVariables` / `SharedConstants` evaluation where beneficial so model weights stay pinned in VRAM without redundant copies across dynamic-shape graphs.
+5. **Dual-Stream Overlap & Weight Offloading Prep:** Verify async H2D prefetching on `copyStream` overlapped with compute on `computeStream` using events, preparing the clean hook for future host-RAM/SSD streaming of >VRAM models.
+
+**Verification / Exit Criteria:**
+* All targeted `go-huggingface/modeltests` pass numerical parity checks on `"cuda"`.
+* `backendtest.RunAllBenchmarks` and `modeltests` throughput (passages/s, prefill tok/s, decode tok/s) and peak VRAM/RSS are documented and competitive with `xla:cuda` (and ahead on startup time, dynamic-shape latency, and GGUF quantized models).
+
+---
+
+## 4. Confirmed Decisions & Hardware Notes
+
+1. **Package Layout & Registration:** Root package is `package cudabackend` (matching `compute-onnx`'s `package onnxbackend`), registering `"cuda"` in `init()` so `import _ "github.com/gomlx/compute-cuda"` enables `GOMLX_BACKEND="cuda"`.
+2. **Contained Pure-Go FFI (`internal/dynlib`):** Use `github.com/ebitengine/purego` (`v0.11+`) for now, strictly isolated inside `internal/dynlib` so replacing it with a future Go standard FFI mechanism requires touching only one internal package.
+3. **Low-Latency Calls & Arena Pools:** Pair pinned OS-thread CUDA primary context execution with per-P lock-free scratch arena pools (`internal/pool` + `internal/arena`, modeled after `../go-xla/internal/pool` and `../go-xla/pjrt/arena.go`) to keep per-kernel `cuLaunchKernel` / `cublasGemm*` call overhead minimal and allocation-free.
+4. **Broad GPU Compatibility (RTX 2080 Ti `sm_75`+ and older):**
+   * Target `compute_75` PTX (compiled with CUDA 12.x `nvcc` for baseline PTX ISA backward compatibility) so Turing (`sm_75`, e.g., RTX 2080 Ti) works out of the box alongside Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_120`).
+   * Dispatch hardware-specific features dynamically via queried compute capability: native `BFloat16` and Ampere+ Tensor Core / FlashAttention kernels on `cc >= 80`, with transparent `bf16 ↔ f32` software adaptation (or clean `ErrNotImplemented` fallback where appropriate) on `sm_75` and older GPUs.
+   * Local workstation: **NVIDIA GeForce RTX 5090 (`sm_120`, 32 GiB, Driver 615.71)** with both CUDA 12.4 (`/usr/bin/nvcc`, supports `sm_50`–`sm_90`) and CUDA 13.3 (`/usr/local/cuda/bin/nvcc`, supports `sm_75`–`sm_121`) available for testing both baseline PTX compatibility and native Blackwell SASS.
+
+---
+
+## 5. Design Decisions Log
+
+Record non-trivial questions encountered during autonomous implementation, the options considered, and the chosen decision for later review.
+
+### D1 (Milestone 1): `backendtest.RunAll` gating before graph compilation exists
+* **Question:** `backendtest.TestExec` (`WrongNumberOfParameters`, `IncompatibleParameters`) ignores errors from `Parameter`/`Compile` and assumes any backend running `RunAll` returns a non-nil `compute.Executable`, panicking on a dummy skeleton where `Compile()` returns `ErrNotImplemented`.
+* **Options:**
+  1. Modify `../compute/support/backendtest/exec.go` to check `SkipIfMissing(..., OpTypeParameter)`.
+  2. Gate `TestCompliance` in `backend_test.go` on `b.Capabilities().Operations[compute.OpTypeParameter]`, so `backendtest.RunAll` skips cleanly during Milestones 1–3 and activates automatically in Milestone 4.
+* **Decision:** Option 2. Keeps changes strictly inside `compute-cuda` without touching `../compute`, while `TestFinalize` and all unit tests run directly from Milestone 1.
+
+### D2 (Milestone 1): Running both `CGO_ENABLED=0` tests and `-race` tests
+* **Question:** Go's `-race` detector requires CGo (`CGO_ENABLED=1`), so `CGO_ENABLED=0 go test -race` is rejected by the Go toolchain.
+* **Decision:** Verify every milestone with **both** `CGO_ENABLED=0 go test ./...` (proving Pure-Go build/execution with zero CGo) and `go test -race ./...` (proving concurrency safety under the race detector).
+
+### D3 (Milestone 1): Backend configuration string syntax
+* **Question:** What config format should `New(config string)` accept?
+* **Options:** Bare integer (`"0"`), key-value pairs (`"device=0"`), or matching sibling backends (`compute-onnx` / `go-darwinml` comma/semicolon-separated options).
+* **Decision:** Comma/semicolon-separated `key=value` options (starting with `device=<N>`, default `0`), tolerating an optional leading `"cuda:"` prefix and rejecting unknown keys with a clear usage error.
+

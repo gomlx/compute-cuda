@@ -2,9 +2,22 @@
 
 ## Project Overview
 
-`github.com/gomlx/compute-cuda` provides a Pure-Go (`CGO_ENABLED=0`) direct **CUDA** compute backend implementation for [GoMLX](https://github.com/gomlx/gomlx) / [`github.com/gomlx/compute`](https://github.com/gomlx/compute).
+`github.com/gomlx/compute-cuda` provides a Pure-Go (`CGO_ENABLED=0`) direct **CUDA** compute backend implementation (`package cudabackend`, registered as `"cuda"`) for [GoMLX](https://github.com/gomlx/gomlx) / [`github.com/gomlx/compute`](https://github.com/gomlx/compute).
 
-See [`docs/Plan.md`](../docs/Plan.md) for the high-level architecture brief and [`docs/LicenceAndAttributionPlan.md`](../docs/LicenceAndAttributionPlan.md) for licensing and third-party kernel attribution rules.
+See [`docs/Plan.md`](../docs/Plan.md) for the phased architecture & implementation plan (including the Design Decisions Log in Section 5) and [`docs/LicenceAndAttributionPlan.md`](../docs/LicenceAndAttributionPlan.md) for licensing and third-party kernel attribution rules.
+
+### Build & Test Commands
+
+Verify every change with **both** Pure-Go and race-detector test runs:
+```bash
+CGO_ENABLED=0 go test -v ./...
+go test -race ./...
+```
+
+### Package Layout
+
+- Root package `cudabackend` (`backend.go`, `builder.go`, `executable.go`, `backend_test.go`): implements `compute.Backend`, registers `"cuda"` in `init()`, embeds `notimplemented.Builder`/`Function`, and coordinates teardown via `xsync.Lifecycle` and `xsync.WeakTracker`.
+- `internal/dynlib` (planned Milestone 2): isolates all `github.com/ebitengine/purego` dynamic-loading usage behind a minimal internal wrapper so it can be swapped cleanly for a future Go standard FFI mechanism.
 
 ### Related Repositories (including this one)
 
