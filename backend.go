@@ -241,6 +241,14 @@ func New(config string) (compute.Backend, error) {
 			compute.OpTypeRNGBitGenerator:  true,
 			// Linear algebra
 			compute.OpTypeDotGeneral: true,
+			// Convolutions, windowing & batch normalization
+			compute.OpTypeConvGeneral:           true,
+			compute.OpTypeReduceWindow:          true,
+			compute.OpTypeSelectAndScatterMax:   true,
+			compute.OpTypeSelectAndScatterMin:   true,
+			compute.OpTypeBatchNormForInference: true,
+			compute.OpTypeBatchNormForTraining:  true,
+			compute.OpTypeBatchNormGradient:     true,
 		},
 		RNGAlgorithms: map[compute.RNGAlgorithm]bool{
 			compute.RNGDefault:    true,

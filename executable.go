@@ -564,6 +564,145 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 				nodeBufs[node.id] = outBuf
 				owned[node.id] = true
 
+			case node.opType == compute.OpTypeConvGeneral:
+				inBuf := nodeBufs[node.inputs[0].id]
+				kBuf := nodeBufs[node.inputs[1].id]
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execConvGeneralInContext(node, inBuf, kBuf, outBuf, deviceNum, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeReduceWindow:
+				inBuf := nodeBufs[node.inputs[0].id]
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execReduceWindowInContext(node, inBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeSelectAndScatterMax || node.opType == compute.OpTypeSelectAndScatterMin:
+				opBuf := nodeBufs[node.inputs[0].id]
+				srcBuf := nodeBufs[node.inputs[1].id]
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execSelectAndScatterInContext(node, opBuf, srcBuf, outBuf, stream); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeBatchNormForInference:
+				outBuf, err := b.newDeviceBufferLocked(deviceNum, node.shape)
+				if err != nil {
+					return err
+				}
+				if err := e.execBatchNormInferInContext(
+					node,
+					nodeBufs[node.inputs[0].id],
+					nodeBufs[node.inputs[1].id],
+					nodeBufs[node.inputs[2].id],
+					nodeBufs[node.inputs[3].id],
+					nodeBufs[node.inputs[4].id],
+					outBuf, stream,
+				); err != nil {
+					_ = outBuf.finalizeLocked()
+					return err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+
+			case node.opType == compute.OpTypeBatchNormForTraining:
+				outNorm, err := b.newDeviceBufferLocked(deviceNum, node.multiOutputs[0].shape)
+				if err != nil {
+					return err
+				}
+				outMean, err := b.newDeviceBufferLocked(deviceNum, node.multiOutputs[1].shape)
+				if err != nil {
+					_ = outNorm.finalizeLocked()
+					return err
+				}
+				outVar, err := b.newDeviceBufferLocked(deviceNum, node.multiOutputs[2].shape)
+				if err != nil {
+					_ = outNorm.finalizeLocked()
+					_ = outMean.finalizeLocked()
+					return err
+				}
+				if err := e.execBatchNormTrainInContext(
+					node,
+					nodeBufs[node.inputs[0].id],
+					nodeBufs[node.inputs[1].id],
+					nodeBufs[node.inputs[2].id],
+					outNorm, outMean, outVar, stream,
+				); err != nil {
+					_ = outNorm.finalizeLocked()
+					_ = outMean.finalizeLocked()
+					_ = outVar.finalizeLocked()
+					return err
+				}
+				outBufs := []*Buffer{outNorm, outMean, outVar}
+				for i, proj := range node.multiOutputs {
+					if !e.isOutput[proj.id] && e.lastUse[proj.id] < 0 {
+						_ = outBufs[i].finalizeLocked()
+						continue
+					}
+					nodeBufs[proj.id] = outBufs[i]
+					owned[proj.id] = true
+				}
+
+			case node.opType == compute.OpTypeBatchNormGradient:
+				gradX, err := b.newDeviceBufferLocked(deviceNum, node.multiOutputs[0].shape)
+				if err != nil {
+					return err
+				}
+				gradScale, err := b.newDeviceBufferLocked(deviceNum, node.multiOutputs[1].shape)
+				if err != nil {
+					_ = gradX.finalizeLocked()
+					return err
+				}
+				gradOffset, err := b.newDeviceBufferLocked(deviceNum, node.multiOutputs[2].shape)
+				if err != nil {
+					_ = gradX.finalizeLocked()
+					_ = gradScale.finalizeLocked()
+					return err
+				}
+				if err := e.execBatchNormGradInContext(
+					node,
+					nodeBufs[node.inputs[0].id],
+					nodeBufs[node.inputs[1].id],
+					nodeBufs[node.inputs[2].id],
+					nodeBufs[node.inputs[3].id],
+					nodeBufs[node.inputs[4].id],
+					gradX, gradScale, gradOffset, stream,
+				); err != nil {
+					_ = gradX.finalizeLocked()
+					_ = gradScale.finalizeLocked()
+					_ = gradOffset.finalizeLocked()
+					return err
+				}
+				outBufs := []*Buffer{gradX, gradScale, gradOffset}
+				for i, proj := range node.multiOutputs {
+					if !e.isOutput[proj.id] && e.lastUse[proj.id] < 0 {
+						_ = outBufs[i].finalizeLocked()
+						continue
+					}
+					nodeBufs[proj.id] = outBufs[i]
+					owned[proj.id] = true
+				}
+
 			default:
 				return errors.Wrapf(compute.ErrNotImplemented, "backend %q: Executable.Execute op %s", BackendName, node.opType)
 			}

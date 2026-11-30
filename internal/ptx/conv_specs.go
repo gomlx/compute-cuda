@@ -1,0 +1,85 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+package ptx
+
+// MaxSpatialRank is the maximum spatial dimensionality supported by ConvGeneral kernels.
+const MaxSpatialRank = 6
+
+// Im2ColSpec matches struct Im2ColSpec in kernels/gomlx/conv_pool_bn.cu.
+type Im2ColSpec struct {
+	OutSpatialDims   [MaxSpatialRank]uint64
+	KSpatialDims     [MaxSpatialRank]uint64
+	InSpatialDims    [MaxSpatialRank]uint64
+	InSpatialStrides [MaxSpatialRank]uint64
+	Strides          [MaxSpatialRank]uint64
+	PadLow           [MaxSpatialRank]int64
+	InDilations      [MaxSpatialRank]uint64
+	KDilations       [MaxSpatialRank]uint64
+	InBatchStride    uint64
+	InChanStride     uint64
+	BatchOut         uint64
+	OutSpSize        uint64
+	KSpSize          uint64
+	CInPerGroup      uint64
+	SpatialRank      uint32
+	ChanGroups       uint32
+}
+
+// ConvDirectSpec matches struct ConvDirectSpec in kernels/gomlx/conv_pool_bn.cu.
+type ConvDirectSpec struct {
+	OutDims           [MaxBroadcastRank]uint64
+	InStrides         [MaxBroadcastRank]uint64
+	KStrides          [MaxBroadcastRank]uint64
+	InSpDims          [MaxSpatialRank]uint64
+	KSpDims           [MaxSpatialRank]uint64
+	Strides           [MaxSpatialRank]uint64
+	PadLow            [MaxSpatialRank]int64
+	InDilations       [MaxSpatialRank]uint64
+	KDilations        [MaxSpatialRank]uint64
+	KSpSize           uint64
+	KInChans          uint64
+	OutBatchSize      uint64
+	OutChansPerCGroup uint64
+	OutChansPerBGroup uint64
+	Rank              uint32
+	SpatialRank       uint32
+	InBatchAxis       uint32
+	InChanAxis        uint32
+	KInChanAxis       uint32
+	KOutChanAxis      uint32
+	OutBatchAxis      uint32
+	OutChanAxis       uint32
+	InSpAxes          [MaxSpatialRank]uint32
+	KSpAxes           [MaxSpatialRank]uint32
+	OutSpAxes         [MaxSpatialRank]uint32
+	ChanGroups        uint32
+	BatchGroups       uint32
+}
+
+// ReduceWindowSpec matches struct ReduceWindowSpec in kernels/gomlx/conv_pool_bn.cu.
+type ReduceWindowSpec struct {
+	OutDims       [MaxBroadcastRank]uint64
+	InDims        [MaxBroadcastRank]uint64
+	InStrides     [MaxBroadcastRank]uint64
+	WinDims       [MaxBroadcastRank]uint64
+	Strides       [MaxBroadcastRank]uint64
+	BaseDilations [MaxBroadcastRank]uint64
+	WinDilations  [MaxBroadcastRank]uint64
+	PadLow        [MaxBroadcastRank]int64
+	WinSize       uint64
+	Rank          uint32
+	Op            uint32
+}
+
+// SelectAndScatterSpec matches struct SelectAndScatterSpec in kernels/gomlx/conv_pool_bn.cu.
+type SelectAndScatterSpec struct {
+	SrcDims   [MaxBroadcastRank]uint64
+	OpDims    [MaxBroadcastRank]uint64
+	OpStrides [MaxBroadcastRank]uint64
+	WinDims   [MaxBroadcastRank]uint64
+	Strides   [MaxBroadcastRank]uint64
+	PadLow    [MaxBroadcastRank]int64
+	WinSize   uint64
+	Rank      uint32
+	IsMin     uint32
+}

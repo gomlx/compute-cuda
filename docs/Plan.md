@@ -233,7 +233,7 @@ Each sub-milestone unlocks specific compliance test suites in `compute/support/b
   * Support `Float32`, `Float64`, `Float16`, `BFloat16` (with `CUBLAS_COMPUTE_32F` accumulation for numerical stability and Tensor Core throughput), plus integer fallback kernel when `DotGeneral` is invoked on integer dtypes.
 * **Compliance Targets:** `TestDotGeneral`, `BenchmarkDotGeneral`.
 
-#### 6f. Convolutions, Windowing, BatchNorm & FFT
+#### 6f. Convolutions, Windowing, BatchNorm & FFT ✅ (Done)
 * **Ops:**
   * `ConvGeneral` (1D/2D/3D, strides, dilations, padding, feature/batch groups): implement via GPU `im2col` / `col2im` + cuBLAS GEMM (fast, general, clean); optimize common 1×1 / direct cases later.
   * `ReduceWindow` (Max/Min/Sum/Product pooling), `SelectAndScatterMax`, `SelectAndScatterMin`.
@@ -383,6 +383,13 @@ Record non-trivial questions encountered during autonomous implementation, the o
   * `internal/cublas` dynamically binds `libcublas.so.13` → `.12` → `.11` → `.so` via `internal/dynlib` (`cublasGemmEx` [19 args] and `cublasGemmStridedBatchedEx` [23 args]). The cuBLAS handle is created lazily on first `DotGeneral` call (keeping startup fast for non-GEMM workloads), bound to `computeStream`, guarded by `cublasMu` during host enqueue (required since `cublasHandle_t` is not thread-safe), and destroyed in `Backend.Finalize()` before releasing the primary context.
   * Row-major `C = A * B` maps directly to col-major `C^T = B^T * A^T` (`m=N, n=M, k=K`). Checking identity layout while ignoring size-1 axes elides transpose copies for >95% of ML matmuls (`X @ W`, `X @ W^T`, batched `Q @ K^T`, `Attn @ V`), falling back to GPU `strided_copy` only for shuffled axes.
   * Native cuBLAS fast paths cover `F32`, `F64`, `F16` (`CUBLAS_COMPUTE_32F` / `16F`), `BF16` (`cc >= 80`, automatically adapting via F32 upcast/downcast on `cc < 80` RTX 2080 Ti), `Complex64`, and `Complex128`; mixed float configs cast through the effective accumulator dtype; integer `DotGeneral` executes via `kernels/gomlx/dot.cu`. All 100+ `TestCompliance/DotGeneral` cases pass with zero skips.
+
+### D13 (Milestone 6f): Hybrid `im2col + cuBLAS` & Direct `ConvGeneral`, Windowing, BatchNorm & Deferred FFT
+* **Question:** How should `ConvGeneral` handle arbitrary axis layouts, channel/batch groups, dilations, and integer dtypes, and should `FFT` be implemented now or deferred?
+* **Decision:**
+  * `ConvGeneral` uses a hybrid GPU pipeline (`kernels/gomlx/conv_pool_bn.cu`): for floating-point `batchGroupCount == 1` convolutions (covering standard, grouped, depthwise, dilated, 1D–3D+ ChannelsFirst/ChannelsLast), a byte-generic `im2col` kernel extracts `[G_c, B*O_sp, C_in_g*K_sp]` directly from arbitrary input axes into cuBLAS batched GEMM (with FP32 accumulation for FP16/BF16 and zero output transpose for ChannelsLast `G_c == 1`). For `batchGroupCount > 1`, integer/complex dtypes, or pre-Ampere BF16, a general direct GPU kernel (`conv_direct_<dtype>`) handles every combination without extra VRAM.
+  * `ReduceWindow`, `SelectAndScatterMax/Min` (first-index tie breaking + CAS atomic accumulation), and `BatchNormForInference`/`Training`/`Gradient` all run natively on GPU; all 72 `TestConvGeneral` cases + windowing/BatchNorm tests pass under `CGO_ENABLED=0` and `-race`.
+  * `FFT` cleanly returns `compute.ErrNotImplemented` for now (not required by any `backendtest` compliance suite or target LLM/embedder/time-series model; `libcufft.so` can be added later via `internal/dynlib` if needed).
 
 
 

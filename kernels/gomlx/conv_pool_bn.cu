@@ -1,0 +1,553 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+//
+// Convolution (im2col + general direct), ReduceWindow, SelectAndScatter, and BatchNorm
+// CUDA kernels for GoMLX. Compiled to compute_75 PTX.
+
+#include "common.cuh"
+#include <limits.h>
+
+#define MAX_SPATIAL_RANK 6
+
+// ============================================================================
+// 1. im2col (arbitrary input axes, 1D-6D spatial, strides, dilations, padding, channel groups)
+//    Output layout: [G_c, B_out * O_sp, C_in_g * K_sp]
+// ============================================================================
+
+struct Im2ColSpec {
+    uint64_t out_spatial_dims[MAX_SPATIAL_RANK];
+    uint64_t k_spatial_dims[MAX_SPATIAL_RANK];
+    uint64_t in_spatial_dims[MAX_SPATIAL_RANK];
+    uint64_t in_spatial_strides[MAX_SPATIAL_RANK];
+    uint64_t strides[MAX_SPATIAL_RANK];
+    int64_t  pad_low[MAX_SPATIAL_RANK];
+    uint64_t in_dilations[MAX_SPATIAL_RANK];
+    uint64_t k_dilations[MAX_SPATIAL_RANK];
+    uint64_t in_batch_stride;
+    uint64_t in_chan_stride;
+    uint64_t batch_out;
+    uint64_t out_sp_size;
+    uint64_t k_sp_size;
+    uint64_t c_in_per_group;
+    uint32_t spatial_rank;
+    uint32_t chan_groups;
+};
+
+#define DEFINE_IM2COL(BYTES, T, ZERO_EXPR)                                                               \
+    extern "C" __global__ void im2col_b##BYTES(                                                          \
+        const T* in, T* col, uint64_t total, Im2ColSpec spec) {                                          \
+        uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                     \
+        if (idx >= total) return;                                                                        \
+        uint64_t k_col = spec.c_in_per_group * spec.k_sp_size;                                           \
+        uint64_t m_col = spec.batch_out * spec.out_sp_size;                                              \
+        uint64_t col_j = idx % k_col;                                                                    \
+        uint64_t tmp = idx / k_col;                                                                      \
+        uint64_t col_i = tmp % m_col;                                                                    \
+        uint64_t g = tmp / m_col;                                                                        \
+        uint64_t b = col_i / spec.out_sp_size;                                                           \
+        uint64_t osp = col_i % spec.out_sp_size;                                                         \
+        uint64_t c_local = col_j / spec.k_sp_size;                                                       \
+        uint64_t ksp = col_j % spec.k_sp_size;                                                           \
+        uint64_t c_in = g * spec.c_in_per_group + c_local;                                               \
+        uint64_t in_off = b * spec.in_batch_stride + c_in * spec.in_chan_stride;                         \
+        bool valid = true;                                                                               \
+        uint64_t rem_o = osp;                                                                            \
+        uint64_t rem_k = ksp;                                                                            \
+        for (int s = static_cast<int>(spec.spatial_rank) - 1; s >= 0; --s) {                             \
+            uint64_t o_coord = rem_o % spec.out_spatial_dims[s];                                         \
+            rem_o /= spec.out_spatial_dims[s];                                                           \
+            uint64_t k_coord = rem_k % spec.k_spatial_dims[s];                                           \
+            rem_k /= spec.k_spatial_dims[s];                                                             \
+            int64_t dil_in_dim = static_cast<int64_t>((spec.in_spatial_dims[s] - 1) * spec.in_dilations[s] + 1); \
+            int64_t pos = static_cast<int64_t>(o_coord * spec.strides[s] + k_coord * spec.k_dilations[s]) - spec.pad_low[s]; \
+            if (pos < 0 || pos >= dil_in_dim) {                                                          \
+                valid = false;                                                                           \
+                break;                                                                                   \
+            }                                                                                            \
+            uint64_t idil = spec.in_dilations[s];                                                        \
+            if (idil > 1) {                                                                              \
+                if (static_cast<uint64_t>(pos) % idil != 0) {                                            \
+                    valid = false;                                                                       \
+                    break;                                                                               \
+                }                                                                                        \
+                pos /= static_cast<int64_t>(idil);                                                       \
+            }                                                                                            \
+            in_off += static_cast<uint64_t>(pos) * spec.in_spatial_strides[s];                           \
+        }                                                                                                \
+        col[idx] = valid ? in[in_off] : ZERO_EXPR;                                                       \
+    }
+
+DEFINE_IM2COL(1,  uint8_t,  0)
+DEFINE_IM2COL(2,  uint16_t, 0)
+DEFINE_IM2COL(4,  uint32_t, 0)
+DEFINE_IM2COL(8,  uint64_t, 0)
+DEFINE_IM2COL(16, double2,  make_double2(0.0, 0.0))
+
+// ============================================================================
+// 2. General Direct Convolution (handles batchGroupCount > 1 and integer/complex dtypes)
+// ============================================================================
+
+struct ConvDirectSpec {
+    uint64_t out_dims[MAX_BCAST_RANK];
+    uint64_t in_strides[MAX_BCAST_RANK];
+    uint64_t k_strides[MAX_BCAST_RANK];
+    uint64_t in_sp_dims[MAX_SPATIAL_RANK];
+    uint64_t k_sp_dims[MAX_SPATIAL_RANK];
+    uint64_t strides[MAX_SPATIAL_RANK];
+    int64_t  pad_low[MAX_SPATIAL_RANK];
+    uint64_t in_dilations[MAX_SPATIAL_RANK];
+    uint64_t k_dilations[MAX_SPATIAL_RANK];
+    uint64_t k_sp_size;
+    uint64_t k_in_chans;
+    uint64_t out_batch_size;
+    uint64_t out_chans_per_cgroup;
+    uint64_t out_chans_per_bgroup;
+    uint32_t rank;
+    uint32_t spatial_rank;
+    uint32_t in_batch_axis;
+    uint32_t in_chan_axis;
+    uint32_t k_in_chan_axis;
+    uint32_t k_out_chan_axis;
+    uint32_t out_batch_axis;
+    uint32_t out_chan_axis;
+    uint32_t in_sp_axes[MAX_SPATIAL_RANK];
+    uint32_t k_sp_axes[MAX_SPATIAL_RANK];
+    uint32_t out_sp_axes[MAX_SPATIAL_RANK];
+    uint32_t chan_groups;
+    uint32_t batch_groups;
+};
+
+#define DEFINE_CONV_DIRECT(SUFFIX, IN_T, ACC_T, ZERO_EXPR, LOAD_EXPR, STORE_EXPR, MUL_ADD_EXPR)          \
+    extern "C" __global__ void conv_direct_##SUFFIX(                                                     \
+        const IN_T* input, const IN_T* kernel, IN_T* output, uint64_t total, ConvDirectSpec spec) {      \
+        uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                     \
+        if (idx >= total) return;                                                                        \
+        uint64_t out_coords[MAX_BCAST_RANK];                                                             \
+        uint64_t rem = idx;                                                                              \
+        for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {                                     \
+            out_coords[d] = rem % spec.out_dims[d];                                                      \
+            rem /= spec.out_dims[d];                                                                     \
+        }                                                                                                \
+        uint64_t b_out = out_coords[spec.out_batch_axis];                                                \
+        uint64_t c_out = out_coords[spec.out_chan_axis];                                                 \
+        uint64_t b_in = b_out;                                                                           \
+        if (spec.batch_groups > 1) {                                                                     \
+            uint64_t sub_b = c_out / spec.out_chans_per_bgroup;                                          \
+            b_in = sub_b * spec.out_batch_size + b_out;                                                  \
+        }                                                                                                \
+        uint64_t c_in_base = 0;                                                                          \
+        if (spec.chan_groups > 1) {                                                                      \
+            uint64_t f_grp = c_out / spec.out_chans_per_cgroup;                                          \
+            c_in_base = f_grp * spec.k_in_chans;                                                         \
+        }                                                                                                \
+        uint64_t in_base = b_in * spec.in_strides[spec.in_batch_axis]                                    \
+                         + c_in_base * spec.in_strides[spec.in_chan_axis];                               \
+        uint64_t k_base = c_out * spec.k_strides[spec.k_out_chan_axis];                                  \
+        uint64_t in_c_stride = spec.in_strides[spec.in_chan_axis];                                       \
+        uint64_t k_c_stride = spec.k_strides[spec.k_in_chan_axis];                                       \
+        ACC_T acc = ZERO_EXPR;                                                                           \
+        for (uint64_t ksp = 0; ksp < spec.k_sp_size; ++ksp) {                                            \
+            uint64_t in_off = in_base;                                                                   \
+            uint64_t k_off = k_base;                                                                     \
+            bool valid = true;                                                                           \
+            uint64_t rk = ksp;                                                                           \
+            for (int s = static_cast<int>(spec.spatial_rank) - 1; s >= 0; --s) {                         \
+                uint64_t k_coord = rk % spec.k_sp_dims[s];                                               \
+                rk /= spec.k_sp_dims[s];                                                                 \
+                uint64_t o_coord = out_coords[spec.out_sp_axes[s]];                                      \
+                int64_t dil_in_dim = static_cast<int64_t>((spec.in_sp_dims[s] - 1) * spec.in_dilations[s] + 1); \
+                int64_t pos = static_cast<int64_t>(o_coord * spec.strides[s] + k_coord * spec.k_dilations[s]) - spec.pad_low[s]; \
+                if (pos < 0 || pos >= dil_in_dim) { valid = false; break; }                              \
+                uint64_t idil = spec.in_dilations[s];                                                    \
+                if (idil > 1) {                                                                          \
+                    if (static_cast<uint64_t>(pos) % idil != 0) { valid = false; break; }                \
+                    pos /= static_cast<int64_t>(idil);                                                   \
+                }                                                                                        \
+                in_off += static_cast<uint64_t>(pos) * spec.in_strides[spec.in_sp_axes[s]];              \
+                k_off += k_coord * spec.k_strides[spec.k_sp_axes[s]];                                    \
+            }                                                                                            \
+            if (!valid) continue;                                                                        \
+            for (uint64_t ci = 0; ci < spec.k_in_chans; ++ci) {                                          \
+                ACC_T iv = LOAD_EXPR(input[in_off + ci * in_c_stride]);                                  \
+                ACC_T kv = LOAD_EXPR(kernel[k_off + ci * k_c_stride]);                                   \
+                acc = MUL_ADD_EXPR(acc, iv, kv);                                                         \
+            }                                                                                            \
+        }                                                                                                \
+        output[idx] = STORE_EXPR(acc);                                                                   \
+    }
+
+#define ID_CAST(x) (x)
+#define SCALAR_FMA(a, b, c) ((a) + (b) * (c))
+__device__ __forceinline__ float2 c64_fma(float2 a, float2 b, float2 c) {
+    return make_float2(a.x + b.x * c.x - b.y * c.y, a.y + b.x * c.y + b.y * c.x);
+}
+__device__ __forceinline__ double2 c128_fma(double2 a, double2 b, double2 c) {
+    return make_double2(a.x + b.x * c.x - b.y * c.y, a.y + b.x * c.y + b.y * c.x);
+}
+
+DEFINE_CONV_DIRECT(f32,  float,    float,    0.0f, ID_CAST,     ID_CAST,     SCALAR_FMA)
+DEFINE_CONV_DIRECT(f64,  double,   double,   0.0,  ID_CAST,     ID_CAST,     SCALAR_FMA)
+DEFINE_CONV_DIRECT(f16,  uint16_t, float,    0.0f, f16_to_f32,  f32_to_f16,  SCALAR_FMA)
+DEFINE_CONV_DIRECT(bf16, uint16_t, float,    0.0f, bf16_to_f32, f32_to_bf16, SCALAR_FMA)
+DEFINE_CONV_DIRECT(i8,   int8_t,   int8_t,   0,    ID_CAST,     ID_CAST,     SCALAR_FMA)
+DEFINE_CONV_DIRECT(i16,  int16_t,  int16_t,  0,    ID_CAST,     ID_CAST,     SCALAR_FMA)
+DEFINE_CONV_DIRECT(i32,  int32_t,  int32_t,  0,    ID_CAST,     ID_CAST,     SCALAR_FMA)
+DEFINE_CONV_DIRECT(i64,  int64_t,  int64_t,  0,    ID_CAST,     ID_CAST,     SCALAR_FMA)
+DEFINE_CONV_DIRECT(u8,   uint8_t,  uint8_t,  0,    ID_CAST,     ID_CAST,     SCALAR_FMA)
+DEFINE_CONV_DIRECT(u16,  uint16_t, uint16_t, 0,    ID_CAST,     ID_CAST,     SCALAR_FMA)
+DEFINE_CONV_DIRECT(u32,  uint32_t, uint32_t, 0,    ID_CAST,     ID_CAST,     SCALAR_FMA)
+DEFINE_CONV_DIRECT(u64,  uint64_t, uint64_t, 0,    ID_CAST,     ID_CAST,     SCALAR_FMA)
+DEFINE_CONV_DIRECT(c64,  float2,   float2,   make_float2(0.0f, 0.0f), ID_CAST, ID_CAST, c64_fma)
+DEFINE_CONV_DIRECT(c128, double2,  double2,  make_double2(0.0, 0.0),  ID_CAST, ID_CAST, c128_fma)
+
+// ============================================================================
+// 3. ReduceWindow (Sum=0, Product=1, Max=2, Min=3)
+// ============================================================================
+
+struct ReduceWindowSpec {
+    uint64_t out_dims[MAX_BCAST_RANK];
+    uint64_t in_dims[MAX_BCAST_RANK];
+    uint64_t in_strides[MAX_BCAST_RANK];
+    uint64_t win_dims[MAX_BCAST_RANK];
+    uint64_t strides[MAX_BCAST_RANK];
+    uint64_t base_dilations[MAX_BCAST_RANK];
+    uint64_t win_dilations[MAX_BCAST_RANK];
+    int64_t  pad_low[MAX_BCAST_RANK];
+    uint64_t win_size;
+    uint32_t rank;
+    uint32_t op;
+};
+
+__device__ __forceinline__ float rw_init_f32(uint32_t op) {
+    if (op == 1) return 1.0f;
+    if (op == 2) return -INFINITY;
+    if (op == 3) return INFINITY;
+    return 0.0f;
+}
+__device__ __forceinline__ float rw_comb_f32(float a, float b, uint32_t op) {
+    if (op == 0) return a + b;
+    if (op == 1) return a * b;
+    if (op == 2) return (isnan(a) || isnan(b)) ? NAN : (a > b ? a : b);
+    return (isnan(a) || isnan(b)) ? NAN : (a < b ? a : b);
+}
+__device__ __forceinline__ double rw_init_f64(uint32_t op) {
+    if (op == 1) return 1.0;
+    if (op == 2) return -static_cast<double>(INFINITY);
+    if (op == 3) return static_cast<double>(INFINITY);
+    return 0.0;
+}
+__device__ __forceinline__ double rw_comb_f64(double a, double b, uint32_t op) {
+    if (op == 0) return a + b;
+    if (op == 1) return a * b;
+    if (op == 2) return (isnan(a) || isnan(b)) ? static_cast<double>(NAN) : (a > b ? a : b);
+    return (isnan(a) || isnan(b)) ? static_cast<double>(NAN) : (a < b ? a : b);
+}
+template <typename T, T MIN_V, T MAX_V>
+__device__ __forceinline__ T rw_init_int(uint32_t op) {
+    if (op == 1) return static_cast<T>(1);
+    if (op == 2) return MIN_V;
+    if (op == 3) return MAX_V;
+    return static_cast<T>(0);
+}
+template <typename T>
+__device__ __forceinline__ T rw_comb_int(T a, T b, uint32_t op) {
+    if (op == 0) return static_cast<T>(a + b);
+    if (op == 1) return static_cast<T>(a * b);
+    if (op == 2) return a > b ? a : b;
+    return a < b ? a : b;
+}
+
+#define DEFINE_REDUCE_WINDOW(SUFFIX, IN_T, ACC_T, LOAD_EXPR, STORE_EXPR, INIT_FN, COMB_FN)               \
+    extern "C" __global__ void reduce_window_##SUFFIX(                                                   \
+        const IN_T* in, IN_T* out, uint64_t total, ReduceWindowSpec spec) {                              \
+        uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                     \
+        if (idx >= total) return;                                                                        \
+        uint64_t out_coords[MAX_BCAST_RANK];                                                             \
+        uint64_t rem = idx;                                                                              \
+        for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {                                     \
+            out_coords[d] = rem % spec.out_dims[d];                                                      \
+            rem /= spec.out_dims[d];                                                                     \
+        }                                                                                                \
+        ACC_T acc = INIT_FN(spec.op);                                                                    \
+        for (uint64_t w = 0; w < spec.win_size; ++w) {                                                   \
+            uint64_t rw = w;                                                                             \
+            uint64_t in_off = 0;                                                                         \
+            bool valid = true;                                                                           \
+            for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {                                 \
+                uint64_t wc = rw % spec.win_dims[d];                                                     \
+                rw /= spec.win_dims[d];                                                                  \
+                int64_t dil_dim = static_cast<int64_t>((spec.in_dims[d] - 1) * spec.base_dilations[d] + 1); \
+                int64_t pos = static_cast<int64_t>(out_coords[d] * spec.strides[d] + wc * spec.win_dilations[d]) - spec.pad_low[d]; \
+                if (pos < 0 || pos >= dil_dim) { valid = false; break; }                                 \
+                uint64_t bd = spec.base_dilations[d];                                                    \
+                if (bd > 1) {                                                                            \
+                    if (static_cast<uint64_t>(pos) % bd != 0) { valid = false; break; }                  \
+                    pos /= static_cast<int64_t>(bd);                                                     \
+                }                                                                                        \
+                in_off += static_cast<uint64_t>(pos) * spec.in_strides[d];                               \
+            }                                                                                            \
+            if (valid) {                                                                                 \
+                acc = COMB_FN(acc, LOAD_EXPR(in[in_off]), spec.op);                                      \
+            }                                                                                            \
+        }                                                                                                \
+        out[idx] = STORE_EXPR(acc);                                                                      \
+    }
+
+DEFINE_REDUCE_WINDOW(f32,  float,    float,  ID_CAST,     ID_CAST,     rw_init_f32, rw_comb_f32)
+DEFINE_REDUCE_WINDOW(f64,  double,   double, ID_CAST,     ID_CAST,     rw_init_f64, rw_comb_f64)
+DEFINE_REDUCE_WINDOW(f16,  uint16_t, float,  f16_to_f32,  f32_to_f16,  rw_init_f32, rw_comb_f32)
+DEFINE_REDUCE_WINDOW(bf16, uint16_t, float,  bf16_to_f32, f32_to_bf16, rw_init_f32, rw_comb_f32)
+
+__device__ __forceinline__ int8_t   rwi_i8(uint32_t op)  { return rw_init_int<int8_t,   SCHAR_MIN, SCHAR_MAX>(op); }
+__device__ __forceinline__ int16_t  rwi_i16(uint32_t op) { return rw_init_int<int16_t,  SHRT_MIN,  SHRT_MAX>(op); }
+__device__ __forceinline__ int32_t  rwi_i32(uint32_t op) { return rw_init_int<int32_t,  INT_MIN,   INT_MAX>(op); }
+__device__ __forceinline__ int64_t  rwi_i64(uint32_t op) { return rw_init_int<int64_t,  LLONG_MIN, LLONG_MAX>(op); }
+__device__ __forceinline__ uint8_t  rwi_u8(uint32_t op)  { return rw_init_int<uint8_t,  0,         UCHAR_MAX>(op); }
+__device__ __forceinline__ uint16_t rwi_u16(uint32_t op) { return rw_init_int<uint16_t, 0,         USHRT_MAX>(op); }
+__device__ __forceinline__ uint32_t rwi_u32(uint32_t op) { return rw_init_int<uint32_t, 0,         UINT_MAX>(op); }
+__device__ __forceinline__ uint64_t rwi_u64(uint32_t op) { return rw_init_int<uint64_t, 0,         ULLONG_MAX>(op); }
+
+DEFINE_REDUCE_WINDOW(i8,  int8_t,   int8_t,   ID_CAST, ID_CAST, rwi_i8,  rw_comb_int<int8_t>)
+DEFINE_REDUCE_WINDOW(i16, int16_t,  int16_t,  ID_CAST, ID_CAST, rwi_i16, rw_comb_int<int16_t>)
+DEFINE_REDUCE_WINDOW(i32, int32_t,  int32_t,  ID_CAST, ID_CAST, rwi_i32, rw_comb_int<int32_t>)
+DEFINE_REDUCE_WINDOW(i64, int64_t,  int64_t,  ID_CAST, ID_CAST, rwi_i64, rw_comb_int<int64_t>)
+DEFINE_REDUCE_WINDOW(u8,  uint8_t,  uint8_t,  ID_CAST, ID_CAST, rwi_u8,  rw_comb_int<uint8_t>)
+DEFINE_REDUCE_WINDOW(u16, uint16_t, uint16_t, ID_CAST, ID_CAST, rwi_u16, rw_comb_int<uint16_t>)
+DEFINE_REDUCE_WINDOW(u32, uint32_t, uint32_t, ID_CAST, ID_CAST, rwi_u32, rw_comb_int<uint32_t>)
+DEFINE_REDUCE_WINDOW(u64, uint64_t, uint64_t, ID_CAST, ID_CAST, rwi_u64, rw_comb_int<uint64_t>)
+
+// ============================================================================
+// 4. SelectAndScatter (Max / Min; ties break to first index; overlapping windows sum)
+// ============================================================================
+
+struct SelectAndScatterSpec {
+    uint64_t src_dims[MAX_BCAST_RANK];
+    uint64_t op_dims[MAX_BCAST_RANK];
+    uint64_t op_strides[MAX_BCAST_RANK];
+    uint64_t win_dims[MAX_BCAST_RANK];
+    uint64_t strides[MAX_BCAST_RANK];
+    int64_t  pad_low[MAX_BCAST_RANK];
+    uint64_t win_size;
+    uint32_t rank;
+    uint32_t is_min;
+};
+
+__device__ __forceinline__ void sas_atomic_add_f32(float* addr, float val) { atomicAdd(addr, val); }
+__device__ __forceinline__ void sas_atomic_add_f64(double* addr, double val) {
+    unsigned long long* a = reinterpret_cast<unsigned long long*>(addr);
+    unsigned long long old = *a, assumed;
+    do {
+        assumed = old;
+        double cur = __longlong_as_double(static_cast<long long>(assumed));
+        unsigned long long next = static_cast<unsigned long long>(__double_as_longlong(cur + val));
+        old = atomicCAS(a, assumed, next);
+    } while (assumed != old);
+}
+__device__ __forceinline__ void sas_atomic_add_f16(uint16_t* base, uint64_t idx, uint16_t val) {
+    float fv = f16_to_f32(val);
+    uint32_t* word = reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(base + idx) & ~uintptr_t(3));
+    uint32_t shift = static_cast<uint32_t>(((reinterpret_cast<uintptr_t>(base + idx) & 3) * 8));
+    uint32_t mask = 0xFFFFu << shift;
+    uint32_t old = *word, assumed;
+    do {
+        assumed = old;
+        uint16_t cur = static_cast<uint16_t>((assumed >> shift) & 0xFFFFu);
+        uint16_t nxt = f32_to_f16(f16_to_f32(cur) + fv);
+        uint32_t next_word = (assumed & ~mask) | (static_cast<uint32_t>(nxt) << shift);
+        old = atomicCAS(word, assumed, next_word);
+    } while (assumed != old);
+}
+__device__ __forceinline__ void sas_atomic_add_bf16(uint16_t* base, uint64_t idx, uint16_t val) {
+    float fv = bf16_to_f32(val);
+    uint32_t* word = reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(base + idx) & ~uintptr_t(3));
+    uint32_t shift = static_cast<uint32_t>(((reinterpret_cast<uintptr_t>(base + idx) & 3) * 8));
+    uint32_t mask = 0xFFFFu << shift;
+    uint32_t old = *word, assumed;
+    do {
+        assumed = old;
+        uint16_t cur = static_cast<uint16_t>((assumed >> shift) & 0xFFFFu);
+        uint16_t nxt = f32_to_bf16(bf16_to_f32(cur) + fv);
+        uint32_t next_word = (assumed & ~mask) | (static_cast<uint32_t>(nxt) << shift);
+        old = atomicCAS(word, assumed, next_word);
+    } while (assumed != old);
+}
+__device__ __forceinline__ void sas_atomic_add_i32(int32_t* addr, int32_t val) { atomicAdd(addr, val); }
+__device__ __forceinline__ void sas_atomic_add_u32(uint32_t* addr, uint32_t val) { atomicAdd(addr, val); }
+__device__ __forceinline__ void sas_atomic_add_i64(int64_t* addr, int64_t val) {
+    atomicAdd(reinterpret_cast<unsigned long long*>(addr), static_cast<unsigned long long>(val));
+}
+__device__ __forceinline__ void sas_atomic_add_u64(uint64_t* addr, uint64_t val) {
+    atomicAdd(reinterpret_cast<unsigned long long*>(addr), static_cast<unsigned long long>(val));
+}
+
+#define DEFINE_SELECT_AND_SCATTER(SUFFIX, T, CMP_T, LOAD_EXPR, ADD_CALL)                                 \
+    extern "C" __global__ void select_and_scatter_##SUFFIX(                                              \
+        const T* operand, const T* source, T* out, uint64_t src_total, SelectAndScatterSpec spec) {      \
+        uint64_t s = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                       \
+        if (s >= src_total) return;                                                                      \
+        uint64_t src_coords[MAX_BCAST_RANK];                                                             \
+        uint64_t rem = s;                                                                                \
+        for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {                                     \
+            src_coords[d] = rem % spec.src_dims[d];                                                      \
+            rem /= spec.src_dims[d];                                                                     \
+        }                                                                                                \
+        bool found = false;                                                                              \
+        CMP_T best_v = static_cast<CMP_T>(0);                                                            \
+        uint64_t best_off = 0;                                                                           \
+        for (uint64_t w = 0; w < spec.win_size; ++w) {                                                   \
+            uint64_t rw = w;                                                                             \
+            uint64_t op_off = 0;                                                                         \
+            bool valid = true;                                                                           \
+            for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {                                 \
+                uint64_t wc = rw % spec.win_dims[d];                                                     \
+                rw /= spec.win_dims[d];                                                                  \
+                int64_t pos = static_cast<int64_t>(src_coords[d] * spec.strides[d] + wc) - spec.pad_low[d]; \
+                if (pos < 0 || pos >= static_cast<int64_t>(spec.op_dims[d])) { valid = false; break; }   \
+                op_off += static_cast<uint64_t>(pos) * spec.op_strides[d];                               \
+            }                                                                                            \
+            if (!valid) continue;                                                                        \
+            CMP_T v = LOAD_EXPR(operand[op_off]);                                                        \
+            if (!found || (spec.is_min ? (v < best_v) : (v > best_v))) {                                 \
+                found = true;                                                                            \
+                best_v = v;                                                                              \
+                best_off = op_off;                                                                       \
+            }                                                                                            \
+        }                                                                                                \
+        if (found) {                                                                                     \
+            T sv = source[s];                                                                            \
+            ADD_CALL;                                                                                    \
+        }                                                                                                \
+    }
+
+DEFINE_SELECT_AND_SCATTER(f32,  float,    float,    ID_CAST,     sas_atomic_add_f32(&out[best_off], sv))
+DEFINE_SELECT_AND_SCATTER(f64,  double,   double,   ID_CAST,     sas_atomic_add_f64(&out[best_off], sv))
+DEFINE_SELECT_AND_SCATTER(f16,  uint16_t, float,    f16_to_f32,  sas_atomic_add_f16(out, best_off, sv))
+DEFINE_SELECT_AND_SCATTER(bf16, uint16_t, float,    bf16_to_f32, sas_atomic_add_bf16(out, best_off, sv))
+DEFINE_SELECT_AND_SCATTER(i32,  int32_t,  int32_t,  ID_CAST,     sas_atomic_add_i32(&out[best_off], sv))
+DEFINE_SELECT_AND_SCATTER(u32,  uint32_t, uint32_t, ID_CAST,     sas_atomic_add_u32(&out[best_off], sv))
+DEFINE_SELECT_AND_SCATTER(i64,  int64_t,  int64_t,  ID_CAST,     sas_atomic_add_i64(&out[best_off], sv))
+DEFINE_SELECT_AND_SCATTER(u64,  uint64_t, uint64_t, ID_CAST,     sas_atomic_add_u64(&out[best_off], sv))
+
+// ============================================================================
+// 5. BatchNorm (Inference, Training, Gradient)
+//    Feature channel c = (idx / inner_stride) % C
+// ============================================================================
+
+#define DEFINE_BATCHNORM(SUFFIX, T, ACC_T, LOAD_EXPR, STORE_EXPR, RSQRT_EXPR)                            \
+    extern "C" __global__ void batchnorm_infer_##SUFFIX(                                                 \
+        const T* x, const T* scale, const T* offset, const T* mean, const T* variance, T* out,           \
+        uint64_t total, uint64_t C, uint64_t inner_stride, float epsilon) {                              \
+        uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                     \
+        if (idx >= total) return;                                                                        \
+        uint64_t c = (idx / inner_stride) % C;                                                           \
+        ACC_T xv = LOAD_EXPR(x[idx]);                                                                    \
+        ACC_T m  = LOAD_EXPR(mean[c]);                                                                   \
+        ACC_T v  = LOAD_EXPR(variance[c]);                                                               \
+        ACC_T sc = LOAD_EXPR(scale[c]);                                                                  \
+        ACC_T of = LOAD_EXPR(offset[c]);                                                                 \
+        ACC_T inv_std = RSQRT_EXPR(v + static_cast<ACC_T>(epsilon));                                     \
+        out[idx] = STORE_EXPR((xv - m) * inv_std * sc + of);                                             \
+    }                                                                                                    \
+                                                                                                         \
+    extern "C" __global__ void batchnorm_train_stats_##SUFFIX(                                           \
+        const T* x, T* out_mean, T* out_var,                                                             \
+        uint64_t outer_size, uint64_t C, uint64_t inner_stride) {                                        \
+        uint64_t c = static_cast<uint64_t>(blockIdx.x);                                                  \
+        if (c >= C) return;                                                                              \
+        __shared__ ACC_T s_sum[256];                                                                     \
+        __shared__ ACC_T s_sq[256];                                                                      \
+        uint64_t M = outer_size * inner_stride;                                                          \
+        ACC_T sum = static_cast<ACC_T>(0);                                                               \
+        for (uint64_t i = threadIdx.x; i < M; i += blockDim.x) {                                         \
+            uint64_t o = i / inner_stride;                                                               \
+            uint64_t in_i = i % inner_stride;                                                            \
+            uint64_t pos = (o * C + c) * inner_stride + in_i;                                            \
+            sum += LOAD_EXPR(x[pos]);                                                                    \
+        }                                                                                                \
+        s_sum[threadIdx.x] = sum;                                                                        \
+        __syncthreads();                                                                                 \
+        for (uint32_t s = blockDim.x / 2; s > 0; s >>= 1) {                                              \
+            if (threadIdx.x < s) s_sum[threadIdx.x] += s_sum[threadIdx.x + s];                           \
+            __syncthreads();                                                                             \
+        }                                                                                                \
+        ACC_T mean = s_sum[0] / static_cast<ACC_T>(M);                                                   \
+        ACC_T sq = static_cast<ACC_T>(0);                                                                \
+        for (uint64_t i = threadIdx.x; i < M; i += blockDim.x) {                                         \
+            uint64_t o = i / inner_stride;                                                               \
+            uint64_t in_i = i % inner_stride;                                                            \
+            uint64_t pos = (o * C + c) * inner_stride + in_i;                                            \
+            ACC_T diff = LOAD_EXPR(x[pos]) - mean;                                                       \
+            sq += diff * diff;                                                                           \
+        }                                                                                                \
+        s_sq[threadIdx.x] = sq;                                                                          \
+        __syncthreads();                                                                                 \
+        for (uint32_t s = blockDim.x / 2; s > 0; s >>= 1) {                                              \
+            if (threadIdx.x < s) s_sq[threadIdx.x] += s_sq[threadIdx.x + s];                             \
+            __syncthreads();                                                                             \
+        }                                                                                                \
+        if (threadIdx.x == 0) {                                                                          \
+            out_mean[c] = STORE_EXPR(mean);                                                              \
+            out_var[c] = STORE_EXPR(s_sq[0] / static_cast<ACC_T>(M));                                    \
+        }                                                                                                \
+    }                                                                                                    \
+                                                                                                         \
+    extern "C" __global__ void batchnorm_grad_stats_##SUFFIX(                                            \
+        const T* x, const T* mean, const T* variance, const T* grad_out,                                 \
+        T* grad_scale, T* grad_offset,                                                                   \
+        uint64_t outer_size, uint64_t C, uint64_t inner_stride, float epsilon) {                         \
+        uint64_t c = static_cast<uint64_t>(blockIdx.x);                                                  \
+        if (c >= C) return;                                                                              \
+        __shared__ ACC_T s_gs[256];                                                                      \
+        __shared__ ACC_T s_go[256];                                                                      \
+        uint64_t M = outer_size * inner_stride;                                                          \
+        ACC_T m = LOAD_EXPR(mean[c]);                                                                    \
+        ACC_T inv_std = RSQRT_EXPR(LOAD_EXPR(variance[c]) + static_cast<ACC_T>(epsilon));                \
+        ACC_T gs = static_cast<ACC_T>(0);                                                                \
+        ACC_T go = static_cast<ACC_T>(0);                                                                \
+        for (uint64_t i = threadIdx.x; i < M; i += blockDim.x) {                                         \
+            uint64_t o = i / inner_stride;                                                               \
+            uint64_t in_i = i % inner_stride;                                                            \
+            uint64_t pos = (o * C + c) * inner_stride + in_i;                                            \
+            ACC_T dy = LOAD_EXPR(grad_out[pos]);                                                         \
+            ACC_T x_hat = (LOAD_EXPR(x[pos]) - m) * inv_std;                                             \
+            go += dy;                                                                                    \
+            gs += dy * x_hat;                                                                            \
+        }                                                                                                \
+        s_gs[threadIdx.x] = gs;                                                                          \
+        s_go[threadIdx.x] = go;                                                                          \
+        __syncthreads();                                                                                 \
+        for (uint32_t s = blockDim.x / 2; s > 0; s >>= 1) {                                              \
+            if (threadIdx.x < s) {                                                                       \
+                s_gs[threadIdx.x] += s_gs[threadIdx.x + s];                                              \
+                s_go[threadIdx.x] += s_go[threadIdx.x + s];                                              \
+            }                                                                                            \
+            __syncthreads();                                                                             \
+        }                                                                                                \
+        if (threadIdx.x == 0) {                                                                          \
+            grad_scale[c] = STORE_EXPR(s_gs[0]);                                                         \
+            grad_offset[c] = STORE_EXPR(s_go[0]);                                                        \
+        }                                                                                                \
+    }                                                                                                    \
+                                                                                                         \
+    extern "C" __global__ void batchnorm_grad_input_##SUFFIX(                                            \
+        const T* x, const T* scale, const T* mean, const T* variance, const T* grad_out,                 \
+        const T* grad_scale, const T* grad_offset, T* grad_x,                                            \
+        uint64_t total, uint64_t C, uint64_t inner_stride, float epsilon) {                              \
+        uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                     \
+        if (idx >= total) return;                                                                        \
+        uint64_t c = (idx / inner_stride) % C;                                                           \
+        ACC_T M = static_cast<ACC_T>(total / C);                                                         \
+        ACC_T m = LOAD_EXPR(mean[c]);                                                                    \
+        ACC_T inv_std = RSQRT_EXPR(LOAD_EXPR(variance[c]) + static_cast<ACC_T>(epsilon));                \
+        ACC_T sc = LOAD_EXPR(scale[c]);                                                                  \
+        ACC_T dy = LOAD_EXPR(grad_out[idx]);                                                             \
+        ACC_T gs = LOAD_EXPR(grad_scale[c]);                                                             \
+        ACC_T go = LOAD_EXPR(grad_offset[c]);                                                            \
+        ACC_T x_hat = (LOAD_EXPR(x[idx]) - m) * inv_std;                                                 \
+        ACC_T dx = (sc * inv_std / M) * (M * dy - go - x_hat * gs);                                      \
+        grad_x[idx] = STORE_EXPR(dx);                                                                    \
+    }
+
+DEFINE_BATCHNORM(f32,  float,    float,  ID_CAST,     ID_CAST,     rsqrtf)
+DEFINE_BATCHNORM(f64,  double,   double, ID_CAST,     ID_CAST,     rsqrt)
+DEFINE_BATCHNORM(f16,  uint16_t, float,  f16_to_f32,  f32_to_f16,  rsqrtf)
+DEFINE_BATCHNORM(bf16, uint16_t, float,  bf16_to_f32, f32_to_bf16, rsqrtf)
