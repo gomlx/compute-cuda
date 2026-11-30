@@ -241,7 +241,7 @@ Each sub-milestone unlocks specific compliance test suites in `compute/support/b
   * `FFT` (either via Pure-Go `libcufft.so` binding or custom radix-2/Bluestein CUDA kernel; cleanly return `ErrNotImplemented` if deferred).
 * **Compliance Targets:** `TestConvGeneral`, `TestSpecialOps/{ReduceWindow,SelectAndScatter,BatchNorm}`, `BenchmarkConvGeneral`.
 
-#### 6g. Dynamic Shapes & Functions / Control Flow
+#### 6g. Dynamic Shapes & Functions / Control Flow ✅ (Done)
 * Enable `Capabilities.DynamicShapes = compute.DynamicShapesNative`, `DynamicAxes = true`, `DynamicDimDType = dtypes.Int64`.
 * Implement runtime axis binding & validation (including `#`-prefixed generated axis unification and zero-size dynamic folding):
   * `DynamicShape`, `DynamicDimensionSize`, `DynamicReshape`, `DynamicBroadcastInDim`, `DynamicIota`, `DynamicPad`, `NonZero`.
@@ -390,6 +390,13 @@ Record non-trivial questions encountered during autonomous implementation, the o
   * `ConvGeneral` uses a hybrid GPU pipeline (`kernels/gomlx/conv_pool_bn.cu`): for floating-point `batchGroupCount == 1` convolutions (covering standard, grouped, depthwise, dilated, 1D–3D+ ChannelsFirst/ChannelsLast), a byte-generic `im2col` kernel extracts `[G_c, B*O_sp, C_in_g*K_sp]` directly from arbitrary input axes into cuBLAS batched GEMM (with FP32 accumulation for FP16/BF16 and zero output transpose for ChannelsLast `G_c == 1`). For `batchGroupCount > 1`, integer/complex dtypes, or pre-Ampere BF16, a general direct GPU kernel (`conv_direct_<dtype>`) handles every combination without extra VRAM.
   * `ReduceWindow`, `SelectAndScatterMax/Min` (first-index tie breaking + CAS atomic accumulation), and `BatchNormForInference`/`Training`/`Gradient` all run natively on GPU; all 72 `TestConvGeneral` cases + windowing/BatchNorm tests pass under `CGO_ENABLED=0` and `-race`.
   * `FFT` cleanly returns `compute.ErrNotImplemented` for now (not required by any `backendtest` compliance suite or target LLM/embedder/time-series model; `libcufft.so` can be added later via `internal/dynlib` if needed).
+
+### D14 (Milestone 6g): Native Dynamic Shapes, Data-Dependent Ops & Closure Execution
+* **Question:** How should dynamic shape resolution, data-dependent `NonZero`, and `Sort` comparators balance zero overhead on static graphs with full compliance across all dynamic/control-flow edge cases?
+* **Decision:**
+  * Every compiled function precomputes a per-node `nodeHasDynamic` flag at `Compile()` time. Static nodes have zero runtime shape-inference overhead; dynamic nodes derive concrete output shapes directly from their input buffers' concrete runtime shapes via `shapeinference.*`, automatically enforcing runtime compatibility for distinct `#`-prefixed generated axes (`Add`, `Scatter`, `DynamicBroadcastInDim`, etc.) and zero-size dynamic folding without modifying any CUDA kernel.
+  * `Builder.NewFunction` and `Function.Closure` support lexical captures through arbitrary nesting depths via `isCaptured` proxy nodes; `lastUse` tracks `closureCaptures` so captured parent VRAM stays alive until control-flow ops (`If`, `While`, `Sort`) finish.
+  * `NonZero` and `Sort` currently synchronize to host for exact data-dependent compaction / sorting across all 15 dtypes (`Sort` detects single-op `<`/`>` key comparators for native speed and falls back to executing arbitrary comparator closures on GPU). GPU-native prefix-sum compaction and radix/bitonic sort can be added later if profiling shows either op hot in target models.
 
 
 

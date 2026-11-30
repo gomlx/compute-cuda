@@ -110,8 +110,19 @@ func (f *Function) BroadcastInDim(operand compute.Value, outputShape shapes.Shap
 	if err != nil {
 		return nil, err
 	}
-	if err := shapeinference.BroadcastInDim(xNode.shape, outputShape, broadcastAxes, nil); err != nil {
+	if err := shapeinference.BroadcastInDim(xNode.shape, outputShape, broadcastAxes, f.knownDynamicAxisNames()); err != nil {
 		return nil, errors.Wrapf(err, "backend %q: BroadcastInDim(%s -> %s, axes=%v)", BackendName, xNode.shape, outputShape, broadcastAxes)
+	}
+	if outputShape.IsDynamic() {
+		specs := make([]compute.DynamicDimensionSpec, outputShape.Rank())
+		for i, dim := range outputShape.Dimensions {
+			if dim == shapes.DynamicDim {
+				specs[i] = compute.DynamicDimensionSpec{Name: outputShape.AxisName(i)}
+			} else {
+				specs[i] = compute.DynamicDimensionSpec{Static: dim}
+			}
+		}
+		return f.DynamicBroadcastInDim(operand, broadcastAxes, specs...)
 	}
 	return f.addNode(&irNode{
 		opType: compute.OpTypeBroadcastInDim,
@@ -237,8 +248,19 @@ func (f *Function) Iota(shape shapes.Shape, iotaAxis int) (compute.Value, error)
 	if err := f.checkWritable("Iota"); err != nil {
 		return nil, err
 	}
-	if !shape.Ok() || shape.IsDynamic() {
-		return nil, errors.Errorf("backend %q: Iota requires valid static shape, got %s", BackendName, shape)
+	if !shape.Ok() {
+		return nil, errors.Errorf("backend %q: Iota requires valid shape, got %s", BackendName, shape)
+	}
+	if shape.IsDynamic() {
+		specs := make([]compute.DynamicDimensionSpec, shape.Rank())
+		for i, dim := range shape.Dimensions {
+			if dim == shapes.DynamicDim {
+				specs[i] = compute.DynamicDimensionSpec{Name: shape.AxisName(i)}
+			} else {
+				specs[i] = compute.DynamicDimensionSpec{Static: dim}
+			}
+		}
+		return f.DynamicIota(shape.DType, iotaAxis, specs...)
 	}
 	if iotaAxis < 0 || iotaAxis >= shape.Rank() {
 		return nil, errors.Errorf("backend %q: Iota axis %d out of range for %s", BackendName, iotaAxis, shape)

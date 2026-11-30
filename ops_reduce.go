@@ -28,7 +28,8 @@ type scanParams struct {
 }
 
 type rngParams struct {
-	algorithm compute.RNGAlgorithm
+	algorithm        compute.RNGAlgorithm
+	axisInputIndices []int
 }
 
 func (f *Function) addReduceOp(op compute.OpType, x compute.Value, axes ...int) (compute.Value, error) {
@@ -207,9 +208,6 @@ func (f *Function) RNGBitGenerator(state compute.Value, shape shapes.Shape, algo
 	if err != nil {
 		return nil, nil, err
 	}
-	if shape.IsDynamic() {
-		return nil, nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: RNGBitGenerator dynamic shapes not yet implemented", BackendName)
-	}
 	caps := f.builder.backend.capabilities
 	expectedStateShape, err := caps.RNGStateShape(algorithm)
 	if err != nil {
@@ -219,12 +217,40 @@ func (f *Function) RNGBitGenerator(state compute.Value, shape shapes.Shape, algo
 	if err != nil {
 		return nil, nil, errors.Wrapf(err, "backend %q: RNGBitGenerator", BackendName)
 	}
+
+	inputs := []*irNode{stateNode}
+	var axisInputIndices []int
+	if shape.IsDynamic() {
+		axisInputIndices = make([]int, shape.Rank())
+		known := f.knownDynamicAxisNames()
+		for i, dim := range shape.Dimensions {
+			axisInputIndices[i] = -1
+			if dim != shapes.DynamicDim {
+				continue
+			}
+			axisName := shape.AxisName(i)
+			if axisName == "" {
+				return nil, nil, errors.Errorf("backend %q: RNGBitGenerator dynamic axis %d must have a name", BackendName, i)
+			}
+			dimNode, ok, err := f.dynamicAxisValue(axisName)
+			if err != nil {
+				return nil, nil, err
+			}
+			if ok {
+				axisInputIndices[i] = len(inputs)
+				inputs = append(inputs, dimNode)
+			} else if !known.Has(axisName) {
+				return nil, nil, errors.Errorf("backend %q: RNGBitGenerator unknown dynamic axis %q", BackendName, axisName)
+			}
+		}
+	}
+
 	resolved := caps.ResolveRNGAlgorithm(algorithm)
 	projs := f.addMultiOutputNode(
 		compute.OpTypeRNGBitGenerator,
 		[]shapes.Shape{newStateShape, valuesShape},
-		[]*irNode{stateNode},
-		rngParams{algorithm: resolved},
+		inputs,
+		rngParams{algorithm: resolved, axisInputIndices: axisInputIndices},
 	)
 	return projs[0], projs[1], nil
 }

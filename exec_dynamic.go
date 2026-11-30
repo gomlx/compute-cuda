@@ -1,0 +1,654 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+package cudabackend
+
+import (
+	"fmt"
+	"math"
+	"runtime"
+	"slices"
+	"strings"
+	"unsafe"
+
+	"github.com/gomlx/compute"
+	"github.com/gomlx/compute-cuda/internal/driver"
+	"github.com/gomlx/compute-cuda/internal/ptx"
+	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/bfloat16"
+	"github.com/gomlx/compute/dtypes/float16"
+	"github.com/gomlx/compute/shapeinference"
+	"github.com/gomlx/compute/shapes"
+	"github.com/pkg/errors"
+)
+
+// validateDynamicInputs verifies concrete runtime input buffers against expected (possibly dynamic)
+// parameter shapes and checks consistency of named dynamic axes across parameters.
+func validateDynamicInputs(execName string, inputNames []string, expected []shapes.Shape, actual []*Buffer) error {
+	namedDims := make(map[string]int)
+	for i, exp := range expected {
+		got := actual[i].shape
+		if got.DType != exp.DType {
+			return errors.Errorf("backend %q: Executable %q input %d (%q) dtype mismatch: got %s, want %s",
+				BackendName, execName, i, inputNames[i], got, exp)
+		}
+		if got.Rank() != exp.Rank() {
+			return errors.Errorf("backend %q: Executable %q input %d (%q) rank mismatch: got %s, want %s",
+				BackendName, execName, i, inputNames[i], got, exp)
+		}
+		for d, expDim := range exp.Dimensions {
+			gotDim := got.Dimensions[d]
+			if expDim != shapes.DynamicDim {
+				if gotDim != expDim {
+					return errors.Errorf("backend %q: Executable %q input %d (%q) axis %d mismatch: got %s, want %s",
+						BackendName, execName, i, inputNames[i], d, got, exp)
+				}
+				continue
+			}
+			axisName := exp.AxisName(d)
+			if axisName != "" && !strings.HasPrefix(axisName, "#") {
+				if prev, ok := namedDims[axisName]; ok && prev != gotDim {
+					return errors.Errorf("backend %q: Executable %q dynamic axis %q mismatch: %d vs %d",
+						BackendName, execName, axisName, prev, gotDim)
+				}
+				namedDims[axisName] = gotDim
+			}
+		}
+	}
+	return nil
+}
+
+// resolveConcreteShape derives a node's concrete runtime shape from its concrete input buffers.
+func resolveConcreteShape(node *irNode, inBufs []*Buffer) (shapes.Shape, error) {
+	switch {
+	case isUnaryElementwiseOp(node.opType),
+		node.opType == compute.OpTypeConvertDType,
+		node.opType == compute.OpTypeIdentity,
+		node.opType == compute.OpTypeOptimizationBarrier,
+		node.opType == compute.OpTypeSchedulingBarrier,
+		node.opType == compute.OpTypeReverse,
+		node.opType == compute.OpTypeCumSum,
+		node.opType == compute.OpTypeCumMax,
+		node.opType == compute.OpTypeDynamicUpdateSlice,
+		node.opType == compute.OpTypeSelectAndScatterMax,
+		node.opType == compute.OpTypeSelectAndScatterMin,
+		node.opType == compute.OpTypeBatchNormForInference:
+		s := inBufs[0].shape.Clone()
+		s.DType = node.shape.DType
+		return s, nil
+
+	case isBinaryElementwiseOp(node.opType):
+		if node.opType == compute.OpTypeComplex {
+			s, err := shapeinference.BinaryOp(compute.OpTypeAdd, inBufs[0].shape, inBufs[1].shape)
+			if err != nil {
+				return shapes.Invalid(), err
+			}
+			s.DType = node.shape.DType
+			return s, nil
+		}
+		if _, ok := ptx.CmpOpCode(node.opType); ok {
+			return shapeinference.ComparisonOp(node.opType, inBufs[0].shape, inBufs[1].shape)
+		}
+		return shapeinference.BinaryOp(node.opType, inBufs[0].shape, inBufs[1].shape)
+
+	case node.opType == compute.OpTypeWhere:
+		return shapeinference.Where(inBufs[0].shape, inBufs[1].shape, inBufs[2].shape)
+
+	case node.opType == compute.OpTypeClamp:
+		s01, err := shapeinference.BinaryOp(compute.OpTypeMin, inBufs[0].shape, inBufs[1].shape)
+		if err != nil {
+			return shapes.Invalid(), err
+		}
+		return shapeinference.BinaryOp(compute.OpTypeMax, s01, inBufs[2].shape)
+
+	case node.opType == compute.OpTypeBitcast:
+		return shapeinference.Bitcast(inBufs[0].shape, node.shape.DType)
+
+	case node.opType == compute.OpTypeReshape:
+		dims := slices.Clone(node.shape.Dimensions)
+		inSym := node.inputs[0].shape
+		inConcrete := inBufs[0].shape
+		var inDynVals []int
+		for d, dim := range inSym.Dimensions {
+			if dim == shapes.DynamicDim {
+				inDynVals = append(inDynVals, inConcrete.Dimensions[d])
+			}
+		}
+		dynPos := 0
+		for d, dim := range dims {
+			if dim == shapes.DynamicDim {
+				if dynPos < len(inDynVals) {
+					dims[d] = inDynVals[dynPos]
+					dynPos++
+				}
+			}
+		}
+		return shapeinference.Reshape(inConcrete, dims)
+
+	case node.opType == compute.OpTypeTranspose:
+		return shapeinference.Transpose(inBufs[0].shape, node.data.(transposeParams).permutation)
+
+	case node.opType == compute.OpTypeSlice:
+		p := node.data.(sliceParams)
+		limits := slices.Clone(p.limits)
+		for d, lim := range limits {
+			if lim == shapes.DynamicDim {
+				limits[d] = inBufs[0].shape.Dimensions[d]
+			}
+		}
+		return shapeinference.Slice(inBufs[0].shape, p.starts, limits, p.strides)
+
+	case node.opType == compute.OpTypeConcatenate:
+		inShapes := make([]shapes.Shape, len(inBufs))
+		for i, b := range inBufs {
+			inShapes[i] = b.shape
+		}
+		return shapeinference.Concatenate(inShapes, node.data.(concatParams).axis)
+
+	case node.opType == compute.OpTypePad:
+		return shapeinference.Pad(inBufs[0].shape, node.data.(padParams).axesConfig...)
+
+	case node.opType == compute.OpTypeGather:
+		p := node.data.(gatherParams)
+		sliceSizes := slices.Clone(p.sliceSizes)
+		for d, sz := range sliceSizes {
+			if sz == shapes.DynamicDim {
+				sliceSizes[d] = inBufs[0].shape.Dimensions[d]
+			}
+		}
+		return shapeinference.Gather(inBufs[0].shape, inBufs[1].shape, p.indexVectorAxis,
+			p.offsetOutputAxes, p.collapsedSliceAxes, p.startIndexMap, sliceSizes, p.indicesAreSorted)
+
+	case node.opType == compute.OpTypeScatterSum || node.opType == compute.OpTypeScatterMax || node.opType == compute.OpTypeScatterMin:
+		p := node.data.(scatterParams)
+		return shapeinference.Scatter(inBufs[0].shape, inBufs[1].shape, inBufs[2].shape,
+			p.indexVectorAxis, p.updateWindowAxes, p.insertedWindowAxes, p.scatterAxesToOperandAxes)
+
+	case node.opType == compute.OpTypeDynamicSlice:
+		return shapeinference.DynamicSlice(inBufs[0].shape, node.data.(dynamicSliceParams).sliceDims)
+
+	case isReduceOp(node.opType):
+		if inBufs[0].shape.IsScalar() {
+			return inBufs[0].shape.Clone(), nil
+		}
+		return shapeinference.Reduce(inBufs[0].shape, node.data.(reduceParams).axes)
+
+	case node.opType == compute.OpTypeArgMinMax:
+		return shapeinference.ArgMinMax(inBufs[0].shape, node.data.(argMinMaxParams).axis, node.shape.DType)
+
+	case node.opType == compute.OpTypeDotGeneral:
+		p := node.data.(dotGeneralParams)
+		return shapeinference.DotGeneral(inBufs[0].shape, p.lhsContractingAxes, p.lhsBatchAxes,
+			inBufs[1].shape, p.rhsContractingAxes, p.rhsBatchAxes, p.config)
+
+	case node.opType == compute.OpTypeConvGeneral:
+		p := node.data.(convGeneralParams)
+		return shapeinference.ConvGeneral(inBufs[0].shape, inBufs[1].shape, p.axes,
+			p.strides, p.paddings, p.inputDilations, p.kernelDilations, p.channelGroupCount, p.batchGroupCount)
+
+	case node.opType == compute.OpTypeReduceWindow:
+		p := node.data.(reduceWindowParams)
+		return shapeinference.ReduceWindow(inBufs[0].shape, p.windowDimensions, p.strides, p.inputDilations, p.windowDilations, p.paddings)
+
+	default:
+		return node.shape.Clone(), nil
+	}
+}
+
+func (e *Executable) readScalarIntInContext(buf *Buffer, stream driver.Stream) (int, error) {
+	if buf.shape.Size() != 1 {
+		return 0, errors.Errorf("backend %q: expected scalar integer buffer, got %s", BackendName, buf.shape)
+	}
+	ptr, err := buf.devicePtrLocked()
+	if err != nil {
+		return 0, err
+	}
+	var raw [8]byte
+	byteSize := uintptr(buf.shape.DType.Size())
+	if err := e.backend.api.MemcpyDtoHAsync(unsafe.Pointer(&raw[0]), ptr, byteSize, stream); err != nil {
+		return 0, err
+	}
+	if err := e.backend.api.StreamSynchronize(stream); err != nil {
+		return 0, err
+	}
+	switch buf.shape.DType {
+	case dtypes.Int8:
+		return int(*(*int8)(unsafe.Pointer(&raw[0]))), nil
+	case dtypes.Int16:
+		return int(*(*int16)(unsafe.Pointer(&raw[0]))), nil
+	case dtypes.Int32:
+		return int(*(*int32)(unsafe.Pointer(&raw[0]))), nil
+	case dtypes.Int64:
+		return int(*(*int64)(unsafe.Pointer(&raw[0]))), nil
+	case dtypes.Uint8:
+		return int(*(*uint8)(unsafe.Pointer(&raw[0]))), nil
+	case dtypes.Uint16:
+		return int(*(*uint16)(unsafe.Pointer(&raw[0]))), nil
+	case dtypes.Uint32:
+		return int(*(*uint32)(unsafe.Pointer(&raw[0]))), nil
+	case dtypes.Uint64:
+		return int(*(*uint64)(unsafe.Pointer(&raw[0]))), nil
+	default:
+		return 0, errors.Errorf("backend %q: unsupported integer dtype %s for scalar int", BackendName, buf.shape.DType)
+	}
+}
+
+func (e *Executable) readScalarBoolInContext(buf *Buffer, stream driver.Stream) (bool, error) {
+	if buf.shape.Size() != 1 || buf.shape.DType != dtypes.Bool {
+		return false, errors.Errorf("backend %q: expected scalar Bool buffer, got %s", BackendName, buf.shape)
+	}
+	ptr, err := buf.devicePtrLocked()
+	if err != nil {
+		return false, err
+	}
+	var b byte
+	if err := e.backend.api.MemcpyDtoHAsync(unsafe.Pointer(&b), ptr, 1, stream); err != nil {
+		return false, err
+	}
+	if err := e.backend.api.StreamSynchronize(stream); err != nil {
+		return false, err
+	}
+	return b != 0, nil
+}
+
+func (e *Executable) uploadHostBytesInContext(src []byte, dst *Buffer, stream driver.Stream) error {
+	if len(src) == 0 {
+		return nil
+	}
+	dstPtr, err := dst.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	if err := e.backend.api.MemcpyHtoDAsync(dstPtr, unsafe.Pointer(unsafe.SliceData(src)), uintptr(len(src)), stream); err != nil {
+		return err
+	}
+	// Sync before host slice src can be garbage collected.
+	err = e.backend.api.StreamSynchronize(stream)
+	runtime.KeepAlive(src)
+	return err
+}
+
+func (e *Executable) execDynamicShapeInContext(in *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
+	rank := in.shape.Rank()
+	outBuf, err := e.backend.newDeviceBufferLocked(deviceNum, shapes.Make(dtypes.Int64, rank))
+	if err != nil {
+		return nil, err
+	}
+	if rank == 0 {
+		return outBuf, nil
+	}
+	dims := make([]int64, rank)
+	for i, d := range in.shape.Dimensions {
+		dims[i] = int64(d)
+	}
+	srcBytes := unsafe.Slice((*byte)(unsafe.Pointer(&dims[0])), rank*8)
+	if err := e.uploadHostBytesInContext(srcBytes, outBuf, stream); err != nil {
+		_ = outBuf.finalizeLocked()
+		return nil, err
+	}
+	runtime.KeepAlive(dims)
+	return outBuf, nil
+}
+
+func (e *Executable) execDynamicDimSizeInContext(node *irNode, in *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
+	axis := node.data.(dynamicDimSizeParams).axis
+	outBuf, err := e.backend.newDeviceBufferLocked(deviceNum, shapes.Make(dtypes.Int64))
+	if err != nil {
+		return nil, err
+	}
+	val := int64(in.shape.Dimensions[axis])
+	srcBytes := unsafe.Slice((*byte)(unsafe.Pointer(&val)), 8)
+	if err := e.uploadHostBytesInContext(srcBytes, outBuf, stream); err != nil {
+		_ = outBuf.finalizeLocked()
+		return nil, err
+	}
+	runtime.KeepAlive(val)
+	return outBuf, nil
+}
+
+func (e *Executable) execDynamicReshapeInContext(node *irNode, inBufs []*Buffer, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
+	operand := inBufs[0]
+	specs := node.data.(dynamicReshapeParams).specs
+	dims := make([]int, len(specs))
+	valIdx := 1
+	knownProd := 1
+	inferredIdx := -1
+
+	for i, spec := range specs {
+		if spec.Name == "" {
+			dims[i] = spec.Static
+			knownProd *= spec.Static
+		} else if spec.Value != nil {
+			sz, err := e.readScalarIntInContext(inBufs[valIdx], stream)
+			if err != nil {
+				return nil, err
+			}
+			valIdx++
+			if sz < 0 {
+				return nil, errors.Errorf("backend %q: DynamicReshape axis %q size %d < 0", BackendName, spec.Name, sz)
+			}
+			dims[i] = sz
+			knownProd *= sz
+		} else {
+			inferredIdx = i
+		}
+	}
+
+	if inferredIdx >= 0 {
+		if knownProd == 0 {
+			return nil, errors.Errorf("backend %q: DynamicReshape cannot infer dimension when product of other dims is 0", BackendName)
+		}
+		total := operand.shape.Size()
+		if total%knownProd != 0 {
+			return nil, errors.Errorf("backend %q: DynamicReshape volume %d not divisible by %d", BackendName, total, knownProd)
+		}
+		dims[inferredIdx] = total / knownProd
+	}
+	targetShape := shapes.Make(operand.shape.DType, dims...)
+	if targetShape.Size() != operand.shape.Size() {
+		return nil, errors.Errorf("backend %q: DynamicReshape size mismatch %s != %s", BackendName, targetShape, operand.shape)
+	}
+	outBuf, err := e.backend.newDeviceBufferLocked(deviceNum, targetShape)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.execCopyBytesInContext(operand, outBuf, stream); err != nil {
+		_ = outBuf.finalizeLocked()
+		return nil, err
+	}
+	return outBuf, nil
+}
+
+func (e *Executable) execDynamicBroadcastInDimInContext(node *irNode, inBufs []*Buffer, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
+	operand := inBufs[0]
+	p := node.data.(dynamicBroadcastInDimParams)
+	dims := make([]int, len(p.specs))
+	valIdx := 1
+
+	for i, spec := range p.specs {
+		if spec.Name == "" {
+			dims[i] = spec.Static
+		} else if spec.Value != nil {
+			sz, err := e.readScalarIntInContext(inBufs[valIdx], stream)
+			if err != nil {
+				return nil, err
+			}
+			valIdx++
+			if sz < 0 {
+				return nil, errors.Errorf("backend %q: DynamicBroadcastInDim axis %q size %d < 0", BackendName, spec.Name, sz)
+			}
+			dims[i] = sz
+		} else {
+			resolved := false
+			for opAxis, outAxis := range p.broadcastAxes {
+				if outAxis == i {
+					dims[i] = operand.shape.Dimensions[opAxis]
+					resolved = true
+					break
+				}
+			}
+			if !resolved {
+				return nil, errors.Errorf("backend %q: DynamicBroadcastInDim could not resolve axis %d (%q)", BackendName, i, spec.Name)
+			}
+		}
+	}
+
+	targetShape := shapes.Make(operand.shape.DType, dims...)
+	// Validate runtime broadcast compatibility for every mapped operand axis.
+	for opAxis, outAxis := range p.broadcastAxes {
+		inDim := operand.shape.Dimensions[opAxis]
+		outDim := targetShape.Dimensions[outAxis]
+		if inDim != 1 && inDim != outDim {
+			return nil, errors.Errorf("backend %q: DynamicBroadcastInDim runtime mismatch: operand[%d]=%d cannot broadcast to target[%d]=%d",
+				BackendName, opAxis, inDim, outAxis, outDim)
+		}
+	}
+
+	outBuf, err := e.backend.newDeviceBufferLocked(deviceNum, targetShape)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.execBroadcastWithAxesInContext(operand, outBuf, p.broadcastAxes, stream); err != nil {
+		_ = outBuf.finalizeLocked()
+		return nil, err
+	}
+	return outBuf, nil
+}
+
+func (e *Executable) execDynamicIotaInContext(node *irNode, inBufs []*Buffer, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
+	p := node.data.(dynamicIotaParams)
+	dims := make([]int, len(p.specs))
+	valIdx := 0
+
+	for i, spec := range p.specs {
+		if spec.Name == "" {
+			dims[i] = spec.Static
+		} else if spec.Value != nil {
+			sz, err := e.readScalarIntInContext(inBufs[valIdx], stream)
+			if err != nil {
+				return nil, err
+			}
+			valIdx++
+			if sz < 0 {
+				return nil, errors.Errorf("backend %q: DynamicIota axis %q size %d < 0", BackendName, spec.Name, sz)
+			}
+			dims[i] = sz
+		} else if node.shape.Dimensions[i] >= 0 {
+			dims[i] = node.shape.Dimensions[i]
+		} else {
+			return nil, errors.Errorf("backend %q: DynamicIota unresolved axis %d (%q)", BackendName, i, spec.Name)
+		}
+	}
+	targetShape := shapes.Make(node.shape.DType, dims...)
+	outBuf, err := e.backend.newDeviceBufferLocked(deviceNum, targetShape)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.execIotaAxisInContext(p.iotaAxis, outBuf, stream); err != nil {
+		_ = outBuf.finalizeLocked()
+		return nil, err
+	}
+	return outBuf, nil
+}
+
+func (e *Executable) execDynamicPadInContext(node *irNode, inBufs []*Buffer, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
+	operand := inBufs[0]
+	fill := inBufs[1]
+	dynCfgs := node.data.(dynamicPadParams).axesConfig
+	axesCfg := make([]compute.PadAxis, len(dynCfgs))
+	valIdx := 2
+
+	for i, cfg := range dynCfgs {
+		start := cfg.Start
+		if cfg.StartValue != nil {
+			v, err := e.readScalarIntInContext(inBufs[valIdx], stream)
+			if err != nil {
+				return nil, err
+			}
+			valIdx++
+			start = v
+		}
+		end := cfg.End
+		if cfg.EndValue != nil {
+			v, err := e.readScalarIntInContext(inBufs[valIdx], stream)
+			if err != nil {
+				return nil, err
+			}
+			valIdx++
+			end = v
+		}
+		interior := cfg.Interior
+		if cfg.InteriorValue != nil {
+			v, err := e.readScalarIntInContext(inBufs[valIdx], stream)
+			if err != nil {
+				return nil, err
+			}
+			valIdx++
+			interior = v
+		}
+		if interior < 0 {
+			return nil, errors.Errorf("backend %q: DynamicPad interior padding %d < 0", BackendName, interior)
+		}
+		axesCfg[i] = compute.PadAxis{Start: start, End: end, Interior: interior}
+	}
+
+	outShape, err := shapeinference.Pad(operand.shape, axesCfg...)
+	if err != nil {
+		return nil, err
+	}
+	outBuf, err := e.backend.newDeviceBufferLocked(deviceNum, outShape)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.execPadWithConfigInContext(operand, fill, outBuf, axesCfg, stream); err != nil {
+		_ = outBuf.finalizeLocked()
+		return nil, err
+	}
+	return outBuf, nil
+}
+
+func (e *Executable) execNonZeroInContext(node *irNode, in *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
+	cfg := node.data.(compute.NonZeroConfig)
+	rank := in.shape.Rank()
+	total := in.shape.Size()
+
+	var positions []int
+	if total > 0 {
+		byteSize := int(in.shape.ByteSize())
+		hostBytes := make([]byte, byteSize)
+		inPtr, err := in.devicePtrLocked()
+		if err != nil {
+			return nil, err
+		}
+		if err := e.backend.api.MemcpyDtoHAsync(unsafe.Pointer(&hostBytes[0]), inPtr, uintptr(byteSize), stream); err != nil {
+			return nil, err
+		}
+		if err := e.backend.api.StreamSynchronize(stream); err != nil {
+			return nil, err
+		}
+		positions = findNonZeroPositions(in.shape.DType, hostBytes, total)
+		runtime.KeepAlive(hostBytes)
+	}
+
+	count := len(positions)
+	outDims := []int{count, rank}
+	if cfg.Transpose {
+		outDims = []int{rank, count}
+	}
+	outShape := shapes.Make(dtypes.Int64, outDims...)
+	outBuf, err := e.backend.newDeviceBufferLocked(deviceNum, outShape)
+	if err != nil {
+		return nil, err
+	}
+	if outShape.IsZeroSize() {
+		return outBuf, nil
+	}
+
+	coords := make([]int64, count*rank)
+	for col, pos := range positions {
+		p := pos
+		for axis := rank - 1; axis >= 0; axis-- {
+			dim := in.shape.Dimensions[axis]
+			coord := int64(p % dim)
+			if cfg.Transpose {
+				coords[axis*count+col] = coord
+			} else {
+				coords[col*rank+axis] = coord
+			}
+			p /= dim
+		}
+	}
+	srcBytes := unsafe.Slice((*byte)(unsafe.Pointer(&coords[0])), len(coords)*8)
+	if err := e.uploadHostBytesInContext(srcBytes, outBuf, stream); err != nil {
+		_ = outBuf.finalizeLocked()
+		return nil, err
+	}
+	runtime.KeepAlive(coords)
+	return outBuf, nil
+}
+
+func findNonZeroPositions(dt dtypes.DType, raw []byte, n int) []int {
+	base := unsafe.Pointer(unsafe.SliceData(raw))
+	var pos []int
+	switch dt {
+	case dtypes.Bool:
+		s := unsafe.Slice((*byte)(base), n)
+		for i, v := range s {
+			if v != 0 {
+				pos = append(pos, i)
+			}
+		}
+	case dtypes.Int8, dtypes.Uint8:
+		s := unsafe.Slice((*uint8)(base), n)
+		for i, v := range s {
+			if v != 0 {
+				pos = append(pos, i)
+			}
+		}
+	case dtypes.Int16, dtypes.Uint16:
+		s := unsafe.Slice((*uint16)(base), n)
+		for i, v := range s {
+			if v != 0 {
+				pos = append(pos, i)
+			}
+		}
+	case dtypes.Int32, dtypes.Uint32:
+		s := unsafe.Slice((*uint32)(base), n)
+		for i, v := range s {
+			if v != 0 {
+				pos = append(pos, i)
+			}
+		}
+	case dtypes.Int64, dtypes.Uint64:
+		s := unsafe.Slice((*uint64)(base), n)
+		for i, v := range s {
+			if v != 0 {
+				pos = append(pos, i)
+			}
+		}
+	case dtypes.Float16:
+		s := unsafe.Slice((*float16.Float16)(base), n)
+		for i, v := range s {
+			if v.Float32() != 0 {
+				pos = append(pos, i)
+			}
+		}
+	case dtypes.BFloat16:
+		s := unsafe.Slice((*bfloat16.BFloat16)(base), n)
+		for i, v := range s {
+			if v.Float32() != 0 {
+				pos = append(pos, i)
+			}
+		}
+	case dtypes.Float32:
+		s := unsafe.Slice((*float32)(base), n)
+		for i, v := range s {
+			if v != 0 || math.IsNaN(float64(v)) {
+				pos = append(pos, i)
+			}
+		}
+	case dtypes.Float64:
+		s := unsafe.Slice((*float64)(base), n)
+		for i, v := range s {
+			if v != 0 || math.IsNaN(v) {
+				pos = append(pos, i)
+			}
+		}
+	case dtypes.Complex64:
+		s := unsafe.Slice((*complex64)(base), n)
+		for i, v := range s {
+			if v != 0 {
+				pos = append(pos, i)
+			}
+		}
+	case dtypes.Complex128:
+		s := unsafe.Slice((*complex128)(base), n)
+		for i, v := range s {
+			if v != 0 {
+				pos = append(pos, i)
+			}
+		}
+	}
+	return pos
+}
+
+var _ = fmt.Sprintf

@@ -11,6 +11,7 @@ import (
 	"github.com/gomlx/compute-cuda/internal/arena"
 	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/gomlx/compute-cuda/internal/ptx"
+	"github.com/gomlx/compute/shapes"
 	"github.com/pkg/errors"
 )
 
@@ -64,6 +65,10 @@ func (e *Executable) execTransposeInContext(node *irNode, in, out *Buffer, strea
 }
 
 func (e *Executable) execBroadcastInDimInContext(node *irNode, in, out *Buffer, stream driver.Stream) error {
+	return e.execBroadcastWithAxesInContext(in, out, node.data.(broadcastInDimParams).broadcastAxes, stream)
+}
+
+func (e *Executable) execBroadcastWithAxesInContext(in, out *Buffer, axes []int, stream driver.Stream) error {
 	rank := out.shape.Rank()
 	if rank > ptx.MaxBroadcastRank {
 		return errors.Errorf("backend %q: BroadcastInDim rank %d exceeds max %d", BackendName, rank, ptx.MaxBroadcastRank)
@@ -74,7 +79,6 @@ func (e *Executable) execBroadcastInDimInContext(node *irNode, in, out *Buffer, 
 	if rank == 0 {
 		return e.execCopyBytesInContext(in, out, stream)
 	}
-	axes := node.data.(broadcastInDimParams).broadcastAxes
 	inStrides := ptx.RowMajorStrides(in.shape.Dimensions)
 	var spec ptx.StridedCopySpec
 	spec.Rank = uint32(rank)
@@ -169,6 +173,10 @@ func (e *Executable) execConcatenateInContext(node *irNode, inBufs []*Buffer, ou
 }
 
 func (e *Executable) execPadInContext(node *irNode, in, fill, out *Buffer, stream driver.Stream) error {
+	return e.execPadWithConfigInContext(in, fill, out, node.data.(padParams).axesConfig, stream)
+}
+
+func (e *Executable) execPadWithConfigInContext(in, fill, out *Buffer, axesCfg []compute.PadAxis, stream driver.Stream) error {
 	n := uint64(out.shape.Size())
 	if n == 0 {
 		return nil
@@ -193,7 +201,6 @@ func (e *Executable) execPadInContext(node *irNode, in, fill, out *Buffer, strea
 		return err
 	}
 
-	axesCfg := node.data.(padParams).axesConfig
 	inStrides := ptx.RowMajorStrides(in.shape.Dimensions)
 	var spec ptx.PadSpec
 	spec.Rank = uint32(rank)
@@ -229,6 +236,10 @@ func (e *Executable) execPadInContext(node *irNode, in, fill, out *Buffer, strea
 }
 
 func (e *Executable) execIotaInContext(node *irNode, out *Buffer, stream driver.Stream) error {
+	return e.execIotaAxisInContext(node.data.(iotaParams).iotaAxis, out, stream)
+}
+
+func (e *Executable) execIotaAxisInContext(axis int, out *Buffer, stream driver.Stream) error {
 	n := uint64(out.shape.Size())
 	if n == 0 {
 		return nil
@@ -241,7 +252,6 @@ func (e *Executable) execIotaInContext(node *irNode, out *Buffer, stream driver.
 	if !ok {
 		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: Iota unsupported dtype %s", BackendName, out.shape.DType)
 	}
-	axis := node.data.(iotaParams).iotaAxis
 	strides := ptx.RowMajorStrides(out.shape.Dimensions)
 	axisDim := uint64(out.shape.Dimensions[axis])
 	innerStride := strides[axis]
@@ -307,7 +317,11 @@ func (e *Executable) execGatherInContext(node *irNode, operand, startIndices, ou
 	for d := range opRank {
 		spec.OpDims[d] = uint64(operand.shape.Dimensions[d])
 		spec.OpStrides[d] = opStrides[d]
-		spec.SliceSizes[d] = uint64(p.sliceSizes[d])
+		ss := p.sliceSizes[d]
+		if ss == shapes.DynamicDim {
+			ss = operand.shape.Dimensions[d]
+		}
+		spec.SliceSizes[d] = uint64(ss)
 	}
 
 	// Non-collapsed operand axes map in order to offsetOutputAxes.

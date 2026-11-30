@@ -4,40 +4,68 @@ package cudabackend
 
 import (
 	"runtime"
+	"slices"
 	"unsafe"
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/notimplemented"
 	"github.com/gomlx/compute/shapes"
+	"github.com/gomlx/compute/support/sets"
 	"github.com/pkg/errors"
 )
 
+type dynamicAxisSource struct {
+	node *irNode
+	axis int
+}
+
 // irNode represents a single SSA operation recorded during graph building.
 type irNode struct {
-	id            int
-	opType        compute.OpType
-	shape         shapes.Shape
-	inputs        []*irNode
-	paramIdx      int
-	paramName     string
-	constBytes    []byte    // host copy of constant payload (uploaded once at Compile)
-	constBuf      *Buffer   // pre-uploaded GPU buffer (e.g., from ConstantFromBuffer)
-	data          any       // op-specific immutable parameter struct
-	isMultiOutput bool      // true for parent node producing multiple outputs
-	multiOutputs  []*irNode // projection nodes referencing this parent node
-	parentNode    *irNode   // non-nil for projection nodes of a multi-output op
-	outputIdx     int       // output index within parentNode.multiOutputs
+	id              int
+	fn              *Function
+	opType          compute.OpType
+	shape           shapes.Shape
+	inputs          []*irNode
+	closureCaptures [][]*irNode // per-closure captured parent nodes (for If, While, Sort)
+	paramIdx        int
+	paramName       string
+	isCaptured      bool
+	captureIdx      int
+	constBytes      []byte    // host copy of constant payload (uploaded once at Compile)
+	constBuf        *Buffer   // pre-uploaded GPU buffer (e.g., from ConstantFromBuffer)
+	data            any       // op-specific immutable parameter struct
+	isMultiOutput   bool      // true for parent node producing multiple outputs
+	multiOutputs    []*irNode // projection nodes referencing this parent node
+	parentNode      *irNode   // non-nil for projection nodes of a multi-output op
+	outputIdx       int       // output index within parentNode.multiOutputs
+}
+
+// compiledFunc holds compiled execution metadata and VRAM constants for one Function or closure.
+type compiledFunc struct {
+	fn              *Function
+	name            string
+	nodes           []*irNode
+	constBufs       map[int]*Buffer
+	inputNames      []string
+	inputShapes     []shapes.Shape
+	outputIDs       []int
+	outputShapes    []shapes.Shape
+	lastUse         []int
+	isOutput        []bool
+	nodeHasDynamic  []bool
 }
 
 // Builder implements compute.Builder for the CUDA backend.
 type Builder struct {
 	notimplemented.Builder
 
-	backend  *Backend
-	name     string
-	mainFn   *Function
-	compiled bool
+	backend   *Backend
+	name      string
+	mainFn    *Function
+	functions []*Function
+	errFn     func(compute.OpType) error
+	compiled  bool
 }
 
 var _ compute.Builder = (*Builder)(nil)
@@ -53,8 +81,10 @@ func newBuilder(b *Backend, name string) *Builder {
 		Builder: notimplemented.Builder{ErrFn: errFn},
 		backend: b,
 		name:    name,
+		errFn:   errFn,
 	}
 	builder.mainFn = newFunction(builder, compute.MainName, nil, errFn)
+	builder.functions = []*Function{builder.mainFn}
 	return builder
 }
 
@@ -68,82 +98,94 @@ func (b *Builder) Main() compute.Function {
 	return b.mainFn
 }
 
-// NewFunction returns ErrNotImplemented until sub-functions are added in Milestone 6g.
+// NewFunction creates a new named function within this builder.
 func (b *Builder) NewFunction(name string) (compute.Function, error) {
 	if b.backend.IsFinalized() {
 		return nil, errors.Wrapf(compute.ErrBackendFinalized, "backend %q: NewFunction(%q)", BackendName, name)
 	}
-	return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: NewFunction not yet implemented", BackendName)
+	if b.compiled {
+		return nil, errors.Errorf("backend %q: builder %q already compiled", BackendName, b.name)
+	}
+	if name == "" || name == compute.MainName {
+		return nil, errors.Errorf("backend %q: NewFunction invalid name %q", BackendName, name)
+	}
+	for _, fn := range b.functions {
+		if fn.name == name {
+			return nil, errors.Errorf("backend %q: function %q already exists in builder %q", BackendName, name, b.name)
+		}
+	}
+	fn := newFunction(b, name, nil, b.errFn)
+	b.functions = append(b.functions, fn)
+	return fn, nil
 }
 
-// OpShape returns the shape of a computation value.
+// OpShape returns the shape of a computation value belonging to any function in this builder.
 func (b *Builder) OpShape(op compute.Value) (shapes.Shape, error) {
 	if b.backend.IsFinalized() {
 		return shapes.Invalid(), errors.Wrapf(compute.ErrBackendFinalized, "backend %q: OpShape", BackendName)
 	}
-	n, err := b.mainFn.unwrapNode(op, "OpShape")
-	if err != nil {
-		return shapes.Invalid(), err
+	n, ok := op.(*irNode)
+	if !ok || n == nil || n.fn == nil || n.fn.builder != b {
+		return shapes.Invalid(), errors.Errorf("backend %q: OpShape: invalid value %T", BackendName, op)
 	}
 	return n.shape.Clone(), nil
 }
 
-// Compile validates and lowers the recorded graph into a runnable *Executable.
-func (b *Builder) Compile() (compute.Executable, error) {
-	if !b.backend.lifecycle.Enter() {
-		return nil, errors.Wrapf(compute.ErrBackendFinalized, "backend %q: Builder.Compile(%q)", BackendName, b.name)
-	}
-	defer b.backend.lifecycle.Leave()
-
-	if b.compiled {
-		return nil, errors.Errorf("backend %q: Builder %q has already been compiled", BackendName, b.name)
-	}
-	if !b.mainFn.returned {
-		return nil, errors.Errorf("backend %q: Builder %q: Main().Return() must be called before Compile()", BackendName, b.name)
-	}
-	b.compiled = true
-
-	inputNames := make([]string, len(b.mainFn.params))
-	inputShapes := make([]shapes.Shape, len(b.mainFn.params))
-	for i, p := range b.mainFn.params {
+func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNum) (*compiledFunc, error) {
+	inputNames := make([]string, len(fn.params))
+	inputShapes := make([]shapes.Shape, len(fn.params))
+	for i, p := range fn.params {
 		inputNames[i] = p.paramName
 		inputShapes[i] = p.shape.Clone()
 	}
 
-	outputIDs := make([]int, len(b.mainFn.outputs))
-	outputShapes := make([]shapes.Shape, len(b.mainFn.outputs))
-	for i, out := range b.mainFn.outputs {
+	outputIDs := make([]int, len(fn.outputs))
+	outputShapes := make([]shapes.Shape, len(fn.outputs))
+	for i, out := range fn.outputs {
 		outputIDs[i] = out.id
 		outputShapes[i] = out.shape.Clone()
 	}
 
-	// Compute last-use index for each node so intermediate VRAM can be freed eagerly during Execute.
-	lastUse := make([]int, len(b.mainFn.nodes))
+	// Compute last-use index for each node (including closure captures) so intermediate VRAM
+	// can be freed eagerly during execution.
+	lastUse := make([]int, len(fn.nodes))
 	for i := range lastUse {
 		lastUse[i] = -1
 	}
-	for step, node := range b.mainFn.nodes {
+	nodeHasDynamic := make([]bool, len(fn.nodes))
+	for step, node := range fn.nodes {
+		hasDyn := node.shape.IsDynamic()
 		for _, in := range node.inputs {
 			if step > lastUse[in.id] {
 				lastUse[in.id] = step
 			}
+			if in.shape.IsDynamic() || nodeHasDynamic[in.id] {
+				hasDyn = true
+			}
 		}
+		for _, capList := range node.closureCaptures {
+			for _, capNode := range capList {
+				if step > lastUse[capNode.id] {
+					lastUse[capNode.id] = step
+				}
+			}
+		}
+		nodeHasDynamic[step] = hasDyn
 	}
-	isOutput := make([]bool, len(b.mainFn.nodes))
+	isOutput := make([]bool, len(fn.nodes))
 	for _, outID := range outputIDs {
 		isOutput[outID] = true
-		lastUse[outID] = len(b.mainFn.nodes) // outputs live past the final node
+		lastUse[outID] = len(fn.nodes)
 	}
 
-	// Upload host-backed constants to GPU VRAM once at Compile() time so Execute() performs zero H2D copies.
-	deviceNum := compute.DeviceNum(b.backend.cfg.deviceOrdinal)
+	// Upload host-backed constants to GPU VRAM once at Compile() time.
 	constBufs := make(map[int]*Buffer)
 	cleanupConsts := func() {
 		for _, cb := range constBufs {
 			_ = cb.finalizeLocked()
 		}
 	}
-	for _, node := range b.mainFn.nodes {
+	for _, node := range fn.nodes {
 		if node.opType != compute.OpTypeConstant {
 			continue
 		}
@@ -177,21 +219,71 @@ func (b *Builder) Compile() (compute.Executable, error) {
 				return nil, errors.Wrapf(err, "backend %q: Compile(%q): H2D constant %s", BackendName, b.name, node.shape)
 			}
 		}
-		node.constBytes = nil // release host copy once resident in VRAM
+		node.constBytes = nil
 		constBufs[node.id] = cb
 	}
 
+	return &compiledFunc{
+		fn:             fn,
+		name:           fn.name,
+		nodes:          fn.nodes,
+		constBufs:      constBufs,
+		inputNames:     inputNames,
+		inputShapes:    inputShapes,
+		outputIDs:      outputIDs,
+		outputShapes:   outputShapes,
+		lastUse:        lastUse,
+		isOutput:       isOutput,
+		nodeHasDynamic: nodeHasDynamic,
+	}, nil
+}
+
+// Compile validates and lowers the recorded graph (and all sub-functions/closures) into a runnable *Executable.
+func (b *Builder) Compile() (compute.Executable, error) {
+	if !b.backend.lifecycle.Enter() {
+		return nil, errors.Wrapf(compute.ErrBackendFinalized, "backend %q: Builder.Compile(%q)", BackendName, b.name)
+	}
+	defer b.backend.lifecycle.Leave()
+
+	if b.compiled {
+		return nil, errors.Errorf("backend %q: Builder %q has already been compiled", BackendName, b.name)
+	}
+	if !b.mainFn.returned {
+		return nil, errors.Errorf("backend %q: Builder %q: Main().Return() must be called before Compile()", BackendName, b.name)
+	}
+	b.compiled = true
+
+	deviceNum := compute.DeviceNum(b.backend.cfg.deviceOrdinal)
+	compiledMap := make(map[*Function]*compiledFunc, len(b.functions))
+	var allCompiled []*compiledFunc
+	cleanupAll := func() {
+		for _, cf := range allCompiled {
+			for _, cb := range cf.constBufs {
+				_ = cb.finalizeLocked()
+			}
+		}
+	}
+
+	for _, fn := range b.functions {
+		if !fn.returned {
+			continue // unreturned unused helper/closure
+		}
+		cf, err := b.compileFunctionLocked(fn, deviceNum)
+		if err != nil {
+			cleanupAll()
+			return nil, err
+		}
+		compiledMap[fn] = cf
+		allCompiled = append(allCompiled, cf)
+	}
+
+	mainCF := compiledMap[b.mainFn]
 	exec := &Executable{
-		backend:      b.backend,
-		name:         b.name,
-		nodes:        b.mainFn.nodes,
-		constBufs:    constBufs,
-		inputNames:   inputNames,
-		inputShapes:  inputShapes,
-		outputIDs:    outputIDs,
-		outputShapes: outputShapes,
-		lastUse:      lastUse,
-		isOutput:     isOutput,
+		backend:     b.backend,
+		name:        b.name,
+		mainFn:      mainCF,
+		compiledMap: compiledMap,
+		allCompiled: allCompiled,
 	}
 	exec.trackHandle = b.backend.execTracker.Track(exec)
 	return exec, nil
@@ -201,13 +293,18 @@ func (b *Builder) Compile() (compute.Executable, error) {
 type Function struct {
 	notimplemented.Function
 
-	builder  *Builder
-	name     string
-	parent   *Function
-	nodes    []*irNode
-	params   []*irNode
-	outputs  []*irNode
-	returned bool
+	builder         *Builder
+	name            string
+	parent          *Function
+	nodes           []*irNode
+	params          []*irNode
+	outputs         []*irNode
+	returned        bool
+	capturedParents []*irNode
+	capturedLocals  []*irNode
+
+	knownAxes   sets.Set[string]
+	axisSources map[string]dynamicAxisSource
 }
 
 var _ compute.Function = (*Function)(nil)
@@ -239,6 +336,83 @@ func (f *Function) Parent() compute.Function {
 	return f.parent
 }
 
+// Closure creates a new closure function nested inside f that may capture values from ancestor scopes.
+func (f *Function) Closure() (compute.Function, error) {
+	if f.builder.backend.IsFinalized() {
+		return nil, errors.Wrapf(compute.ErrBackendFinalized, "backend %q: Closure", BackendName)
+	}
+	if f.builder.compiled {
+		return nil, errors.Errorf("backend %q: builder %q already compiled", BackendName, f.builder.name)
+	}
+	closure := newFunction(f.builder, "", f, f.builder.errFn)
+	f.builder.functions = append(f.builder.functions, closure)
+	return closure, nil
+}
+
+func (f *Function) rootFn() *Function {
+	r := f
+	for r.parent != nil {
+		r = r.parent
+	}
+	return r
+}
+
+func (f *Function) isAncestorOf(other *Function) bool {
+	for cur := other; cur != nil; cur = cur.parent {
+		if cur == f {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *Function) knownDynamicAxisNames() sets.Set[string] {
+	root := f.rootFn()
+	if root.knownAxes == nil {
+		root.knownAxes = sets.Make[string]()
+	}
+	return root.knownAxes
+}
+
+func (f *Function) registerDynamicAxes(n *irNode) {
+	if !n.shape.Ok() || !n.shape.IsDynamic() {
+		return
+	}
+	root := f.rootFn()
+	if root.knownAxes == nil {
+		root.knownAxes = sets.Make[string]()
+	}
+	if root.axisSources == nil {
+		root.axisSources = make(map[string]dynamicAxisSource)
+	}
+	for d, dim := range n.shape.Dimensions {
+		if dim != shapes.DynamicDim {
+			continue
+		}
+		name := n.shape.AxisName(d)
+		if name == "" {
+			continue
+		}
+		root.knownAxes.Insert(name)
+		if _, exists := root.axisSources[name]; !exists {
+			root.axisSources[name] = dynamicAxisSource{node: n, axis: d}
+		}
+	}
+}
+
+func (f *Function) dynamicAxisValue(name string) (*irNode, bool, error) {
+	root := f.rootFn()
+	src, ok := root.axisSources[name]
+	if !ok {
+		return nil, false, nil
+	}
+	v, err := f.DynamicDimensionSize(src.node, src.axis)
+	if err != nil {
+		return nil, false, err
+	}
+	return v.(*irNode), true, nil
+}
+
 func (f *Function) checkWritable(op string) error {
 	if f.builder.backend.IsFinalized() {
 		return errors.Wrapf(compute.ErrBackendFinalized, "backend %q: %s", BackendName, op)
@@ -252,20 +426,58 @@ func (f *Function) checkWritable(op string) error {
 	return nil
 }
 
+// captureFromAncestor imports a node defined in an ancestor function into f via proxy captured nodes.
+func (f *Function) captureFromAncestor(ancestorNode *irNode) (*irNode, error) {
+	if ancestorNode.fn == f {
+		return ancestorNode, nil
+	}
+	if f.parent == nil {
+		return nil, errors.Errorf("backend %q: value does not belong to function %q", BackendName, f.name)
+	}
+	// First ensure the immediate parent has the node (capturing recursively through nested closures).
+	parentNode, err := f.parent.captureFromAncestor(ancestorNode)
+	if err != nil {
+		return nil, err
+	}
+	for i, existing := range f.capturedParents {
+		if existing == parentNode {
+			return f.capturedLocals[i], nil
+		}
+	}
+	capIdx := len(f.capturedParents)
+	proxy := f.addNode(&irNode{
+		opType:     compute.OpTypeInvalid,
+		shape:      parentNode.shape.Clone(),
+		isCaptured: true,
+		captureIdx: capIdx,
+	})
+	f.capturedParents = append(f.capturedParents, parentNode)
+	f.capturedLocals = append(f.capturedLocals, proxy)
+	return proxy, nil
+}
+
 func (f *Function) unwrapNode(v compute.Value, op string) (*irNode, error) {
 	n, ok := v.(*irNode)
-	if !ok || n == nil {
+	if !ok || n == nil || n.fn == nil {
 		return nil, errors.Errorf("backend %q: %s: invalid compute.Value %T", BackendName, op, v)
 	}
-	if n.id < 0 || n.id >= len(f.nodes) || f.nodes[n.id] != n {
-		return nil, errors.Errorf("backend %q: %s: value does not belong to function %q", BackendName, op, f.name)
+	if n.fn == f {
+		if n.id < 0 || n.id >= len(f.nodes) || f.nodes[n.id] != n {
+			return nil, errors.Errorf("backend %q: %s: value does not belong to function %q", BackendName, op, f.name)
+		}
+		return n, nil
 	}
-	return n, nil
+	if n.fn.isAncestorOf(f) {
+		return f.captureFromAncestor(n)
+	}
+	return nil, errors.Errorf("backend %q: %s: value does not belong to function %q or its ancestors", BackendName, op, f.name)
 }
 
 func (f *Function) addNode(n *irNode) *irNode {
 	n.id = len(f.nodes)
+	n.fn = f
 	f.nodes = append(f.nodes, n)
+	f.registerDynamicAxes(n)
 	return n
 }
 
@@ -294,23 +506,20 @@ func (f *Function) Shape(v compute.Value) (shapes.Shape, error) {
 	if f.builder.backend.IsFinalized() {
 		return shapes.Invalid(), errors.Wrapf(compute.ErrBackendFinalized, "backend %q: Function.Shape", BackendName)
 	}
-	n, err := f.unwrapNode(v, "Shape")
-	if err != nil {
-		return shapes.Invalid(), err
+	n, ok := v.(*irNode)
+	if !ok || n == nil || n.fn == nil || n.fn.builder != f.builder {
+		return shapes.Invalid(), errors.Errorf("backend %q: Shape: invalid value %T", BackendName, v)
 	}
 	return n.shape.Clone(), nil
 }
 
-// Parameter creates a computation input parameter.
+// Parameter creates a computation input parameter (supporting both static and dynamic shapes).
 func (f *Function) Parameter(name string, shape shapes.Shape, sharding *compute.ShardingSpec) (compute.Value, error) {
 	if err := f.checkWritable("Parameter"); err != nil {
 		return nil, err
 	}
 	if !shape.Ok() {
 		return nil, errors.Errorf("backend %q: Parameter(%q): invalid shape %s", BackendName, name, shape)
-	}
-	if shape.IsDynamic() {
-		return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: dynamic shapes not yet implemented", BackendName)
 	}
 	if !f.builder.backend.capabilities.DTypes[shape.DType] {
 		return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: Parameter(%q): unsupported dtype %s", BackendName, name, shape.DType)
@@ -370,8 +579,6 @@ func (f *Function) Constant(flat any, dims ...int) (compute.Value, error) {
 }
 
 // ConstantFromBuffer creates a constant node backed by an existing CUDA buffer.
-// When donate is true, ownership of buf's VRAM is adopted with zero copy.
-// When donate is false, an independent GPU copy is created so the caller retains buf safely.
 func (f *Function) ConstantFromBuffer(buf compute.Buffer, donate bool) (compute.Value, error) {
 	if err := f.checkWritable("ConstantFromBuffer"); err != nil {
 		return nil, err
@@ -410,3 +617,5 @@ func (f *Function) ConstantFromBuffer(buf compute.Buffer, donate bool) (compute.
 		constBuf: constBuf,
 	}), nil
 }
+
+var _ = slices.Clone[[]int]
