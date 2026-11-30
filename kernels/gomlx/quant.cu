@@ -715,8 +715,116 @@ extern "C" __global__ void quant_dense_linear_prequant(
 
 // ============================================================================
 // 5. FusedQuantizedDense — QuantGGML (Float X & Pre-Quantized Q8_0 / Q8_K X)
-//    1 warp (32 threads) per (m, n), on-the-fly register dequantization.
+//    + Fast Warp-Per-Block Dequantization for Prefill / Batch cuBLAS GEMM
 // ============================================================================
+
+// Warp-per-GGML-block dequantizer: 32 threads cooperate on one GGML block, hoisting block
+// headers (d, dmin, qh) and writing coalesced elements into out[n * K + k].
+extern "C" __global__ void quant_dequant_ggml_to_float(
+    const uint8_t* w, uint8_t* out,
+    uint64_t N, uint64_t K, uint64_t w_bytes_per_row,
+    uint32_t ggml_type, uint32_t vpb, uint32_t bpb, uint32_t out_dt
+) {
+    uint64_t blocks_per_row = K / vpb;
+    uint64_t total_blocks = N * blocks_per_row;
+    uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    uint32_t lane = threadIdx.x & 31U;
+    uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;
+
+    for (uint64_t b = warp_id; b < total_blocks; b += num_warps) {
+        uint64_t n = b / blocks_per_row;
+        uint64_t blk = b % blocks_per_row;
+        const uint8_t* w_blk = w + n * w_bytes_per_row + blk * bpb;
+        uint64_t out_base = n * K + blk * vpb;
+
+        switch (ggml_type) {
+            case GGML_Q4_0: {
+                float d = f16_to_f32(read_u16_le(w_blk));
+                uint8_t byte = w_blk[2U + (lane & 15U)];
+                uint32_t nib = (lane < 16U) ? (byte & 0x0FU) : (byte >> 4);
+                store_float_elem(out, out_base + lane, out_dt, d * static_cast<float>(static_cast<int32_t>(nib) - 8));
+                break;
+            }
+            case GGML_Q4_1: {
+                float d = f16_to_f32(read_u16_le(w_blk));
+                float m = f16_to_f32(read_u16_le(w_blk + 2U));
+                uint8_t byte = w_blk[4U + (lane & 15U)];
+                uint32_t nib = (lane < 16U) ? (byte & 0x0FU) : (byte >> 4);
+                store_float_elem(out, out_base + lane, out_dt, d * static_cast<float>(nib) + m);
+                break;
+            }
+            case GGML_Q5_0: {
+                float d = f16_to_f32(read_u16_le(w_blk));
+                uint32_t qh = read_u32_le(w_blk + 2U);
+                uint32_t idx = lane & 15U;
+                uint8_t byte = w_blk[6U + idx];
+                uint32_t nib = (lane < 16U) ? (byte & 0x0FU) : (byte >> 4);
+                uint32_t xh = (lane < 16U) ? (((qh >> idx) << 4) & 0x10U) : ((qh >> (idx + 12U)) & 0x10U);
+                store_float_elem(out, out_base + lane, out_dt, d * static_cast<float>(static_cast<int32_t>(nib | xh) - 16));
+                break;
+            }
+            case GGML_Q5_1: {
+                float d = f16_to_f32(read_u16_le(w_blk));
+                float m = f16_to_f32(read_u16_le(w_blk + 2U));
+                uint32_t qh = read_u32_le(w_blk + 4U);
+                uint32_t idx = lane & 15U;
+                uint8_t byte = w_blk[8U + idx];
+                uint32_t nib = (lane < 16U) ? (byte & 0x0FU) : (byte >> 4);
+                uint32_t xh = (lane < 16U) ? (((qh >> idx) << 4) & 0x10U) : ((qh >> (idx + 12U)) & 0x10U);
+                store_float_elem(out, out_base + lane, out_dt, d * static_cast<float>(nib | xh) + m);
+                break;
+            }
+            case GGML_Q8_0: {
+                float d = f16_to_f32(read_u16_le(w_blk));
+                store_float_elem(out, out_base + lane, out_dt, d * static_cast<float>(static_cast<int8_t>(w_blk[2U + lane])));
+                break;
+            }
+            case GGML_Q4_K: {
+                float d = f16_to_f32(read_u16_le(w_blk));
+                float dmin = f16_to_f32(read_u16_le(w_blk + 2U));
+                for (uint32_t chunk = 0U; chunk < 4U; ++chunk) {
+                    uint8_t sc0, mn0, sc1, mn1;
+                    get_scale_min_k4(chunk * 2U, w_blk + 4U, sc0, mn0);
+                    get_scale_min_k4(chunk * 2U + 1U, w_blk + 4U, sc1, mn1);
+                    float d0 = d * static_cast<float>(sc0), m0 = dmin * static_cast<float>(mn0);
+                    float d1 = d * static_cast<float>(sc1), m1 = dmin * static_cast<float>(mn1);
+                    uint8_t byte = w_blk[16U + chunk * 32U + lane];
+                    store_float_elem(out, out_base + chunk * 64U + lane, out_dt, d0 * static_cast<float>(byte & 0x0FU) - m0);
+                    store_float_elem(out, out_base + chunk * 64U + 32U + lane, out_dt, d1 * static_cast<float>(byte >> 4) - m1);
+                }
+                break;
+            }
+            case GGML_Q6_K: {
+                float d = f16_to_f32(read_u16_le(w_blk + 208U));
+                for (uint32_t half = 0U; half < 2U; ++half) {
+                    uint8_t ql0 = w_blk[half * 64U + lane];
+                    uint8_t ql1 = w_blk[half * 64U + 32U + lane];
+                    uint8_t qh = w_blk[128U + half * 32U + lane];
+                    uint32_t is_base = half * 8U + (lane >> 4);
+                    int32_t q0 = static_cast<int32_t>((ql0 & 0x0FU) | ((qh & 3U) << 4)) - 32;
+                    int32_t q1 = static_cast<int32_t>((ql1 & 0x0FU) | (((qh >> 2) & 3U) << 4)) - 32;
+                    int32_t q2 = static_cast<int32_t>((ql0 >> 4) | (((qh >> 4) & 3U) << 4)) - 32;
+                    int32_t q3 = static_cast<int32_t>((ql1 >> 4) | (((qh >> 6) & 3U) << 4)) - 32;
+                    float s0 = d * static_cast<float>(static_cast<int8_t>(w_blk[192U + is_base]));
+                    float s1 = d * static_cast<float>(static_cast<int8_t>(w_blk[192U + is_base + 2U]));
+                    float s2 = d * static_cast<float>(static_cast<int8_t>(w_blk[192U + is_base + 4U]));
+                    float s3 = d * static_cast<float>(static_cast<int8_t>(w_blk[192U + is_base + 6U]));
+                    store_float_elem(out, out_base + half * 128U + lane, out_dt, s0 * static_cast<float>(q0));
+                    store_float_elem(out, out_base + half * 128U + 32U + lane, out_dt, s1 * static_cast<float>(q1));
+                    store_float_elem(out, out_base + half * 128U + 64U + lane, out_dt, s2 * static_cast<float>(q2));
+                    store_float_elem(out, out_base + half * 128U + 96U + lane, out_dt, s3 * static_cast<float>(q3));
+                }
+                break;
+            }
+            default: {
+                for (uint32_t i = lane; i < vpb; i += 32U) {
+                    store_float_elem(out, out_base + i, out_dt, ggml_dequant_elem(ggml_type, w_blk, i));
+                }
+                break;
+            }
+        }
+    }
+}
 
 extern "C" __global__ void quant_dense_ggml_float(
     const uint8_t* x, const uint8_t* w,
@@ -737,15 +845,79 @@ extern "C" __global__ void quant_dense_ggml_float(
         const uint8_t* w_row = w + n * spec.w_bytes_per_row;
         uint64_t x_row_base = m * spec.K;
 
-        for (uint64_t blk = 0ULL; blk < num_blocks; ++blk) {
-            const uint8_t* w_blk = w_row + blk * spec.bpb_w;
-            uint64_t k_base = blk * spec.vpb;
-            // Distribute the block's elements across all 32 warp lanes (1 elem/lane for vpb=32, 8 elems/lane for vpb=256)!
-            for (uint32_t i = lane; i < spec.vpb; i += 32U) {
-                float xv = load_any_f32(x, x_row_base + k_base + i, spec.x_dt);
-                float wv = ggml_dequant_elem(spec.ggml_w_type, w_blk, i);
-                acc += xv * wv;
-            }
+        switch (spec.ggml_w_type) {
+            case GGML_Q4_0:
+                for (uint64_t blk = 0ULL; blk < num_blocks; ++blk) {
+                    const uint8_t* w_blk = w_row + blk * 18ULL;
+                    float d = f16_to_f32(read_u16_le(w_blk));
+                    uint8_t byte = w_blk[2U + (lane & 15U)];
+                    uint32_t nib = (lane < 16U) ? (byte & 0x0FU) : (byte >> 4);
+                    float xv = load_any_f32(x, x_row_base + blk * 32ULL + lane, spec.x_dt);
+                    acc += xv * (d * static_cast<float>(static_cast<int32_t>(nib) - 8));
+                }
+                break;
+            case GGML_Q8_0:
+                for (uint64_t blk = 0ULL; blk < num_blocks; ++blk) {
+                    const uint8_t* w_blk = w_row + blk * 34ULL;
+                    float d = f16_to_f32(read_u16_le(w_blk));
+                    float xv = load_any_f32(x, x_row_base + blk * 32ULL + lane, spec.x_dt);
+                    acc += xv * (d * static_cast<float>(static_cast<int8_t>(w_blk[2U + lane])));
+                }
+                break;
+            case GGML_Q4_K:
+                for (uint64_t blk = 0ULL; blk < num_blocks; ++blk) {
+                    const uint8_t* w_blk = w_row + blk * 144ULL;
+                    float d = f16_to_f32(read_u16_le(w_blk));
+                    float dmin = f16_to_f32(read_u16_le(w_blk + 2U));
+                    uint64_t k_base = x_row_base + blk * 256ULL;
+                    for (uint32_t chunk = 0U; chunk < 4U; ++chunk) {
+                        uint8_t sc0, mn0, sc1, mn1;
+                        get_scale_min_k4(chunk * 2U, w_blk + 4U, sc0, mn0);
+                        get_scale_min_k4(chunk * 2U + 1U, w_blk + 4U, sc1, mn1);
+                        uint8_t byte = w_blk[16U + chunk * 32U + lane];
+                        float w0 = d * static_cast<float>(sc0) * static_cast<float>(byte & 0x0FU) - dmin * static_cast<float>(mn0);
+                        float w1 = d * static_cast<float>(sc1) * static_cast<float>(byte >> 4) - dmin * static_cast<float>(mn1);
+                        acc += load_any_f32(x, k_base + chunk * 64U + lane, spec.x_dt) * w0;
+                        acc += load_any_f32(x, k_base + chunk * 64U + 32U + lane, spec.x_dt) * w1;
+                    }
+                }
+                break;
+            case GGML_Q6_K:
+                for (uint64_t blk = 0ULL; blk < num_blocks; ++blk) {
+                    const uint8_t* w_blk = w_row + blk * 210ULL;
+                    float d = f16_to_f32(read_u16_le(w_blk + 208U));
+                    uint64_t k_base = x_row_base + blk * 256ULL;
+                    for (uint32_t half = 0U; half < 2U; ++half) {
+                        uint8_t ql0 = w_blk[half * 64U + lane];
+                        uint8_t ql1 = w_blk[half * 64U + 32U + lane];
+                        uint8_t qh = w_blk[128U + half * 32U + lane];
+                        uint32_t is_base = half * 8U + (lane >> 4);
+                        int32_t q0 = static_cast<int32_t>((ql0 & 0x0FU) | ((qh & 3U) << 4)) - 32;
+                        int32_t q1 = static_cast<int32_t>((ql1 & 0x0FU) | (((qh >> 2) & 3U) << 4)) - 32;
+                        int32_t q2 = static_cast<int32_t>((ql0 >> 4) | (((qh >> 4) & 3U) << 4)) - 32;
+                        int32_t q3 = static_cast<int32_t>((ql1 >> 4) | (((qh >> 6) & 3U) << 4)) - 32;
+                        float s0 = d * static_cast<float>(static_cast<int8_t>(w_blk[192U + is_base]));
+                        float s1 = d * static_cast<float>(static_cast<int8_t>(w_blk[192U + is_base + 2U]));
+                        float s2 = d * static_cast<float>(static_cast<int8_t>(w_blk[192U + is_base + 4U]));
+                        float s3 = d * static_cast<float>(static_cast<int8_t>(w_blk[192U + is_base + 6U]));
+                        acc += load_any_f32(x, k_base + half * 128U + lane, spec.x_dt) * (s0 * static_cast<float>(q0));
+                        acc += load_any_f32(x, k_base + half * 128U + 32U + lane, spec.x_dt) * (s1 * static_cast<float>(q1));
+                        acc += load_any_f32(x, k_base + half * 128U + 64U + lane, spec.x_dt) * (s2 * static_cast<float>(q2));
+                        acc += load_any_f32(x, k_base + half * 128U + 96U + lane, spec.x_dt) * (s3 * static_cast<float>(q3));
+                    }
+                }
+                break;
+            default:
+                for (uint64_t blk = 0ULL; blk < num_blocks; ++blk) {
+                    const uint8_t* w_blk = w_row + blk * spec.bpb_w;
+                    uint64_t k_base = blk * spec.vpb;
+                    for (uint32_t i = lane; i < spec.vpb; i += 32U) {
+                        float xv = load_any_f32(x, x_row_base + k_base + i, spec.x_dt);
+                        float wv = ggml_dequant_elem(spec.ggml_w_type, w_blk, i);
+                        acc += xv * wv;
+                    }
+                }
+                break;
         }
 
         acc = warp_sum_f32(acc);

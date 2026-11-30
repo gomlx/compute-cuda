@@ -45,6 +45,16 @@ struct StridedCopySpec {
 
 __device__ __forceinline__ int64_t decode_strided_offset(uint64_t idx, const StridedCopySpec& spec) {
     int64_t off = spec.base_offset;
+    if (idx <= 0xFFFFFFFFULL) {
+        uint32_t rem = static_cast<uint32_t>(idx);
+        for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {
+            uint32_t dim = static_cast<uint32_t>(spec.dims[d]);
+            uint32_t coord = rem % dim;
+            rem /= dim;
+            off += static_cast<int64_t>(coord) * spec.strides[d];
+        }
+        return off;
+    }
     uint64_t rem = idx;
     for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {
         uint64_t dim = spec.dims[d];
@@ -476,3 +486,18 @@ DEFINE_DYNSLICE_KERNELS(2, uint16_t)
 DEFINE_DYNSLICE_KERNELS(4, uint32_t)
 DEFINE_DYNSLICE_KERNELS(8, uint64_t)
 DEFINE_DYNSLICE_KERNELS(16, double2)
+
+// ============================================================================
+// 7. Inline Int64 Write (sync-free DynamicShape / DynamicDimensionSize)
+// ============================================================================
+
+struct InlineI64Spec {
+    int64_t vals[MAX_BCAST_RANK];
+};
+
+extern "C" __global__ void write_i64_inline(int64_t* out, uint32_t n, InlineI64Spec spec) {
+    uint32_t i = threadIdx.x;
+    if (i < n) {
+        out[i] = spec.vals[i];
+    }
+}

@@ -109,7 +109,7 @@ func (e *Executable) execConvIm2ColGEMMInContext(p convGeneralParams, input, ker
 
 	// 1. Run im2col into col[gc, M, K].
 	colShape := shapes.Make(input.shape.DType, gc, M, K)
-	colBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, colShape, stream)
+	colBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, colShape, stream)
 	if err != nil {
 		return err
 	}
@@ -168,7 +168,7 @@ func (e *Executable) execConvIm2ColGEMMInContext(p convGeneralParams, input, ker
 
 	gemmOut := out
 	if !directOut {
-		tmp, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, shapes.Make(out.shape.DType, gc, M, N), stream)
+		tmp, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(out.shape.DType, gc, M, N), stream)
 		if err != nil {
 			return err
 		}

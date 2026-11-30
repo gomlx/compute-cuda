@@ -70,6 +70,11 @@ type DynamicSliceSpec struct {
 	IdxDT     uint32
 }
 
+// InlineI64Spec matches struct InlineI64Spec in kernels/gomlx/shape.cu.
+type InlineI64Spec struct {
+	Vals [MaxBroadcastRank]int64
+}
+
 // RowMajorStrides computes contiguous row-major element strides for dims.
 func RowMajorStrides(dims []int) [MaxBroadcastRank]uint64 {
 	var strides [MaxBroadcastRank]uint64

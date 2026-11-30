@@ -180,14 +180,19 @@ func Grid1D(n uint64, blockSize uint32) uint32 {
 	return uint32((n + bs - 1) / bs)
 }
 
+type funcKey struct {
+	module string
+	kernel string
+}
+
 // Registry lazily loads embedded PTX modules into a single CUDA DeviceContext and caches
-// CUmodule and CUfunction handles for fast lookup.
+// CUmodule and CUfunction handles for fast, lock-free lookup on the hot path.
 type Registry struct {
 	devCtx *driver.DeviceContext
 
-	mu      sync.RWMutex
+	funcs   sync.Map // funcKey -> driver.Function
+	mu      sync.Mutex
 	modules map[string]driver.Module
-	funcs   map[string]driver.Function
 }
 
 // NewRegistry creates a new PTX module/function cache bound to devCtx.
@@ -195,26 +200,21 @@ func NewRegistry(devCtx *driver.DeviceContext) *Registry {
 	return &Registry{
 		devCtx:  devCtx,
 		modules: make(map[string]driver.Module),
-		funcs:   make(map[string]driver.Function),
 	}
 }
 
 // GetFunctionInContext returns the cached CUfunction for (moduleName, kernelName), lazily loading
 // the module if needed. Caller MUST already be executing inside devCtx.WithContext.
 func (r *Registry) GetFunctionInContext(moduleName, kernelName string) (driver.Function, error) {
-	key := moduleName + ":" + kernelName
-
-	r.mu.RLock()
-	fn, ok := r.funcs[key]
-	r.mu.RUnlock()
-	if ok {
-		return fn, nil
+	key := funcKey{module: moduleName, kernel: kernelName}
+	if v, ok := r.funcs.Load(key); ok {
+		return v.(driver.Function), nil
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if fn, ok := r.funcs[key]; ok {
-		return fn, nil
+	if v, ok := r.funcs.Load(key); ok {
+		return v.(driver.Function), nil
 	}
 
 	mod, ok := r.modules[moduleName]
@@ -235,7 +235,7 @@ func (r *Registry) GetFunctionInContext(moduleName, kernelName string) (driver.F
 	if err != nil {
 		return 0, errors.Wrapf(err, "ptx: resolving %s in module %q", kernelName, moduleName)
 	}
-	r.funcs[key] = fn
+	r.funcs.Store(key, fn)
 	return fn, nil
 }
 
@@ -251,7 +251,7 @@ func (r *Registry) UnloadAll() {
 		mods = append(mods, m)
 	}
 	clear(r.modules)
-	clear(r.funcs)
+	r.funcs.Clear()
 	r.mu.Unlock()
 
 	if len(mods) == 0 {

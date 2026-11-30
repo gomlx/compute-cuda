@@ -66,7 +66,7 @@ func (e *Executable) transposeTempInContext(in *Buffer, perm []int, deviceNum co
 		outDims[i] = in.shape.Dimensions[p]
 	}
 	outShape := shapes.Make(in.shape.DType, outDims...)
-	tmp, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+	tmp, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +87,7 @@ func (e *Executable) transposeTempInContext(in *Buffer, perm []int, deviceNum co
 func (e *Executable) convertTempInContext(in *Buffer, targetDT dtypes.DType, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
 	outShape := in.shape.Clone()
 	outShape.DType = targetDT
-	tmp, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+	tmp, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +242,7 @@ func (e *Executable) execDotGeneralInContext(node *irNode, lhs, rhs, out *Buffer
 			cShape := out.shape.Clone()
 			cShape.DType = workDT
 			var err error
-			if cBuf, err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, cShape, stream); err != nil {
+			if cBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, cShape, stream); err != nil {
 				return err
 			}
 			temps = append(temps, cBuf)
@@ -310,7 +310,7 @@ func (e *Executable) execDotGeneralInContext(node *irNode, lhs, rhs, out *Buffer
 		cShape := out.shape.Clone()
 		cShape.DType = workDT
 		var err error
-		if cBuf, err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, cShape, stream); err != nil {
+		if cBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, cShape, stream); err != nil {
 			return err
 		}
 		temps = append(temps, cBuf)

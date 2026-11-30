@@ -130,6 +130,7 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 
 	outputs := make([]compute.Buffer, len(outBufs))
 	for i, ob := range outBufs {
+		ob.promoteToTrackedLocked()
 		outputs[i] = ob
 	}
 	return outputs, nil
@@ -198,12 +199,19 @@ func (e *Executable) execFuncInContext(
 		return nil
 	}
 
-	// gatherInputs returns concrete input buffers for node.
+	// gatherInputs returns concrete input buffers for node using a stack array for <= 8 inputs.
+	var inBufsStack [8]*Buffer
 	gatherInputs := func(node *irNode) []*Buffer {
-		if len(node.inputs) == 0 {
+		n := len(node.inputs)
+		if n == 0 {
 			return nil
 		}
-		res := make([]*Buffer, len(node.inputs))
+		var res []*Buffer
+		if n <= len(inBufsStack) {
+			res = inBufsStack[:n]
+		} else {
+			res = make([]*Buffer, n)
+		}
 		for i, in := range node.inputs {
 			res[i] = nodeBufs[in.id]
 		}
@@ -251,7 +259,7 @@ func (e *Executable) execFuncInContext(
 			}
 			inBuf := nodeBufs[node.inputs[0].id]
 			if outBuf == nil {
-				outBuf, err = b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				outBuf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 				if err != nil {
 					cleanupOnErr()
 					return nil, err
@@ -282,7 +290,7 @@ func (e *Executable) execFuncInContext(
 			lhsBuf := nodeBufs[node.inputs[0].id]
 			rhsBuf := nodeBufs[node.inputs[1].id]
 			if outBuf == nil {
-				outBuf, err = b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				outBuf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 				if err != nil {
 					cleanupOnErr()
 					return nil, err
@@ -317,7 +325,7 @@ func (e *Executable) execFuncInContext(
 			tBuf := nodeBufs[node.inputs[1].id]
 			fBuf := nodeBufs[node.inputs[2].id]
 			if outBuf == nil {
-				outBuf, err = b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				outBuf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 				if err != nil {
 					cleanupOnErr()
 					return nil, err
@@ -352,7 +360,7 @@ func (e *Executable) execFuncInContext(
 			xBuf := nodeBufs[node.inputs[1].id]
 			maxBuf := nodeBufs[node.inputs[2].id]
 			if outBuf == nil {
-				outBuf, err = b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				outBuf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 				if err != nil {
 					cleanupOnErr()
 					return nil, err
@@ -382,7 +390,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -404,7 +412,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := inBufs[0].aliasWithShapeLocked(outShape)
+			outBuf, err := inBufs[0].aliasWithShapeOffsetLocked(outShape, 0, false)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -419,7 +427,18 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			perm := node.data.(transposeParams).permutation
+			if !outShape.IsZeroSize() && isIdentityPermIgnoringOnes(inBufs[0].shape.Dimensions, perm) {
+				outBuf, err := inBufs[0].aliasWithShapeOffsetLocked(outShape, 0, false)
+				if err != nil {
+					cleanupOnErr()
+					return nil, err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+				break
+			}
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -434,7 +453,18 @@ func (e *Executable) execFuncInContext(
 
 		case node.opType == compute.OpTypeBroadcastInDim:
 			inBuf := nodeBufs[node.inputs[0].id]
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, node.shape, stream)
+			axes := node.data.(broadcastInDimParams).broadcastAxes
+			if isZeroCopyBroadcast(inBuf.shape, node.shape, axes) {
+				outBuf, err := inBuf.aliasWithShapeOffsetLocked(node.shape, 0, false)
+				if err != nil {
+					cleanupOnErr()
+					return nil, err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+				break
+			}
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, node.shape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -454,7 +484,18 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			sp := node.data.(sliceParams)
+			if byteOff, ok := contiguousSliceByteOffset(inBufs[0].shape, outShape, sp.starts, sp.limits, sp.strides); ok {
+				outBuf, err := inBufs[0].aliasWithShapeOffsetLocked(outShape, byteOff, false)
+				if err != nil {
+					cleanupOnErr()
+					return nil, err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+				break
+			}
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -474,7 +515,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -494,7 +535,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -514,7 +555,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -528,7 +569,7 @@ func (e *Executable) execFuncInContext(
 			owned[node.id] = true
 
 		case node.opType == compute.OpTypeIota:
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, node.shape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, node.shape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -548,7 +589,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -573,7 +614,7 @@ func (e *Executable) execFuncInContext(
 			idxBuf := nodeBufs[node.inputs[1].id]
 			updBuf := nodeBufs[node.inputs[2].id]
 			if outBuf == nil {
-				outBuf, err = b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				outBuf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 				if err != nil {
 					cleanupOnErr()
 					return nil, err
@@ -597,7 +638,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -622,7 +663,7 @@ func (e *Executable) execFuncInContext(
 			updBuf := nodeBufs[node.inputs[1].id]
 			startBufs := inBufs[2:]
 			if outBuf == nil {
-				outBuf, err = b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				outBuf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 				if err != nil {
 					cleanupOnErr()
 					return nil, err
@@ -646,7 +687,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -666,7 +707,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -686,7 +727,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -727,12 +768,12 @@ func (e *Executable) execFuncInContext(
 				}
 				valShape = shapes.Make(valShape.DType, dims...)
 			}
-			outStateBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outStateProj.shape, stream)
+			outStateBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outStateProj.shape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
 			}
-			valuesBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, valShape, stream)
+			valuesBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, valShape, stream)
 			if err != nil {
 				_ = outStateBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
@@ -753,7 +794,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -773,7 +814,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -793,7 +834,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -813,7 +854,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -833,7 +874,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -850,18 +891,18 @@ func (e *Executable) execFuncInContext(
 			inBufs := gatherInputs(node)
 			p := node.data.(batchNormParams)
 			statShape := shapes.Make(inBufs[0].shape.DType, inBufs[0].shape.Dimensions[p.featureAxis])
-			outNorm, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, inBufs[0].shape, stream)
+			outNorm, err := b.newExecBufferOnStreamInContextLocked(deviceNum, inBufs[0].shape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
 			}
-			outMean, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, statShape, stream)
+			outMean, err := b.newExecBufferOnStreamInContextLocked(deviceNum, statShape, stream)
 			if err != nil {
 				_ = outNorm.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
 			}
-			outVar, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, statShape, stream)
+			outVar, err := b.newExecBufferOnStreamInContextLocked(deviceNum, statShape, stream)
 			if err != nil {
 				_ = outNorm.finalizeOnStreamInContextLocked(stream)
 				_ = outMean.finalizeOnStreamInContextLocked(stream)
@@ -881,18 +922,18 @@ func (e *Executable) execFuncInContext(
 			inBufs := gatherInputs(node)
 			p := node.data.(batchNormParams)
 			statShape := shapes.Make(inBufs[0].shape.DType, inBufs[0].shape.Dimensions[p.featureAxis])
-			gradX, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, inBufs[0].shape, stream)
+			gradX, err := b.newExecBufferOnStreamInContextLocked(deviceNum, inBufs[0].shape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
 			}
-			gradScale, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, statShape, stream)
+			gradScale, err := b.newExecBufferOnStreamInContextLocked(deviceNum, statShape, stream)
 			if err != nil {
 				_ = gradX.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
 			}
-			gradOffset, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, statShape, stream)
+			gradOffset, err := b.newExecBufferOnStreamInContextLocked(deviceNum, statShape, stream)
 			if err != nil {
 				_ = gradX.finalizeOnStreamInContextLocked(stream)
 				_ = gradScale.finalizeOnStreamInContextLocked(stream)
@@ -1022,7 +1063,7 @@ func (e *Executable) execFuncInContext(
 			}
 			inBuf := nodeBufs[node.inputs[0].id]
 			if outBuf == nil {
-				outBuf, err = b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				outBuf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 				if err != nil {
 					cleanupOnErr()
 					return nil, err
@@ -1046,7 +1087,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -1069,7 +1110,7 @@ func (e *Executable) execFuncInContext(
 			outBuf := tryReuseInputLocked(step, outShape, node.inputs[0])
 			inBuf := nodeBufs[node.inputs[0].id]
 			if outBuf == nil {
-				outBuf, err = b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				outBuf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 				if err != nil {
 					cleanupOnErr()
 					return nil, err
@@ -1093,7 +1134,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -1121,7 +1162,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -1149,7 +1190,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -1185,7 +1226,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -1205,12 +1246,12 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
 			}
-			if err = e.execFusedQuantizedDenseInContext(node, inBufs, outBuf, stream); err != nil {
+			if err = e.execFusedQuantizedDenseInContext(node, inBufs, outBuf, deviceNum, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err

@@ -154,7 +154,7 @@ func (e *Executable) execQuantizedGatherInContext(node *irNode, inBufs []*Buffer
 	return err
 }
 
-func (e *Executable) execFusedQuantizedDenseInContext(node *irNode, inBufs []*Buffer, out *Buffer, stream driver.Stream) error {
+func (e *Executable) execFusedQuantizedDenseInContext(node *irNode, inBufs []*Buffer, out *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) error {
 	if out.shape.IsZeroSize() {
 		return nil
 	}
@@ -318,6 +318,19 @@ func (e *Executable) execFusedQuantizedDenseInContext(node *irNode, inBufs []*Bu
 		spec.BPBW = uint32(p.wGGMLType.BytesPerBlock())
 		spec.WBytesPerRow = uint64(wBuf.shape.Dimensions[1])
 
+		// Prefill / batching fast path (M >= 16): dequantize W once into a temporary stream-ordered
+		// [N, K] buffer and run cuBLAS Tensor Core GEMM + fused bias/activation epilogue instead of
+		// reading and dequantizing W M separate times.
+		xDTVal := xBuf.shape.DType
+		outDTVal := out.shape.DType
+		biasMatchesOut := p.biasIdx < 0 || inBufs[p.biasIdx].shape.DType == outDTVal
+		if !p.xHasQuant && !p.outHasQuant && M >= 16 && biasMatchesOut &&
+			p.activation.Type != compute.ActivationSwiGLU &&
+			(xDTVal == dtypes.Float32 || xDTVal == dtypes.Float16 || xDTVal == dtypes.BFloat16) &&
+			xDTVal == outDTVal {
+			return e.execGGMLDequantGemmInContext(p, xBuf, wBuf, inBufs, out, M, K, N, spec.VPB, spec.BPBW, spec.WBytesPerRow, deviceNum, stream)
+		}
+
 		kernelName := "quant_dense_ggml_float"
 		if p.xHasQuant {
 			spec.GGMLXType = uint32(p.xGGMLType)
@@ -388,6 +401,132 @@ func (e *Executable) execFusedQuantizedDenseInContext(node *irNode, inBufs []*Bu
 	return err
 }
 
+// execGGMLDequantGemmInContext dequantizes a GGML weight matrix W[N, K] into a stream-ordered
+// temporary float buffer and multiplies X[M, K] @ W^T via cuBLAS Tensor Cores, followed by the
+// fused bias+activation epilogue when needed.
+func (e *Executable) execGGMLDequantGemmInContext(
+	p fusedQuantizedDenseParams,
+	xBuf, wBuf *Buffer,
+	inBufs []*Buffer,
+	out *Buffer,
+	M, K, N uint64,
+	vpb, bpb uint32,
+	wBytesPerRow uint64,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
+	var temps []*Buffer
+	defer func() { e.freeTempsInContext(temps, stream) }()
+
+	dt := xBuf.shape.DType
+	workDT := dt
+	if workDT == dtypes.BFloat16 && !e.backend.devCtx.Info().SupportsNativeBF16() {
+		workDT = dtypes.Float32
+	}
+	workDTCode, err := mustQuantDTypeCode("FusedQuantizedDense(ggml-dequant)", workDT)
+	if err != nil {
+		return err
+	}
+
+	wDeq, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(workDT, int(N), int(K)), stream)
+	if err != nil {
+		return err
+	}
+	temps = append(temps, wDeq)
+
+	wPtr, err := wBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	wDeqPtr, err := wDeq.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	fnDeq, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, "quant_dequant_ggml_to_float")
+	if err != nil {
+		return err
+	}
+	totalBlocks := N * (K / uint64(vpb))
+	ka := arena.GetKernelArgs()
+	ka.PushUint64(uint64(wPtr))
+	ka.PushUint64(uint64(wDeqPtr))
+	ka.PushUint64(N)
+	ka.PushUint64(K)
+	ka.PushUint64(wBytesPerRow)
+	ka.PushUint32(uint32(p.wGGMLType))
+	ka.PushUint32(vpb)
+	ka.PushUint32(bpb)
+	ka.PushUint32(workDTCode)
+	err = e.backend.api.LaunchKernel(fnDeq, warpGridForOutputs(totalBlocks), 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	arena.PutKernelArgs(ka)
+	if err != nil {
+		return err
+	}
+
+	aBuf := xBuf
+	cBuf := out
+	if workDT != dt {
+		aBuf, err = e.convertTempInContext(xBuf, workDT, deviceNum, stream)
+		if err != nil {
+			return err
+		}
+		temps = append(temps, aBuf)
+		cShape := out.shape.Clone()
+		cShape.DType = workDT
+		cBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, cShape, stream)
+		if err != nil {
+			return err
+		}
+		temps = append(temps, cBuf)
+	}
+
+	if err := e.execCuBLASGemmInContext(aBuf, wDeq, cBuf, 1, int(M), int(N), int(K), false, true, dtypes.Float32, stream); err != nil {
+		return err
+	}
+	if cBuf != out {
+		if err := e.execConvertDTypeInContext(cBuf, out, stream); err != nil {
+			return err
+		}
+	}
+
+	if p.biasIdx >= 0 || p.activation.Type != compute.ActivationNone {
+		suffix, ok := ptx.DTypeSuffix(out.shape.DType)
+		if !ok {
+			return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedQuantizedDense epilogue dtype %s", BackendName, out.shape.DType)
+		}
+		outPtr, err := out.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+		var biasPtr driver.DevicePtr
+		var hasBias uint32
+		if p.biasIdx >= 0 {
+			biasPtr, err = inBufs[p.biasIdx].devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			hasBias = 1
+		}
+		fnEpi, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_bias_act_"+suffix)
+		if err != nil {
+			return err
+		}
+		kaEpi := arena.GetKernelArgs()
+		defer arena.PutKernelArgs(kaEpi)
+		kaEpi.PushUint64(uint64(outPtr))
+		kaEpi.PushUint64(uint64(biasPtr))
+		kaEpi.PushUint64(M)
+		kaEpi.PushUint64(N)
+		kaEpi.PushUint32(hasBias)
+		kaEpi.PushUint32(uint32(p.activation.Type))
+		err = e.backend.api.LaunchKernel(fnEpi, ptx.Grid1D(M*N, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, kaEpi.ParamsPtr())
+		runtime.KeepAlive(kaEpi)
+		return err
+	}
+	return nil
+}
+
 func (e *Executable) execFusedQuantizedDenseVJPInContext(
 	node *irNode,
 	inBufs []*Buffer,
@@ -402,7 +541,7 @@ func (e *Executable) execFusedQuantizedDenseVJPInContext(
 	dxDims := append(slices.Clone(batchDims), p.info.K)
 	dxShape := shapes.Make(dOutBuf.shape.DType, dxDims...)
 
-	dxBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, dxShape, stream)
+	dxBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, dxShape, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -414,7 +553,7 @@ func (e *Executable) execFusedQuantizedDenseVJPInContext(
 	}
 	var dBiasBuf *Buffer
 	if p.biasIdx >= 0 {
-		dBiasBuf, err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, inBufs[p.biasIdx].shape, stream)
+		dBiasBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, inBufs[p.biasIdx].shape, stream)
 		if err != nil {
 			cleanupOuts()
 			return nil, err
@@ -433,7 +572,7 @@ func (e *Executable) execFusedQuantizedDenseVJPInContext(
 	dZBuf := dOutBuf
 	if p.activation.Type != compute.ActivationNone && !dOutBuf.shape.IsZeroSize() {
 		yBuf := inBufs[p.yIdx]
-		dZBuf, err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, dOutBuf.shape, stream)
+		dZBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, dOutBuf.shape, stream)
 		if err != nil {
 			cleanupOuts()
 			return nil, err

@@ -96,6 +96,7 @@ type bufferStorage struct {
 	deviceNum compute.DeviceNum
 	byteSize  uintptr
 	refs      atomic.Int32
+	promoted  atomic.Bool
 
 	mu      sync.Mutex
 	ptr     driver.DevicePtr
@@ -114,7 +115,7 @@ func (s *bufferStorage) freeLocked() error {
 	if s.refs.Add(-1) > 0 {
 		return nil
 	}
-	if s.backend != nil {
+	if s.backend != nil && s.promoted.Load() {
 		s.backend.buffers.remove(s)
 	}
 	s.mu.Lock()
@@ -144,7 +145,7 @@ func (s *bufferStorage) releaseOnStreamInContextLocked(stream driver.Stream) err
 	if s.refs.Add(-1) > 0 {
 		return nil
 	}
-	if s.backend != nil {
+	if s.backend != nil && s.promoted.Load() {
 		s.backend.buffers.remove(s)
 	}
 	s.mu.Lock()
@@ -202,11 +203,13 @@ func cleanupBufferStorage(s *bufferStorage) {
 
 // Buffer implements compute.Buffer backed by CUDA device VRAM.
 type Buffer struct {
-	backend   *Backend
-	shape     shapes.Shape
-	deviceNum compute.DeviceNum
-	storage   *bufferStorage
-	cleanup   runtime.Cleanup
+	backend    *Backend
+	shape      shapes.Shape
+	deviceNum  compute.DeviceNum
+	byteOffset uintptr
+	storage    *bufferStorage
+	cleanup    runtime.Cleanup
+	hasCleanup bool
 
 	finMu     sync.Mutex
 	finalized bool
@@ -214,9 +217,7 @@ type Buffer struct {
 
 var _ compute.Buffer = (*Buffer)(nil)
 
-// newDeviceBufferOnStreamInContextLocked allocates a new GPU buffer on stream while already
-// inside b.devCtx.WithContext and holding b.lifecycle.Enter().
-func (b *Backend) newDeviceBufferOnStreamInContextLocked(deviceNum compute.DeviceNum, shape shapes.Shape, stream driver.Stream) (*Buffer, error) {
+func (b *Backend) allocBufferOnStreamInContextLocked(deviceNum compute.DeviceNum, shape shapes.Shape, stream driver.Stream, track bool) (*Buffer, error) {
 	if !shape.Ok() {
 		return nil, errors.Errorf("backend %q: invalid shape %s", BackendName, shape)
 	}
@@ -251,9 +252,6 @@ func (b *Backend) newDeviceBufferOnStreamInContextLocked(deviceNum compute.Devic
 		ptr:       ptr,
 	}
 	storage.refs.Store(1)
-	if ptr != 0 {
-		b.buffers.add(storage)
-	}
 
 	buf := &Buffer{
 		backend:   b,
@@ -261,10 +259,50 @@ func (b *Backend) newDeviceBufferOnStreamInContextLocked(deviceNum compute.Devic
 		deviceNum: deviceNum,
 		storage:   storage,
 	}
-	if ptr != 0 {
+	if track && ptr != 0 {
+		storage.promoted.Store(true)
+		b.buffers.add(storage)
 		buf.cleanup = runtime.AddCleanup(buf, cleanupBufferStorage, storage)
+		buf.hasCleanup = true
 	}
 	return buf, nil
+}
+
+// newDeviceBufferOnStreamInContextLocked allocates a new tracked GPU buffer with GC cleanup
+// on stream while already inside b.devCtx.WithContext and holding b.lifecycle.Enter().
+func (b *Backend) newDeviceBufferOnStreamInContextLocked(deviceNum compute.DeviceNum, shape shapes.Shape, stream driver.Stream) (*Buffer, error) {
+	return b.allocBufferOnStreamInContextLocked(deviceNum, shape, stream, true)
+}
+
+// newExecBufferOnStreamInContextLocked allocates a short-lived execution intermediate GPU buffer
+// without bufferTracker or runtime.AddCleanup overhead (deterministically freed by execFuncInContext,
+// or promoted via promoteToTrackedLocked if returned to the user).
+func (b *Backend) newExecBufferOnStreamInContextLocked(deviceNum compute.DeviceNum, shape shapes.Shape, stream driver.Stream) (*Buffer, error) {
+	return b.allocBufferOnStreamInContextLocked(deviceNum, shape, stream, false)
+}
+
+// promoteToTrackedLocked registers an execution buffer and its underlying storage with
+// bufferTracker and runtime.AddCleanup before it escapes to user code.
+func (buf *Buffer) promoteToTrackedLocked() {
+	if buf == nil {
+		return
+	}
+	buf.finMu.Lock()
+	defer buf.finMu.Unlock()
+	if buf.finalized || buf.storage == nil {
+		return
+	}
+	s := buf.storage
+	if s.byteSize == 0 {
+		return
+	}
+	if s.promoted.CompareAndSwap(false, true) {
+		buf.backend.buffers.add(s)
+	}
+	if !buf.hasCleanup {
+		buf.cleanup = runtime.AddCleanup(buf, cleanupBufferStorage, s)
+		buf.hasCleanup = true
+	}
 }
 
 // newDeviceBufferLocked allocates a new GPU buffer for shape on deviceNum.
@@ -279,7 +317,7 @@ func (b *Backend) newDeviceBufferLocked(deviceNum compute.DeviceNum, shape shape
 	return buf, err
 }
 
-// devicePtrLocked returns the underlying CUdeviceptr if the buffer is live.
+// devicePtrLocked returns the underlying CUdeviceptr (including any view byteOffset) if the buffer is live.
 func (buf *Buffer) devicePtrLocked() (driver.DevicePtr, error) {
 	if buf == nil {
 		return 0, errors.Errorf("backend %q: nil buffer", BackendName)
@@ -290,6 +328,7 @@ func (buf *Buffer) devicePtrLocked() (driver.DevicePtr, error) {
 		return 0, errors.Errorf("backend %q: buffer has already been finalized", BackendName)
 	}
 	s := buf.storage
+	off := buf.byteOffset
 	buf.finMu.Unlock()
 
 	s.mu.Lock()
@@ -297,7 +336,10 @@ func (buf *Buffer) devicePtrLocked() (driver.DevicePtr, error) {
 	if s.freed {
 		return 0, errors.Errorf("backend %q: buffer storage has been freed", BackendName)
 	}
-	return s.ptr, nil
+	if s.ptr == 0 {
+		return 0, nil
+	}
+	return s.ptr + driver.DevicePtr(off), nil
 }
 
 // Backend returns the owning compute.Backend.
@@ -356,7 +398,10 @@ func (buf *Buffer) Finalize() error {
 	buf.finalized = true
 	storage := buf.storage
 	buf.storage = nil
-	buf.cleanup.Stop()
+	if buf.hasCleanup {
+		buf.cleanup.Stop()
+		buf.hasCleanup = false
+	}
 	buf.finMu.Unlock()
 
 	if storage == nil {
@@ -383,7 +428,10 @@ func (buf *Buffer) finalizeLocked() error {
 	buf.finalized = true
 	storage := buf.storage
 	buf.storage = nil
-	buf.cleanup.Stop()
+	if buf.hasCleanup {
+		buf.cleanup.Stop()
+		buf.hasCleanup = false
+	}
 	buf.finMu.Unlock()
 
 	if storage == nil {
@@ -406,7 +454,10 @@ func (buf *Buffer) finalizeOnStreamInContextLocked(stream driver.Stream) error {
 	buf.finalized = true
 	storage := buf.storage
 	buf.storage = nil
-	buf.cleanup.Stop()
+	if buf.hasCleanup {
+		buf.cleanup.Stop()
+		buf.hasCleanup = false
+	}
 	buf.finMu.Unlock()
 
 	if storage == nil {
@@ -415,9 +466,11 @@ func (buf *Buffer) finalizeOnStreamInContextLocked(stream driver.Stream) error {
 	return storage.releaseOnStreamInContextLocked(stream)
 }
 
-// aliasWithShapeLocked returns a new *Buffer sharing buf's underlying VRAM storage with newShape
-// (zero allocation, zero D2D copy) by incrementing the atomic storage reference count.
-func (buf *Buffer) aliasWithShapeLocked(newShape shapes.Shape) (*Buffer, error) {
+// aliasWithShapeOffsetLocked returns a new *Buffer sharing buf's underlying VRAM storage with
+// newShape and an additional byte offset (zero allocation, zero D2D copy) by incrementing the
+// atomic storage reference count. When trackCleanup is false (internal execution views), it
+// skips runtime.AddCleanup until promoted to a user-visible output.
+func (buf *Buffer) aliasWithShapeOffsetLocked(newShape shapes.Shape, addByteOffset uintptr, trackCleanup bool) (*Buffer, error) {
 	if buf == nil {
 		return nil, errors.Errorf("backend %q: nil buffer", BackendName)
 	}
@@ -428,23 +481,32 @@ func (buf *Buffer) aliasWithShapeLocked(newShape shapes.Shape) (*Buffer, error) 
 	}
 	storage := buf.storage
 	deviceNum := buf.deviceNum
+	byteOffset := buf.byteOffset + addByteOffset
 	b := buf.backend
 	storage.refs.Add(1)
 	buf.finMu.Unlock()
 
 	alias := &Buffer{
-		backend:   b,
-		shape:     newShape.Clone(),
-		deviceNum: deviceNum,
-		storage:   storage,
+		backend:    b,
+		shape:      newShape.Clone(),
+		deviceNum:  deviceNum,
+		byteOffset: byteOffset,
+		storage:    storage,
 	}
-	if storage.byteSize > 0 {
+	if trackCleanup && storage.byteSize > 0 {
 		alias.cleanup = runtime.AddCleanup(alias, cleanupBufferStorage, storage)
+		alias.hasCleanup = true
 	}
 	return alias, nil
 }
 
-// isUniquelyOwnedLocked reports whether buf is the sole live handle referencing its storage.
+// aliasWithShapeLocked returns a tracked zero-copy alias of buf with newShape.
+func (buf *Buffer) aliasWithShapeLocked(newShape shapes.Shape) (*Buffer, error) {
+	return buf.aliasWithShapeOffsetLocked(newShape, 0, true)
+}
+
+// isUniquelyOwnedLocked reports whether buf is the sole live handle referencing its entire storage
+// (no active aliases and no sub-offset view) and is therefore safe to overwrite in-place.
 func (buf *Buffer) isUniquelyOwnedLocked() bool {
 	if buf == nil {
 		return false
@@ -452,8 +514,9 @@ func (buf *Buffer) isUniquelyOwnedLocked() bool {
 	buf.finMu.Lock()
 	s := buf.storage
 	fin := buf.finalized
+	off := buf.byteOffset
 	buf.finMu.Unlock()
-	return !fin && s != nil && s.refs.Load() == 1
+	return !fin && s != nil && s.refs.Load() == 1 && off == 0 && s.byteSize == uintptr(buf.shape.ByteSize())
 }
 
 // adoptStorageLocked transfers ownership of buf's underlying GPU storage into a brand-new *Buffer
@@ -472,20 +535,27 @@ func (buf *Buffer) adoptStorageLocked() (*Buffer, error) {
 	storage := buf.storage
 	shape := buf.shape.Clone()
 	deviceNum := buf.deviceNum
+	byteOffset := buf.byteOffset
+	hadCleanup := buf.hasCleanup
 	b := buf.backend
 	buf.finalized = true
 	buf.storage = nil
-	buf.cleanup.Stop()
+	if buf.hasCleanup {
+		buf.cleanup.Stop()
+		buf.hasCleanup = false
+	}
 	buf.finMu.Unlock()
 
 	adopted := &Buffer{
-		backend:   b,
-		shape:     shape,
-		deviceNum: deviceNum,
-		storage:   storage,
+		backend:    b,
+		shape:      shape,
+		deviceNum:  deviceNum,
+		byteOffset: byteOffset,
+		storage:    storage,
 	}
-	if storage.byteSize > 0 {
+	if hadCleanup && storage.byteSize > 0 {
 		adopted.cleanup = runtime.AddCleanup(adopted, cleanupBufferStorage, storage)
+		adopted.hasCleanup = true
 	}
 	return adopted, nil
 }

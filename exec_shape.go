@@ -15,6 +15,117 @@ import (
 	"github.com/pkg/errors"
 )
 
+func stridedCopyKernelName(elemBytes int) string {
+	switch elemBytes {
+	case 1:
+		return "strided_copy_b1"
+	case 2:
+		return "strided_copy_b2"
+	case 4:
+		return "strided_copy_b4"
+	case 8:
+		return "strided_copy_b8"
+	case 16:
+		return "strided_copy_b16"
+	default:
+		return fmt.Sprintf("strided_copy_b%d", elemBytes)
+	}
+}
+
+func stridedWriteKernelName(elemBytes int) string {
+	switch elemBytes {
+	case 1:
+		return "strided_write_b1"
+	case 2:
+		return "strided_write_b2"
+	case 4:
+		return "strided_write_b4"
+	case 8:
+		return "strided_write_b8"
+	case 16:
+		return "strided_write_b16"
+	default:
+		return fmt.Sprintf("strided_write_b%d", elemBytes)
+	}
+}
+
+func padKernelName(elemBytes int) string {
+	switch elemBytes {
+	case 1:
+		return "pad_b1"
+	case 2:
+		return "pad_b2"
+	case 4:
+		return "pad_b4"
+	case 8:
+		return "pad_b8"
+	case 16:
+		return "pad_b16"
+	default:
+		return fmt.Sprintf("pad_b%d", elemBytes)
+	}
+}
+
+// isZeroCopyBroadcast reports whether broadcasting inShape into outShape via axes preserves
+// exact flat memory layout (no element replication and no non-trivial axis permutation).
+func isZeroCopyBroadcast(inShape, outShape shapes.Shape, axes []int) bool {
+	if inShape.IsZeroSize() || outShape.IsZeroSize() {
+		return false
+	}
+	if inShape.Size() != outShape.Size() {
+		return false
+	}
+	prevOutAxis := -1
+	for inAxis, outAxis := range axes {
+		if inShape.Dimensions[inAxis] <= 1 {
+			continue
+		}
+		if outAxis < prevOutAxis {
+			return false
+		}
+		prevOutAxis = outAxis
+	}
+	return true
+}
+
+// contiguousSliceByteOffset checks whether slicing inShape with (starts, limits, strides) produces
+// a single contiguous sub-block of inShape's row-major memory. If so, returns the starting byte offset.
+func contiguousSliceByteOffset(inShape, outShape shapes.Shape, starts, limits, strides []int) (uintptr, bool) {
+	if outShape.IsZeroSize() || inShape.Rank() == 0 {
+		return 0, false
+	}
+	rank := inShape.Rank()
+	inDims := inShape.Dimensions
+	outDims := outShape.Dimensions
+	for d := range rank {
+		if outDims[d] > 1 && strides[d] != 1 {
+			return 0, false
+		}
+	}
+	// Walk from innermost to outermost axis:
+	// - Full axes (starts[d]==0 && limits[d]==inDims[d]) stay contiguous.
+	// - At the first non-full axis d, any contiguous sub-range [starts[d]:limits[d]] is contiguous
+	//   as long as every outer axis k < d has outDims[k] == 1.
+	seenNonFull := false
+	for d := rank - 1; d >= 0; d-- {
+		if !seenNonFull {
+			if starts[d] != 0 || limits[d] != inDims[d] {
+				seenNonFull = true
+			}
+		} else {
+			if outDims[d] != 1 {
+				return 0, false
+			}
+		}
+	}
+	inStrides := ptx.RowMajorStrides(inDims)
+	elemOff := uint64(0)
+	for d := range rank {
+		elemOff += uint64(starts[d]) * inStrides[d]
+	}
+	return uintptr(elemOff) * uintptr(inShape.DType.Size()), true
+}
+
 func (e *Executable) launchStridedKernelInContext(kernelPrefix string, in, out *Buffer, n uint64, spec ptx.StridedCopySpec, stream driver.Stream) error {
 	if n == 0 {
 		return nil
@@ -28,7 +139,13 @@ func (e *Executable) launchStridedKernelInContext(kernelPrefix string, in, out *
 		return err
 	}
 	elemBytes := out.shape.DType.Size()
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, fmt.Sprintf("%s_b%d", kernelPrefix, elemBytes))
+	var kname string
+	if kernelPrefix == "strided_copy" {
+		kname = stridedCopyKernelName(elemBytes)
+	} else {
+		kname = stridedWriteKernelName(elemBytes)
+	}
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, kname)
 	if err != nil {
 		return err
 	}
@@ -217,7 +334,7 @@ func (e *Executable) execPadWithConfigInContext(in, fill, out *Buffer, axesCfg [
 	}
 
 	elemBytes := out.shape.DType.Size()
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, fmt.Sprintf("pad_b%d", elemBytes))
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, padKernelName(elemBytes))
 	if err != nil {
 		return err
 	}

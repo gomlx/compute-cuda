@@ -146,7 +146,7 @@ func (e *Executable) execSortInContext(node *irNode, inBufs []*Buffer, capBufs [
 		}
 	}
 	for i, in := range inBufs {
-		ob, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, in.shape, stream)
+		ob, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, in.shape, stream)
 		if err != nil {
 			cleanupOut()
 			return nil, err
@@ -201,12 +201,12 @@ func (e *Executable) execSortInContext(node *irNode, inBufs []*Buffer, capBufs [
 		compScalars = make([]*Buffer, 2*len(inBufs))
 		for i, in := range inBufs {
 			var err error
-			compScalars[2*i], err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, shapes.Make(in.shape.DType), stream)
+			compScalars[2*i], err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(in.shape.DType), stream)
 			if err != nil {
 				cleanupOut()
 				return nil, err
 			}
-			compScalars[2*i+1], err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, shapes.Make(in.shape.DType), stream)
+			compScalars[2*i+1], err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(in.shape.DType), stream)
 			if err != nil {
 				cleanupOut()
 				return nil, err

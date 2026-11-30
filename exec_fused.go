@@ -77,7 +77,7 @@ func (e *Executable) execFloatGemmInContext(
 	temps = append(temps, bF32)
 	cShape := out.shape.Clone()
 	cShape.DType = dtypes.Float32
-	cF32, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, cShape, stream)
+	cF32, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, cShape, stream)
 	if err != nil {
 		return err
 	}
@@ -335,7 +335,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			return err
 		}
 		temps = append(temps, workIn)
-		workOut, err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, workIn.shape, stream)
+		workOut, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, workIn.shape, stream)
 		if err != nil {
 			return err
 		}
@@ -428,7 +428,7 @@ func (e *Executable) execFusedLayerNormVJPInContext(node *irNode, inBufs []*Buff
 		betaBuf = inBufs[idx]
 	}
 
-	dxBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, xBuf.shape, stream)
+	dxBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, xBuf.shape, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -441,7 +441,7 @@ func (e *Executable) execFusedLayerNormVJPInContext(node *irNode, inBufs []*Buff
 
 	var dGammaBuf, dBetaBuf *Buffer
 	if p.hasGamma {
-		dGammaBuf, err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, gammaBuf.shape, stream)
+		dGammaBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, gammaBuf.shape, stream)
 		if err != nil {
 			cleanupOuts()
 			return nil, err
@@ -449,7 +449,7 @@ func (e *Executable) execFusedLayerNormVJPInContext(node *irNode, inBufs []*Buff
 		outBufs = append(outBufs, dGammaBuf)
 	}
 	if p.hasBeta {
-		dBetaBuf, err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, betaBuf.shape, stream)
+		dBetaBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, betaBuf.shape, stream)
 		if err != nil {
 			cleanupOuts()
 			return nil, err
@@ -494,7 +494,7 @@ func (e *Executable) execFusedLayerNormVJPInContext(node *irNode, inBufs []*Buff
 			return nil, err
 		}
 		temps = append(temps, workDY)
-		workDX, err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, workX.shape, stream)
+		workDX, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, workX.shape, stream)
 		if err != nil {
 			cleanupOuts()
 			return nil, err
@@ -511,13 +511,13 @@ func (e *Executable) execFusedLayerNormVJPInContext(node *irNode, inBufs []*Buff
 	var rowMeanBuf, rowInvStdBuf *Buffer
 	var rowMeanPtr, rowInvStdPtr driver.DevicePtr
 	if p.hasGamma || p.hasBeta {
-		rowMeanBuf, err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Float64, int(outer)), stream)
+		rowMeanBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Float64, int(outer)), stream)
 		if err != nil {
 			cleanupOuts()
 			return nil, err
 		}
 		temps = append(temps, rowMeanBuf)
-		rowInvStdBuf, err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Float64, int(outer)), stream)
+		rowInvStdBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Float64, int(outer)), stream)
 		if err != nil {
 			cleanupOuts()
 			return nil, err
@@ -721,11 +721,11 @@ func (e *Executable) execFusedDenseVJPInContext(node *irNode, inBufs []*Buffer, 
 		biasBuf = inBufs[4]
 	}
 
-	dxBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, xBuf.shape, stream)
+	dxBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, xBuf.shape, stream)
 	if err != nil {
 		return nil, err
 	}
-	dWBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, wBuf.shape, stream)
+	dWBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, wBuf.shape, stream)
 	if err != nil {
 		_ = dxBuf.finalizeOnStreamInContextLocked(stream)
 		return nil, err
@@ -738,7 +738,7 @@ func (e *Executable) execFusedDenseVJPInContext(node *irNode, inBufs []*Buffer, 
 	}
 	var dBiasBuf *Buffer
 	if p.hasBias {
-		dBiasBuf, err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, biasBuf.shape, stream)
+		dBiasBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, biasBuf.shape, stream)
 		if err != nil {
 			cleanupOuts()
 			return nil, err
@@ -762,7 +762,7 @@ func (e *Executable) execFusedDenseVJPInContext(node *irNode, inBufs []*Buffer, 
 	// Step 1: dZ = dOutput * act'(y).
 	dZBuf := dOutBuf
 	if p.options.Activation.Type != compute.ActivationNone && !dOutBuf.shape.IsZeroSize() {
-		dZBuf, err = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, dOutBuf.shape, stream)
+		dZBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, dOutBuf.shape, stream)
 		if err != nil {
 			cleanupOuts()
 			return nil, err
@@ -1104,16 +1104,16 @@ func (e *Executable) execFusedQKVInContext(node *irNode, inBufs []*Buffer, devic
 	qShape := shapes.Make(xBuf.shape.DType, append(slices.Clone(batchDims), p.qDim)...)
 	kvShape := shapes.Make(xBuf.shape.DType, append(slices.Clone(batchDims), p.kvDim)...)
 
-	qBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, qShape, stream)
+	qBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, qShape, stream)
 	if err != nil {
 		return nil, err
 	}
-	kBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, kvShape, stream)
+	kBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, kvShape, stream)
 	if err != nil {
 		_ = qBuf.finalizeOnStreamInContextLocked(stream)
 		return nil, err
 	}
-	vBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, kvShape, stream)
+	vBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, kvShape, stream)
 	if err != nil {
 		_ = qBuf.finalizeOnStreamInContextLocked(stream)
 		_ = kBuf.finalizeOnStreamInContextLocked(stream)
@@ -1135,7 +1135,7 @@ func (e *Executable) execFusedQKVInContext(node *irNode, inBufs []*Buffer, devic
 	}
 
 	totalOut := p.qDim + 2*p.kvDim
-	combBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, shapes.Make(xBuf.shape.DType, M, totalOut), stream)
+	combBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(xBuf.shape.DType, M, totalOut), stream)
 	if err != nil {
 		cleanupOuts()
 		return nil, err
@@ -1244,11 +1244,11 @@ func (e *Executable) execFusedTopKInContext(node *irNode, inBuf *Buffer, deviceN
 	valShape := shapes.Make(inBuf.shape.DType, outDims...)
 	idxShape := shapes.Make(dtypes.Int32, outDims...)
 
-	valBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, valShape, stream)
+	valBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, valShape, stream)
 	if err != nil {
 		return nil, err
 	}
-	idxBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, idxShape, stream)
+	idxBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, idxShape, stream)
 	if err != nil {
 		_ = valBuf.finalizeOnStreamInContextLocked(stream)
 		return nil, err

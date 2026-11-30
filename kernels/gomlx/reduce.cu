@@ -35,6 +35,16 @@ struct ReduceSpec {
 
 __device__ __forceinline__ uint64_t decode_base_off(uint64_t idx, const uint64_t* dims, const uint64_t* strides, uint32_t rank) {
     uint64_t off = 0;
+    if (idx <= 0xFFFFFFFFULL) {
+        uint32_t rem = static_cast<uint32_t>(idx);
+        for (int d = static_cast<int>(rank) - 1; d >= 0; --d) {
+            uint32_t dim = static_cast<uint32_t>(dims[d]);
+            uint32_t coord = rem % dim;
+            rem /= dim;
+            off += static_cast<uint64_t>(coord) * strides[d];
+        }
+        return off;
+    }
     uint64_t rem = idx;
     for (int d = static_cast<int>(rank) - 1; d >= 0; --d) {
         uint64_t dim = dims[d];
@@ -114,6 +124,7 @@ __device__ __forceinline__ T red_combine_int(T a, T b, uint32_t op) {
 }
 
 // Block-per-output-element parallel reduction (blockDim.x == 256, power of 2).
+// Fast-paths contiguous trailing-axis reductions (e.g., RMSNorm/LayerNorm/mean/var) without div/mod.
 #define DEFINE_REDUCE_BLOCK(SUFFIX, IN_T, ACC_T, LOAD_EXPR, STORE_EXPR, INIT_FN, COMBINE_FN)                     \
     extern "C" __global__ void reduce_##SUFFIX(                                                                  \
         const IN_T* in, IN_T* out, uint64_t out_size, uint32_t op, ReduceSpec spec) {                            \
@@ -122,10 +133,17 @@ __device__ __forceinline__ T red_combine_int(T a, T b, uint32_t op) {
         __shared__ ACC_T smem[256];                                                                              \
         uint64_t out_base = decode_base_off(out_idx, spec.out_dims, spec.out_in_strides, spec.out_rank);         \
         ACC_T acc = INIT_FN(op);                                                                                 \
-        for (uint64_t r = threadIdx.x; r < spec.red_size; r += blockDim.x) {                                     \
-            uint64_t red_off = decode_base_off(r, spec.red_dims, spec.red_in_strides, spec.red_rank);            \
-            ACC_T v = LOAD_EXPR(in[out_base + red_off]);                                                         \
-            acc = COMBINE_FN(acc, v, op);                                                                        \
+        if (spec.red_rank == 1U && spec.red_in_strides[0] == 1ULL) {                                             \
+            const IN_T* row = in + out_base;                                                                     \
+            for (uint64_t r = threadIdx.x; r < spec.red_size; r += blockDim.x) {                                 \
+                acc = COMBINE_FN(acc, LOAD_EXPR(row[r]), op);                                                    \
+            }                                                                                                    \
+        } else {                                                                                                 \
+            for (uint64_t r = threadIdx.x; r < spec.red_size; r += blockDim.x) {                                 \
+                uint64_t red_off = decode_base_off(r, spec.red_dims, spec.red_in_strides, spec.red_rank);        \
+                ACC_T v = LOAD_EXPR(in[out_base + red_off]);                                                     \
+                acc = COMBINE_FN(acc, v, op);                                                                    \
+            }                                                                                                    \
         }                                                                                                        \
         smem[threadIdx.x] = acc;                                                                                 \
         __syncthreads();                                                                                         \
@@ -140,12 +158,50 @@ __device__ __forceinline__ T red_combine_int(T a, T b, uint32_t op) {
         }                                                                                                        \
     }
 
+// Specialized float32-accumulator block reduction using warp shuffles (1 __syncthreads() instead of 8).
+#define DEFINE_REDUCE_BLOCK_F32(SUFFIX, IN_T, LOAD_EXPR, STORE_EXPR)                                             \
+    extern "C" __global__ void reduce_##SUFFIX(                                                                  \
+        const IN_T* in, IN_T* out, uint64_t out_size, uint32_t op, ReduceSpec spec) {                            \
+        uint64_t out_idx = static_cast<uint64_t>(blockIdx.x);                                                    \
+        if (out_idx >= out_size) return;                                                                         \
+        __shared__ float smem[8];                                                                                \
+        uint64_t out_base = decode_base_off(out_idx, spec.out_dims, spec.out_in_strides, spec.out_rank);         \
+        float acc = red_init_f32(op);                                                                            \
+        if (spec.red_rank == 1U && spec.red_in_strides[0] == 1ULL) {                                             \
+            const IN_T* row = in + out_base;                                                                     \
+            for (uint64_t r = threadIdx.x; r < spec.red_size; r += 256ULL) {                                     \
+                acc = red_combine_f32(acc, LOAD_EXPR(row[r]), op);                                               \
+            }                                                                                                    \
+        } else {                                                                                                 \
+            for (uint64_t r = threadIdx.x; r < spec.red_size; r += 256ULL) {                                     \
+                uint64_t red_off = decode_base_off(r, spec.red_dims, spec.red_in_strides, spec.red_rank);        \
+                acc = red_combine_f32(acc, LOAD_EXPR(in[out_base + red_off]), op);                               \
+            }                                                                                                    \
+        }                                                                                                        \
+        for (int offset = 16; offset > 0; offset >>= 1) {                                                        \
+            acc = red_combine_f32(acc, __shfl_down_sync(0xFFFFFFFFU, acc, offset), op);                          \
+        }                                                                                                        \
+        int lane = threadIdx.x & 31;                                                                             \
+        int warp = threadIdx.x >> 5;                                                                             \
+        if (lane == 0) smem[warp] = acc;                                                                         \
+        __syncthreads();                                                                                         \
+        if (warp == 0) {                                                                                         \
+            float v = (lane < 8) ? smem[lane] : red_init_f32(op);                                                \
+            for (int offset = 4; offset > 0; offset >>= 1) {                                                     \
+                v = red_combine_f32(v, __shfl_down_sync(0xFFFFFFFFU, v, offset), op);                            \
+            }                                                                                                    \
+            if (lane == 0) {                                                                                     \
+                out[out_idx] = STORE_EXPR(v);                                                                    \
+            }                                                                                                    \
+        }                                                                                                        \
+    }
+
 #define IDENTITY_CAST(x) (x)
 
-DEFINE_REDUCE_BLOCK(f32,  float,    float,  IDENTITY_CAST, IDENTITY_CAST, red_init_f32, red_combine_f32)
-DEFINE_REDUCE_BLOCK(f64,  double,   double, IDENTITY_CAST, IDENTITY_CAST, red_init_f64, red_combine_f64)
-DEFINE_REDUCE_BLOCK(f16,  uint16_t, float,  f16_to_f32,    f32_to_f16,    red_init_f32, red_combine_f32)
-DEFINE_REDUCE_BLOCK(bf16, uint16_t, float,  bf16_to_f32,   f32_to_bf16,   red_init_f32, red_combine_f32)
+DEFINE_REDUCE_BLOCK_F32(f32,  float,    IDENTITY_CAST, IDENTITY_CAST)
+DEFINE_REDUCE_BLOCK(f64,      double,   double, IDENTITY_CAST, IDENTITY_CAST, red_init_f64, red_combine_f64)
+DEFINE_REDUCE_BLOCK_F32(f16,  uint16_t, f16_to_f32,    f32_to_f16)
+DEFINE_REDUCE_BLOCK_F32(bf16, uint16_t, bf16_to_f32,   f32_to_bf16)
 
 __device__ __forceinline__ int8_t   init_i8(uint32_t op)  { return red_init_int<int8_t,   uint8_t,  SCHAR_MIN, SCHAR_MAX>(op); }
 __device__ __forceinline__ int16_t  init_i16(uint32_t op) { return red_init_int<int16_t,  uint16_t, SHRT_MIN,  SHRT_MAX>(op); }
@@ -223,43 +279,109 @@ __device__ __forceinline__ void store_index_at(void* dst, uint64_t idx, uint64_t
     }
 }
 
+// Block-per-slice parallel ArgMinMax (256 threads/block): NaN wins (smallest index among NaNs); ties break to smallest index.
+template <typename F_T>
+__device__ __forceinline__ bool argminmax_float_better(F_T cand_v, uint64_t cand_i, F_T best_v, uint64_t best_i, uint32_t is_min) {
+    bool cand_nan = isnan(cand_v);
+    bool best_nan = isnan(best_v);
+    if (cand_nan && best_nan) return cand_i < best_i;
+    if (cand_nan) return true;
+    if (best_nan) return false;
+    if (is_min ? (cand_v < best_v) : (cand_v > best_v)) return true;
+    if (cand_v == best_v) return cand_i < best_i;
+    return false;
+}
+
 #define DEFINE_ARGMINMAX_FLOAT(SUFFIX, IN_T, F_T, LOAD_EXPR)                                                     \
     extern "C" __global__ void argminmax_##SUFFIX(                                                               \
         const IN_T* in, void* out, uint64_t num_slices, uint64_t axis_dim, uint64_t inner_stride,                \
         uint32_t is_min, uint32_t out_dt) {                                                                      \
-        uint64_t s = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                               \
-        if (s >= num_slices || axis_dim == 0) return;                                                            \
-        uint64_t outer = s / inner_stride;                                                                       \
-        uint64_t inner = s % inner_stride;                                                                       \
-        uint64_t base = outer * axis_dim * inner_stride + inner;                                                 \
-        F_T best_v = LOAD_EXPR(in[base]);                                                                        \
-        uint64_t best_i = 0;                                                                                     \
-        if (!isnan(best_v)) {                                                                                    \
-            for (uint64_t k = 1; k < axis_dim; ++k) {                                                            \
+        if (axis_dim == 0) return;                                                                               \
+        __shared__ F_T s_val[256];                                                                               \
+        __shared__ uint64_t s_idx[256];                                                                          \
+        int tid = threadIdx.x;                                                                                   \
+        for (uint64_t s = blockIdx.x; s < num_slices; s += gridDim.x) {                                          \
+            uint64_t outer = s / inner_stride;                                                                   \
+            uint64_t inner = s % inner_stride;                                                                   \
+            uint64_t base = outer * axis_dim * inner_stride + inner;                                             \
+            uint64_t best_i = axis_dim;                                                                          \
+            F_T best_v = static_cast<F_T>(0);                                                                    \
+            for (uint64_t k = tid; k < axis_dim; k += 256ULL) {                                                  \
                 F_T v = LOAD_EXPR(in[base + k * inner_stride]);                                                  \
-                if (isnan(v)) { best_i = k; break; }                                                             \
-                if (is_min ? (v < best_v) : (v > best_v)) { best_v = v; best_i = k; }                            \
+                if (best_i == axis_dim || argminmax_float_better(v, k, best_v, best_i, is_min)) {                \
+                    best_v = v;                                                                                  \
+                    best_i = k;                                                                                  \
+                }                                                                                                \
             }                                                                                                    \
+            s_val[tid] = best_v;                                                                                 \
+            s_idx[tid] = best_i;                                                                                 \
+            __syncthreads();                                                                                     \
+            for (int stride = 128; stride > 0; stride >>= 1) {                                                   \
+                if (tid < stride) {                                                                              \
+                    uint64_t oi = s_idx[tid + stride];                                                           \
+                    if (oi < axis_dim) {                                                                         \
+                        if (s_idx[tid] == axis_dim ||                                                            \
+                            argminmax_float_better(s_val[tid + stride], oi, s_val[tid], s_idx[tid], is_min)) {   \
+                            s_val[tid] = s_val[tid + stride];                                                    \
+                            s_idx[tid] = oi;                                                                     \
+                        }                                                                                        \
+                    }                                                                                            \
+                }                                                                                                \
+                __syncthreads();                                                                                 \
+            }                                                                                                    \
+            if (tid == 0) {                                                                                      \
+                store_index_at(out, s, s_idx[0], out_dt);                                                        \
+            }                                                                                                    \
+            __syncthreads();                                                                                     \
         }                                                                                                        \
-        store_index_at(out, s, best_i, out_dt);                                                                  \
     }
 
 #define DEFINE_ARGMINMAX_INT(SUFFIX, T)                                                                          \
     extern "C" __global__ void argminmax_##SUFFIX(                                                               \
         const T* in, void* out, uint64_t num_slices, uint64_t axis_dim, uint64_t inner_stride,                   \
         uint32_t is_min, uint32_t out_dt) {                                                                      \
-        uint64_t s = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                               \
-        if (s >= num_slices || axis_dim == 0) return;                                                            \
-        uint64_t outer = s / inner_stride;                                                                       \
-        uint64_t inner = s % inner_stride;                                                                       \
-        uint64_t base = outer * axis_dim * inner_stride + inner;                                                 \
-        T best_v = in[base];                                                                                     \
-        uint64_t best_i = 0;                                                                                     \
-        for (uint64_t k = 1; k < axis_dim; ++k) {                                                                \
-            T v = in[base + k * inner_stride];                                                                   \
-            if (is_min ? (v < best_v) : (v > best_v)) { best_v = v; best_i = k; }                                \
+        if (axis_dim == 0) return;                                                                               \
+        __shared__ T s_val[256];                                                                                 \
+        __shared__ uint64_t s_idx[256];                                                                          \
+        int tid = threadIdx.x;                                                                                   \
+        for (uint64_t s = blockIdx.x; s < num_slices; s += gridDim.x) {                                          \
+            uint64_t outer = s / inner_stride;                                                                   \
+            uint64_t inner = s % inner_stride;                                                                   \
+            uint64_t base = outer * axis_dim * inner_stride + inner;                                             \
+            uint64_t best_i = axis_dim;                                                                          \
+            T best_v = static_cast<T>(0);                                                                        \
+            for (uint64_t k = tid; k < axis_dim; k += 256ULL) {                                                  \
+                T v = in[base + k * inner_stride];                                                               \
+                if (best_i == axis_dim ||                                                                        \
+                    (is_min ? (v < best_v) : (v > best_v)) ||                                                    \
+                    (v == best_v && k < best_i)) {                                                               \
+                    best_v = v;                                                                                  \
+                    best_i = k;                                                                                  \
+                }                                                                                                \
+            }                                                                                                    \
+            s_val[tid] = best_v;                                                                                 \
+            s_idx[tid] = best_i;                                                                                 \
+            __syncthreads();                                                                                     \
+            for (int stride = 128; stride > 0; stride >>= 1) {                                                   \
+                if (tid < stride) {                                                                              \
+                    uint64_t oi = s_idx[tid + stride];                                                           \
+                    if (oi < axis_dim) {                                                                         \
+                        T ov = s_val[tid + stride];                                                              \
+                        if (s_idx[tid] == axis_dim ||                                                            \
+                            (is_min ? (ov < s_val[tid]) : (ov > s_val[tid])) ||                                  \
+                            (ov == s_val[tid] && oi < s_idx[tid])) {                                             \
+                            s_val[tid] = ov;                                                                     \
+                            s_idx[tid] = oi;                                                                     \
+                        }                                                                                        \
+                    }                                                                                            \
+                }                                                                                                \
+                __syncthreads();                                                                                 \
+            }                                                                                                    \
+            if (tid == 0) {                                                                                      \
+                store_index_at(out, s, s_idx[0], out_dt);                                                        \
+            }                                                                                                    \
+            __syncthreads();                                                                                     \
         }                                                                                                        \
-        store_index_at(out, s, best_i, out_dt);                                                                  \
     }
 
 DEFINE_ARGMINMAX_FLOAT(f32,  float,    float,  IDENTITY_CAST)

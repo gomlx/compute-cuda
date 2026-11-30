@@ -179,7 +179,8 @@ func (e *Executable) execArgMinMaxInContext(node *irNode, in, out *Buffer, strea
 	ka.PushUint32(isMin)
 	ka.PushUint32(outDT)
 
-	grid := ptx.Grid1D(numSlices, ptx.DefaultBlockSize)
+	// Launch one 256-thread block per output slice for parallel ArgMinMax reduction.
+	grid := cappedGrid(numSlices)
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err

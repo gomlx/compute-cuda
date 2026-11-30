@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/gomlx/compute"
+	"github.com/gomlx/compute-cuda/internal/arena"
 	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/dtypes"
@@ -308,41 +309,76 @@ func (e *Executable) uploadHostBytesInContext(src []byte, dst *Buffer, stream dr
 	return err
 }
 
+func (e *Executable) writeInlineI64InContext(vals []int64, dst *Buffer, stream driver.Stream) error {
+	n := len(vals)
+	if n == 0 {
+		return nil
+	}
+	if n <= ptx.MaxBroadcastRank {
+		dstPtr, err := dst.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, "write_i64_inline")
+		if err != nil {
+			return err
+		}
+		var spec ptx.InlineI64Spec
+		for i, v := range vals {
+			spec.Vals[i] = v
+		}
+		ka := arena.GetKernelArgs()
+		defer arena.PutKernelArgs(ka)
+		ka.PushUint64(uint64(dstPtr))
+		ka.PushUint32(uint32(n))
+		arena.PushValue(ka, spec)
+		err = e.backend.api.LaunchKernel(fn, 1, 1, 1, uint32(n), 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
+	srcBytes := unsafe.Slice((*byte)(unsafe.Pointer(&vals[0])), n*8)
+	err := e.uploadHostBytesInContext(srcBytes, dst, stream)
+	runtime.KeepAlive(vals)
+	return err
+}
+
 func (e *Executable) execDynamicShapeInContext(in *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
 	rank := in.shape.Rank()
-	outBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Int64, rank), stream)
+	outBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Int64, rank), stream)
 	if err != nil {
 		return nil, err
 	}
 	if rank == 0 {
 		return outBuf, nil
 	}
-	dims := make([]int64, rank)
+	var dimsArr [ptx.MaxBroadcastRank]int64
+	var dims []int64
+	if rank <= ptx.MaxBroadcastRank {
+		dims = dimsArr[:rank]
+	} else {
+		dims = make([]int64, rank)
+	}
 	for i, d := range in.shape.Dimensions {
 		dims[i] = int64(d)
 	}
-	srcBytes := unsafe.Slice((*byte)(unsafe.Pointer(&dims[0])), rank*8)
-	if err := e.uploadHostBytesInContext(srcBytes, outBuf, stream); err != nil {
+	if err := e.writeInlineI64InContext(dims, outBuf, stream); err != nil {
 		_ = outBuf.finalizeOnStreamInContextLocked(stream)
 		return nil, err
 	}
-	runtime.KeepAlive(dims)
 	return outBuf, nil
 }
 
 func (e *Executable) execDynamicDimSizeInContext(node *irNode, in *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
 	axis := node.data.(dynamicDimSizeParams).axis
-	outBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Int64), stream)
+	outBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Int64), stream)
 	if err != nil {
 		return nil, err
 	}
-	val := int64(in.shape.Dimensions[axis])
-	srcBytes := unsafe.Slice((*byte)(unsafe.Pointer(&val)), 8)
-	if err := e.uploadHostBytesInContext(srcBytes, outBuf, stream); err != nil {
+	vals := [1]int64{int64(in.shape.Dimensions[axis])}
+	if err := e.writeInlineI64InContext(vals[:], outBuf, stream); err != nil {
 		_ = outBuf.finalizeOnStreamInContextLocked(stream)
 		return nil, err
 	}
-	runtime.KeepAlive(val)
 	return outBuf, nil
 }
 
@@ -388,7 +424,7 @@ func (e *Executable) execDynamicReshapeInContext(node *irNode, inBufs []*Buffer,
 	if targetShape.Size() != operand.shape.Size() {
 		return nil, errors.Errorf("backend %q: DynamicReshape size mismatch %s != %s", BackendName, targetShape, operand.shape)
 	}
-	return operand.aliasWithShapeLocked(targetShape)
+	return operand.aliasWithShapeOffsetLocked(targetShape, 0, false)
 }
 
 func (e *Executable) execDynamicBroadcastInDimInContext(node *irNode, inBufs []*Buffer, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
@@ -436,7 +472,12 @@ func (e *Executable) execDynamicBroadcastInDimInContext(node *irNode, inBufs []*
 		}
 	}
 
-	outBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, targetShape, stream)
+	// Zero-copy view when broadcast preserves element order and total size (only inserts/keeps size-1 dims).
+	if isZeroCopyBroadcast(operand.shape, targetShape, p.broadcastAxes) {
+		return operand.aliasWithShapeOffsetLocked(targetShape, 0, false)
+	}
+
+	outBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, targetShape, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -472,7 +513,7 @@ func (e *Executable) execDynamicIotaInContext(node *irNode, inBufs []*Buffer, de
 		}
 	}
 	targetShape := shapes.Make(node.shape.DType, dims...)
-	outBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, targetShape, stream)
+	outBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, targetShape, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -528,7 +569,7 @@ func (e *Executable) execDynamicPadInContext(node *irNode, inBufs []*Buffer, dev
 	if err != nil {
 		return nil, err
 	}
-	outBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+	outBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -568,7 +609,7 @@ func (e *Executable) execNonZeroInContext(node *irNode, in *Buffer, deviceNum co
 		outDims = []int{rank, count}
 	}
 	outShape := shapes.Make(dtypes.Int64, outDims...)
-	outBuf, err := e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+	outBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 	if err != nil {
 		return nil, err
 	}

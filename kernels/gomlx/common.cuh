@@ -38,6 +38,17 @@ __device__ __forceinline__ void decode_bcast2(
 ) {
     off0 = 0;
     off1 = 0;
+    if (idx <= 0xFFFFFFFFULL) {
+        uint32_t rem = static_cast<uint32_t>(idx);
+        for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {
+            uint32_t dim = static_cast<uint32_t>(spec.dims[d]);
+            uint32_t coord = rem % dim;
+            rem /= dim;
+            off0 += static_cast<uint64_t>(coord) * spec.lhs_strides[d];
+            off1 += static_cast<uint64_t>(coord) * spec.rhs_strides[d];
+        }
+        return;
+    }
     uint64_t rem = idx;
     for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {
         uint64_t dim = spec.dims[d];
@@ -58,6 +69,18 @@ __device__ __forceinline__ void decode_bcast3(
     off0 = 0;
     off1 = 0;
     off2 = 0;
+    if (idx <= 0xFFFFFFFFULL) {
+        uint32_t rem = static_cast<uint32_t>(idx);
+        for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {
+            uint32_t dim = static_cast<uint32_t>(spec.dims[d]);
+            uint32_t coord = rem % dim;
+            rem /= dim;
+            off0 += static_cast<uint64_t>(coord) * spec.s0[d];
+            off1 += static_cast<uint64_t>(coord) * spec.s1[d];
+            off2 += static_cast<uint64_t>(coord) * spec.s2[d];
+        }
+        return;
+    }
     uint64_t rem = idx;
     for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {
         uint64_t dim = spec.dims[d];
