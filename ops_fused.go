@@ -37,10 +37,12 @@ type fusedSoftmaxParams struct {
 }
 
 type fusedLayerNormParams struct {
-	axes     []int
-	epsilon  float64
-	hasGamma bool
-	hasBeta  bool
+	axes        []int
+	epsilon     float64
+	hasGamma    bool
+	hasBeta     bool
+	isRMSNorm   bool
+	gammaOffset float64
 }
 
 type fusedLayerNormVJPParams struct {
@@ -48,6 +50,8 @@ type fusedLayerNormVJPParams struct {
 	epsilon      float64
 	hasGamma     bool
 	hasBeta      bool
+	isRMSNorm    bool
+	gammaOffset  float64
 	dGammaOutIdx int
 	dBetaOutIdx  int
 }
@@ -191,7 +195,10 @@ func (f *Function) FusedSoftmax(x compute.Value, axis int) (compute.Value, error
 func normalizeLayerNormAxes(opName string, xShape shapes.Shape, axes []int) ([]int, int, bool, error) {
 	rank := xShape.Rank()
 	if len(axes) == 0 {
-		return nil, 0, false, errors.Errorf("backend %q: %s: axes must not be empty", BackendName, opName)
+		if rank == 0 {
+			return nil, 0, false, errors.Errorf("backend %q: %s: cannot normalize scalar (rank 0)", BackendName, opName)
+		}
+		axes = []int{rank - 1}
 	}
 	normAxes := make([]int, len(axes))
 	seen := make([]bool, rank)
@@ -218,8 +225,25 @@ func normalizeLayerNormAxes(opName string, xShape shapes.Shape, axes []int) ([]i
 	return normAxes, normSize, normDynamic, nil
 }
 
-// FusedLayerNorm applies layer normalization over specified axes with optional gamma and beta.
-func (f *Function) FusedLayerNorm(x compute.Value, axes []int, epsilon float64, gamma, beta compute.Value) (compute.Value, error) {
+func validateLayerNormNormDType(opName string, xDType, normDType dtypes.DType) error {
+	if normDType == dtypes.InvalidDType {
+		return nil
+	}
+	switch xDType {
+	case dtypes.Float16, dtypes.BFloat16:
+		if normDType != dtypes.Float32 {
+			return errors.Wrapf(compute.ErrNotImplemented, "backend %q: %s NormalizationDType %s not supported for %s input", BackendName, opName, normDType, xDType)
+		}
+	default:
+		if normDType != xDType {
+			return errors.Wrapf(compute.ErrNotImplemented, "backend %q: %s NormalizationDType %s not supported for %s input", BackendName, opName, normDType, xDType)
+		}
+	}
+	return nil
+}
+
+// FusedLayerNorm applies layer normalization or RMS normalization over specified axes with optional gamma and beta.
+func (f *Function) FusedLayerNorm(x, gamma, beta compute.Value, config compute.FusedLayerNormConfig) (compute.Value, error) {
 	if err := f.checkWritable("FusedLayerNorm"); err != nil {
 		return nil, err
 	}
@@ -230,7 +254,10 @@ func (f *Function) FusedLayerNorm(x compute.Value, axes []int, epsilon float64, 
 	if !isFusedFloatDType(xn.shape.DType) {
 		return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLayerNorm unsupported dtype %s", BackendName, xn.shape.DType)
 	}
-	normAxes, normSize, normDynamic, err := normalizeLayerNormAxes("FusedLayerNorm", xn.shape, axes)
+	if err := validateLayerNormNormDType("FusedLayerNorm", xn.shape.DType, config.NormalizationDType); err != nil {
+		return nil, err
+	}
+	normAxes, normSize, normDynamic, err := normalizeLayerNormAxes("FusedLayerNorm", xn.shape, config.Axes)
 	if err != nil {
 		return nil, err
 	}
@@ -268,16 +295,18 @@ func (f *Function) FusedLayerNorm(x compute.Value, axes []int, epsilon float64, 
 		shape:  xn.shape.Clone(),
 		inputs: inputs,
 		data: fusedLayerNormParams{
-			axes:     normAxes,
-			epsilon:  epsilon,
-			hasGamma: gamma != nil,
-			hasBeta:  beta != nil,
+			axes:        normAxes,
+			epsilon:     config.Epsilon,
+			hasGamma:    gamma != nil,
+			hasBeta:     beta != nil,
+			isRMSNorm:   config.RMSNorm,
+			gammaOffset: config.GammaOffset,
 		},
 	}), nil
 }
 
 // FusedLayerNormVJP computes gradients (dx, dGamma, dBeta) for FusedLayerNorm.
-func (f *Function) FusedLayerNormVJP(x, dOutput compute.Value, axes []int, epsilon float64, gamma, beta compute.Value) (dx, dGamma, dBeta compute.Value, err error) {
+func (f *Function) FusedLayerNormVJP(x, dOutput, gamma, beta compute.Value, config compute.FusedLayerNormConfig) (dx, dGamma, dBeta compute.Value, err error) {
 	if err := f.checkWritable("FusedLayerNormVJP"); err != nil {
 		return nil, nil, nil, err
 	}
@@ -292,10 +321,13 @@ func (f *Function) FusedLayerNormVJP(x, dOutput compute.Value, axes []int, epsil
 	if !isFusedFloatDType(xn.shape.DType) {
 		return nil, nil, nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLayerNormVJP unsupported dtype %s", BackendName, xn.shape.DType)
 	}
+	if err := validateLayerNormNormDType("FusedLayerNormVJP", xn.shape.DType, config.NormalizationDType); err != nil {
+		return nil, nil, nil, err
+	}
 	if dyNode.shape.DType != xn.shape.DType || dyNode.shape.Rank() != xn.shape.Rank() {
 		return nil, nil, nil, errors.Errorf("backend %q: FusedLayerNormVJP dOutput %s incompatible with x %s", BackendName, dyNode.shape, xn.shape)
 	}
-	normAxes, normSize, normDynamic, err := normalizeLayerNormAxes("FusedLayerNormVJP", xn.shape, axes)
+	normAxes, normSize, normDynamic, err := normalizeLayerNormAxes("FusedLayerNormVJP", xn.shape, config.Axes)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -338,9 +370,11 @@ func (f *Function) FusedLayerNormVJP(x, dOutput compute.Value, axes []int, epsil
 
 	projs := f.addMultiOutputNode(compute.OpTypeFusedLayerNormVJP, outShapes, inputs, fusedLayerNormVJPParams{
 		axes:         normAxes,
-		epsilon:      epsilon,
+		epsilon:      config.Epsilon,
 		hasGamma:     gamma != nil,
 		hasBeta:      beta != nil,
+		isRMSNorm:    config.RMSNorm,
+		gammaOffset:  config.GammaOffset,
 		dGammaOutIdx: dGammaIdx,
 		dBetaOutIdx:  dBetaIdx,
 	})

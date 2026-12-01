@@ -718,23 +718,27 @@ template <typename T, typename Acc, bool IsF16, bool IsBF16>
 __device__ void layernorm_fwd_impl(
     const T* x, const T* gamma, const T* beta, T* out,
     uint64_t outer, uint64_t norm_size, double eps,
-    uint32_t has_gamma, uint32_t has_beta
+    double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
 ) {
     __shared__ Acc sdata[256];
     int tid = threadIdx.x;
     Acc inv_n = static_cast<Acc>(1.0 / static_cast<double>(norm_size));
     Acc eps_acc = static_cast<Acc>(eps);
+    Acc g_off = static_cast<Acc>(gamma_offset);
 
     for (uint64_t row = blockIdx.x; row < outer; row += gridDim.x) {
         uint64_t base = row * norm_size;
 
-        Acc sum = static_cast<Acc>(0);
-        for (uint64_t c = tid; c < norm_size; c += 256) {
-            sum += load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c);
+        Acc mean = static_cast<Acc>(0);
+        if (!is_rms) {
+            Acc sum = static_cast<Acc>(0);
+            for (uint64_t c = tid; c < norm_size; c += 256) {
+                sum += load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c);
+            }
+            sdata[tid] = sum;
+            block_sum_256(sdata, tid);
+            mean = sdata[0] * inv_n;
         }
-        sdata[tid] = sum;
-        block_sum_256(sdata, tid);
-        Acc mean = sdata[0] * inv_n;
 
         Acc var_sum = static_cast<Acc>(0);
         for (uint64_t c = tid; c < norm_size; c += 256) {
@@ -747,7 +751,7 @@ __device__ void layernorm_fwd_impl(
 
         for (uint64_t c = tid; c < norm_size; c += 256) {
             Acc v = (load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c) - mean) * inv_std;
-            if (has_gamma) v *= load_norm_val<T, Acc, IsF16, IsBF16>(gamma, c);
+            if (has_gamma) v *= (load_norm_val<T, Acc, IsF16, IsBF16>(gamma, c) + g_off);
             if (has_beta) v += load_norm_val<T, Acc, IsF16, IsBF16>(beta, c);
             store_norm_val<T, Acc, IsF16, IsBF16>(out, base + c, v);
         }
@@ -756,54 +760,58 @@ __device__ void layernorm_fwd_impl(
 
 extern "C" __global__ void fused_layernorm_f32(
     const float* x, const float* gamma, const float* beta, float* out,
-    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma, uint32_t has_beta
+    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
 ) {
-    layernorm_fwd_impl<float, float, false, false>(x, gamma, beta, out, outer, norm_size, eps, has_gamma, has_beta);
+    layernorm_fwd_impl<float, float, false, false>(x, gamma, beta, out, outer, norm_size, eps, gamma_offset, has_gamma, has_beta, is_rms);
 }
 
 extern "C" __global__ void fused_layernorm_f64(
     const double* x, const double* gamma, const double* beta, double* out,
-    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma, uint32_t has_beta
+    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
 ) {
-    layernorm_fwd_impl<double, double, false, false>(x, gamma, beta, out, outer, norm_size, eps, has_gamma, has_beta);
+    layernorm_fwd_impl<double, double, false, false>(x, gamma, beta, out, outer, norm_size, eps, gamma_offset, has_gamma, has_beta, is_rms);
 }
 
 extern "C" __global__ void fused_layernorm_f16(
     const uint16_t* x, const uint16_t* gamma, const uint16_t* beta, uint16_t* out,
-    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma, uint32_t has_beta
+    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
 ) {
-    layernorm_fwd_impl<uint16_t, float, true, false>(x, gamma, beta, out, outer, norm_size, eps, has_gamma, has_beta);
+    layernorm_fwd_impl<uint16_t, float, true, false>(x, gamma, beta, out, outer, norm_size, eps, gamma_offset, has_gamma, has_beta, is_rms);
 }
 
 extern "C" __global__ void fused_layernorm_bf16(
     const uint16_t* x, const uint16_t* gamma, const uint16_t* beta, uint16_t* out,
-    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma, uint32_t has_beta
+    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
 ) {
-    layernorm_fwd_impl<uint16_t, float, false, true>(x, gamma, beta, out, outer, norm_size, eps, has_gamma, has_beta);
+    layernorm_fwd_impl<uint16_t, float, false, true>(x, gamma, beta, out, outer, norm_size, eps, gamma_offset, has_gamma, has_beta, is_rms);
 }
 
-// LayerNorm VJP Stage 1: computes dx and saves per-row (mean, inv_std) for Stage 2 (dGamma/dBeta).
+// LayerNorm/RMSNorm VJP Stage 1: computes dx and saves per-row (mean, inv_std) for Stage 2 (dGamma/dBeta).
 template <typename T, typename Acc, bool IsF16, bool IsBF16>
 __device__ void layernorm_vjp_dx_impl(
     const T* x, const T* dy, const T* gamma, T* dx,
     double* row_mean, double* row_inv_std,
-    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma
+    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t is_rms
 ) {
     __shared__ Acc sdata[256];
     int tid = threadIdx.x;
     Acc inv_n = static_cast<Acc>(1.0 / static_cast<double>(norm_size));
     Acc eps_acc = static_cast<Acc>(eps);
+    Acc g_off = static_cast<Acc>(gamma_offset);
 
     for (uint64_t row = blockIdx.x; row < outer; row += gridDim.x) {
         uint64_t base = row * norm_size;
 
-        Acc sum = static_cast<Acc>(0);
-        for (uint64_t c = tid; c < norm_size; c += 256) {
-            sum += load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c);
+        Acc mean = static_cast<Acc>(0);
+        if (!is_rms) {
+            Acc sum = static_cast<Acc>(0);
+            for (uint64_t c = tid; c < norm_size; c += 256) {
+                sum += load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c);
+            }
+            sdata[tid] = sum;
+            block_sum_256(sdata, tid);
+            mean = sdata[0] * inv_n;
         }
-        sdata[tid] = sum;
-        block_sum_256(sdata, tid);
-        Acc mean = sdata[0] * inv_n;
 
         Acc var_sum = static_cast<Acc>(0);
         for (uint64_t c = tid; c < norm_size; c += 256) {
@@ -823,14 +831,17 @@ __device__ void layernorm_vjp_dx_impl(
         Acc sum_gd = static_cast<Acc>(0);
         for (uint64_t c = tid; c < norm_size; c += 256) {
             Acc g = load_norm_val<T, Acc, IsF16, IsBF16>(dy, base + c);
-            if (has_gamma) g *= load_norm_val<T, Acc, IsF16, IsBF16>(gamma, c);
+            if (has_gamma) g *= (load_norm_val<T, Acc, IsF16, IsBF16>(gamma, c) + g_off);
             Acc d = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c) - mean;
             sum_g += g;
             sum_gd += g * d;
         }
-        sdata[tid] = sum_g;
-        block_sum_256(sdata, tid);
-        Acc mean_g = sdata[0] * inv_n;
+        Acc mean_g = static_cast<Acc>(0);
+        if (!is_rms) {
+            sdata[tid] = sum_g;
+            block_sum_256(sdata, tid);
+            mean_g = sdata[0] * inv_n;
+        }
 
         sdata[tid] = sum_gd;
         block_sum_256(sdata, tid);
@@ -839,7 +850,7 @@ __device__ void layernorm_vjp_dx_impl(
         for (uint64_t c = tid; c < norm_size; c += 256) {
             Acc x_hat = (load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c) - mean) * inv_std;
             Acc g = load_norm_val<T, Acc, IsF16, IsBF16>(dy, base + c);
-            if (has_gamma) g *= load_norm_val<T, Acc, IsF16, IsBF16>(gamma, c);
+            if (has_gamma) g *= (load_norm_val<T, Acc, IsF16, IsBF16>(gamma, c) + g_off);
             Acc val = inv_std * (g - mean_g - x_hat * mean_ghat);
             store_norm_val<T, Acc, IsF16, IsBF16>(dx, base + c, val);
         }
@@ -849,33 +860,33 @@ __device__ void layernorm_vjp_dx_impl(
 extern "C" __global__ void fused_layernorm_vjp_dx_f32(
     const float* x, const float* dy, const float* gamma, float* dx,
     double* row_mean, double* row_inv_std,
-    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma
+    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t is_rms
 ) {
-    layernorm_vjp_dx_impl<float, float, false, false>(x, dy, gamma, dx, row_mean, row_inv_std, outer, norm_size, eps, has_gamma);
+    layernorm_vjp_dx_impl<float, float, false, false>(x, dy, gamma, dx, row_mean, row_inv_std, outer, norm_size, eps, gamma_offset, has_gamma, is_rms);
 }
 
 extern "C" __global__ void fused_layernorm_vjp_dx_f64(
     const double* x, const double* dy, const double* gamma, double* dx,
     double* row_mean, double* row_inv_std,
-    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma
+    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t is_rms
 ) {
-    layernorm_vjp_dx_impl<double, double, false, false>(x, dy, gamma, dx, row_mean, row_inv_std, outer, norm_size, eps, has_gamma);
+    layernorm_vjp_dx_impl<double, double, false, false>(x, dy, gamma, dx, row_mean, row_inv_std, outer, norm_size, eps, gamma_offset, has_gamma, is_rms);
 }
 
 extern "C" __global__ void fused_layernorm_vjp_dx_f16(
     const uint16_t* x, const uint16_t* dy, const uint16_t* gamma, uint16_t* dx,
     double* row_mean, double* row_inv_std,
-    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma
+    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t is_rms
 ) {
-    layernorm_vjp_dx_impl<uint16_t, float, true, false>(x, dy, gamma, dx, row_mean, row_inv_std, outer, norm_size, eps, has_gamma);
+    layernorm_vjp_dx_impl<uint16_t, float, true, false>(x, dy, gamma, dx, row_mean, row_inv_std, outer, norm_size, eps, gamma_offset, has_gamma, is_rms);
 }
 
 extern "C" __global__ void fused_layernorm_vjp_dx_bf16(
     const uint16_t* x, const uint16_t* dy, const uint16_t* gamma, uint16_t* dx,
     double* row_mean, double* row_inv_std,
-    uint64_t outer, uint64_t norm_size, double eps, uint32_t has_gamma
+    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t is_rms
 ) {
-    layernorm_vjp_dx_impl<uint16_t, float, false, true>(x, dy, gamma, dx, row_mean, row_inv_std, outer, norm_size, eps, has_gamma);
+    layernorm_vjp_dx_impl<uint16_t, float, false, true>(x, dy, gamma, dx, row_mean, row_inv_std, outer, norm_size, eps, gamma_offset, has_gamma, is_rms);
 }
 
 // LayerNorm VJP Stage 2: computes dGamma and/or dBeta (1 block per feature c in [0, norm_size)).

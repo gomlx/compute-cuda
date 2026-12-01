@@ -1,6 +1,7 @@
 ## v0.1.0 - 2026-12-01
 
 - 2026-12-01:
+  - Updated `FusedLayerNorm` and `FusedLayerNormVJP` (`ops_fused.go`, `exec_fused.go`, `kernels/gomlx/fused.cu` → `internal/ptx/gen_fused.ptx`) to accept `compute.FusedLayerNormConfig`, adding full GPU kernel support for `RMSNorm`, `GammaOffset`, and `NormalizationDType` across `Float32`, `Float64`, `Float16`, and `BFloat16` (both trailing and non-trailing axes, forward and VJP); passes all `backendtest` `FusedLayerNorm/RMSNorm` compliance tests with zero skips.
   - **MS MARCO GGUF Embedding Optimization (`1.3K → 5.5K passages/s` on RTX 5090, 4.2× faster, surpassing `llama.cpp` ~4K passages/s):**
     - **Per-Op GPU Event Profiler (`profile.go`):** Added opt-in `GOMLX_OP_PROFILE` (`"1"`, `"true"`, or `<N>`) using `cuEventRecord`/`cuEventElapsedTime` with zero mid-graph syncs and zero overhead when disabled.
     - **Compile-Time Dead-Code Elimination (`builder.go`, `executable.go`):** Added backward reachability DCE (`compiledFunc.live`) skipping unreachable ops and dead constant VRAM uploads (eliminates the dead decomposed attention subgraph emitted alongside `FusedScaledDotProductAttention` for VJP when running inference, saving ~20% GPU time).

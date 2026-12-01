@@ -382,6 +382,10 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 		return err
 	}
 
+	var isRMS uint32
+	if p.isRMSNorm {
+		isRMS = 1
+	}
 	ka := arena.GetKernelArgs()
 	defer arena.PutKernelArgs(ka)
 	ka.PushUint64(uint64(inPtr))
@@ -391,8 +395,10 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	ka.PushUint64(outer)
 	ka.PushUint64(normSize)
 	ka.PushFloat64(p.epsilon)
+	ka.PushFloat64(p.gammaOffset)
 	ka.PushUint32(hasGamma)
 	ka.PushUint32(hasBeta)
+	ka.PushUint32(isRMS)
 
 	grid := cappedGrid(outer)
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0, stream, ka.ParamsPtr())
@@ -572,6 +578,10 @@ func (e *Executable) execFusedLayerNormVJPInContext(node *irNode, inBufs []*Buff
 		return nil, err
 	}
 
+	var isRMS uint32
+	if p.isRMSNorm {
+		isRMS = 1
+	}
 	ka := arena.GetKernelArgs()
 	ka.PushUint64(uint64(xPtr))
 	ka.PushUint64(uint64(dyPtr))
@@ -582,7 +592,9 @@ func (e *Executable) execFusedLayerNormVJPInContext(node *irNode, inBufs []*Buff
 	ka.PushUint64(outer)
 	ka.PushUint64(normSize)
 	ka.PushFloat64(p.epsilon)
+	ka.PushFloat64(p.gammaOffset)
 	ka.PushUint32(hasGamma)
+	ka.PushUint32(isRMS)
 	err = e.backend.api.LaunchKernel(fnDX, cappedGrid(outer), 1, 1, 256, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	arena.PutKernelArgs(ka)
