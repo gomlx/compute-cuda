@@ -298,18 +298,20 @@ Guided by `backendtest.RunAllBenchmarks`, Go `pprof`, `nsys` GPU kernel/API prof
    * **GGML prefill/batch Tensor Core acceleration & hoisted decode:** Added warp-per-block `quant_dequant_ggml_to_float` + cuBLAS GEMM + `fused_bias_act` path for `FusedQuantizedDense(QuantGGML)` when `M >= 16` (5.6× speedup on `bge-base-en-v1.5-gguf`), plus block-header-hoisted inner loops in `quant_dense_ggml_float` for `M < 16` (`Q4_0`, `Q8_0`, `Q4_K`, `Q6_K`).
    * **Hot kernel tuning:** Added 32-bit div/mod fast paths (`idx <= 0xFFFFFFFF`) in `decode_bcast2`/`decode_bcast3`/`decode_strided_offset`/`decode_base_off`, warp-shuffle (`__shfl_down_sync`) contiguous trailing-axis reduction in `reduce.cu`, and 256-thread block-parallel `ArgMinMax`.
 
-#### Final Measured Results (RTX 5090, `sm_120`, CUDA 13.4, `CGO_ENABLED=0`)
+#### Final Measured Results (`modeltests` internal `"cuda"` progress — RTX 5090, `sm_120`, CUDA 13.4, `CGO_ENABLED=0`)
 
-| Model | Variant | `cuda` (7a baseline) | `cuda` (7b-2 final) | `xla:cuda` (end-to-end) | Parity / Notes |
-|---|---|---|---|---|---|
-| `baai-bge-small-en-v1.5` | FP32 | infer `183.8ms` | infer **`127.6ms`** (cold init) | infer `28.1s` | `min_cos=1.00000`, `max_diff=1.49e-07` (**220× faster** E2E) |
-| `all-minilm-l6-v2` | FP32 | — | infer **`23.8ms`** (26 emb) | — | `min_cos=1.00000`, `max_diff=1.12e-07` (>1,000 passages/s) |
-| `bge-base-en-v1.5-gguf` | `Q4_0` | infer `285.0ms` | infer **`50.6ms`** | infer `28.5s` | `min_cos=0.99984`, **5.6×** vs 7a, **563×** vs `xla:cuda` E2E |
-| `minilm-l6-v2-gguf` (13 quants) | `Q2_K`..`Q8_0`, `F16` | — | **`26–29ms`** (Q3–Q8) | — | All 13 quants PASS in `3.98s` total (`min_cos=0.99957..1.00000`) |
-| `timestral` | `28m` / `123m` | — | **`74.9ms`** / **`261.2ms`** | — | `max_diff=0.00e+00` (bit-exact) |
-| `qwen3.5-4b` | BF16 | infer `14.2s` | infer **`4.2s`** (~73 tok/s) | infer `1m8s` | `tf=288/288 toks`, **3.4×** vs 7a, **16.2×** vs `xla:cuda` E2E |
-| `gemma4-e4b` | BF16 | infer `22.2s` | infer **`7.1s`** | — | `tf=274/274 toks` (100% exact), **3.1×** vs 7a |
-| `kalm-gemma3-12b` | BF16 (12B) | infer `1.7s` | infer **`554.1ms`** | — | `min_cos=0.99806`, **3.1×** vs 7a |
+*(Note: `modeltests` has no warmup and is a parity suite rather than a cross-backend benchmark; see `docs/Optimizations.md` for warmed-up `cuda` vs `xla:cuda` vs `llama.cpp` benchmarks.)*
+
+| Model | Variant | `cuda` (7a baseline) | `cuda` (7b-2 final) | Parity / Notes |
+|---|---|---|---|---|
+| `baai-bge-small-en-v1.5` | FP32 | infer `183.8ms` | infer **`127.6ms`** (cold init) | `min_cos=1.00000`, `max_diff=1.49e-07` |
+| `all-minilm-l6-v2` | FP32 | — | infer **`23.8ms`** (26 emb) | `min_cos=1.00000`, `max_diff=1.12e-07` |
+| `bge-base-en-v1.5-gguf` | `Q4_0` | infer `285.0ms` | infer **`50.6ms`** | `min_cos=0.99984`, **5.6×** vs 7a |
+| `minilm-l6-v2-gguf` (13 quants) | `Q2_K`..`Q8_0`, `F16` | — | **`26–29ms`** (Q3–Q8) | All 13 quants PASS in `3.98s` total (`min_cos=0.99957..1.00000`) |
+| `timestral` | `28m` / `123m` | — | **`74.9ms`** / **`261.2ms`** | `max_diff=0.00e+00` (bit-exact) |
+| `qwen3.5-4b` | BF16 | infer `14.2s` | infer **`4.2s`** (~73 tok/s) | `tf=288/288 toks`, **3.4×** vs 7a |
+| `gemma4-e4b` | BF16 | infer `22.2s` | infer **`7.1s`** | `tf=274/274 toks` (100% exact), **3.1×** vs 7a |
+| `kalm-gemma3-12b` | BF16 (12B) | infer `1.7s` | infer **`554.1ms`** | `min_cos=0.99806`, **3.1×** vs 7a |
 
 Selected `backendtest.RunAllBenchmarks` microbenchmarks (RTX 5090, `CGO_ENABLED=0`):
 * `FusedLayerNorm` (`64×768`): **`9.6 µs/op`** vs Decomposed `43.6 µs/op` (**4.5×** faster).
@@ -451,7 +453,23 @@ Record non-trivial questions encountered during autonomous implementation, the o
     2. **Sync-free `write_i64_inline`** kernel for `DynamicShape` / `DynamicDimensionSize`.
     3. **Untracked execution intermediates (`newExecBufferOnStreamInContextLocked`)** promoted via `promoteToTrackedLocked()` only for outputs escaping `Execute()`, plus sub-offset zero-copy `Buffer.byteOffset` views for contiguous `Slice`, `Transpose`, and `BroadcastInDim`.
     4. **Lock-free `sync.Map` PTX cache**, warp-shuffle trailing-axis reductions, 256-thread block-parallel `ArgMinMax`, and 32-bit index div/mod fast paths.
-  * **Deferred CUDA Graph capture/replay to future work:** In GoMLX's functional KV-cache execution model, every autoregressive decode step produces fresh output buffers for KV-cache and DeltaNet state whose `CUdeviceptr` addresses change on the next step (and dynamic shapes can change across prompts). Replaying a captured `CUgraphExec` safely therefore requires either fixed staging slots + D2D copies or per-node `cuGraphExecKernelNodeSetParams` address patching across hundreds of cuBLAS + custom kernel nodes. Without CUDA Graphs, `"cuda"` already achieves `~73 tok/s` steady decode on `qwen3.5-4b` (`4.2s` total vs `xla:cuda`'s `1m8s` end-to-end), `554ms` on 12B `kalm-gemma3-12b`, and `23.8ms–50.6ms` on FP32/GGUF embedders while remaining completely simple and dynamic-shape native. CUDA Graph capture can be layered cleanly on top in a future pass (for example when `donate[i] == true` stabilizes KV-cache addresses in-place).
+  * **Deferred CUDA Graph capture/replay to future work:** In GoMLX's functional KV-cache execution model, every autoregressive decode step produces fresh output buffers for KV-cache and DeltaNet state whose `CUdeviceptr` addresses change on the next step (and dynamic shapes can change across prompts). Replaying a captured `CUgraphExec` safely therefore requires either fixed staging slots + D2D copies or per-node `cuGraphExecKernelNodeSetParams` address patching across hundreds of cuBLAS + custom kernel nodes. Without CUDA Graphs, `"cuda"` already achieves `~73 tok/s` steady decode on `qwen3.5-4b`, `554ms` on 12B `kalm-gemma3-12b`, and `23.8ms–50.6ms` on FP32/GGUF embedders while remaining completely simple and dynamic-shape native. CUDA Graph capture can be layered cleanly on top in a future pass (for example when `donate[i] == true` stabilizes KV-cache addresses in-place).
+
+### D19 (Post-M7 Batch/Prefill Optimization): DCE, Tensor Core TF32/BF16 GEMM, Hybrid Batched-GEMM SDPA & Host-Only `DynamicDimensionSize`
+* **Question:** Why did the MS MARCO GGUF `Q4_0` embedding benchmark (`bge-base-en-v1.5.Q4_0.gguf`, `bucket=4192`) initially run at `1.3K–1.4K passages/s` (vs `llama.cpp`'s `~4K passages/s`), and why was `-dynamic=true` slower than `-dynamic=false`?
+* **Root Causes Found (via new `GOMLX_OP_PROFILE` CUDA event profiler in `profile.go`):**
+  1. **Missing Dead-Code Elimination (~20% wasted GPU time):** GoMLX's `FusedOpCaller` emits both `FusedScaledDotProductAttention` and its decomposed attention subgraph (for VJP) into the same function. Without DCE at `Compile()`, both ran on every layer during inference.
+  2. **FP32 SIMT instead of Tensor Cores in `FusedQuantizedDense` (`205.5µs` avg, 49% of GPU time):** `DotGeneral`/`FusedQuantizedDense` used `CUBLAS_COMPUTE_32F` (FP32 SIMT) instead of TF32/BF16 Tensor Cores on Ampere+ (`cc >= 80`).
+  3. **Uncoalesced 1-query-per-block SDPA (`690.1µs` avg, 27% of GPU time):** `fused_sdpa_f32` read `K` with uncoalesced `head_dim` strides and processed 1 query row per block without Tensor Cores.
+  4. **Mid-graph `MemcpyDtoH + StreamSynchronize` stalls in `-dynamic=true` (~21% wasted GPU time):** `DynamicDimensionSize` wrote a host-known `int64` to GPU VRAM and `DynamicReshape` immediately synchronized the stream to read that same `int64` back to the host (124+ stalls/batch).
+* **Decision:**
+  * Added compile-time backward-reachability DCE (`compiledFunc.live`) pruning unreachable ops and dead constant uploads.
+  * Added `tf32` config option (default `true`, opt-out `cuda:notf32` / `cuda:tf32=false`, matching `xla:cuda`): uses `CUBLAS_COMPUTE_32F_FAST_TF32` for FP32 GEMMs on `cc >= 80`, and dequantizes low-bit (`<= 6-bit`) GGML weights directly to `BFloat16` for `M >= 32` with `DataR16BF × DataR16BF → DataR32F` Tensor Core cuBLAS GEMMs (keeping `Q8_0`/`Q8_K` at TF32/FP32).
+  * Added hybrid batched-GEMM SDPA (`cuBLAS Q@K^T` → single-pass register-resident warp-shuffle `fused_sdpa_mask_softmax` → `cuBLAS P@V`) for `seqLen > 1 && numHeads == numKVHeads` when the score matrix fits in 64 MiB (`690.1µs → 98.5µs`, **7.0× faster**), and upgraded the FlashAttention fallback `sdpa_impl` to warp-collaborative 32-lane coalesced `Q·K` dot products.
+  * Added host-cached scalar integer tracking on `Buffer` (`hasHostScalarInt`/`hostScalarInt`) + compile-time `hostOnly` analysis for `DynamicDimensionSize`, eliminating all 124+ mid-graph D2H stalls per batch (`DynamicReshape` `33.66ms → 1.29ms`).
+* **Measured Result (RTX 5090, `bge-base-en-v1.5.Q4_0.gguf`, `bucket=4192`, `limit=1000`, `num_embedders=2`):**
+  * GPU time per batch: `30.33 ms → 8.60 ms` (`-dynamic=false`) / `8.75 ms` (`-dynamic=true`), **3.5× GPU speedup**.
+  * End-to-end throughput: `1.3K–1.4K passages/s` → **`5.5K passages/s`** (`525.7K tok/s`, **~4.1× faster**, surpassing `llama.cpp`'s `~4K passages/s` by +37%), with `-dynamic=true` now matching/beating `-dynamic=false` (`5.5K` vs `5.4K passages/s`, lower RSS, zero per-shape recompilation) and mean cosine distance `8.66e-05` (`cos = 0.99991`) vs `"go"` backend.
 
 
 

@@ -420,8 +420,19 @@ func (e *Executable) execGGMLDequantGemmInContext(
 
 	dt := xBuf.shape.DType
 	workDT := dt
-	if workDT == dtypes.BFloat16 && !e.backend.devCtx.Info().SupportsNativeBF16() {
+	nativeBF16 := e.backend.devCtx.Info().SupportsNativeBF16()
+	if workDT == dtypes.BFloat16 && !nativeBF16 {
 		workDT = dtypes.Float32
+	}
+	// On Ampere+ GPUs (cc >= 80) when tf32 fast math is enabled, run large-batch (M >= 32)
+	// low-bit (<=6-bit) GGML matmuls with Float32 activations via BF16 Tensor Cores accumulating
+	// directly into Float32 output (same exponent range as FP32, 2x less dequant bandwidth,
+	// full 16-bit Tensor Core throughput).
+	useBF16TensorCore := dt == dtypes.Float32 && out.shape.DType == dtypes.Float32 &&
+		M >= 32 && e.backend.cfg.tf32 && nativeBF16 &&
+		p.wGGMLType != compute.GGMLQ8_0 && p.wGGMLType != compute.GGMLQ8_K
+	if useBF16TensorCore {
+		workDT = dtypes.BFloat16
 	}
 	workDTCode, err := mustQuantDTypeCode("FusedQuantizedDense(ggml-dequant)", workDT)
 	if err != nil {
@@ -472,13 +483,15 @@ func (e *Executable) execGGMLDequantGemmInContext(
 			return err
 		}
 		temps = append(temps, aBuf)
-		cShape := out.shape.Clone()
-		cShape.DType = workDT
-		cBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, cShape, stream)
-		if err != nil {
-			return err
+		if !useBF16TensorCore {
+			cShape := out.shape.Clone()
+			cShape.DType = workDT
+			cBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, cShape, stream)
+			if err != nil {
+				return err
+			}
+			temps = append(temps, cBuf)
 		}
-		temps = append(temps, cBuf)
 	}
 
 	if err := e.execCuBLASGemmInContext(aBuf, wDeq, cBuf, 1, int(M), int(N), int(K), false, true, dtypes.Float32, stream); err != nil {

@@ -37,6 +37,10 @@ Select it at runtime via `GOMLX_BACKEND`:
 export GOMLX_BACKEND=cuda
 # Or target a specific GPU ordinal:
 export GOMLX_BACKEND="cuda:device=1"
+# Disable TF32 / BF16 Tensor Core fast-math for strict IEEE FP32 GEMMs (Ampere+):
+export GOMLX_BACKEND="cuda:notf32"
+# Optional per-op GPU event profiling (prints summary every N executions, default 100):
+export GOMLX_OP_PROFILE=100
 ```
 
 ### Direct Import (Pure-Go Binary)
@@ -84,7 +88,7 @@ go test -race ./...
 go generate ./internal/ptx
 ```
 
-See [`docs/Plan.md`](./docs/Plan.md) for the architecture plan, benchmarks, and design decisions log.
+See [`docs/Plan.md`](./docs/Plan.md) for the architecture plan and design decisions log, and [`docs/Optimizations.md`](./docs/Optimizations.md) for the performance optimization log, profiling findings, and future ideas.
 
 ## License
 

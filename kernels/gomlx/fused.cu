@@ -1047,33 +1047,46 @@ __device__ void sdpa_impl(
         Acc running_sum = static_cast<Acc>(0);
 
         for (uint64_t tile_start = 0; tile_start < kv_limit; tile_start += SDPA_BLOCK_SIZE) {
-            uint64_t k_pos = tile_start + static_cast<uint64_t>(tid);
             uint64_t tile_len = kv_limit - tile_start;
             if (tile_len > SDPA_BLOCK_SIZE) tile_len = SDPA_BLOCK_SIZE;
 
-            Acc score = static_cast<Acc>(-INFINITY);
-            if (k_pos < kv_limit) {
-                bool valid = true;
-                if (spec.mask_mode == 1U) {
-                    valid = (mask_raw[mask_row_base + k_pos * spec.mask_kv_stride] != 0);
+            // Warp-collaborative coalesced Q.K dot products: 4 warps compute 4 keys in parallel,
+            // with all 32 lanes reading consecutive head_dim elements (100% coalesced).
+            int warp_id = tid >> 5;
+            int lane = tid & 31;
+            for (uint64_t j = static_cast<uint64_t>(warp_id); j < SDPA_BLOCK_SIZE; j += 4ULL) {
+                uint64_t k_pos = tile_start + j;
+                Acc score = static_cast<Acc>(-INFINITY);
+                if (k_pos < kv_limit) {
+                    bool valid = true;
+                    if (spec.mask_mode == 1U) {
+                        valid = (mask_raw[mask_row_base + k_pos * spec.mask_kv_stride] != 0);
+                    }
+                    if (valid) {
+                        uint64_t k_off = kv_base + k_pos * spec.kv_seq_stride;
+                        Acc dot = static_cast<Acc>(0);
+                        for (uint64_t d = static_cast<uint64_t>(lane); d < head_dim; d += 32ULL) {
+                            dot += s_q[d] * load_norm_val<T, Acc, IsF16, IsBF16>(k, k_off + d);
+                        }
+                        for (int off = 16; off > 0; off >>= 1) {
+                            dot += __shfl_down_sync(0xFFFFFFFFU, dot, off);
+                        }
+                        if (lane == 0) {
+                            score = dot * scale;
+                            if (spec.mask_mode == 2U) {
+                                score += load_norm_val<T, Acc, IsF16, IsBF16>(mask_typed, mask_row_base + k_pos * spec.mask_kv_stride);
+                            }
+                            if (spec.has_bias) {
+                                score += load_norm_val<T, Acc, IsF16, IsBF16>(bias, bias_row_base + k_pos * spec.bias_kv_stride);
+                            }
+                        }
+                    }
                 }
-                if (valid) {
-                    uint64_t k_off = kv_base + k_pos * spec.kv_seq_stride;
-                    Acc dot = static_cast<Acc>(0);
-                    for (uint64_t d = 0; d < head_dim; ++d) {
-                        dot += s_q[d] * load_norm_val<T, Acc, IsF16, IsBF16>(k, k_off + d);
-                    }
-                    score = dot * scale;
-                    if (spec.mask_mode == 2U) {
-                        score += load_norm_val<T, Acc, IsF16, IsBF16>(mask_typed, mask_row_base + k_pos * spec.mask_kv_stride);
-                    }
-                    if (spec.has_bias) {
-                        score += load_norm_val<T, Acc, IsF16, IsBF16>(bias, bias_row_base + k_pos * spec.bias_kv_stride);
-                    }
+                if (lane == 0) {
+                    s_scores[j] = score;
+                    s_red[j] = score;
                 }
             }
-            s_scores[tid] = score;
-            s_red[tid] = score;
             __syncthreads();
 
             for (int s = SDPA_BLOCK_SIZE / 2; s > 0; s >>= 1) {
@@ -1163,6 +1176,217 @@ extern "C" __global__ void fused_sdpa_bf16(
     uint16_t* out, SDPASpec spec
 ) {
     sdpa_impl<uint16_t, float, false, true>(q, k, v, mask_raw, bias, q_lens, kv_lens, out, spec);
+}
+
+// Fast coalesced [B, S, H, D] <-> [B, H, S, D] layout transpose (1 thread per element).
+// dir == 0: BSHD -> BHSD; dir == 1: BHSD -> BSHD.
+template <typename T>
+__device__ __forceinline__ void bshd_bhsd_impl(
+    const T* in, T* out, uint64_t B, uint64_t S, uint64_t H, uint64_t D, uint32_t dir
+) {
+    uint64_t total = B * S * H * D;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    uint32_t d = static_cast<uint32_t>(idx % D);
+    uint64_t t0 = idx / D;
+    if (dir == 0U) {
+        // out is BHSD: [b, h, s, d]
+        uint32_t s = static_cast<uint32_t>(t0 % S);
+        uint64_t t1 = t0 / S;
+        uint32_t h = static_cast<uint32_t>(t1 % H);
+        uint64_t b = t1 / H;
+        uint64_t in_off = ((b * S + s) * H + h) * D + d;
+        out[idx] = in[in_off];
+    } else {
+        // out is BSHD: [b, s, h, d]
+        uint32_t h = static_cast<uint32_t>(t0 % H);
+        uint64_t t1 = t0 / H;
+        uint32_t s = static_cast<uint32_t>(t1 % S);
+        uint64_t b = t1 / S;
+        uint64_t in_off = ((b * H + h) * S + s) * D + d;
+        out[idx] = in[in_off];
+    }
+}
+
+extern "C" __global__ void fused_bshd_bhsd_b2(const uint16_t* in, uint16_t* out, uint64_t B, uint64_t S, uint64_t H, uint64_t D, uint32_t dir) {
+    bshd_bhsd_impl<uint16_t>(in, out, B, S, H, D, dir);
+}
+
+extern "C" __global__ void fused_bshd_bhsd_b4(const uint32_t* in, uint32_t* out, uint64_t B, uint64_t S, uint64_t H, uint64_t D, uint32_t dir) {
+    bshd_bhsd_impl<uint32_t>(in, out, B, S, H, D, dir);
+}
+
+// Single-pass in-place scale + causal/seqlen/bool/additive mask + bias + warp-shuffle softmax
+// on scores[B, H, S, KV]. Launches 4 warps (128 threads) per block, 1 warp per (b, h, q_pos) row.
+// For kv_len <= 256, keeps the entire row in registers (1 global read + 1 global write, 0 __syncthreads).
+template <typename T, bool IsF16, bool IsBF16>
+__device__ void sdpa_mask_softmax_impl(
+    T* scores, const uint8_t* mask_raw, const T* bias,
+    const int32_t* q_lens, const int32_t* kv_lens, SDPASpec spec
+) {
+    uint64_t total_rows = spec.batch_size * spec.num_heads * spec.seq_len;
+    uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    uint32_t lane = threadIdx.x & 31U;
+    uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;
+    uint64_t kv_len = spec.kv_len;
+    float scale = static_cast<float>(spec.scale);
+    const T* mask_typed = reinterpret_cast<const T*>(mask_raw);
+
+    for (uint64_t row = warp_id; row < total_rows; row += num_warps) {
+        uint64_t q_pos = row % spec.seq_len;
+        uint64_t tmp = row / spec.seq_len;
+        uint64_t h = tmp % spec.num_heads;
+        uint64_t b = tmp / spec.num_heads;
+
+        bool padded_q = false;
+        uint64_t kv_limit = kv_len;
+        if (spec.has_seqlens) {
+            int32_t ql = q_lens[b];
+            int32_t kvl = kv_lens[b];
+            if (ql <= 0 || q_pos >= static_cast<uint64_t>(ql)) {
+                padded_q = true;
+            }
+            if (kvl <= 0) {
+                kv_limit = 0;
+            } else if (static_cast<uint64_t>(kvl) < kv_limit) {
+                kv_limit = static_cast<uint64_t>(kvl);
+            }
+        }
+        if (spec.causal && (q_pos + 1ULL) < kv_limit) {
+            kv_limit = q_pos + 1ULL;
+        }
+
+        uint64_t row_base = row * kv_len;
+        if (padded_q || kv_limit == 0) {
+            for (uint64_t k = lane; k < kv_len; k += 32ULL) {
+                store_norm_val<T, float, IsF16, IsBF16>(scores, row_base + k, 0.0f);
+            }
+            continue;
+        }
+
+        uint64_t mask_row_base = b * spec.mask_batch_stride + h * spec.mask_head_stride + q_pos * spec.mask_seq_stride;
+        uint64_t bias_row_base = b * spec.bias_batch_stride + h * spec.bias_head_stride + q_pos * spec.bias_seq_stride;
+
+        if (kv_len <= 256ULL) {
+            // Fast register-resident path (up to 8 elements per warp lane).
+            float reg[8];
+            float row_max = -INFINITY;
+            int n_reg = 0;
+            for (uint64_t k = lane; k < kv_len; k += 32ULL) {
+                float s = -INFINITY;
+                if (k < kv_limit) {
+                    bool valid = true;
+                    if (spec.mask_mode == 1U) {
+                        valid = (mask_raw[mask_row_base + k * spec.mask_kv_stride] != 0);
+                    }
+                    if (valid) {
+                        s = load_norm_val<T, float, IsF16, IsBF16>(scores, row_base + k) * scale;
+                        if (spec.mask_mode == 2U) {
+                            s += load_norm_val<T, float, IsF16, IsBF16>(mask_typed, mask_row_base + k * spec.mask_kv_stride);
+                        }
+                        if (spec.has_bias) {
+                            s += load_norm_val<T, float, IsF16, IsBF16>(bias, bias_row_base + k * spec.bias_kv_stride);
+                        }
+                    }
+                }
+                reg[n_reg++] = s;
+                if (s > row_max || isnan(s)) row_max = s;
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                float other = __shfl_xor_sync(0xFFFFFFFFU, row_max, off);
+                if (other > row_max || isnan(other)) row_max = other;
+            }
+            if (row_max == -INFINITY) {
+                for (uint64_t k = lane; k < kv_len; k += 32ULL) {
+                    store_norm_val<T, float, IsF16, IsBF16>(scores, row_base + k, 0.0f);
+                }
+                continue;
+            }
+            float row_sum = 0.0f;
+            for (int r = 0; r < n_reg; ++r) {
+                float p = (reg[r] == -INFINITY) ? 0.0f : expf(reg[r] - row_max);
+                reg[r] = p;
+                row_sum += p;
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                row_sum += __shfl_xor_sync(0xFFFFFFFFU, row_sum, off);
+            }
+            float inv_sum = (row_sum > 0.0f) ? (1.0f / row_sum) : 0.0f;
+            int idx_r = 0;
+            for (uint64_t k = lane; k < kv_len; k += 32ULL) {
+                store_norm_val<T, float, IsF16, IsBF16>(scores, row_base + k, reg[idx_r++] * inv_sum);
+            }
+        } else {
+            // General 2-pass warp-shuffle path for kv_len > 256.
+            float row_max = -INFINITY;
+            for (uint64_t k = lane; k < kv_len; k += 32ULL) {
+                float s = -INFINITY;
+                if (k < kv_limit) {
+                    bool valid = true;
+                    if (spec.mask_mode == 1U) {
+                        valid = (mask_raw[mask_row_base + k * spec.mask_kv_stride] != 0);
+                    }
+                    if (valid) {
+                        s = load_norm_val<T, float, IsF16, IsBF16>(scores, row_base + k) * scale;
+                        if (spec.mask_mode == 2U) {
+                            s += load_norm_val<T, float, IsF16, IsBF16>(mask_typed, mask_row_base + k * spec.mask_kv_stride);
+                        }
+                        if (spec.has_bias) {
+                            s += load_norm_val<T, float, IsF16, IsBF16>(bias, bias_row_base + k * spec.bias_kv_stride);
+                        }
+                    }
+                }
+                store_norm_val<T, float, IsF16, IsBF16>(scores, row_base + k, s);
+                if (s > row_max || isnan(s)) row_max = s;
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                float other = __shfl_xor_sync(0xFFFFFFFFU, row_max, off);
+                if (other > row_max || isnan(other)) row_max = other;
+            }
+            if (row_max == -INFINITY) {
+                for (uint64_t k = lane; k < kv_len; k += 32ULL) {
+                    store_norm_val<T, float, IsF16, IsBF16>(scores, row_base + k, 0.0f);
+                }
+                continue;
+            }
+            float row_sum = 0.0f;
+            for (uint64_t k = lane; k < kv_len; k += 32ULL) {
+                float s = load_norm_val<T, float, IsF16, IsBF16>(scores, row_base + k);
+                float p = (s == -INFINITY) ? 0.0f : expf(s - row_max);
+                store_norm_val<T, float, IsF16, IsBF16>(scores, row_base + k, p);
+                row_sum += p;
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                row_sum += __shfl_xor_sync(0xFFFFFFFFU, row_sum, off);
+            }
+            float inv_sum = (row_sum > 0.0f) ? (1.0f / row_sum) : 0.0f;
+            for (uint64_t k = lane; k < kv_len; k += 32ULL) {
+                float p = load_norm_val<T, float, IsF16, IsBF16>(scores, row_base + k);
+                store_norm_val<T, float, IsF16, IsBF16>(scores, row_base + k, p * inv_sum);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void fused_sdpa_mask_softmax_f32(
+    float* scores, const uint8_t* mask_raw, const float* bias,
+    const int32_t* q_lens, const int32_t* kv_lens, SDPASpec spec
+) {
+    sdpa_mask_softmax_impl<float, false, false>(scores, mask_raw, bias, q_lens, kv_lens, spec);
+}
+
+extern "C" __global__ void fused_sdpa_mask_softmax_f16(
+    uint16_t* scores, const uint8_t* mask_raw, const uint16_t* bias,
+    const int32_t* q_lens, const int32_t* kv_lens, SDPASpec spec
+) {
+    sdpa_mask_softmax_impl<uint16_t, true, false>(scores, mask_raw, bias, q_lens, kv_lens, spec);
+}
+
+extern "C" __global__ void fused_sdpa_mask_softmax_bf16(
+    uint16_t* scores, const uint8_t* mask_raw, const uint16_t* bias,
+    const int32_t* q_lens, const int32_t* kv_lens, SDPASpec spec
+) {
+    sdpa_mask_softmax_impl<uint16_t, false, true>(scores, mask_raw, bias, q_lens, kv_lens, spec);
 }
 
 // ============================================================================

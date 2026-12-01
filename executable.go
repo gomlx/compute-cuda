@@ -113,14 +113,33 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 	consumedDonate := make([]bool, len(inputs))
 
 	var outBufs []*Buffer
+	var profSteps []profStep
+	var profStepsPtr *[]profStep
+	if b.profiler != nil {
+		profStepsPtr = &profSteps
+	}
 	execErr := b.devCtx.WithContext(func() error {
 		stream := b.devCtx.ComputeStream()
 		var err error
-		outBufs, err = e.execFuncInContext(e.mainFn, cudaInputs, donate, nil, deviceNum, stream, consumedDonate)
+		outBufs, err = e.execFuncInContextWithProf(e.mainFn, cudaInputs, donate, nil, deviceNum, stream, consumedDonate, profStepsPtr)
 		if err != nil {
+			for _, st := range profSteps {
+				_ = b.api.EventDestroy(st.start)
+				_ = b.api.EventDestroy(st.end)
+			}
 			return err
 		}
-		return b.api.StreamSynchronize(stream)
+		if err := b.api.StreamSynchronize(stream); err != nil {
+			for _, st := range profSteps {
+				_ = b.api.EventDestroy(st.start)
+				_ = b.api.EventDestroy(st.end)
+			}
+			return err
+		}
+		if b.profiler != nil && len(profSteps) > 0 {
+			b.profiler.record(b.api, profSteps)
+		}
+		return nil
 	})
 	if execErr != nil {
 		finalizeDonated(consumedDonate)
@@ -147,11 +166,25 @@ func (e *Executable) execFuncInContext(
 	stream driver.Stream,
 	consumedDonateOpt ...[]bool,
 ) ([]*Buffer, error) {
-	b := e.backend
 	var consumedDonate []bool
-	if len(consumedDonateOpt) > 0 && consumedDonateOpt[0] != nil {
+	if len(consumedDonateOpt) > 0 {
 		consumedDonate = consumedDonateOpt[0]
-	} else {
+	}
+	return e.execFuncInContextWithProf(cf, paramBufs, donate, capturedBufs, deviceNum, stream, consumedDonate, nil)
+}
+
+func (e *Executable) execFuncInContextWithProf(
+	cf *compiledFunc,
+	paramBufs []*Buffer,
+	donate []bool,
+	capturedBufs []*Buffer,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+	consumedDonate []bool,
+	profSteps *[]profStep,
+) ([]*Buffer, error) {
+	b := e.backend
+	if consumedDonate == nil {
 		consumedDonate = make([]bool, len(paramBufs))
 	}
 
@@ -182,6 +215,7 @@ func (e *Executable) execFuncInContext(
 			if owned[in.id] && !cf.isOutput[in.id] {
 				nodeBufs[in.id] = nil
 				owned[in.id] = false
+				inBuf.hasHostScalarInt = false
 				return inBuf
 			}
 			if in.opType == compute.OpTypeParameter && !cf.isOutput[in.id] {
@@ -190,6 +224,7 @@ func (e *Executable) execFuncInContext(
 					adopted, err := paramBufs[pIdx].adoptStorageLocked()
 					if err == nil {
 						consumedDonate[pIdx] = true
+						adopted.hasHostScalarInt = false
 						nodeBufs[in.id] = adopted
 						return adopted
 					}
@@ -227,13 +262,24 @@ func (e *Executable) execFuncInContext(
 	}
 
 	for step, node := range cf.nodes {
-		if node.parentNode != nil {
+		if node.parentNode != nil || !cf.live[node.id] {
 			continue
 		}
 		if node.isCaptured {
 			nodeBufs[node.id] = capturedBufs[node.captureIdx]
 			owned[node.id] = false
 			continue
+		}
+
+		var evStart driver.Event
+		if profSteps != nil && node.opType != compute.OpTypeParameter && node.opType != compute.OpTypeConstant {
+			if ev, evErr := b.api.EventCreate(driver.EventDefault); evErr == nil {
+				if b.api.EventRecord(ev, stream) == nil {
+					evStart = ev
+				} else {
+					_ = b.api.EventDestroy(ev)
+				}
+			}
 		}
 
 		var err error
@@ -283,6 +329,11 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, sErr
 			}
+			var hostScalarVal int64
+			var hasHostScalar bool
+			if outShape.IsScalar() && outShape.DType.IsInt() && inBufs[0].hasHostScalarInt && inBufs[1].hasHostScalarInt {
+				hostScalarVal, hasHostScalar = evalHostScalarIntBinary(node.opType, outShape.DType, inBufs[0].hostScalarInt, inBufs[1].hostScalarInt)
+			}
 			var outBuf *Buffer
 			if inBufs[0].shape.EqualDimensions(inBufs[1].shape) && inBufs[0].shape.DType == outShape.DType {
 				outBuf = tryReuseInputLocked(step, outShape, node.inputs[0], node.inputs[1])
@@ -306,6 +357,10 @@ func (e *Executable) execFuncInContext(
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
+			}
+			if hasHostScalar {
+				outBuf.hasHostScalarInt = true
+				outBuf.hostScalarInt = hostScalarVal
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
@@ -399,6 +454,12 @@ func (e *Executable) execFuncInContext(
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
+			}
+			if outShape.IsScalar() && outShape.DType.IsInt() && inBufs[0].hasHostScalarInt {
+				if v, ok := convertHostScalarInt(outShape.DType, inBufs[0].hostScalarInt); ok {
+					outBuf.hasHostScalarInt = true
+					outBuf.hostScalarInt = v
+				}
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
@@ -960,7 +1021,7 @@ func (e *Executable) execFuncInContext(
 			owned[node.id] = true
 
 		case node.opType == compute.OpTypeDynamicDimensionSize:
-			outBuf, err := e.execDynamicDimSizeInContext(node, nodeBufs[node.inputs[0].id], deviceNum, stream)
+			outBuf, err := e.execDynamicDimSizeInContext(cf, node, nodeBufs[node.inputs[0].id], deviceNum, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -1195,7 +1256,7 @@ func (e *Executable) execFuncInContext(
 				cleanupOnErr()
 				return nil, err
 			}
-			if err = e.execFusedSDPAInContext(node, inBufs, outBuf, stream); err != nil {
+			if err = e.execFusedSDPAInContext(node, inBufs, outBuf, deviceNum, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
@@ -1268,8 +1329,24 @@ func (e *Executable) execFuncInContext(
 			e.assignMultiOutputs(cf, node, outs, nodeBufs, owned, stream)
 
 		default:
+			if evStart != 0 {
+				_ = b.api.EventDestroy(evStart)
+			}
 			cleanupOnErr()
 			return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: Executable.Execute op %s", BackendName, node.opType)
+		}
+
+		if evStart != 0 {
+			if evEnd, evErr := b.api.EventCreate(driver.EventDefault); evErr == nil {
+				if b.api.EventRecord(evEnd, stream) == nil {
+					*profSteps = append(*profSteps, profStep{op: node.opType, start: evStart, end: evEnd})
+				} else {
+					_ = b.api.EventDestroy(evStart)
+					_ = b.api.EventDestroy(evEnd)
+				}
+			} else {
+				_ = b.api.EventDestroy(evStart)
+			}
 		}
 
 		// Eagerly release intermediate buffers whose last consumer was this step.

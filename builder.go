@@ -51,9 +51,11 @@ type compiledFunc struct {
 	inputShapes     []shapes.Shape
 	outputIDs       []int
 	outputShapes    []shapes.Shape
-	lastUse         []int
-	isOutput        []bool
-	nodeHasDynamic  []bool
+	lastUse        []int
+	isOutput       []bool
+	nodeHasDynamic []bool
+	live           []bool
+	hostOnly       []bool
 }
 
 // Builder implements compute.Builder for the CUDA backend.
@@ -146,7 +148,41 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		outputShapes[i] = out.shape.Clone()
 	}
 
-	// Compute last-use index for each node (including closure captures) so intermediate VRAM
+	// Dead-code elimination (DCE): walk backwards from function outputs (and keep all parameters)
+	// so unreachable ops (e.g., unused decomposed graphs built alongside FusedOps for VJP) are
+	// neither uploaded as constants nor executed on the GPU.
+	live := make([]bool, len(fn.nodes))
+	queue := make([]int, 0, len(outputIDs))
+	markLive := func(id int) {
+		if id >= 0 && id < len(live) && !live[id] {
+			live[id] = true
+			queue = append(queue, id)
+		}
+	}
+	for _, outID := range outputIDs {
+		markLive(outID)
+	}
+	for _, p := range fn.params {
+		markLive(p.id)
+	}
+	for len(queue) > 0 {
+		id := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		node := fn.nodes[id]
+		if node.parentNode != nil {
+			markLive(node.parentNode.id)
+		}
+		for _, in := range node.inputs {
+			markLive(in.id)
+		}
+		for _, capList := range node.closureCaptures {
+			for _, capNode := range capList {
+				markLive(capNode.id)
+			}
+		}
+	}
+
+	// Compute last-use index for each live node (including closure captures) so intermediate VRAM
 	// can be freed eagerly during execution.
 	lastUse := make([]int, len(fn.nodes))
 	for i := range lastUse {
@@ -154,6 +190,9 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 	}
 	nodeHasDynamic := make([]bool, len(fn.nodes))
 	for step, node := range fn.nodes {
+		if !live[step] {
+			continue
+		}
 		hasDyn := node.shape.IsDynamic()
 		for _, in := range node.inputs {
 			if step > lastUse[in.id] {
@@ -178,7 +217,42 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		lastUse[outID] = len(fn.nodes)
 	}
 
-	// Upload host-backed constants to GPU VRAM once at Compile() time.
+	// Identify DynamicDimensionSize nodes whose values are exclusively consumed on the host as
+	// dynamic dimension spec arguments (DynamicReshape, DynamicBroadcastInDim, DynamicIota,
+	// DynamicPad, RNGBitGenerator) and never escape as outputs or closure captures. Such nodes
+	// can skip VRAM allocation and GPU write_i64_inline launches entirely.
+	hostOnly := make([]bool, len(fn.nodes))
+	for id, node := range fn.nodes {
+		if live[id] && !isOutput[id] && node.opType == compute.OpTypeDynamicDimensionSize {
+			hostOnly[id] = true
+		}
+	}
+	for step, node := range fn.nodes {
+		if !live[step] {
+			continue
+		}
+		for _, capList := range node.closureCaptures {
+			for _, capNode := range capList {
+				hostOnly[capNode.id] = false
+			}
+		}
+		minHostSpecArg := len(node.inputs) // default: no input is host-only
+		switch node.opType {
+		case compute.OpTypeDynamicReshape, compute.OpTypeDynamicBroadcastInDim, compute.OpTypeRNGBitGenerator:
+			minHostSpecArg = 1
+		case compute.OpTypeDynamicIota:
+			minHostSpecArg = 0
+		case compute.OpTypeDynamicPad:
+			minHostSpecArg = 2
+		}
+		for argIdx, in := range node.inputs {
+			if argIdx < minHostSpecArg {
+				hostOnly[in.id] = false
+			}
+		}
+	}
+
+	// Upload live host-backed constants to GPU VRAM once at Compile() time.
 	constBufs := make(map[int]*Buffer)
 	cleanupConsts := func() {
 		for _, cb := range constBufs {
@@ -189,11 +263,20 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		if node.opType != compute.OpTypeConstant {
 			continue
 		}
+		if !live[node.id] {
+			if node.constBuf != nil {
+				_ = node.constBuf.finalizeLocked()
+				node.constBuf = nil
+			}
+			node.constBytes = nil
+			continue
+		}
 		if node.constBuf != nil {
 			constBufs[node.id] = node.constBuf
 			node.constBuf = nil
 			continue
 		}
+		scalarIntVal, hasScalarInt := decodeScalarIntBytes(node.shape, node.constBytes)
 		var cb *Buffer
 		err := b.backend.devCtx.WithContext(func() error {
 			copyStream := b.backend.devCtx.CopyStream()
@@ -225,6 +308,10 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 			cleanupConsts()
 			return nil, errors.Wrapf(err, "backend %q: Compile(%q): H2D constant %s", BackendName, b.name, node.shape)
 		}
+		if hasScalarInt {
+			cb.hasHostScalarInt = true
+			cb.hostScalarInt = scalarIntVal
+		}
 		node.constBytes = nil
 		constBufs[node.id] = cb
 	}
@@ -241,6 +328,8 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		lastUse:        lastUse,
 		isOutput:       isOutput,
 		nodeHasDynamic: nodeHasDynamic,
+		live:           live,
+		hostOnly:       hostOnly,
 	}, nil
 }
 

@@ -211,6 +211,12 @@ type Buffer struct {
 	cleanup    runtime.Cleanup
 	hasCleanup bool
 
+	// Optional host-cached scalar int64 value for shape-query intermediates (DynamicDimensionSize,
+	// scalar integer constants/arithmetic) so dynamic shape ops can read dimension sizes without
+	// a mid-graph MemcpyDtoH + StreamSynchronize stall.
+	hasHostScalarInt bool
+	hostScalarInt    int64
+
 	finMu     sync.Mutex
 	finalized bool
 }
@@ -492,6 +498,10 @@ func (buf *Buffer) aliasWithShapeOffsetLocked(newShape shapes.Shape, addByteOffs
 		deviceNum:  deviceNum,
 		byteOffset: byteOffset,
 		storage:    storage,
+	}
+	if buf.hasHostScalarInt && newShape.IsScalar() && newShape.DType == buf.shape.DType {
+		alias.hasHostScalarInt = true
+		alias.hostScalarInt = buf.hostScalarInt
 	}
 	if trackCleanup && storage.byteSize > 0 {
 		alias.cleanup = runtime.AddCleanup(alias, cleanupBufferStorage, storage)

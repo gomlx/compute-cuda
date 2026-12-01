@@ -40,11 +40,13 @@ func init() {
 
 type backendConfig struct {
 	deviceOrdinal int
+	tf32          bool
 }
 
 func parseConfig(raw string) (backendConfig, error) {
 	cfg := backendConfig{
 		deviceOrdinal: 0,
+		tf32:          true,
 	}
 	trimmed := strings.TrimSpace(raw)
 	trimmed = strings.TrimPrefix(trimmed, BackendName+":")
@@ -74,8 +76,20 @@ func parseConfig(raw string) (backendConfig, error) {
 				return cfg, errors.Errorf("cuda backend: invalid device ordinal %q (must be a non-negative integer)", val)
 			}
 			cfg.deviceOrdinal = ord
+		case "tf32":
+			if !hasVal || val == "" {
+				cfg.tf32 = true
+			} else {
+				b, err := strconv.ParseBool(val)
+				if err != nil {
+					return cfg, errors.Errorf("cuda backend: invalid tf32 value %q (expected true/false)", val)
+				}
+				cfg.tf32 = b
+			}
+		case "notf32":
+			cfg.tf32 = false
 		default:
-			return cfg, errors.Errorf("cuda backend: unknown config option %q (supported: device=<N>)", opt)
+			return cfg, errors.Errorf("cuda backend: unknown config option %q (supported: device=<N>, tf32[=<bool>], notf32)", opt)
 		}
 	}
 	return cfg, nil
@@ -95,6 +109,7 @@ type Backend struct {
 	capabilities compute.Capabilities
 	useMemPool   bool
 	memPool      driver.MemPool
+	profiler     *opProfiler
 
 	lifecycle   xsync.Lifecycle
 	execTracker xsync.WeakTracker[Executable]
@@ -347,6 +362,7 @@ func New(config string) (compute.Backend, error) {
 		capabilities: caps,
 		useMemPool:   useMemPool,
 		memPool:      memPool,
+		profiler:     newOpProfilerFromEnv(),
 	}, nil
 }
 

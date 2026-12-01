@@ -924,7 +924,7 @@ func computeSDPAExtraStrides(s shapes.Shape, axesLayout compute.AttentionAxesLay
 	return
 }
 
-func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out *Buffer, stream driver.Stream) error {
+func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) error {
 	if out.shape.IsZeroSize() {
 		return nil
 	}
@@ -1055,9 +1055,25 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 		return err
 	}
 
-	suffix, ok := ptx.DTypeSuffix(out.shape.DType)
+	// Fast hybrid path for multi-token MHA (seqLen > 1, numHeads == numKVHeads, scores <= 64 MiB):
+	// Batched cuBLAS Tensor Core GEMM (Q @ K^T) -> single-pass warp-shuffle mask+softmax -> cuBLAS (P @ V).
+	outDT := out.shape.DType
+	nativeBF16 := e.backend.devCtx.Info().SupportsNativeBF16()
+	scoresBytes := batchSize * numHeads * seqLen * kvLen * uint64(outDT.Size())
+	const maxBatchedScoresBytes = 64 << 20
+	canBatchedGemm := seqLen > 1 && numHeads == numKVHeads && scoresBytes <= maxBatchedScoresBytes &&
+		(outDT == dtypes.Float32 || outDT == dtypes.Float16 || (outDT == dtypes.BFloat16 && nativeBF16))
+	if canBatchedGemm {
+		return e.execFusedSDPABatchedGemmInContext(
+			p.axesLayout, qBuf, kBuf, vBuf, out,
+			maskPtr, biasPtr, qLenPtr, kvLenPtr, spec,
+			deviceNum, stream,
+		)
+	}
+
+	suffix, ok := ptx.DTypeSuffix(outDT)
 	if !ok {
-		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedScaledDotProductAttention dtype %s", BackendName, out.shape.DType)
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedScaledDotProductAttention dtype %s", BackendName, outDT)
 	}
 	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_sdpa_"+suffix)
 	if err != nil {
@@ -1080,6 +1096,147 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 	err = e.backend.api.LaunchKernel(fn, cappedGrid(totalRows), 1, 1, ptx.SDPABlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err
+}
+
+func (e *Executable) launchBSHDBHSDInContext(in, out *Buffer, B, S, H, D uint64, dir uint32, stream driver.Stream) error {
+	elemBytes := in.shape.DType.Size()
+	var kname string
+	switch elemBytes {
+	case 2:
+		kname = "fused_bshd_bhsd_b2"
+	case 4:
+		kname = "fused_bshd_bhsd_b4"
+	default:
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: fused_bshd_bhsd unsupported elem size %d", BackendName, elemBytes)
+	}
+	inPtr, err := in.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	outPtr, err := out.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
+	if err != nil {
+		return err
+	}
+	total := B * S * H * D
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(inPtr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(B)
+	ka.PushUint64(S)
+	ka.PushUint64(H)
+	ka.PushUint64(D)
+	ka.PushUint32(dir)
+	err = e.backend.api.LaunchKernel(fn, ptx.Grid1D(total, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
+func (e *Executable) execFusedSDPABatchedGemmInContext(
+	layout compute.AttentionAxesLayout,
+	qBuf, kBuf, vBuf, outBuf *Buffer,
+	maskPtr, biasPtr, qLenPtr, kvLenPtr driver.DevicePtr,
+	spec ptx.SDPASpec,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
+	var temps []*Buffer
+	defer func() { e.freeTempsInContext(temps, stream) }()
+
+	dt := outBuf.shape.DType
+	B, H, S, KV, D := spec.BatchSize, spec.NumHeads, spec.SeqLen, spec.KVLen, spec.HeadDim
+	bh := int(B * H)
+
+	qWork, kWork, vWork, oWork := qBuf, kBuf, vBuf, outBuf
+	if layout == compute.AttentionAxesLayoutBSHD {
+		var err error
+		qWork, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, int(B), int(H), int(S), int(D)), stream)
+		if err != nil {
+			return err
+		}
+		temps = append(temps, qWork)
+		if err := e.launchBSHDBHSDInContext(qBuf, qWork, B, S, H, D, 0, stream); err != nil {
+			return err
+		}
+
+		kWork, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, int(B), int(H), int(KV), int(D)), stream)
+		if err != nil {
+			return err
+		}
+		temps = append(temps, kWork)
+		if err := e.launchBSHDBHSDInContext(kBuf, kWork, B, KV, H, D, 0, stream); err != nil {
+			return err
+		}
+
+		vWork, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, int(B), int(H), int(KV), int(D)), stream)
+		if err != nil {
+			return err
+		}
+		temps = append(temps, vWork)
+		if err := e.launchBSHDBHSDInContext(vBuf, vWork, B, KV, H, D, 0, stream); err != nil {
+			return err
+		}
+
+		oWork, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, int(B), int(H), int(S), int(D)), stream)
+		if err != nil {
+			return err
+		}
+		temps = append(temps, oWork)
+	}
+
+	scoresBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, int(B), int(H), int(S), int(KV)), stream)
+	if err != nil {
+		return err
+	}
+	temps = append(temps, scoresBuf)
+
+	// Step 1: scores[B*H, S, KV] = Q[B*H, S, D] @ K[B*H, KV, D]^T via batched cuBLAS Tensor Core GEMM.
+	if err := e.execCuBLASGemmInContext(qWork, kWork, scoresBuf, bh, int(S), int(KV), int(D), false, true, dtypes.Float32, stream); err != nil {
+		return err
+	}
+
+	// Step 2: In-place fused scale + causal/seqlen/bool/additive mask + bias + warp-shuffle softmax.
+	suffix, ok := ptx.DTypeSuffix(dt)
+	if !ok {
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedScaledDotProductAttention dtype %s", BackendName, dt)
+	}
+	scoresPtr, err := scoresBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	fnSM, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_sdpa_mask_softmax_"+suffix)
+	if err != nil {
+		return err
+	}
+	ka := arena.GetKernelArgs()
+	ka.PushUint64(uint64(scoresPtr))
+	ka.PushUint64(uint64(maskPtr))
+	ka.PushUint64(uint64(biasPtr))
+	ka.PushUint64(uint64(qLenPtr))
+	ka.PushUint64(uint64(kvLenPtr))
+	arena.PushValue(ka, spec)
+	totalRows := B * H * S
+	err = e.backend.api.LaunchKernel(fnSM, warpGridForOutputs(totalRows), 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	arena.PutKernelArgs(ka)
+	if err != nil {
+		return err
+	}
+
+	// Step 3: oWork[B*H, S, D] = scores[B*H, S, KV] @ V[B*H, KV, D] via batched cuBLAS Tensor Core GEMM.
+	if err := e.execCuBLASGemmInContext(scoresBuf, vWork, oWork, bh, int(S), int(D), int(KV), false, false, dtypes.Float32, stream); err != nil {
+		return err
+	}
+
+	// Step 4: Transpose BHSD -> BSHD if needed.
+	if layout == compute.AttentionAxesLayoutBSHD {
+		return e.launchBSHDBHSDInContext(oWork, outBuf, B, S, H, D, 1, stream)
+	}
+	return nil
 }
 
 func (e *Executable) execFusedQKVInContext(node *irNode, inBufs []*Buffer, deviceNum compute.DeviceNum, stream driver.Stream) ([]*Buffer, error) {

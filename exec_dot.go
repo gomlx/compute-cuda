@@ -405,6 +405,10 @@ func (e *Executable) execCuBLASGemmInContext(
 	switch accDT {
 	case dtypes.Float32:
 		computeType = cublas.Compute32F
+		if lhs.shape.DType == dtypes.Float32 && rhs.shape.DType == dtypes.Float32 &&
+			e.backend.cfg.tf32 && e.backend.devCtx.Info().SupportsNativeBF16() {
+			computeType = cublas.Compute32FFastTF32
+		}
 		alphaPtr = unsafe.Pointer(&alphaF32)
 		betaPtr = unsafe.Pointer(&betaF32)
 	case dtypes.Float64:

@@ -236,9 +236,89 @@ func resolveConcreteShape(node *irNode, inBufs []*Buffer) (shapes.Shape, error) 
 	}
 }
 
+func decodeScalarIntBytes(shape shapes.Shape, raw []byte) (int64, bool) {
+	if !shape.IsScalar() || !shape.DType.IsInt() || len(raw) < shape.DType.Size() {
+		return 0, false
+	}
+	switch shape.DType {
+	case dtypes.Int8:
+		return int64(*(*int8)(unsafe.Pointer(&raw[0]))), true
+	case dtypes.Int16:
+		return int64(*(*int16)(unsafe.Pointer(&raw[0]))), true
+	case dtypes.Int32:
+		return int64(*(*int32)(unsafe.Pointer(&raw[0]))), true
+	case dtypes.Int64:
+		return *(*int64)(unsafe.Pointer(&raw[0])), true
+	case dtypes.Uint8:
+		return int64(*(*uint8)(unsafe.Pointer(&raw[0]))), true
+	case dtypes.Uint16:
+		return int64(*(*uint16)(unsafe.Pointer(&raw[0]))), true
+	case dtypes.Uint32:
+		return int64(*(*uint32)(unsafe.Pointer(&raw[0]))), true
+	case dtypes.Uint64:
+		u := *(*uint64)(unsafe.Pointer(&raw[0]))
+		if u > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(u), true
+	default:
+		return 0, false
+	}
+}
+
+func convertHostScalarInt(dtype dtypes.DType, v int64) (int64, bool) {
+	switch dtype {
+	case dtypes.Int64:
+		return v, true
+	case dtypes.Int32:
+		return int64(int32(v)), true
+	case dtypes.Int16:
+		return int64(int16(v)), true
+	case dtypes.Int8:
+		return int64(int8(v)), true
+	default:
+		return 0, false
+	}
+}
+
+func evalHostScalarIntBinary(op compute.OpType, dtype dtypes.DType, a, b int64) (int64, bool) {
+	if dtype != dtypes.Int64 && dtype != dtypes.Int32 {
+		return 0, false
+	}
+	var res int64
+	switch op {
+	case compute.OpTypeAdd:
+		res = a + b
+	case compute.OpTypeSub:
+		res = a - b
+	case compute.OpTypeMul:
+		res = a * b
+	case compute.OpTypeDiv:
+		if b == 0 {
+			return 0, false
+		}
+		res = a / b
+	case compute.OpTypeRem:
+		if b == 0 {
+			return 0, false
+		}
+		res = a % b
+	case compute.OpTypeMax:
+		res = max(a, b)
+	case compute.OpTypeMin:
+		res = min(a, b)
+	default:
+		return 0, false
+	}
+	return convertHostScalarInt(dtype, res)
+}
+
 func (e *Executable) readScalarIntInContext(buf *Buffer, stream driver.Stream) (int, error) {
 	if buf.shape.Size() != 1 {
 		return 0, errors.Errorf("backend %q: expected scalar integer buffer, got %s", BackendName, buf.shape)
+	}
+	if buf.hasHostScalarInt {
+		return int(buf.hostScalarInt), nil
 	}
 	ptr, err := buf.devicePtrLocked()
 	if err != nil {
@@ -368,17 +448,29 @@ func (e *Executable) execDynamicShapeInContext(in *Buffer, deviceNum compute.Dev
 	return outBuf, nil
 }
 
-func (e *Executable) execDynamicDimSizeInContext(node *irNode, in *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
+func (e *Executable) execDynamicDimSizeInContext(cf *compiledFunc, node *irNode, in *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
 	axis := node.data.(dynamicDimSizeParams).axis
+	val := int64(in.shape.Dimensions[axis])
+	if cf != nil && cf.hostOnly[node.id] {
+		return &Buffer{
+			backend:          e.backend,
+			shape:            shapes.Make(dtypes.Int64),
+			deviceNum:        deviceNum,
+			hasHostScalarInt: true,
+			hostScalarInt:    val,
+		}, nil
+	}
 	outBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Int64), stream)
 	if err != nil {
 		return nil, err
 	}
-	vals := [1]int64{int64(in.shape.Dimensions[axis])}
+	vals := [1]int64{val}
 	if err := e.writeInlineI64InContext(vals[:], outBuf, stream); err != nil {
 		_ = outBuf.finalizeOnStreamInContextLocked(stream)
 		return nil, err
 	}
+	outBuf.hasHostScalarInt = true
+	outBuf.hostScalarInt = val
 	return outBuf, nil
 }
 
