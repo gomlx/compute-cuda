@@ -41,9 +41,178 @@ func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel, out *
 		(p.channelGroupCount == 1 || rank < ptx.MaxBroadcastRank)
 
 	if canUseIm2ColGEMM {
+		if handled, err := e.tryExecConv2DNHWCInContext(p, input, kernel, out, deviceNum, stream); err != nil || handled {
+			return err
+		}
 		return e.execConvIm2ColGEMMInContext(p, input, kernel, out, deviceNum, stream)
 	}
 	return e.execConvDirectInContext(p, input, kernel, out, stream)
+}
+
+func (e *Executable) launchIm2Col2DNHWCInContext(
+	inBuf, colBuf *Buffer,
+	spec ptx.Im2Col2DNHWCSpec,
+	stream driver.Stream,
+) error {
+	inPtr, err := inBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	colPtr, err := colBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	elemBytes := inBuf.shape.DType.Size()
+	total := uint64(colBuf.shape.Size())
+	kname := fmt.Sprintf("im2col_2d_nhwc_b%d", elemBytes)
+	if elemBytes == 4 && spec.CIn%4 == 0 && uint64(inPtr)%16 == 0 && uint64(colPtr)%16 == 0 {
+		kname = "im2col_2d_nhwc_vec4_f32"
+		total /= 4
+	}
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, kname)
+	if err != nil {
+		return err
+	}
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(inPtr))
+	ka.PushUint64(uint64(colPtr))
+	ka.PushUint64(total)
+	arena.PushValue(ka, spec)
+	err = e.backend.api.LaunchKernel(fn, ptx.Grid1D(total, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
+// tryExecConv2DNHWCInContext accelerates the two dominant 2D NHWC/HWIO convolution patterns:
+//  1. Forward & dInput: input[B,iH,iW,C_in] * kernel[kH,kW,C_in,C_out] (or HWOI) -> out[B,oH,oW,C_out]
+//     using 100% coalesced 32-bit/float4 im2col_2d_nhwc into [B*oH*oW, kH*kW*C_in] and zero-transpose
+//     cuBLAS GEMM when kernel is HWIO (or tiny kernel transpose when HWOI for dInput).
+//  2. Weight gradient (dKernel): input[B,iH,iW,C_in] * dOut[B,oH,oW,C_out] -> dK[kH,kW,C_in,C_out]
+//     using im2col_2d_nhwc into col[B*oH*oW, kH*kW*C_in] + single cuBLAS col^T @ dOut GEMM with
+//     ZERO transpose of dOut and ZERO transpose of dK.
+func (e *Executable) tryExecConv2DNHWCInContext(
+	p convGeneralParams,
+	input, kernel, out *Buffer,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) (bool, error) {
+	if out.shape.Rank() != 4 || p.channelGroupCount != 1 || p.batchGroupCount != 1 {
+		return false, nil
+	}
+	dt := out.shape.DType
+	elemBytes := dt.Size()
+	if elemBytes != 2 && elemBytes != 4 {
+		return false, nil
+	}
+	axes := p.axes
+	accDT := dt
+	if accDT == dtypes.Float16 || accDT == dtypes.BFloat16 {
+		accDT = dtypes.Float32
+	}
+
+	getU32 := func(s []int, idx int, def uint32) uint32 {
+		if idx < len(s) && s[idx] > 0 {
+			return uint32(s[idx])
+		}
+		return def
+	}
+	var padH, padW int32
+	if len(p.paddings) >= 2 {
+		padH = int32(p.paddings[0][0])
+		padW = int32(p.paddings[1][0])
+	}
+	sH, sW := getU32(p.strides, 0, 1), getU32(p.strides, 1, 1)
+	inDilH, inDilW := getU32(p.inputDilations, 0, 1), getU32(p.inputDilations, 1, 1)
+	kDilH, kDilW := getU32(p.kernelDilations, 0, 1), getU32(p.kernelDilations, 1, 1)
+
+	// Pattern 1: NHWC input -> NHWC output with spatial-first kernel [kH, kW, C_in/C_out, C_out/C_in].
+	isNHWCIn := axes.InputBatch == 0 && axes.InputSpatial[0] == 1 && axes.InputSpatial[1] == 2 && axes.InputChannels == 3
+	isNHWCOut := axes.OutputBatch == 0 && axes.OutputSpatial[0] == 1 && axes.OutputSpatial[1] == 2 && axes.OutputChannels == 3
+	isHWIO := axes.KernelSpatial[0] == 0 && axes.KernelSpatial[1] == 1 && axes.KernelInputChannels == 2 && axes.KernelOutputChannels == 3
+	isHWOI := axes.KernelSpatial[0] == 0 && axes.KernelSpatial[1] == 1 && axes.KernelOutputChannels == 2 && axes.KernelInputChannels == 3
+	if isNHWCIn && isNHWCOut && (isHWIO || isHWOI) {
+		B := input.shape.Dimensions[0]
+		iH, iW, cIn := input.shape.Dimensions[1], input.shape.Dimensions[2], input.shape.Dimensions[3]
+		oH, oW, cOut := out.shape.Dimensions[1], out.shape.Dimensions[2], out.shape.Dimensions[3]
+		kH, kW := kernel.shape.Dimensions[0], kernel.shape.Dimensions[1]
+		M := B * oH * oW
+		K := kH * kW * cIn
+		N := cOut
+
+		var temps []*Buffer
+		defer func() { e.freeTempsInContext(temps, stream) }()
+
+		colBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, M, K), stream)
+		if err != nil {
+			return true, err
+		}
+		temps = append(temps, colBuf)
+
+		spec := ptx.Im2Col2DNHWCSpec{
+			Batch: uint32(B), InH: uint32(iH), InW: uint32(iW), CIn: uint32(cIn),
+			OutH: uint32(oH), OutW: uint32(oW), KH: uint32(kH), KW: uint32(kW),
+			StrideH: sH, StrideW: sW, PadH: padH, PadW: padW,
+			InDilH: inDilH, InDilW: inDilW, KDilH: kDilH, KDilW: kDilW,
+		}
+		if err := e.launchIm2Col2DNHWCInContext(input, colBuf, spec, stream); err != nil {
+			return true, err
+		}
+
+		wBuf := kernel
+		rhsTrans := false
+		if isHWOI {
+			// dInput: kernel is [kH, kW, C_out, C_in] -> transpose tiny kernel to [kH, kW, C_in, C_out] = [K, N].
+			kPerm := []int{0, 1, 3, 2}
+			if !isIdentityPermIgnoringOnes(kernel.shape.Dimensions, kPerm) {
+				tmp, err := e.transposeTempInContext(kernel, kPerm, deviceNum, stream)
+				if err != nil {
+					return true, err
+				}
+				temps = append(temps, tmp)
+				wBuf = tmp
+			}
+		}
+		return true, e.execCuBLASGemmInContext(colBuf, wBuf, out, 1, M, N, K, false, rhsTrans, accDT, stream)
+	}
+
+	// Pattern 2: 2D NHWC weight gradient (dKernel):
+	//   input (x):  [B, iH, iW, C_in] with InputBatch=3, InputSpatial=[1,2], InputChannels=0
+	//   kernel (v): [B, oH, oW, C_out] with KernelInputChannels=0, KernelSpatial=[1,2], KernelOutputChannels=3
+	//   out (dK):   [kH, kW, C_in, C_out] with OutputSpatial=[0,1], OutputBatch=2, OutputChannels=3
+	isDKernel := axes.InputChannels == 0 && axes.InputSpatial[0] == 1 && axes.InputSpatial[1] == 2 && axes.InputBatch == 3 &&
+		axes.KernelInputChannels == 0 && axes.KernelSpatial[0] == 1 && axes.KernelSpatial[1] == 2 && axes.KernelOutputChannels == 3 &&
+		axes.OutputSpatial[0] == 0 && axes.OutputSpatial[1] == 1 && axes.OutputBatch == 2 && axes.OutputChannels == 3
+	if isDKernel {
+		B := input.shape.Dimensions[0]
+		iH, iW, cIn := input.shape.Dimensions[1], input.shape.Dimensions[2], input.shape.Dimensions[3]
+		vH, vW, cOut := kernel.shape.Dimensions[1], kernel.shape.Dimensions[2], kernel.shape.Dimensions[3]
+		kH, kW := out.shape.Dimensions[0], out.shape.Dimensions[1]
+		Mv := B * vH * vW
+		Kdk := kH * kW * cIn
+		N := cOut
+
+		colBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, Mv, Kdk), stream)
+		if err != nil {
+			return true, err
+		}
+		defer func() { _ = colBuf.finalizeOnStreamInContextLocked(stream) }()
+
+		// In dKernel: pos = kh * stride + oh * kDil - padLow, so swap (stride <-> kDil) for im2col_2d_nhwc.
+		spec := ptx.Im2Col2DNHWCSpec{
+			Batch: uint32(B), InH: uint32(iH), InW: uint32(iW), CIn: uint32(cIn),
+			OutH: uint32(vH), OutW: uint32(vW), KH: uint32(kH), KW: uint32(kW),
+			StrideH: kDilH, StrideW: kDilW, PadH: padH, PadW: padW,
+			InDilH: inDilH, InDilW: inDilW, KDilH: sH, KDilW: sW,
+		}
+		if err := e.launchIm2Col2DNHWCInContext(input, colBuf, spec, stream); err != nil {
+			return true, err
+		}
+		// out[Kdk, N] = colBuf[Mv, Kdk]^T @ kernel[Mv, N] (zero transpose of kernel or out!).
+		return true, e.execCuBLASGemmInContext(colBuf, kernel, out, 1, Kdk, N, Mv, true, false, accDT, stream)
+	}
+
+	return false, nil
 }
 
 func (e *Executable) execConvIm2ColGEMMInContext(p convGeneralParams, input, kernel, out *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) error {

@@ -1340,6 +1340,185 @@ extern "C" __global__ void fused_layernorm_vjp_gb_bf16(
     layernorm_vjp_gb_impl<uint16_t, float, false, true>(x, dy, row_mean, row_inv_std, dGamma, dBeta, outer, norm_size, has_gamma, has_beta);
 }
 
+// Fast register-cached 128-bit Float32 LayerNorm/RMSNorm VJP dx kernel (norm_size % 4 == 0 && norm_size <= 4096).
+// Reads x, dy, gamma once via float4 into registers, reduces via warp-shuffle + 8-float smem,
+// writes float row_mean/row_inv_std (when non-null) and 128-bit dx.
+extern "C" __global__ void fused_layernorm_vjp_dx_block_f32(
+    const float* __restrict__ x, const float* __restrict__ dy, const float* __restrict__ gamma,
+    float* __restrict__ dx, float* __restrict__ row_mean, float* __restrict__ row_inv_std,
+    uint64_t outer, uint64_t norm_size, float eps, float gamma_offset, uint32_t has_gamma, uint32_t is_rms
+) {
+    __shared__ float smem0[8];
+    __shared__ float smem1[8];
+    uint64_t vec_n = norm_size >> 2;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31U;
+    uint32_t wid = tid >> 5;
+    float inv_n = 1.0f / static_cast<float>(norm_size);
+
+    for (uint64_t row = blockIdx.x; row < outer; row += gridDim.x) {
+        const float4* x4 = reinterpret_cast<const float4*>(x + row * norm_size);
+        const float4* dy4 = reinterpret_cast<const float4*>(dy + row * norm_size);
+        const float4* g4 = reinterpret_cast<const float4*>(gamma);
+        float4* dx4 = reinterpret_cast<float4*>(dx + row * norm_size);
+
+        float4 xv[4];
+        float4 dyv[4];
+        float4 gv[4];
+        float sum_x = 0.0f;
+        float sum_sq = 0.0f;
+        uint32_t count = 0U;
+        for (uint64_t vi = tid; vi < vec_n; vi += 256ULL) {
+            float4 a = x4[vi];
+            float4 b = dy4[vi];
+            xv[count] = a;
+            dyv[count] = b;
+            if (has_gamma) {
+                float4 g = g4[vi];
+                g.x += gamma_offset; g.y += gamma_offset; g.z += gamma_offset; g.w += gamma_offset;
+                gv[count] = g;
+            }
+            if (!is_rms) sum_x += (a.x + a.y) + (a.z + a.w);
+            sum_sq += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+            count++;
+        }
+
+        // Reduce sum_x and sum_sq across block via warp shuffle + 8-float smem.
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_x += __shfl_down_sync(0xFFFFFFFFU, sum_x, off);
+            sum_sq += __shfl_down_sync(0xFFFFFFFFU, sum_sq, off);
+        }
+        if (lane == 0U) {
+            smem0[wid] = sum_x;
+            smem1[wid] = sum_sq;
+        }
+        __syncthreads();
+        if (wid == 0U) {
+            float sx = (lane < 8U) ? smem0[lane] : 0.0f;
+            float sq = (lane < 8U) ? smem1[lane] : 0.0f;
+            for (int off = 4; off > 0; off >>= 1) {
+                sx += __shfl_down_sync(0xFFFFFFFFU, sx, off);
+                sq += __shfl_down_sync(0xFFFFFFFFU, sq, off);
+            }
+            if (lane == 0U) {
+                float mean = is_rms ? 0.0f : (sx * inv_n);
+                float var = is_rms ? (sq * inv_n) : fmaxf(0.0f, sq * inv_n - mean * mean);
+                float inv_std = rsqrtf(var + eps);
+                smem0[0] = mean;
+                smem1[0] = inv_std;
+                if (row_mean != nullptr) row_mean[row] = mean;
+                if (row_inv_std != nullptr) row_inv_std[row] = inv_std;
+            }
+        }
+        __syncthreads();
+        float mean = smem0[0];
+        float inv_std = smem1[0];
+
+        float sum_dyg = 0.0f;
+        float sum_dyg_xhat = 0.0f;
+        for (uint32_t k = 0U; k < count; ++k) {
+            float4 a = xv[k];
+            float4 b = dyv[k];
+            float d0 = has_gamma ? (b.x * gv[k].x) : b.x;
+            float d1 = has_gamma ? (b.y * gv[k].y) : b.y;
+            float d2 = has_gamma ? (b.z * gv[k].z) : b.z;
+            float d3 = has_gamma ? (b.w * gv[k].w) : b.w;
+            if (!is_rms) sum_dyg += (d0 + d1) + (d2 + d3);
+            sum_dyg_xhat += d0 * ((a.x - mean) * inv_std) + d1 * ((a.y - mean) * inv_std) +
+                            d2 * ((a.z - mean) * inv_std) + d3 * ((a.w - mean) * inv_std);
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_dyg += __shfl_down_sync(0xFFFFFFFFU, sum_dyg, off);
+            sum_dyg_xhat += __shfl_down_sync(0xFFFFFFFFU, sum_dyg_xhat, off);
+        }
+        if (lane == 0U) {
+            smem0[wid] = sum_dyg;
+            smem1[wid] = sum_dyg_xhat;
+        }
+        __syncthreads();
+        if (wid == 0U) {
+            float s0 = (lane < 8U) ? smem0[lane] : 0.0f;
+            float s1 = (lane < 8U) ? smem1[lane] : 0.0f;
+            for (int off = 4; off > 0; off >>= 1) {
+                s0 += __shfl_down_sync(0xFFFFFFFFU, s0, off);
+                s1 += __shfl_down_sync(0xFFFFFFFFU, s1, off);
+            }
+            if (lane == 0U) {
+                smem0[0] = is_rms ? 0.0f : (s0 * inv_n);
+                smem1[0] = s1 * inv_n;
+            }
+        }
+        __syncthreads();
+        float mean_dyg = smem0[0];
+        float mean_dyg_xhat = smem1[0];
+
+        uint32_t k = 0U;
+        for (uint64_t vi = tid; vi < vec_n; vi += 256ULL) {
+            float4 a = xv[k];
+            float4 b = dyv[k];
+            float d0 = has_gamma ? (b.x * gv[k].x) : b.x;
+            float d1 = has_gamma ? (b.y * gv[k].y) : b.y;
+            float d2 = has_gamma ? (b.z * gv[k].z) : b.z;
+            float d3 = has_gamma ? (b.w * gv[k].w) : b.w;
+            float4 res;
+            res.x = inv_std * (d0 - mean_dyg - ((a.x - mean) * inv_std) * mean_dyg_xhat);
+            res.y = inv_std * (d1 - mean_dyg - ((a.y - mean) * inv_std) * mean_dyg_xhat);
+            res.z = inv_std * (d2 - mean_dyg - ((a.z - mean) * inv_std) * mean_dyg_xhat);
+            res.w = inv_std * (d3 - mean_dyg - ((a.w - mean) * inv_std) * mean_dyg_xhat);
+            dx4[vi] = res;
+            k++;
+        }
+    }
+}
+
+// Coalesced 2D multi-block Float32 LayerNorm/RMSNorm VJP dGamma/dBeta kernel.
+// blockDim = (32, 8), gridDim = (ceil(norm_size/32), numRowTiles).
+extern "C" __global__ void fused_layernorm_vjp_gb_tiled_f32(
+    const float* __restrict__ x, const float* __restrict__ dy,
+    const float* __restrict__ row_mean, const float* __restrict__ row_inv_std,
+    float* __restrict__ dGamma, float* __restrict__ dBeta,
+    uint64_t outer, uint64_t norm_size, uint32_t has_gamma, uint32_t has_beta
+) {
+    __shared__ float smem_g[8][32];
+    __shared__ float smem_b[8][32];
+    uint64_t c = static_cast<uint64_t>(blockIdx.x) * 32ULL + threadIdx.x;
+    uint64_t row_start = static_cast<uint64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    uint64_t row_stride = static_cast<uint64_t>(gridDim.y) * blockDim.y;
+    float acc_g = 0.0f;
+    float acc_b = 0.0f;
+    if (c < norm_size) {
+        for (uint64_t r = row_start; r < outer; r += row_stride) {
+            float dyv = dy[r * norm_size + c];
+            if (has_beta) acc_b += dyv;
+            if (has_gamma) {
+                float x_hat = (x[r * norm_size + c] - row_mean[r]) * row_inv_std[r];
+                acc_g += dyv * x_hat;
+            }
+        }
+    }
+    if (has_gamma) smem_g[threadIdx.y][threadIdx.x] = acc_g;
+    if (has_beta)  smem_b[threadIdx.y][threadIdx.x] = acc_b;
+    __syncthreads();
+    if (threadIdx.y == 0U && c < norm_size) {
+        if (has_gamma) {
+            float tot = smem_g[0][threadIdx.x] + smem_g[1][threadIdx.x] +
+                        smem_g[2][threadIdx.x] + smem_g[3][threadIdx.x] +
+                        smem_g[4][threadIdx.x] + smem_g[5][threadIdx.x] +
+                        smem_g[6][threadIdx.x] + smem_g[7][threadIdx.x];
+            if (gridDim.y == 1U) dGamma[c] = tot;
+            else atomicAdd(&dGamma[c], tot);
+        }
+        if (has_beta) {
+            float tot = smem_b[0][threadIdx.x] + smem_b[1][threadIdx.x] +
+                        smem_b[2][threadIdx.x] + smem_b[3][threadIdx.x] +
+                        smem_b[4][threadIdx.x] + smem_b[5][threadIdx.x] +
+                        smem_b[6][threadIdx.x] + smem_b[7][threadIdx.x];
+            if (gridDim.y == 1U) dBeta[c] = tot;
+            else atomicAdd(&dBeta[c], tot);
+        }
+    }
+}
+
 // ============================================================================
 // 5. FusedScaledDotProductAttention (FlashAttention-style online softmax)
 // ============================================================================

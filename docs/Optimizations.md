@@ -293,3 +293,39 @@ Added automatic CUDA Graph stream capture, per-lane shared VRAM arena allocation
   - `baai-bge-small-en-v1.5`: `11.1 →` **`7.3 ms`** (**1.52×**); `bge-base-en-v1.5-gguf Q4_0`: `15.3 →` **`12.9 ms`** (**1.19×**, `1.13×` of `xla:cuda`).
   - `gemma4-e4b`: `97.6 →` **`101.7 tok/s`** (`2.9 → 2.8 s`, **+4%**); `qwen3.5-4b`: **`108.2 tok/s`** (`2.8 s`).
   - Zero regression on large-batch `benchmark_embed`: `gemma-4-E2B-it` **`570 items/s`** (`17.5s`), `bge-base-en-v1.5-gguf` **`6.6K–6.7K items/s`** (`1.5s`).
+
+### Follow-Up 5: CNN Training Kernel Optimizations (`ConvGeneral` 2D NHWC, Coalesced Multi-Block `ReduceSum`, Vectorized `FusedLayerNormVJP`, 32-Bit Pooling)
+
+Benchmark workload on RTX 5090 (`sm_120`):
+```bash
+GOMLX_BACKEND=cuda go run github.com/gomlx/gomlx/examples/mnist/demo/ \
+  -set="model=cnn;batch_size=<32|64|128>;train_steps=2_000" -report=false
+```
+
+Steady-state `GOMLX_OP_PROFILE=20` on `batch_size=64` (CUDA Graph already captured `Trainer#1` with 0 recaptures) pinpointed four batch-scaling training hotspots (`ConvGeneral` `241 µs/step`, `ReduceSum` `125 µs/step`, `FusedLayerNormVJP` `82 µs/step`, and `ReduceWindow` + `SelectAndScatterMax` `63 µs/step`):
+
+1. **Zero-Transpose 2D NHWC `ConvGeneral` Forward, `dInput`, and `dKernel` (`exec_conv.go`, `kernels/gomlx/conv_pool_bn.cu`, `internal/ptx/conv_specs.go`):**
+   - Added 32-bit coalesced `im2col_2d_nhwc_b2`, `im2col_2d_nhwc_b4`, and 128-bit `im2col_2d_nhwc_vec4_f32` producing `[B*oH*oW, kH*kW*C_in]` directly matching GoMLX's default `HWIO` filter layout.
+   - Eliminated all 3 surrounding `Transpose` kernels (input, kernel, output) on NHWC forward convs (`col @ W`) and eliminated the input/output transposes on `dInput` (`HWOI` kernel).
+   - Recognized GoMLX's `convVJPWrtKernel` NHWC `dKernel` layout (`InputChannels=0, InputBatch=3, KernelInputChannels=0, KernelOutputChannels=3, OutputSpatial=[0,1], OutputBatch=2, OutputChannels=3`) and mapped it to `im2col_2d_nhwc(x)` (swapping `strides <-> kernelDilations`) + a single cuBLAS `col^T @ dOut` GEMM with zero transposes.
+   - **Impact (`batch_size=64`):** `ConvGeneral` (5 ops/step) `241 → 109 µs/step` (**2.21× faster**, `-132 µs/step`).
+2. **Coalesced Multi-Block Leading-Axis & Full `ReduceSum` (`exec_reduce.go`, `kernels/gomlx/reduce.cu`):**
+   - Added 2D coalesced multi-block `reduce_sum_leading_f32` (`blockDim=(32, 8)`, up to `gridY=256` blocks with `atomicAdd`) for contiguous leading reduced axes (`R >= 64`, e.g., bias gradients `[B, H, W, C] -> [C]`) and 128-bit vectorized multi-block `reduce_sum_all_f32` for full reductions (`inSize >= 1024`).
+   - **Impact (`batch_size=64`):** `ReduceSum` (7 ops/step) `125 → 39 µs/step` (**3.21× faster**, `-86 µs/step`).
+3. **128-Bit Register-Cached `FusedLayerNormVJP` (`exec_fused.go`, `kernels/gomlx/fused.cu`):**
+   - Added single-read `float4` register-cached `fused_layernorm_vjp_dx_block_f32` (`normSize <= 4096 && normSize%4 == 0`, warp-shuffle + 8-float smem, `float32` row stats) and 2D coalesced multi-block `fused_layernorm_vjp_gb_tiled_f32` (`blockDim=(32, 8)`), avoiding unused `float64` row-stat scratch allocations.
+   - **Impact (`batch_size=64`):** `FusedLayerNormVJP` (2 ops/step) `82 → 33 µs/step` (**2.48× faster**, `-49 µs/step`).
+4. **32-Bit Index Arithmetic in `ReduceWindow` & `SelectAndScatter` (`kernels/gomlx/conv_pool_bn.cu`):**
+   - Switched 64-bit div/mod coordinate decoding in `reduce_window` and `select_and_scatter` to `uint32_t` when total elements fit in 32 bits (`ReduceWindow` `30 → 20 µs/step`, `SelectAndScatterMax` `33 → 27 µs/step`).
+
+#### Head-to-Head MNIST CNN Training Results (`train_steps=2_000`, RTX 5090)
+
+| `batch_size` | `cuda` (Before) | `cuda` (After) | `xla:cuda` | `cuda` vs `xla:cuda` | Accuracy (`cuda` / `xla:cuda`) |
+|---|---:|---:|---:|---:|---|
+| **32** | `499.8 µs` | **`355 µs`** (`356.0 µs`) | `410 µs` (`410.1 µs`) | **13.4% faster** (**1.15×**) | `92.49%` / `92.55%` |
+| **64** | `~726 µs` | **`436 µs`** (`436.9 µs`) | `418 µs` (`418.3 µs`) | `4.3%` slower (`+18 µs`) | `94.73%` / `94.80%` |
+| **128** | — | **`604 µs`** (`604.8 µs`) | `524 µs` (`524.1 µs`) | `15.3%` slower (`+80 µs`) | `95.30%` / `95.69%` |
+
+- At `batch_size=32`, `cuda` improves by **29% (`1.41×`)** and **beats `xla:cuda` by 13.4%** (`355 µs` vs `410 µs`) thanks to low-overhead CUDA Graph replay.
+- At `batch_size=64`, `cuda` improves by **40% (`1.67×`)**, closing the gap to within **4.3% (`18 µs`)** of `xla:cuda`.
+- Marginal per-sample cost is `~2.6 µs/sample` on `cuda` vs `~1.66 µs/sample` on `xla:cuda`; the remaining `~1 µs/sample` gap at `batch_size=128` (`+80 µs`) is primarily cuDNN implicit-GEMM/Winograd convolution (avoiding global-memory `im2col` materialization) and XLA elementwise fusion (`Conv+Bias+ReLU+LayerNorm` and `MaxPool+Dropout`).

@@ -82,6 +82,85 @@ DEFINE_IM2COL(4,  uint32_t, 0)
 DEFINE_IM2COL(8,  uint64_t, 0)
 DEFINE_IM2COL(16, double2,  make_double2(0.0, 0.0))
 
+// Fast 2D NHWC im2col: output layout [B * oH * oW, kH * kW * C_in] (HWIO kernel order).
+// Both reads from NHWC in[b, ih, iw, c] and writes to col[row, (kh*kW+kw)*C_in+c] are
+// 100% coalesced across channels C_in, using pure 32-bit integer arithmetic.
+struct Im2Col2DNHWCSpec {
+    uint32_t batch;
+    uint32_t in_h;
+    uint32_t in_w;
+    uint32_t c_in;
+    uint32_t out_h;
+    uint32_t out_w;
+    uint32_t kh;
+    uint32_t kw;
+    uint32_t stride_h;
+    uint32_t stride_w;
+    int32_t  pad_h;
+    int32_t  pad_w;
+    uint32_t in_dil_h;
+    uint32_t in_dil_w;
+    uint32_t k_dil_h;
+    uint32_t k_dil_w;
+};
+
+#define DEFINE_IM2COL_2D_NHWC(NAME, T, ZERO_EXPR, CH_SHIFT)                                              \
+    extern "C" __global__ void NAME(                                                                     \
+        const T* __restrict__ in, T* __restrict__ col, uint64_t total, Im2Col2DNHWCSpec s) {             \
+        uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                   \
+        if (idx64 >= total) return;                                                                      \
+        uint32_t c_units = s.c_in >> (CH_SHIFT);                                                         \
+        uint32_t kw_c = s.kw * c_units;                                                                  \
+        uint32_t k_units = s.kh * kw_c;                                                                  \
+        uint32_t col_j, m_row;                                                                           \
+        if (idx64 <= 0xFFFFFFFFULL) {                                                                    \
+            uint32_t idx = static_cast<uint32_t>(idx64);                                                 \
+            m_row = idx / k_units;                                                                       \
+            col_j = idx - m_row * k_units;                                                               \
+        } else {                                                                                         \
+            uint64_t m64 = idx64 / k_units;                                                              \
+            m_row = static_cast<uint32_t>(m64);                                                          \
+            col_j = static_cast<uint32_t>(idx64 - m64 * k_units);                                        \
+        }                                                                                                \
+        uint32_t kh_i = col_j / kw_c;                                                                    \
+        uint32_t rem_k = col_j - kh_i * kw_c;                                                            \
+        uint32_t kw_i = rem_k / c_units;                                                                 \
+        uint32_t c_i = rem_k - kw_i * c_units;                                                           \
+        uint32_t ow_i = m_row % s.out_w;                                                                 \
+        uint32_t bo = m_row / s.out_w;                                                                   \
+        uint32_t oh_i = bo % s.out_h;                                                                    \
+        uint32_t b_i = bo / s.out_h;                                                                     \
+        int32_t ih = static_cast<int32_t>(oh_i * s.stride_h + kh_i * s.k_dil_h) - s.pad_h;               \
+        int32_t iw = static_cast<int32_t>(ow_i * s.stride_w + kw_i * s.k_dil_w) - s.pad_w;               \
+        bool valid = true;                                                                               \
+        if (s.in_dil_h == 1U && s.in_dil_w == 1U) {                                                      \
+            valid = (ih >= 0 && ih < static_cast<int32_t>(s.in_h) &&                                     \
+                     iw >= 0 && iw < static_cast<int32_t>(s.in_w));                                      \
+        } else {                                                                                         \
+            int32_t dh = static_cast<int32_t>((s.in_h - 1U) * s.in_dil_h + 1U);                          \
+            int32_t dw = static_cast<int32_t>((s.in_w - 1U) * s.in_dil_w + 1U);                          \
+            if (ih < 0 || ih >= dh || iw < 0 || iw >= dw ||                                              \
+                (static_cast<uint32_t>(ih) % s.in_dil_h) != 0U ||                                        \
+                (static_cast<uint32_t>(iw) % s.in_dil_w) != 0U) {                                        \
+                valid = false;                                                                           \
+            } else {                                                                                     \
+                ih = static_cast<int32_t>(static_cast<uint32_t>(ih) / s.in_dil_h);                       \
+                iw = static_cast<int32_t>(static_cast<uint32_t>(iw) / s.in_dil_w);                       \
+            }                                                                                            \
+        }                                                                                                \
+        if (valid) {                                                                                     \
+            uint64_t in_idx = ((static_cast<uint64_t>(b_i) * s.in_h + static_cast<uint32_t>(ih)) *       \
+                               s.in_w + static_cast<uint32_t>(iw)) * c_units + c_i;                      \
+            col[idx64] = in[in_idx];                                                                     \
+        } else {                                                                                         \
+            col[idx64] = ZERO_EXPR;                                                                      \
+        }                                                                                                \
+    }
+
+DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_b2,       uint16_t, 0,                             0)
+DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_b4,       uint32_t, 0,                             0)
+DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_vec4_f32, uint4,    make_uint4(0U, 0U, 0U, 0U),    2)
+
 // ============================================================================
 // 2. General Direct Convolution (handles batchGroupCount > 1 and integer/complex dtypes)
 // ============================================================================
@@ -261,29 +340,46 @@ __device__ __forceinline__ T rw_comb_int(T a, T b, uint32_t op) {
         const IN_T* in, IN_T* out, uint64_t total, ReduceWindowSpec spec) {                              \
         uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                     \
         if (idx >= total) return;                                                                        \
-        uint64_t out_coords[MAX_BCAST_RANK];                                                             \
-        uint64_t rem = idx;                                                                              \
-        for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {                                     \
-            out_coords[d] = rem % spec.out_dims[d];                                                      \
-            rem /= spec.out_dims[d];                                                                     \
+        uint32_t out_coords[MAX_BCAST_RANK];                                                             \
+        if (idx <= 0xFFFFFFFFULL) {                                                                      \
+            uint32_t rem = static_cast<uint32_t>(idx);                                                   \
+            for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {                                 \
+                uint32_t dim = static_cast<uint32_t>(spec.out_dims[d]);                                  \
+                uint32_t q = rem / dim;                                                                  \
+                out_coords[d] = rem - q * dim;                                                           \
+                rem = q;                                                                                 \
+            }                                                                                            \
+        } else {                                                                                         \
+            uint64_t rem = idx;                                                                          \
+            for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {                                 \
+                out_coords[d] = static_cast<uint32_t>(rem % spec.out_dims[d]);                           \
+                rem /= spec.out_dims[d];                                                                 \
+            }                                                                                            \
         }                                                                                                \
         ACC_T acc = INIT_FN(spec.op);                                                                    \
-        for (uint64_t w = 0; w < spec.win_size; ++w) {                                                   \
-            uint64_t rw = w;                                                                             \
+        uint32_t win_sz = static_cast<uint32_t>(spec.win_size);                                          \
+        for (uint32_t w = 0; w < win_sz; ++w) {                                                          \
+            uint32_t rw = w;                                                                             \
             uint64_t in_off = 0;                                                                         \
             bool valid = true;                                                                           \
             for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {                                 \
-                uint64_t wc = rw % spec.win_dims[d];                                                     \
-                rw /= spec.win_dims[d];                                                                  \
-                int64_t dil_dim = static_cast<int64_t>((spec.in_dims[d] - 1) * spec.base_dilations[d] + 1); \
-                int64_t pos = static_cast<int64_t>(out_coords[d] * spec.strides[d] + wc * spec.win_dilations[d]) - spec.pad_low[d]; \
-                if (pos < 0 || pos >= dil_dim) { valid = false; break; }                                 \
-                uint64_t bd = spec.base_dilations[d];                                                    \
-                if (bd > 1) {                                                                            \
-                    if (static_cast<uint64_t>(pos) % bd != 0) { valid = false; break; }                  \
-                    pos /= static_cast<int64_t>(bd);                                                     \
+                uint32_t wd = static_cast<uint32_t>(spec.win_dims[d]);                                   \
+                uint32_t wc = 0;                                                                         \
+                if (wd > 1U) {                                                                           \
+                    uint32_t q = rw / wd;                                                                \
+                    wc = rw - q * wd;                                                                    \
+                    rw = q;                                                                              \
                 }                                                                                        \
-                in_off += static_cast<uint64_t>(pos) * spec.in_strides[d];                               \
+                uint32_t bd = static_cast<uint32_t>(spec.base_dilations[d]);                             \
+                int32_t pos = static_cast<int32_t>(out_coords[d] * static_cast<uint32_t>(spec.strides[d]) + wc * static_cast<uint32_t>(spec.win_dilations[d])) - static_cast<int32_t>(spec.pad_low[d]); \
+                if (bd == 1U) {                                                                          \
+                    if (pos < 0 || pos >= static_cast<int32_t>(spec.in_dims[d])) { valid = false; break; } \
+                } else {                                                                                 \
+                    int32_t dil_dim = static_cast<int32_t>((static_cast<uint32_t>(spec.in_dims[d]) - 1U) * bd + 1U); \
+                    if (pos < 0 || pos >= dil_dim || (static_cast<uint32_t>(pos) % bd) != 0U) { valid = false; break; } \
+                    pos = static_cast<int32_t>(static_cast<uint32_t>(pos) / bd);                         \
+                }                                                                                        \
+                in_off += static_cast<uint64_t>(static_cast<uint32_t>(pos)) * spec.in_strides[d];        \
             }                                                                                            \
             if (valid) {                                                                                 \
                 acc = COMB_FN(acc, LOAD_EXPR(in[in_off]), spec.op);                                      \
@@ -384,25 +480,41 @@ __device__ __forceinline__ void sas_atomic_add_u64(uint64_t* addr, uint64_t val)
         const T* operand, const T* source, T* out, uint64_t src_total, SelectAndScatterSpec spec) {      \
         uint64_t s = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                       \
         if (s >= src_total) return;                                                                      \
-        uint64_t src_coords[MAX_BCAST_RANK];                                                             \
-        uint64_t rem = s;                                                                                \
-        for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {                                     \
-            src_coords[d] = rem % spec.src_dims[d];                                                      \
-            rem /= spec.src_dims[d];                                                                     \
+        uint32_t src_coords[MAX_BCAST_RANK];                                                             \
+        if (s <= 0xFFFFFFFFULL) {                                                                        \
+            uint32_t rem = static_cast<uint32_t>(s);                                                     \
+            for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {                                 \
+                uint32_t dim = static_cast<uint32_t>(spec.src_dims[d]);                                  \
+                uint32_t q = rem / dim;                                                                  \
+                src_coords[d] = rem - q * dim;                                                           \
+                rem = q;                                                                                 \
+            }                                                                                            \
+        } else {                                                                                         \
+            uint64_t rem = s;                                                                            \
+            for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {                                 \
+                src_coords[d] = static_cast<uint32_t>(rem % spec.src_dims[d]);                           \
+                rem /= spec.src_dims[d];                                                                 \
+            }                                                                                            \
         }                                                                                                \
         bool found = false;                                                                              \
         CMP_T best_v = static_cast<CMP_T>(0);                                                            \
         uint64_t best_off = 0;                                                                           \
-        for (uint64_t w = 0; w < spec.win_size; ++w) {                                                   \
-            uint64_t rw = w;                                                                             \
+        uint32_t win_sz = static_cast<uint32_t>(spec.win_size);                                          \
+        for (uint32_t w = 0; w < win_sz; ++w) {                                                          \
+            uint32_t rw = w;                                                                             \
             uint64_t op_off = 0;                                                                         \
             bool valid = true;                                                                           \
             for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {                                 \
-                uint64_t wc = rw % spec.win_dims[d];                                                     \
-                rw /= spec.win_dims[d];                                                                  \
-                int64_t pos = static_cast<int64_t>(src_coords[d] * spec.strides[d] + wc) - spec.pad_low[d]; \
-                if (pos < 0 || pos >= static_cast<int64_t>(spec.op_dims[d])) { valid = false; break; }   \
-                op_off += static_cast<uint64_t>(pos) * spec.op_strides[d];                               \
+                uint32_t wd = static_cast<uint32_t>(spec.win_dims[d]);                                   \
+                uint32_t wc = 0;                                                                         \
+                if (wd > 1U) {                                                                           \
+                    uint32_t q = rw / wd;                                                                \
+                    wc = rw - q * wd;                                                                    \
+                    rw = q;                                                                              \
+                }                                                                                        \
+                int32_t pos = static_cast<int32_t>(src_coords[d] * static_cast<uint32_t>(spec.strides[d]) + wc) - static_cast<int32_t>(spec.pad_low[d]); \
+                if (pos < 0 || pos >= static_cast<int32_t>(spec.op_dims[d])) { valid = false; break; }   \
+                op_off += static_cast<uint64_t>(static_cast<uint32_t>(pos)) * spec.op_strides[d];        \
             }                                                                                            \
             if (!valid) continue;                                                                        \
             CMP_T v = LOAD_EXPR(operand[op_off]);                                                        \

@@ -698,33 +698,6 @@ func (e *Executable) execFusedLayerNormVJPInContext(node *irNode, inBufs []*Buff
 	}
 	outer := uint64(xBuf.shape.Size()) / normSize
 
-	var rowMeanBuf, rowInvStdBuf *Buffer
-	var rowMeanPtr, rowInvStdPtr driver.DevicePtr
-	if p.hasGamma || p.hasBeta {
-		rowMeanBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Float64, int(outer)), stream)
-		if err != nil {
-			cleanupOuts()
-			return nil, err
-		}
-		temps = append(temps, rowMeanBuf)
-		rowInvStdBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Float64, int(outer)), stream)
-		if err != nil {
-			cleanupOuts()
-			return nil, err
-		}
-		temps = append(temps, rowInvStdBuf)
-		rowMeanPtr, err = rowMeanBuf.devicePtrLocked()
-		if err != nil {
-			cleanupOuts()
-			return nil, err
-		}
-		rowInvStdPtr, err = rowInvStdBuf.devicePtrLocked()
-		if err != nil {
-			cleanupOuts()
-			return nil, err
-		}
-	}
-
 	xPtr, err := workX.devicePtrLocked()
 	if err != nil {
 		cleanupOuts()
@@ -766,6 +739,155 @@ func (e *Executable) execFusedLayerNormVJPInContext(node *irNode, inBufs []*Buff
 	if p.isRMSNorm {
 		isRMS = 1
 	}
+
+	// Fast vectorized Float32 LayerNorm/RMSNorm VJP path: register-cached float4 dx + coalesced
+	// 2D multi-block dGamma/dBeta (eliminates double-precision smem and uncoalesced stride-C reads).
+	useFastF32VJP := xBuf.shape.DType == dtypes.Float32 &&
+		normSize > 0 && normSize <= 4096 && normSize%4 == 0 &&
+		uint64(xPtr)%16 == 0 && uint64(dyPtr)%16 == 0 && uint64(dxPtr)%16 == 0 &&
+		(gammaBuf == nil || uint64(gammaPtr)%16 == 0)
+	if useFastF32VJP {
+		var f32MeanPtr, f32InvStdPtr driver.DevicePtr
+		if p.hasGamma || p.hasBeta {
+			mBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Float32, int(outer)), stream)
+			if err != nil {
+				cleanupOuts()
+				return nil, err
+			}
+			temps = append(temps, mBuf)
+			sBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Float32, int(outer)), stream)
+			if err != nil {
+				cleanupOuts()
+				return nil, err
+			}
+			temps = append(temps, sBuf)
+			f32MeanPtr, _ = mBuf.devicePtrLocked()
+			f32InvStdPtr, _ = sBuf.devicePtrLocked()
+		}
+		fnFastDX, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_layernorm_vjp_dx_block_f32")
+		if err != nil {
+			cleanupOuts()
+			return nil, err
+		}
+		ka := arena.GetKernelArgs()
+		ka.PushUint64(uint64(xPtr))
+		ka.PushUint64(uint64(dyPtr))
+		ka.PushUint64(uint64(gammaPtr))
+		ka.PushUint64(uint64(dxPtr))
+		ka.PushUint64(uint64(f32MeanPtr))
+		ka.PushUint64(uint64(f32InvStdPtr))
+		ka.PushUint64(outer)
+		ka.PushUint64(normSize)
+		ka.PushFloat32(float32(p.epsilon))
+		ka.PushFloat32(float32(p.gammaOffset))
+		ka.PushUint32(hasGamma)
+		ka.PushUint32(isRMS)
+		err = e.backend.api.LaunchKernel(fnFastDX, cappedGrid(outer), 1, 1, 256, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		arena.PutKernelArgs(ka)
+		if err != nil {
+			cleanupOuts()
+			return nil, err
+		}
+		if p.hasGamma || p.hasBeta {
+			var dGammaPtr, dBetaPtr driver.DevicePtr
+			var hasBeta uint32
+			gridX := uint32((normSize + 31) / 32)
+			gridY := uint32(min(uint64(256), max(uint64(1), (outer+31)/32)))
+			if dGammaBuf != nil {
+				dGammaPtr, err = dGammaBuf.devicePtrLocked()
+				if err != nil {
+					cleanupOuts()
+					return nil, err
+				}
+				if gridY > 1 {
+					if err := e.backend.api.MemsetD8Async(dGammaPtr, 0, uintptr(normSize*4), stream); err != nil {
+						cleanupOuts()
+						return nil, err
+					}
+				}
+			}
+			if dBetaBuf != nil {
+				dBetaPtr, err = dBetaBuf.devicePtrLocked()
+				if err != nil {
+					cleanupOuts()
+					return nil, err
+				}
+				hasBeta = 1
+				if gridY > 1 {
+					if err := e.backend.api.MemsetD8Async(dBetaPtr, 0, uintptr(normSize*4), stream); err != nil {
+						cleanupOuts()
+						return nil, err
+					}
+				}
+			}
+			fnFastGB, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_layernorm_vjp_gb_tiled_f32")
+			if err != nil {
+				cleanupOuts()
+				return nil, err
+			}
+			ka2 := arena.GetKernelArgs()
+			ka2.PushUint64(uint64(xPtr))
+			ka2.PushUint64(uint64(dyPtr))
+			ka2.PushUint64(uint64(f32MeanPtr))
+			ka2.PushUint64(uint64(f32InvStdPtr))
+			ka2.PushUint64(uint64(dGammaPtr))
+			ka2.PushUint64(uint64(dBetaPtr))
+			ka2.PushUint64(outer)
+			ka2.PushUint64(normSize)
+			ka2.PushUint32(hasGamma)
+			ka2.PushUint32(hasBeta)
+			err = e.backend.api.LaunchKernel(fnFastGB, gridX, gridY, 1, 32, 8, 1, 0, stream, ka2.ParamsPtr())
+			runtime.KeepAlive(ka2)
+			arena.PutKernelArgs(ka2)
+			if err != nil {
+				cleanupOuts()
+				return nil, err
+			}
+		}
+		if !isTrailing {
+			inStrides := ptx.RowMajorStrides(workDX.shape.Dimensions)
+			var spec ptx.StridedCopySpec
+			spec.Rank = uint32(len(invPerm))
+			for i, axis := range invPerm {
+				spec.Dims[i] = uint64(dxBuf.shape.Dimensions[i])
+				spec.Strides[i] = int64(inStrides[axis])
+			}
+			if err := e.launchStridedKernelInContext("strided_copy", workDX, dxBuf, uint64(dxBuf.shape.Size()), spec, stream); err != nil {
+				cleanupOuts()
+				return nil, err
+			}
+		}
+		return outBufs, nil
+	}
+
+	var rowMeanBuf, rowInvStdBuf *Buffer
+	var rowMeanPtr, rowInvStdPtr driver.DevicePtr
+	if p.hasGamma || p.hasBeta {
+		rowMeanBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Float64, int(outer)), stream)
+		if err != nil {
+			cleanupOuts()
+			return nil, err
+		}
+		temps = append(temps, rowMeanBuf)
+		rowInvStdBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Float64, int(outer)), stream)
+		if err != nil {
+			cleanupOuts()
+			return nil, err
+		}
+		temps = append(temps, rowInvStdBuf)
+		rowMeanPtr, err = rowMeanBuf.devicePtrLocked()
+		if err != nil {
+			cleanupOuts()
+			return nil, err
+		}
+		rowInvStdPtr, err = rowInvStdBuf.devicePtrLocked()
+		if err != nil {
+			cleanupOuts()
+			return nil, err
+		}
+	}
+
 	ka := arena.GetKernelArgs()
 	ka.PushUint64(uint64(xPtr))
 	ka.PushUint64(uint64(dyPtr))

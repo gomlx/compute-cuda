@@ -89,6 +89,77 @@ func (e *Executable) execReduceInContext(node *irNode, in, out *Buffer, stream d
 	}
 
 	axes := node.data.(reduceParams).axes
+
+	// Fast paths for Float32 ReduceSum:
+	//  1. Full reduction (outSize == 1, redSize >= 1024): multi-block float4 + atomicAdd.
+	//  2. Contiguous leading-axis reduction (in[R, C] -> out[C], R >= 64, e.g., Conv/Dense dBias):
+	//     coalesced 2D tiled multi-block reduction across all SMs.
+	if node.opType == compute.OpTypeReduceSum && out.shape.DType == dtypes.Float32 {
+		inSize := uint64(in.shape.Size())
+		if outSize == 1 && inSize >= 1024 {
+			if err := e.backend.api.MemsetD8Async(outPtr, 0, 4, stream); err != nil {
+				return err
+			}
+			fnAll, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleReduce, "reduce_sum_all_f32")
+			if err != nil {
+				return err
+			}
+			gridX := uint32(min(uint64(256), (inSize+1023)/1024))
+			ka := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka)
+			ka.PushUint64(uint64(inPtr))
+			ka.PushUint64(uint64(outPtr))
+			ka.PushUint64(inSize)
+			err = e.backend.api.LaunchKernel(fnAll, gridX, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return err
+		}
+		// Check if reduced axes are contiguous leading axes 0..k-1 (ignoring size-1 axes).
+		isLeading := len(axes) > 0 && len(axes) < in.shape.Rank()
+		if isLeading {
+			seenKept := false
+			for d := range in.shape.Rank() {
+				if in.shape.Dimensions[d] == 1 {
+					continue
+				}
+				if slices.Contains(axes, d) {
+					if seenKept {
+						isLeading = false
+						break
+					}
+				} else {
+					seenKept = true
+				}
+			}
+		}
+		if isLeading {
+			R := inSize / outSize
+			C := outSize
+			if R >= 64 {
+				gridX := uint32((C + 31) / 32)
+				gridY := uint32(min(uint64(256), max(uint64(1), (R+63)/64)))
+				if gridY > 1 {
+					if err := e.backend.api.MemsetD8Async(outPtr, 0, uintptr(C*4), stream); err != nil {
+						return err
+					}
+				}
+				fnLead, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleReduce, "reduce_sum_leading_f32")
+				if err != nil {
+					return err
+				}
+				ka := arena.GetKernelArgs()
+				defer arena.PutKernelArgs(ka)
+				ka.PushUint64(uint64(inPtr))
+				ka.PushUint64(uint64(outPtr))
+				ka.PushUint64(R)
+				ka.PushUint64(C)
+				err = e.backend.api.LaunchKernel(fnLead, gridX, gridY, 1, 32, 8, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				return err
+			}
+		}
+	}
+
 	inStrides := ptx.RowMajorStrides(in.shape.Dimensions)
 
 	var spec ptx.ReduceSpec

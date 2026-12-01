@@ -158,6 +158,80 @@ __device__ __forceinline__ T red_combine_int(T a, T b, uint32_t op) {
         }                                                                                                        \
     }
 
+// Coalesced 2D multi-block leading-axis Float32 sum reduction: in[R, C] -> out[C] (zero-initialized).
+// blockDim = (32, 8), gridDim = (ceil(C/32), numRowTiles).
+extern "C" __global__ void reduce_sum_leading_f32(
+    const float* __restrict__ in, float* __restrict__ out, uint64_t R, uint64_t C
+) {
+    __shared__ float smem[8][32];
+    uint64_t c = static_cast<uint64_t>(blockIdx.x) * 32ULL + threadIdx.x;
+    uint64_t row_start = static_cast<uint64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    uint64_t row_stride = static_cast<uint64_t>(gridDim.y) * blockDim.y;
+    float acc = 0.0f;
+    if (c < C) {
+        for (uint64_t r = row_start; r < R; r += row_stride) {
+            acc += in[r * C + c];
+        }
+    }
+    smem[threadIdx.y][threadIdx.x] = acc;
+    __syncthreads();
+    if (threadIdx.y == 0U && c < C) {
+        float tot = smem[0][threadIdx.x] + smem[1][threadIdx.x] +
+                    smem[2][threadIdx.x] + smem[3][threadIdx.x] +
+                    smem[4][threadIdx.x] + smem[5][threadIdx.x] +
+                    smem[6][threadIdx.x] + smem[7][threadIdx.x];
+        if (gridDim.y == 1U) {
+            out[c] = tot;
+        } else {
+            atomicAdd(&out[c], tot);
+        }
+    }
+}
+
+// Multi-block 128-bit vectorized full Float32 sum reduction: in[N] -> out[0] (zero-initialized).
+extern "C" __global__ void reduce_sum_all_f32(
+    const float* __restrict__ in, float* __restrict__ out, uint64_t N
+) {
+    __shared__ float warp_sums[8];
+    uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    float acc = 0.0f;
+    if ((reinterpret_cast<uintptr_t>(in) & 15U) == 0U) {
+        uint64_t n4 = N >> 2;
+        const float4* in4 = reinterpret_cast<const float4*>(in);
+        for (uint64_t i = tid; i < n4; i += stride) {
+            float4 v = in4[i];
+            acc += (v.x + v.y) + (v.z + v.w);
+        }
+        uint64_t tail_start = n4 << 2;
+        for (uint64_t i = tail_start + tid; i < N; i += stride) {
+            acc += in[i];
+        }
+    } else {
+        for (uint64_t i = tid; i < N; i += stride) {
+            acc += in[i];
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFU, acc, off);
+    }
+    uint32_t lane = threadIdx.x & 31U;
+    uint32_t wid = threadIdx.x >> 5;
+    if (lane == 0U) {
+        warp_sums[wid] = acc;
+    }
+    __syncthreads();
+    if (wid == 0U) {
+        float v = (lane < 8U) ? warp_sums[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xFFFFFFFFU, v, off);
+        }
+        if (lane == 0U) {
+            atomicAdd(out, v);
+        }
+    }
+}
+
 // Specialized float32-accumulator block reduction using warp shuffles (1 __syncthreads() instead of 8).
 #define DEFINE_REDUCE_BLOCK_F32(SUFFIX, IN_T, LOAD_EXPR, STORE_EXPR)                                             \
     extern "C" __global__ void reduce_##SUFFIX(                                                                  \
