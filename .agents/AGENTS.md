@@ -42,6 +42,7 @@ When navigating the codebase of any related project, read its `.agents/AGENTS.md
 
 - **Always update `docs/CHANGELOG.md`**: Record every meaningful change in `docs/CHANGELOG.md` with an entry arranged by date of the change (`YYYY-MM-DD`), newest first.
 - **Always update `.agents/AGENTS.md`**: Keep `.agents/AGENTS.md` (commonly symlinked to `GEMINI.md` or `CLAUDE.md`) up to date whenever architecture, directory structure, build steps, conventions, or non-obvious nuances change.
+- **Always update user-facing backend documentation**: Whenever backend configuration options, environment variables, runtime requirements, or major user-visible capabilities change, update both [`README.md`](../README.md) (plus the package doc comment in [`backend.go`](../backend.go)) and the GoMLX website docs at `../gomlx.github.io/content/docs/backends.md` (when the sibling `gomlx.github.io` repo is present).
 - **Never commit or push without explicit approval**: Never run `git commit` or `git push` unless explicitly asked by the user. Leave modified and new files uncommitted in the working tree for review.
 
 ---

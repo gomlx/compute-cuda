@@ -14,9 +14,9 @@ It dynamically loads NVIDIA's Driver API (`libcuda.so.1` / `nvcuda.dll`) and cuB
 - **Broad NVIDIA GPU Support**: Precompiled `compute_75` PTX supports Turing (`sm_75`, e.g., RTX 2080 Ti) through Blackwell (`sm_120`, e.g., RTX 5090), with native `BFloat16`/`Float16` Tensor Cores on Ampere+ (`cc >= 80`) and transparent software `BFloat16` adaptation on Turing (`cc < 80`).
 - **Full `StandardOps`, Control Flow & `FusedOps`**:
   - Element-wise, broadcasting, shape/slicing/indexing, reductions, scans, RNG (`Philox`, `ThreeFry`, `SplitMix64`), `DotGeneral` (cuBLAS), `ConvGeneral` (`im2col`+cuBLAS & direct), pooling, BatchNorm, and closures/control flow (`Call`, `If`, `While`, `Sort`).
-  - Transformer fused ops: all 12 activations/VJP (including `SwiGLU`), `FusedSoftmax`, `FusedLayerNorm`/VJP, `FusedDense`/VJP, `FusedAttentionQKVProjection`, FlashAttention-style online-softmax `FusedScaledDotProductAttention`, and `FusedTopK`.
-  - Quantized ops: `QuantizedGather`, `FusedQuantizedDense`, and `FusedQuantizedDenseVJP` across `QuantLinear`, `QuantNF4`, and all 12 GGML/GGUF formats (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`), with GPU dequantization + cuBLAS Tensor Core prefill for `M >= 16`.
-- **Stream-Ordered VRAM Pool & Zero-Copy Views**: Uses CUDA 11.2+ `cuMemAllocAsync`/`cuMemFreeAsync` stream-ordered memory pools, ref-counted zero-copy views (`Reshape`, `Bitcast`, `Identity`, contiguous `Transpose`/`BroadcastInDim`/`Slice`), and in-place buffer donation reuse.
+  - Transformer fused ops: all 12 activations/VJP (including `SwiGLU`), `FusedSoftmax`, `FusedLayerNorm`/`RMSNorm` & VJP (with compile-time pre-/post-norm residual-add fusion), `FusedRoPE` (128-bit split-half & general/partial/interleaved), `FusedDense`/VJP (with `cuBLASLt` bias/ReLU/GELU epilogues & sibling `Q+K+V`/`gate+up` fusion), `FusedAttentionQKVProjection`, hybrid cuBLAS batched-GEMM MHA/GQA/MQA & online-softmax `FusedScaledDotProductAttention`, and `FusedTopK`.
+  - Quantized ops: `QuantizedGather`, `FusedQuantizedDense`, and `FusedQuantizedDenseVJP` across `QuantLinear`, `QuantNF4`, and all 12 GGML/GGUF formats (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`), with GPU BF16/TF32 Tensor Core + `cuBLASLt` prefill (`M >= 16`) and hardware `__dp4a` MMVQ decode (`M < 16`).
+- **CUDA Graph Capture/Replay, Multi-Stream Lanes & Stream-Ordered VRAM**: Automatic CUDA Graph capture/replay backed by a per-lane grow-only shared VRAM arena (supporting both static and dynamic shapes and in-place donated KV caches via `cuGraphExecUpdate_v2`), bounded multi-stream execution lanes (`streams=2` default), CUDA 11.2+ `cuMemAllocAsync`/`cuMemFreeAsync` memory pools, ref-counted zero-copy views, and in-place buffer donation reuse.
 
 ## Usage
 
@@ -31,17 +31,38 @@ import (
 )
 ```
 
-Select it at runtime via `GOMLX_BACKEND`:
+### Configuration Options (`GOMLX_BACKEND="cuda[:<options>]"`)
+
+Comma- or semicolon-separated options can be passed via `GOMLX_BACKEND` or `compute.NewWithConfig`:
+
+| Option | Default | Description |
+|---|---|---|
+| `device=<N>` | `0` | CUDA device ordinal to target (`0 .. deviceCount-1`). |
+| `tf32`, `tf32=<bool>`, `notf32` | `true` | Enable TF32 Tensor Core math for FP32 GEMMs and BF16 Tensor Core prefill for low-bit (`<= 6-bit`) GGML weights on Ampere+ GPUs (`cc >= 80`). Use `notf32` / `tf32=false` for strict IEEE FP32 GEMMs. |
+| `streams=<1..8>` | `2` | Number of concurrent execution lanes (dedicated CUDA streams + cuBLAS/cuBLASLt handles + 32 MiB workspaces). Single-threaded callers reuse lane `0` for CUDA Graph locality while concurrent callers overlap across lanes. |
+| `graph`, `graph=<bool>`, `nograph` | `true` | Enable automatic CUDA Graph capture/replay using a per-lane shared VRAM arena. Use `nograph` / `graph=false` to force eager kernel dispatch (automatically bypassed when `GOMLX_OP_PROFILE` is set or a graph contains host-sync ops). |
+
+Examples:
 
 ```bash
 export GOMLX_BACKEND=cuda
-# Or target a specific GPU ordinal:
+# Target a specific GPU ordinal:
 export GOMLX_BACKEND="cuda:device=1"
-# Disable TF32 / BF16 Tensor Core fast-math for strict IEEE FP32 GEMMs (Ampere+):
+# Disable TF32 / BF16 Tensor Core fast-math for strict IEEE FP32 GEMMs:
 export GOMLX_BACKEND="cuda:notf32"
-# Optional per-op GPU event profiling (prints summary every N executions, default 100):
-export GOMLX_OP_PROFILE=100
+# Disable CUDA Graph capture/replay (force eager stream dispatch):
+export GOMLX_BACKEND="cuda:nograph"
+# Combine multiple options:
+export GOMLX_BACKEND="cuda:device=0,streams=4,notf32"
 ```
+
+### Environment Variables
+
+- **`GOMLX_CUDA_LIB_DIR`**: Explicit directory override list searched first for `libcuda`, `libcublas`, and `libcublasLt` (before OS dynamic linker paths).
+- **`CUDA_VISIBLE_DEVICES`**: Standard NVIDIA GPU visibility filter (respected by the CUDA driver and reported in device-not-found diagnostics).
+- **`CUDA_PATH`**, **`CUDA_HOME`**, **`CUDA_ROOT`** *(and **`CONDA_PREFIX`**, **`VIRTUAL_ENV`** for cuBLAS/cuBLASLt)*: Fallback library discovery roots.
+- **`GOMLX_OP_PROFILE`**: Opt-in per-op CUDA event profiler (`"1"`, `"true"`, or `<N>` to print a per-op GPU timing table every `N` executions; disables CUDA Graph capture while enabled).
+- **`GOMLX_CUDA_GRAPH_DEBUG`**: When set to any non-empty value (e.g., `1`), logs CUDA Graph capture/update/eligibility diagnostics to stderr.
 
 ### Direct Import (Pure-Go Binary)
 

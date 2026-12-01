@@ -10,6 +10,9 @@
 // Configuration options can be passed via GOMLX_BACKEND="cuda:<opt1>,<opt2>=<val>" or
 // compute.NewWithConfig("cuda:..."). Supported options:
 //   - device=<N>: default CUDA device ordinal to target (default: 0).
+//   - tf32 / tf32=true|false / notf32: enable TF32 / BF16 Tensor Core fast-math on Ampere+ (default: true).
+//   - streams=<1..8>: number of bounded concurrent execution lanes / CUDA streams (default: 2).
+//   - graph / graph=true|false / nograph: enable CUDA Graph capture/replay with per-lane VRAM arena (default: true).
 package cudabackend
 
 import (
