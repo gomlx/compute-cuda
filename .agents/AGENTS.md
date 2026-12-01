@@ -4,7 +4,7 @@
 
 `github.com/gomlx/compute-cuda` provides a Pure-Go (`CGO_ENABLED=0`) direct **CUDA** compute backend implementation (`package cudabackend`, registered as `"cuda"`) for [GoMLX](https://github.com/gomlx/gomlx) / [`github.com/gomlx/compute`](https://github.com/gomlx/compute).
 
-See [`docs/Plan.md`](../docs/Plan.md) for the phased architecture & implementation plan (including the Design Decisions Log in Section 5) and [`docs/LicenceAndAttributionPlan.md`](../docs/LicenceAndAttributionPlan.md) for licensing and third-party kernel attribution rules.
+See [`docs/Plan.md`](../docs/Plan.md) for the phased architecture & implementation plan (including the Design Decisions Log in Section 5).
 
 ### Build & Test Commands
 
@@ -50,14 +50,10 @@ When navigating the codebase of any related project, read its `.agents/AGENTS.md
 
 ## Licensing & Attribution Conventions
 
-Follow [`docs/LicenceAndAttributionPlan.md`](../docs/LicenceAndAttributionPlan.md) strictly whenever importing, copying, adapting, or porting code from upstream projects:
+All CUDA kernels in this repository live under `kernels/gomlx/` and are authored natively for GoMLX under Apache-2.0 (with `kernels/gomlx/quant.cu` crediting `ggml`/`llama.cpp` for the GGML quantization block format specifications):
 
-1. **Inspect upstream headers first** before copying any `.cu` or `.cuh` file to catch nested third-party attributions (e.g., BSD-3-Clause, FlashAttention, CUTLASS).
-2. **Never strip upstream notices** — preserve all original copyright lines and license identifiers.
-3. **Isolate derived kernels by provenance** under `kernels/candle/` (`candle-kernels`) and `kernels/ggml/` (`ggml-cuda`).
-4. **Prepend the required derivative header** (see Section 3 of `docs/LicenceAndAttributionPlan.md`) to every copied, adapted, or ported file.
-5. **Keep `THIRD_PARTY_NOTICES.md` updated** whenever a new upstream source or nested license is added.
-6. **Avoid GPL / AGPL / proprietary code** — never copy kernels from GPL-licensed projects or NVIDIA proprietary sources.
+- **Avoid GPL / AGPL / proprietary code** — never copy kernels from GPL-licensed projects or NVIDIA proprietary sources.
+- If third-party Apache-2.0/MIT/BSD code is ever imported in the future, preserve all original copyright headers and add a root `THIRD_PARTY_NOTICES.md` with full license texts.
 
 ---
 
@@ -89,11 +85,10 @@ Follow [`docs/LicenceAndAttributionPlan.md`](../docs/LicenceAndAttributionPlan.m
 
 ### Copyright Headers
 
-- Normal original Go source files start with:
+- Original Go and CUDA source files start with:
   ```go
   // Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
   ```
-- Files derived from or porting upstream CUDA kernels must use the per-file attribution headers specified in [`docs/LicenceAndAttributionPlan.md`](../docs/LicenceAndAttributionPlan.md).
 - Auto-generated files (`gen_*`) omit the copyright header and instead carry a comment identifying the generator tool.
 
 ### Compliance Tests & Benchmarks

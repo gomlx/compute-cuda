@@ -113,6 +113,11 @@ go generate ./internal/ptx
 
 See [`docs/Plan.md`](./docs/Plan.md) for the architecture plan and design decisions log, and [`docs/Optimizations.md`](./docs/Optimizations.md) for the performance optimization log, profiling findings, and future ideas.
 
+## Acknowledgments
+
+- [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) for the GGML quantization block format specifications (`Q4_0`..`Q8_K`, `Q8_1`) implemented in [`kernels/gomlx/quant.cu`](./kernels/gomlx/quant.cu).
+- [ebitengine/purego](https://github.com/ebitengine/purego) for Pure-Go (`CGO_ENABLED=0`) dynamic library loading.
+
 ## License
 
-This project is licensed under the Apache License, Version 2.0. See [LICENSE](./LICENSE) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for details.
+This project is licensed under the Apache License, Version 2.0. See [LICENSE](./LICENSE) for details.

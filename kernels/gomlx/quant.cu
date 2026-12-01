@@ -2,7 +2,12 @@
 //
 // Quantized gather, quantized dense forward, and quantized dense VJP CUDA kernels
 // supporting QuantNone, QuantLinear, QuantNF4, and all 12 QuantGGML block formats
-// (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K).
+// (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K) plus
+// Q8_1 dynamic activation quantization for __dp4a MMVQ.
+//
+// All kernels in this file are authored natively for GoMLX; the GGML quantization
+// block layouts follow the specifications defined by ggml / llama.cpp
+// (https://github.com/ggml-org/llama.cpp).
 
 #include "common.cuh"
 
