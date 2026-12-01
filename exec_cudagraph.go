@@ -1,0 +1,800 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+package cudabackend
+
+import (
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/gomlx/compute"
+	"github.com/gomlx/compute-cuda/internal/driver"
+	"github.com/gomlx/compute-cuda/internal/ptx"
+	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/shapes"
+	"github.com/pkg/errors"
+)
+
+var debugCUDAGraph = os.Getenv("GOMLX_CUDA_GRAPH_DEBUG") != ""
+
+const (
+	// Maximum size of an input that may be promoted to a fixed arena staging slot when its
+	// device pointer changes across calls (e.g. changing activation inputs or small recurrent
+	// states). Model weights, biases, and gammas keep stable pointers across calls and stay
+	// bound directly with zero copies.
+	maxGraphStageInputBytes uintptr = 4 << 20
+
+	// Small integer/boolean inputs up to 64 KiB (token IDs, positions, attention masks) are
+	// pre-staged on the very first capture so call #2 is immediately a zero-update replay.
+	preStageIntBoolMaxBytes uintptr = 64 << 10
+
+	// Maximum number of cached (shapeKey, donateMask) CUDA Graphs per (Executable, lane).
+	maxCachedGraphsPerLane = 16
+
+	// Stop attempting capture for a specific key after this many capture failures.
+	maxGraphCaptureFailures = 2
+)
+
+type laneGraphCache struct {
+	entries map[string]*capturedGraphEntry
+}
+
+type stagedInputSlot struct {
+	paramIdx int
+	offset   uintptr
+	byteSize uintptr
+}
+
+type directInputSlot struct {
+	paramIdx int
+	ptr      driver.DevicePtr
+}
+
+type graphOutSourceKind uint8
+
+const (
+	outSourceZero graphOutSourceKind = iota
+	outSourceConst
+	outSourceDonatedInput
+	outSourceAliasInput
+	outSourceArena
+)
+
+type graphOutSource struct {
+	kind       graphOutSourceKind
+	shape      shapes.Shape
+	byteSize   uintptr
+	byteOffset uintptr
+	offset     uintptr // arena byte offset for outSourceArena
+	paramIdx   int     // parameter index for outSourceDonatedInput / outSourceAliasInput
+	constBuf   *Buffer // constant buffer for outSourceConst
+}
+
+type capturedGraphEntry struct {
+	graphExec        driver.GraphExec
+	arenaGen         uint64
+	neededArenaBytes uintptr
+	stagedPrefix     uintptr
+	stagedParams     map[int]bool // parameter indices promoted to fixed arena staging slots
+	stagedInputs     []stagedInputSlot
+	directInputs     []directInputSlot
+	outputSources    []graphOutSource
+	captureFailures  int
+	disabled         bool
+}
+
+func isPreStagedInput(buf *Buffer, byteSize uintptr) bool {
+	if byteSize == 0 || byteSize > preStageIntBoolMaxBytes {
+		return false
+	}
+	dt := buf.shape.DType
+	return dt == dtypes.Bool || dt.IsInt()
+}
+
+func (e *capturedGraphEntry) directPtrsMatch(paramBufs []*Buffer) bool {
+	for _, di := range e.directInputs {
+		ptr, err := paramBufs[di.paramIdx].devicePtrLocked()
+		if err != nil || ptr != di.ptr {
+			return false
+		}
+	}
+	return true
+}
+
+// analyzeCUDAGraphEligibility checks at Compile() time whether cf is eligible for CUDA Graph
+// capture/replay and collects the set of PTX modules and cuBLAS warmup requirements needed
+// before cuStreamBeginCapture.
+func analyzeCUDAGraphEligibility(cf *compiledFunc) {
+	if cf == nil {
+		return
+	}
+	cf.graphCapturable = false
+	cf.usesCuBLAS = false
+	cf.neededPTXModules = nil
+
+	modSet := make(map[string]struct{}, 8)
+	addMod := func(m string) { modSet[m] = struct{}{} }
+	liveGPUOps := 0
+
+	for step, node := range cf.nodes {
+		if !cf.live[step] {
+			continue
+		}
+		if _, skipped := cf.multiDenseSkipped[step]; skipped {
+			continue
+		}
+		if cf.hostOnly != nil && cf.hostOnly[step] {
+			continue
+		}
+		switch node.opType {
+		case compute.OpTypeParameter, compute.OpTypeConstant, compute.OpTypeIdentity,
+			compute.OpTypeBitcast, compute.OpTypeReshape, compute.OpTypeDynamicReshape,
+			compute.OpTypeOptimizationBarrier:
+			continue
+		case compute.OpTypeNonZero, compute.OpTypeSort, compute.OpTypeCall,
+			compute.OpTypeIf, compute.OpTypeWhile, compute.OpTypeFusedTopK:
+			// Host-synchronizing or dynamic control-flow ops cannot be captured in a CUDA Graph.
+			if debugCUDAGraph {
+				fmt.Fprintf(os.Stderr, "[cudagraph] %q not capturable: op %s (step %d)\n", cf.name, node.opType, step)
+			}
+			return
+		}
+
+		liveGPUOps++
+		if _, isGated := cf.fusedGatedDense[step]; isGated {
+			cf.usesCuBLAS = true
+			addMod(ptx.ModuleFused)
+			continue
+		}
+		if _, isMulti := cf.fusedMultiDense[step]; isMulti {
+			cf.usesCuBLAS = true
+			addMod(ptx.ModuleFused)
+			continue
+		}
+		if _, isActMul := cf.fusedActMul[step]; isActMul {
+			addMod(ptx.ModuleFused)
+			continue
+		}
+
+		switch node.opType {
+		case compute.OpTypeDotGeneral:
+			cf.usesCuBLAS = true
+			addMod(ptx.ModuleDot)
+			addMod(ptx.ModuleShape)
+			addMod(ptx.ModuleConvert)
+		case compute.OpTypeConvGeneral:
+			cf.usesCuBLAS = true
+			addMod(ptx.ModuleConvPoolBN)
+			addMod(ptx.ModuleConvert)
+		case compute.OpTypeFusedDense, compute.OpTypeFusedDenseVJP,
+			compute.OpTypeFusedAttentionQKVProjection, compute.OpTypeFusedScaledDotProductAttention:
+			cf.usesCuBLAS = true
+			addMod(ptx.ModuleFused)
+			addMod(ptx.ModuleShape)
+			addMod(ptx.ModuleConvert)
+		case compute.OpTypeFusedQuantizedDense, compute.OpTypeFusedQuantizedDenseVJP, compute.OpTypeQuantizedGather:
+			cf.usesCuBLAS = true
+			addMod(ptx.ModuleQuant)
+			addMod(ptx.ModuleFused)
+			addMod(ptx.ModuleConvert)
+		case compute.OpTypeFusedActivation, compute.OpTypeFusedActivationVJP,
+			compute.OpTypeFusedSoftmax, compute.OpTypeFusedLayerNorm, compute.OpTypeFusedLayerNormVJP,
+			compute.OpTypeFusedRoPE:
+			addMod(ptx.ModuleFused)
+			addMod(ptx.ModuleShape)
+		case compute.OpTypeConvertDType:
+			addMod(ptx.ModuleConvert)
+		case compute.OpTypeTranspose, compute.OpTypeBroadcastInDim, compute.OpTypeDynamicBroadcastInDim,
+			compute.OpTypeSlice, compute.OpTypeConcatenate, compute.OpTypePad, compute.OpTypeDynamicPad,
+			compute.OpTypeReverse, compute.OpTypeIota, compute.OpTypeDynamicIota, compute.OpTypeGather,
+			compute.OpTypeScatterSum, compute.OpTypeScatterMax, compute.OpTypeScatterMin,
+			compute.OpTypeDynamicSlice, compute.OpTypeDynamicUpdateSlice,
+			compute.OpTypeDynamicShape, compute.OpTypeDynamicDimensionSize:
+			addMod(ptx.ModuleShape)
+		case compute.OpTypeReduceSum, compute.OpTypeReduceProduct, compute.OpTypeReduceMax, compute.OpTypeReduceMin,
+			compute.OpTypeReduceBitwiseAnd, compute.OpTypeReduceBitwiseOr, compute.OpTypeReduceBitwiseXor,
+			compute.OpTypeReduceLogicalAnd, compute.OpTypeReduceLogicalOr, compute.OpTypeReduceLogicalXor,
+			compute.OpTypeArgMinMax, compute.OpTypeCumSum, compute.OpTypeCumMax, compute.OpTypeRNGBitGenerator:
+			addMod(ptx.ModuleReduce)
+		case compute.OpTypeReduceWindow, compute.OpTypeSelectAndScatterMax, compute.OpTypeSelectAndScatterMin,
+			compute.OpTypeBatchNormForInference, compute.OpTypeBatchNormForTraining, compute.OpTypeBatchNormGradient:
+			addMod(ptx.ModuleConvPoolBN)
+		case compute.OpTypeWhere, compute.OpTypeClamp, compute.OpTypeAdd, compute.OpTypeSub,
+			compute.OpTypeMul, compute.OpTypeDiv, compute.OpTypeRem, compute.OpTypePow,
+			compute.OpTypeMax, compute.OpTypeMin, compute.OpTypeAtan2,
+			compute.OpTypeEqual, compute.OpTypeNotEqual, compute.OpTypeGreaterOrEqual,
+			compute.OpTypeGreaterThan, compute.OpTypeLessOrEqual, compute.OpTypeLessThan,
+			compute.OpTypeEqualTotalOrder, compute.OpTypeNotEqualTotalOrder,
+			compute.OpTypeGreaterOrEqualTotalOrder, compute.OpTypeGreaterThanTotalOrder,
+			compute.OpTypeLessOrEqualTotalOrder, compute.OpTypeLessThanTotalOrder,
+			compute.OpTypeLogicalAnd, compute.OpTypeLogicalOr, compute.OpTypeLogicalXor,
+			compute.OpTypeBitwiseAnd, compute.OpTypeBitwiseOr, compute.OpTypeBitwiseXor,
+			compute.OpTypeShiftLeft, compute.OpTypeShiftRightArithmetic, compute.OpTypeShiftRightLogical,
+			compute.OpTypeComplex:
+			addMod(ptx.ModuleBinary)
+		default:
+			addMod(ptx.ModuleUnary)
+		}
+	}
+
+	// Skip CUDA Graph capture for trivial 0-op or 1-op computations where capture/D2D overhead
+	// exceeds eager launch latency.
+	if liveGPUOps < 2 {
+		return
+	}
+
+	mods := make([]string, 0, len(modSet))
+	for m := range modSet {
+		mods = append(mods, m)
+	}
+	cf.neededPTXModules = mods
+	cf.graphCapturable = true
+}
+
+func buildGraphCacheKey(paramBufs []*Buffer, donate []bool) string {
+	var sb strings.Builder
+	sb.Grow(len(paramBufs) * 20)
+	for i, buf := range paramBufs {
+		if i > 0 {
+			sb.WriteByte(';')
+		}
+		sb.WriteString(buf.shape.String())
+		if i < len(donate) && donate[i] && buf.isUniquelyOwnedLocked() {
+			sb.WriteString(":d")
+		}
+	}
+	return sb.String()
+}
+
+// destroyGraphsInContextLocked destroys all cached CUgraphExec handles owned by e.
+// Caller must ensure no Execute() calls are active (called from Finalize).
+func (e *Executable) destroyGraphsInContextLocked() {
+	if e == nil || e.backend == nil || e.backend.devCtx == nil || len(e.graphCaches) == 0 {
+		return
+	}
+	var toDestroy []driver.GraphExec
+	for i, c := range e.graphCaches {
+		if c == nil {
+			continue
+		}
+		for _, entry := range c.entries {
+			if entry != nil && entry.graphExec != 0 {
+				toDestroy = append(toDestroy, entry.graphExec)
+				entry.graphExec = 0
+			}
+		}
+		e.graphCaches[i] = nil
+	}
+	if len(toDestroy) == 0 {
+		return
+	}
+	_ = e.backend.devCtx.WithContext(func() error {
+		for _, ge := range toDestroy {
+			_ = e.backend.api.GraphExecDestroy(ge)
+		}
+		return nil
+	})
+}
+
+// execWithCUDAGraphInContext attempts to execute e.mainFn on lane via a captured CUDA Graph
+// backed by lane's shared VRAM arena. Returns handled=false (with nil error) if this call
+// should fall back to eager execution.
+// Caller must already own lane and be inside b.devCtx.WithContext.
+func (e *Executable) execWithCUDAGraphInContext(
+	lane *execLane,
+	paramBufs []*Buffer,
+	donate []bool,
+	deviceNum compute.DeviceNum,
+	consumedDonate []bool,
+) (outBufs []*Buffer, handled bool, err error) {
+	b := e.backend
+	api := b.api
+	stream := lane.stream
+
+	cache := e.graphCaches[lane.index]
+	if cache == nil {
+		cache = &laneGraphCache{entries: make(map[string]*capturedGraphEntry)}
+		e.graphCaches[lane.index] = cache
+	}
+
+	key := buildGraphCacheKey(paramBufs, donate)
+	entry := cache.entries[key]
+	if entry != nil && entry.disabled {
+		return nil, false, nil
+	}
+
+	// Fast path: cache hit with valid arena generation and matching direct input pointers!
+	if entry != nil && entry.graphExec != 0 && entry.arenaGen == lane.graphArenaGen && entry.directPtrsMatch(paramBufs) {
+		outs, rErr := e.replayCUDAGraphInContext(lane, entry, paramBufs, donate, deviceNum, consumedDonate)
+		return outs, true, rErr
+	}
+
+	// Capture or update path:
+	// 1. Classify inputs into staged small slots vs direct pointers.
+	//    - Read-only weights, biases, and gammas keep identical pointers across calls, so we
+	//      never pre-stage float inputs (avoiding hundreds of MiB of redundant D2D weight copies!).
+	//    - Small integer/bool inputs (<= 64 KiB: tokens, positions, masks) are pre-staged on
+	//      capture #1.
+	//    - Any direct input <= 4 MiB whose pointer changed since the previous capture is
+	//      adaptively promoted to stagedParams so future calls hit the fast replay path.
+	var stagedParams map[int]bool
+	if entry != nil && len(entry.stagedParams) > 0 {
+		stagedParams = make(map[int]bool, len(entry.stagedParams)+4)
+		for k := range entry.stagedParams {
+			stagedParams[k] = true
+		}
+	}
+	if entry != nil && entry.graphExec != 0 {
+		for _, di := range entry.directInputs {
+			if di.paramIdx < len(donate) && donate[di.paramIdx] {
+				// Never promote donated buffers (e.g. KV caches / recurrent states) to staged
+				// copies: keep them direct so DynamicUpdateSlice updates them in-place with
+				// zero D2D copy, and let cuGraphExecUpdate handle per-prompt pointer changes.
+				continue
+			}
+			ptr, pErr := paramBufs[di.paramIdx].devicePtrLocked()
+			if pErr == nil && ptr != di.ptr {
+				byteSize := uintptr(paramBufs[di.paramIdx].shape.ByteSize())
+				if byteSize > 0 && byteSize <= maxGraphStageInputBytes {
+					if stagedParams == nil {
+						stagedParams = make(map[int]bool, 4)
+					}
+					stagedParams[di.paramIdx] = true
+				}
+			}
+		}
+	}
+
+	var stagedInputs []stagedInputSlot
+	var directInputs []directInputSlot
+	var stagedPrefix uintptr
+	paramShapes := make([]shapes.Shape, len(paramBufs))
+	for i, buf := range paramBufs {
+		paramShapes[i] = buf.shape
+		byteSize := uintptr(buf.shape.ByteSize())
+		if byteSize == 0 {
+			continue
+		}
+		shouldStage := (stagedParams != nil && stagedParams[i]) || isPreStagedInput(buf, byteSize)
+		if shouldStage {
+			if stagedParams == nil {
+				stagedParams = make(map[int]bool, 4)
+			}
+			stagedParams[i] = true
+			off := stagedPrefix
+			stagedPrefix += alignUp256(byteSize)
+			stagedInputs = append(stagedInputs, stagedInputSlot{
+				paramIdx: i,
+				offset:   off,
+				byteSize: byteSize,
+			})
+		} else {
+			ptr, pErr := buf.devicePtrLocked()
+			if pErr != nil {
+				return nil, false, pErr
+			}
+			directInputs = append(directInputs, directInputSlot{
+				paramIdx: i,
+				ptr:      ptr,
+			})
+		}
+	}
+
+	// 2. Preload PTX modules and warm up cuBLAS/cuBLASLt BEFORE stream capture so no lazy
+	//    driver module load or cuBLAS context init happens inside cuStreamBeginCapture.
+	if err := b.ptxReg.PreloadModulesInContext(e.mainFn.neededPTXModules); err != nil {
+		return nil, false, nil
+	}
+	if e.mainFn.usesCuBLAS {
+		if err := lane.warmupCuBLASForCaptureInContext(); err != nil {
+			return nil, false, nil
+		}
+	}
+
+	// 3. Ensure lane's shared VRAM arena is large enough using upfront shape/liveness estimation.
+	neededBytes := estimateGraphArenaBytes(e.mainFn, paramShapes, stagedPrefix)
+	if entry != nil && entry.neededArenaBytes > neededBytes {
+		neededBytes = entry.neededArenaBytes
+	}
+
+	var capturedGraph driver.Graph
+	var outSources []graphOutSource
+	var arenaGen uint64
+	var finalHighWater uintptr
+
+	// At most 2 attempts: attempt 0 uses upfront estimate; attempt 1 runs only if an op's
+	// internal scratch overflowed the upfront estimate and we grew the arena to fit.
+	for attempt := range 2 {
+		arenaPtr, gen, aErr := lane.ensureGraphArenaInContext(neededBytes)
+		if aErr != nil {
+			return nil, false, nil
+		}
+		arenaGen = gen
+
+		// Build capture parameter proxies:
+		// - Staged small inputs point to fixed arena slots (never freed to dynamic free-list).
+		// - Direct large inputs use non-freeing proxy storage with the exact same CUdeviceptr,
+		//   guaranteeing atomic rollback (userInput is untouched) if capture fails.
+		captureParams := make([]*Buffer, len(paramBufs))
+		captureDonate := make([]bool, len(paramBufs))
+		proxyStorages := make(map[*bufferStorage]int, len(directInputs))
+		stagedIdx := 0
+		for i, buf := range paramBufs {
+			byteSize := uintptr(buf.shape.ByteSize())
+			if byteSize == 0 {
+				st := &bufferStorage{backend: b, deviceNum: deviceNum, arenaOwned: true}
+				st.refs.Store(1)
+				captureParams[i] = &Buffer{backend: b, shape: buf.shape.Clone(), deviceNum: deviceNum, storage: st}
+				continue
+			}
+			if stagedIdx < len(stagedInputs) && stagedInputs[stagedIdx].paramIdx == i {
+				si := stagedInputs[stagedIdx]
+				stagedIdx++
+				st := &bufferStorage{
+					backend:    b,
+					deviceNum:  deviceNum,
+					byteSize:   si.byteSize,
+					ptr:        arenaPtr + driver.DevicePtr(si.offset),
+					arenaOwned: true, // arena == nil so never returned to dynamic free-list
+				}
+				st.refs.Store(1)
+				captureParams[i] = &Buffer{backend: b, shape: buf.shape.Clone(), deviceNum: deviceNum, storage: st}
+				captureDonate[i] = false
+				continue
+			}
+			ptr, _ := buf.devicePtrLocked()
+			st := &bufferStorage{
+				backend:    b,
+				deviceNum:  deviceNum,
+				byteSize:   byteSize,
+				ptr:        ptr,
+				arenaOwned: true, // NEVER calls cuMemFree on user's buffer
+			}
+			st.refs.Store(1)
+			proxyStorages[st] = i
+			captureParams[i] = &Buffer{backend: b, shape: buf.shape.Clone(), deviceNum: deviceNum, storage: st}
+			if i < len(donate) && donate[i] && buf.isUniquelyOwnedLocked() {
+				captureDonate[i] = true
+			}
+		}
+
+		// Record which constant storages belong to cf.constBufs for zero-copy const outputs.
+		constStorageMap := make(map[*bufferStorage]*Buffer, len(e.mainFn.constBufs))
+		for _, cb := range e.mainFn.constBufs {
+			if cb != nil && cb.storage != nil {
+				constStorageMap[cb.storage] = cb
+			}
+		}
+
+		capArena := newGraphCaptureArena(arenaPtr, lane.graphArenaCap, stagedPrefix)
+		capConsumed := make([]bool, len(paramBufs))
+
+		if bErr := api.StreamBeginCapture(stream, driver.StreamCaptureModeThreadLocal); bErr != nil {
+			e.recordCaptureFailure(cache, key)
+			return nil, false, nil
+		}
+		lane.activeArena = capArena
+		capOuts, capErr := e.execFuncInContextWithProf(e.mainFn, captureParams, captureDonate, nil, deviceNum, stream, capConsumed, nil)
+		lane.activeArena = nil
+
+		g, endErr := api.StreamEndCapture(stream)
+		if capErr != nil || endErr != nil || g == 0 {
+			if debugCUDAGraph {
+				fmt.Fprintf(os.Stderr, "[cudagraph] %q capture failed (attempt %d): capErr=%v endErr=%v g=%v\n", e.name, attempt, capErr, endErr, g)
+			}
+			if g != 0 {
+				_ = api.GraphDestroy(g)
+			}
+			for _, ob := range capOuts {
+				_ = ob.finalizeOnStreamInContextLocked(stream)
+			}
+			e.recordCaptureFailure(cache, key)
+			return nil, false, nil
+		}
+
+		// If the upfront arena estimate overflowed, grow the arena to exact highWater + headroom
+		// and recapture once so the final graph has zero cuMemAllocAsync nodes.
+		if capArena.overflowed && attempt == 0 {
+			_ = api.GraphDestroy(g)
+			for _, ob := range capOuts {
+				_ = ob.finalizeOnStreamInContextLocked(stream)
+			}
+			neededBytes = alignUp256(capArena.highWater + capArena.highWater/4 + (64 << 10))
+			continue
+		}
+
+		// Classify every captured output buffer's backing memory before releasing temporary wrappers.
+		sources := make([]graphOutSource, len(capOuts))
+		allClassified := true
+		arenaEnd := arenaPtr + driver.DevicePtr(lane.graphArenaCap)
+		for j, ob := range capOuts {
+			outShape := ob.shape.Clone()
+			byteSize := uintptr(outShape.ByteSize())
+			if byteSize == 0 {
+				sources[j] = graphOutSource{kind: outSourceZero, shape: outShape}
+				continue
+			}
+			if pIdx, isProxy := proxyStorages[ob.storage]; isProxy {
+				kind := outSourceAliasInput
+				if capConsumed[pIdx] {
+					kind = outSourceDonatedInput
+				}
+				sources[j] = graphOutSource{
+					kind:       kind,
+					shape:      outShape,
+					byteSize:   byteSize,
+					byteOffset: ob.byteOffset,
+					paramIdx:   pIdx,
+				}
+				continue
+			}
+			if cb, isConst := constStorageMap[ob.storage]; isConst {
+				sources[j] = graphOutSource{
+					kind:       outSourceConst,
+					shape:      outShape,
+					byteSize:   byteSize,
+					byteOffset: ob.byteOffset,
+					constBuf:   cb,
+				}
+				continue
+			}
+			obPtr, pErr := ob.devicePtrLocked()
+			if pErr == nil && obPtr >= arenaPtr && obPtr+driver.DevicePtr(byteSize) <= arenaEnd {
+				sources[j] = graphOutSource{
+					kind:     outSourceArena,
+					shape:    outShape,
+					byteSize: byteSize,
+					offset:   uintptr(obPtr - arenaPtr),
+				}
+				continue
+			}
+			// Output came from an unmanaged/pool allocation outside the arena: abort capture cleanly.
+			allClassified = false
+			break
+		}
+		for _, ob := range capOuts {
+			_ = ob.finalizeOnStreamInContextLocked(stream)
+		}
+
+		if !allClassified {
+			if debugCUDAGraph {
+				fmt.Fprintf(os.Stderr, "[cudagraph] %q capture failed: unclassified output\n", e.name)
+			}
+			_ = api.GraphDestroy(g)
+			e.recordCaptureFailure(cache, key)
+			return nil, false, nil
+		}
+
+		capturedGraph = g
+		outSources = sources
+		finalHighWater = capArena.highWater
+		break
+	}
+
+	if capturedGraph == 0 {
+		e.recordCaptureFailure(cache, key)
+		return nil, false, nil
+	}
+
+	// 4. Update existing GraphExec in-place (fast ~0.2ms path when only direct pointers changed)
+	//    or instantiate a fresh GraphExec.
+	if entry == nil {
+		if len(cache.entries) >= maxCachedGraphsPerLane {
+			// Simple bounded eviction: destroy all cached graphs on this lane for this executable.
+			for k, old := range cache.entries {
+				if old != nil && old.graphExec != 0 {
+					_ = api.GraphExecDestroy(old.graphExec)
+					old.graphExec = 0
+				}
+				delete(cache.entries, k)
+			}
+		}
+		entry = &capturedGraphEntry{}
+		cache.entries[key] = entry
+	}
+
+	if entry.graphExec != 0 {
+		updated, _ := api.GraphExecUpdate(entry.graphExec, capturedGraph)
+		if !updated {
+			_ = api.GraphExecDestroy(entry.graphExec)
+			entry.graphExec = 0
+		}
+	}
+	if entry.graphExec == 0 {
+		ge, iErr := api.GraphInstantiate(capturedGraph, 0)
+		_ = api.GraphDestroy(capturedGraph)
+		if iErr != nil {
+			e.recordCaptureFailure(cache, key)
+			return nil, false, nil
+		}
+		entry.graphExec = ge
+	} else {
+		_ = api.GraphDestroy(capturedGraph)
+	}
+
+	entry.arenaGen = arenaGen
+	if finalHighWater > entry.neededArenaBytes {
+		entry.neededArenaBytes = finalHighWater
+	}
+	entry.stagedPrefix = stagedPrefix
+	entry.stagedParams = stagedParams
+	entry.stagedInputs = stagedInputs
+	entry.directInputs = directInputs
+	entry.outputSources = outSources
+	entry.captureFailures = 0
+
+	if debugCUDAGraph {
+		fmt.Fprintf(os.Stderr, "[cudagraph] %q lane=%d captured/updated: staged=%d direct=%d highWater=%d MiB\n",
+			e.name, lane.index, len(stagedInputs), len(directInputs), finalHighWater>>20)
+	}
+	// 5. Launch the newly captured/updated graph now!
+	outs, rErr := e.replayCUDAGraphInContext(lane, entry, paramBufs, donate, deviceNum, consumedDonate)
+	return outs, true, rErr
+}
+
+func (e *Executable) recordCaptureFailure(cache *laneGraphCache, key string) {
+	entry := cache.entries[key]
+	if entry == nil {
+		entry = &capturedGraphEntry{}
+		cache.entries[key] = entry
+	}
+	entry.captureFailures++
+	if entry.captureFailures >= maxGraphCaptureFailures {
+		entry.disabled = true
+	}
+}
+
+func (e *Executable) replayCUDAGraphInContext(
+	lane *execLane,
+	entry *capturedGraphEntry,
+	paramBufs []*Buffer,
+	donate []bool,
+	deviceNum compute.DeviceNum,
+	consumedDonate []bool,
+) ([]*Buffer, error) {
+	b := e.backend
+	api := b.api
+	stream := lane.stream
+	arenaPtr := lane.graphArenaPtr
+
+	// 1. Copy small staged inputs into their fixed arena slots (async on stream).
+	for _, si := range entry.stagedInputs {
+		srcPtr, err := paramBufs[si.paramIdx].devicePtrLocked()
+		if err != nil {
+			return nil, err
+		}
+		if err := api.MemcpyDtoDAsync(arenaPtr+driver.DevicePtr(si.offset), srcPtr, si.byteSize, stream); err != nil {
+			return nil, err
+		}
+	}
+
+	// 2. Replay the entire computation graph in a single driver call!
+	if err := api.GraphLaunch(entry.graphExec, stream); err != nil {
+		return nil, err
+	}
+
+	// 3. Materialize independently owned output buffers (async D2D on stream).
+	outs := make([]*Buffer, len(entry.outputSources))
+	var adoptedDirect map[int]*Buffer
+
+	cleanupOuts := func(upTo int) {
+		for k := range upTo {
+			if outs[k] != nil {
+				_ = outs[k].finalizeOnStreamInContextLocked(stream)
+				outs[k] = nil
+			}
+		}
+	}
+
+	// First pass: handle direct donated inputs and mark aliased inputs so they aren't
+	// mistakenly claimed as reusable destination buffers by outSourceArena below.
+	var aliasedInput map[int]bool
+	for j, src := range entry.outputSources {
+		if src.kind == outSourceAliasInput {
+			if aliasedInput == nil {
+				aliasedInput = make(map[int]bool, 4)
+			}
+			aliasedInput[src.paramIdx] = true
+			continue
+		}
+		if src.kind != outSourceDonatedInput {
+			continue
+		}
+		if adoptedDirect != nil {
+			if prev, ok := adoptedDirect[src.paramIdx]; ok {
+				alias, err := prev.aliasWithShapeOffsetLocked(src.shape, src.byteOffset, false)
+				if err != nil {
+					cleanupOuts(len(outs))
+					return nil, err
+				}
+				outs[j] = alias
+				continue
+			}
+		}
+		adopted, err := paramBufs[src.paramIdx].adoptStorageLocked()
+		if err != nil {
+			cleanupOuts(len(outs))
+			return nil, err
+		}
+		consumedDonate[src.paramIdx] = true
+		adopted.shape = src.shape.Clone()
+		adopted.byteOffset = src.byteOffset
+		adopted.hasHostScalarInt = false
+		if adoptedDirect == nil {
+			adoptedDirect = make(map[int]*Buffer, 4)
+		}
+		adoptedDirect[src.paramIdx] = adopted
+		outs[j] = adopted
+	}
+
+	// Second pass: materialize zero, const, aliased, and arena outputs.
+	for j, src := range entry.outputSources {
+		if src.kind == outSourceDonatedInput {
+			continue
+		}
+		switch src.kind {
+		case outSourceZero:
+			ob, err := b.allocBufferOnStreamInContextLocked(deviceNum, src.shape, stream, false)
+			if err != nil {
+				cleanupOuts(len(outs))
+				return nil, err
+			}
+			outs[j] = ob
+		case outSourceConst:
+			alias, err := src.constBuf.aliasWithShapeOffsetLocked(src.shape, src.byteOffset, false)
+			if err != nil {
+				cleanupOuts(len(outs))
+				return nil, err
+			}
+			outs[j] = alias
+		case outSourceAliasInput:
+			alias, err := paramBufs[src.paramIdx].aliasWithShapeOffsetLocked(src.shape, src.byteOffset, false)
+			if err != nil {
+				cleanupOuts(len(outs))
+				return nil, err
+			}
+			outs[j] = alias
+		case outSourceArena:
+			// Reuse a matching unconsumed donated small input buffer if available (zero alloc,
+			// e.g. Qwen3.5 DeltaNet recurrent/conv states), otherwise allocate a fresh buffer.
+			var dstBuf *Buffer
+			for k := range paramBufs {
+				if k < len(donate) && donate[k] && !consumedDonate[k] && !aliasedInput[k] &&
+					paramBufs[k].isUniquelyOwnedLocked() && paramBufs[k].shape.Equal(src.shape) {
+					adopted, err := paramBufs[k].adoptStorageLocked()
+					if err == nil {
+						consumedDonate[k] = true
+						adopted.hasHostScalarInt = false
+						dstBuf = adopted
+						break
+					}
+				}
+			}
+			if dstBuf == nil {
+				var err error
+				dstBuf, err = b.allocBufferOnStreamInContextLocked(deviceNum, src.shape, stream, false)
+				if err != nil {
+					cleanupOuts(len(outs))
+					return nil, err
+				}
+			}
+			dstPtr, err := dstBuf.devicePtrLocked()
+			if err != nil {
+				_ = dstBuf.finalizeOnStreamInContextLocked(stream)
+				cleanupOuts(len(outs))
+				return nil, err
+			}
+			if err := api.MemcpyDtoDAsync(dstPtr, arenaPtr+driver.DevicePtr(src.offset), src.byteSize, stream); err != nil {
+				_ = dstBuf.finalizeOnStreamInContextLocked(stream)
+				cleanupOuts(len(outs))
+				return nil, err
+			}
+			outs[j] = dstBuf
+		default:
+			cleanupOuts(len(outs))
+			return nil, errors.Errorf("backend %q: unknown CUDA graph output source kind %d", BackendName, src.kind)
+		}
+	}
+
+	return outs, nil
+}

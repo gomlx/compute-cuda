@@ -239,6 +239,32 @@ func (r *Registry) GetFunctionInContext(moduleName, kernelName string) (driver.F
 	return fn, nil
 }
 
+// PreloadModulesInContext ensures all specified embedded PTX modules are loaded into the
+// CUDA context (no-op for already-loaded modules). Called before cuStreamBeginCapture so
+// cuModuleLoadDataEx never runs during stream capture.
+func (r *Registry) PreloadModulesInContext(moduleNames []string) error {
+	if len(moduleNames) == 0 {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, moduleName := range moduleNames {
+		if _, ok := r.modules[moduleName]; ok {
+			continue
+		}
+		img, exists := embeddedModules[moduleName]
+		if !exists {
+			return errors.Errorf("ptx: unknown embedded module %q", moduleName)
+		}
+		mod, err := r.devCtx.API().ModuleLoadData(img)
+		if err != nil {
+			return errors.Wrapf(err, "ptx: preloading module %q", moduleName)
+		}
+		r.modules[moduleName] = mod
+	}
+	return nil
+}
+
 // UnloadAll unloads every loaded CUmodule from the CUDA context.
 // Must be called before DeviceContext.Release().
 func (r *Registry) UnloadAll() {

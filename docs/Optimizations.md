@@ -8,28 +8,28 @@ All measurements below were collected on **NVIDIA GeForce RTX 5090 (`sm_120`, 31
 
 ## 1. Summary of End-to-End Gains
 
-### Real-Model Suite (`go-huggingface/modeltests -warmup` — `cuda` vs `xla:cuda` Target Goals)
+### Real-Model Suite (`go-huggingface/modeltests -warmup` — `cuda` vs `cuda:nograph` vs `xla:cuda` Target Goals)
 
-With the `-warmup` flag in `go-huggingface/modeltests`, each test runs an untimed compilation/warmup pass before timing steady-state inference, giving a clean side-by-side comparison against `xla:cuda` (our steady-state target goal):
+With `-warmup=2` in `go-huggingface/modeltests`, each test runs untimed warmup passes before timing steady-state inference, giving a clean side-by-side comparison of `cuda` (CUDA Graphs enabled by default), `cuda:nograph` (eager dispatch), and `xla:cuda` (our steady-state target goal):
 
 ```bash
-go test -v -count=1 ./modeltests -modeltests -warmup -backends="cuda;xla:cuda" \
+go test -v -count=1 ./modeltests -modeltests -warmup=2 -backends="cuda;cuda:nograph" \
   -run "TestModels/(baai-bge-small-en-v1\.5|bge-base-en-v1\.5-gguf|minilm-l6-v2-gguf|gemma4-e4b|qwen3\.5-4b)"
 ```
 
-| Model | Variant | `cuda` Warmup | `cuda` Infer | `xla:cuda` Warmup | `xla:cuda` Infer *(Target)* | `cuda` vs `xla:cuda` (Infer) | Parity Notes (`cuda` / `xla:cuda`) |
+| Model | Variant | `cuda:nograph` Infer | `cuda` (Graphs) Infer | Graph Speedup | `xla:cuda` Infer *(Target)* | `cuda` vs `xla:cuda` | Parity (`cuda` / `xla:cuda`) |
 |---|---|---:|---:|---:|---:|---:|---|
-| `baai-bge-small-en-v1.5` | FP32 | `124.6 ms` | **`11.4 ms`** | `26.9 s` | `5.7 ms` | `2.00×` *(216× faster warmup)* | `cos=1.00000` / `cos=1.00000` |
-| `bge-base-en-v1.5-gguf` | `Q4_0` | `~25–140 ms`* | **`14.9 ms`** | `27.4 s` | `11.4 ms` | `1.31×` *(>190× faster warmup)* | `cos=0.99990` / `cos=0.99984` |
-| `minilm-l6-v2-gguf` | `Q4_0` | `143.8 ms` | **`8.0 ms`** | `4.1 s` | `4.2 ms` | `1.90×` | `cos=0.99981` / `cos=0.99969` |
-| `minilm-l6-v2-gguf` | `Q4_K_M` | `25.0 ms` | **`7.4 ms`** | `4.7 s` | `4.5 ms` | `1.64×` | `cos=0.99967` / `cos=0.99968` |
-| `minilm-l6-v2-gguf` | `Q6_K` | `23.9 ms` | **`6.9 ms`** | `4.2 s` | `4.4 ms` | `1.57×` | `cos=0.99966` / `cos=0.99962` |
-| `minilm-l6-v2-gguf` | `Q8_0` | `25.2 ms` | **`7.5 ms`** | `3.9 s` | `4.4 ms` | `1.70×` | `cos=0.99975` / `cos=0.99971` |
-| `minilm-l6-v2-gguf` | `F16` | `93.3 ms` | **`9.6 ms`** | `15.5 s` | `3.8 ms` | `2.53×` | `cos=1.00000` / `cos=1.00000` |
-| `gemma4-e4b` (32-tok decode) | BF16 | `5.0 s` | **`2.9 s`** | `53.9 s` | `2.4 s` | **`1.21×`** *(11× faster warmup)* | `tf=273/274` / `tf=271/274` |
-| `qwen3.5-4b` (32-tok decode) | BF16 | `6.2 s` | **`2.8 s`** | `1m04s` | `2.2 s` | **`1.27×`** *(10× faster warmup)* | `tf=288/288` / `tf=287/288` |
+| `baai-bge-small-en-v1.5` | FP32 | `11.1 ms` | **`7.3 ms`** | **1.52×** | `5.7 ms` | `1.28×` | `cos=1.00000` / `cos=1.00000` |
+| `bge-base-en-v1.5-gguf` | `Q4_0` | `15.3 ms` | **`12.9 ms`** | **1.19×** | `11.4 ms` | **`1.13×`** | `cos=0.99990` / `cos=0.99984` |
+| `minilm-l6-v2-gguf` | `Q4_0` | `6.9 ms` | **`4.5 ms`** | **1.53×** | `4.2 ms` | **`1.07×`** | `cos=0.99981` / `cos=0.99969` |
+| `minilm-l6-v2-gguf` | `Q4_K_M` | `7.5 ms` | **`5.9 ms`** | **1.27×** | `4.5 ms` | `1.31×` | `cos=0.99967` / `cos=0.99968` |
+| `minilm-l6-v2-gguf` | `Q6_K` | `6.5 ms` | **`4.8 ms`** | **1.35×** | `4.4 ms` | **`1.09×`** | `cos=0.99966` / `cos=0.99962` |
+| `minilm-l6-v2-gguf` | `Q8_0` | `6.6 ms` | **`4.6 ms`** | **1.43×** | `4.4 ms` | **`1.05×`** | `cos=0.99975` / `cos=0.99971` |
+| `minilm-l6-v2-gguf` | `F16` | `9.4 ms` | **`4.3 ms`** | **2.19×** | `3.8 ms` | **`1.13×`** | `cos=1.00000` / `cos=1.00000` |
+| `gemma4-e4b` (32-tok decode) | BF16 | `2.9 s` *(97.6 tok/s)* | **`2.8 s`** *(101.7 tok/s)* | **1.04×** | `2.4 s` | **`1.17×`** | `tf=273/274` / `tf=271/274` |
+| `qwen3.5-4b` (32-tok decode) | BF16 | `2.8 s` *(107.2 tok/s)* | **`2.8 s`** *(108.2 tok/s)* | `1.01×` | `2.2 s` | `1.27×` | `tf=288/288` / `tf=287/288` |
 
-*\*Cold PTX JIT of `gen_quant.ptx` on `sm_120` takes ~5.8 s on the very first run before NVIDIA's ComputeCache caches it; subsequent variants warm up in `24–144 ms`. Earlier un-warmed `cuda` baselines (M7a → current warmed-up): `qwen3.5-4b` `14.2 s → 2.8 s` (**5.1×**), `gemma4-e4b` `22.2 s → 2.9 s` (**7.7×**).*
+*Warmup comparison (`cuda` vs `xla:cuda`): `baai-bge-small-en-v1.5` `145 ms` vs `26.9 s` (**185× faster**), `minilm-l6-v2-gguf` `32–44 ms` vs `3.9–4.8 s` (**110× faster**), `gemma4-e4b` `1.0 s` vs `53.9 s` (**54× faster**), `qwen3.5-4b` `1.6 s` vs `1m04s` (**40× faster**). Earlier M7a un-warmed `cuda` baselines: `qwen3.5-4b` `14.2 s → 2.8 s` (**5.1×**), `gemma4-e4b` `22.2 s → 2.8 s` (**7.9×**).*
 
 ### MS MARCO GGUF Batch Embedding Benchmark (Warmed-Up Steady-State)
 
@@ -154,14 +154,16 @@ Accuracy vs `"go"` reference (`-test_backend=go`, `Q4_0`): mean element-wise abs
 6. **BF16 Accumulation Order Variance on Deep 42-Layer Models (`gemma4-e4b`):**
    - Switching `sdpa_impl`'s `Q·K` dot product from sequential `0..head_dim` summation to 32-lane coalesced warp-shuffle reduction changed 1 BF16 ULP (`0.125`) on one prompt (`gemma4-e4b/prefill_logits/code_fib`: `max_abs = 0.875` vs `0.75` tolerance, while top-1 token matches with margin `15.56` and cosine similarity `0.999355` is actually closer to PyTorch than `xla:cuda`'s `0.998055`). This is normal floating-point non-associativity amplified over 42 BF16 layers.
 
-7. **Deferring CUDA Graph Capture/Replay (`docs/Plan.md` D18):**
-   - In GoMLX's functional execution model, every KV-cache / DeltaNet decode step allocates fresh output buffers with new `CUdeviceptr` addresses, and dynamic shapes vary across calls. Replaying a captured `CUgraphExec` safely requires either fixed staging slots + D2D copies or patching hundreds of kernel/cuBLAS node parameters per step. Given `qwen3.5-4b` already runs in `2.8 s` (`1.27×` of `xla:cuda`) and `gemma4-e4b` in `2.9 s` (`1.21×` of `xla:cuda`) without CUDA Graphs, we deferred capture/replay until focusing on decode optimization / in-place KV-cache donation.
+7. **Three Subtle Pitfalls Caught While Bringing Up CUDA Graphs:**
+   - **Shared `ComputeStream()` collision with GC cleanups:** Giving `lane[0]` the same stream as `devCtx.ComputeStream()` caused Go's background `cleanupBufferStorage` (`cuMemFreeAsync(..., ComputeStream())`) to collide with `cuStreamBeginCapture` on `lane[0]`. Giving *every* lane its own dedicated `StreamNonBlocking` stream eliminated the collision completely.
+   - **Staging `Parameter` weights & donated KV caches:** In `modeltests`, weights and KV caches are passed as `Parameter`s (`<= 4 MiB` per layer). Naively staging all `<= 4 MiB` inputs copied hundreds of MiB of weights/KV caches per token. Switching to pre-staging only small integer/bool inputs (`<= 64 KiB`), never promoting `donate[i] == true` buffers (keeping KV caches in-place + `cuGraphExecUpdate_v2` on new prompts), and adaptively promoting only changing non-donated float inputs `<= 4 MiB` eliminated all redundant copies.
+   - **FIFO vs. lowest-index lane selection:** FIFO channel pooling ping-ponged single-threaded callers across `lane 0` and `lane 1`, doubling captures and arena VRAM. Switching to lowest-index idle lane selection keeps single-threaded callers on `lane 0` (100% cache hit) while preserving full `streams=2` overlap for concurrent embedders.
 
 ---
 
 ## 4. Remaining Bottleneck Profile & Future Ideas to Try
 
-After all optimizations (including Follow-Up 3 below), steady-state `GOMLX_OP_PROFILE` on `bge-base-en-v1.5.Q4_0.gguf` (`-dynamic=true`, `bucket=4192`, `~6.8 ms/batch`) shows:
+After all optimizations (including Follow-Up 4 CUDA Graphs), steady-state `GOMLX_OP_PROFILE` on `bge-base-en-v1.5.Q4_0.gguf` (`-dynamic=true`, `bucket=4192`, `~6.8 ms/batch`) shows:
 - `FusedQuantizedDense`: **`68.9 µs` avg** (`4.96 ms/batch`, down from `81.9 µs`), with `bias` fused via `cuBLASLt` and sibling `Q/K/V` F32→BF16 casts deduplicated.
 - `FusedScaledDotProductAttention`: **`55.8 µs` avg** (`0.67 ms/batch`).
 - `FusedLayerNorm` *(with all 25 residual `Add`s fused)*: **`17.2 µs` avg** (`0.43 ms/batch`).
@@ -169,11 +171,11 @@ After all optimizations (including Follow-Up 3 below), steady-state `GOMLX_OP_PR
 
 ### Prioritized Future Optimization Ideas
 
-1. **Peephole `FusedDense`/`FusedQuantizedDense(act=None) → FusedActivation(ReLU|GELUApprox)` Fusion Pass:**
-   - BERT/BGE models in `go-huggingface` emit `FusedQuantizedDense(act=None)` followed by a separate `FusedActivation(GeluApproximate)` node. Folding that single-consumer `FusedActivation` into the preceding dense op's `Activation` field lets `cuBLASLt` fuse `Bias + GELU` directly in the GEMM epilogue (`~0.24 ms/batch` free on BGE-Base).
+1. **`M=1` BF16 GEMV & DeltaNet Kernel Optimization (Closing the Remaining 17–27% LLM Decode Gap):**
+   - Measuring CUDA Graphs vs `cuda:nograph` on `gemma4-e4b` (`101.7` vs `97.6 tok/s`) and `qwen3.5-4b` (`108.2` vs `107.2 tok/s`) proved that CPU launch overhead is no longer the bottleneck on 4B–8B BF16 decode: the remaining `~1.4–1.6 ms/token` gap vs `xla:cuda` is GPU VRAM bandwidth on `M=1` BF16 GEMVs (`cuBLAS` vs specialized warp-vectorized BF16 GEMV) and unfused elementwise/DeltaNet recurrence chains in `qwen3.5-4b`.
 
-2. **CUDA Graph Capture/Replay for Static-Address Decode Steps:**
-   - Closing the remaining `~20–27%` decode gap vs `xla:cuda` on `gemma4-e4b` (`2.9s` vs `2.4s`) and `qwen3.5-4b` (`2.8s` vs `2.2s`), where `M = 1` per-step kernel launch overhead (~1,000+ launches/token) dominates host time.
+2. **Peephole `FusedDense`/`FusedQuantizedDense(act=None) → FusedActivation(ReLU|GELUApprox)` Fusion Pass:**
+   - BERT/BGE models in `go-huggingface` emit `FusedQuantizedDense(act=None)` followed by a separate `FusedActivation(GeluApproximate)` node. Folding that single-consumer `FusedActivation` into the preceding dense op's `Activation` field lets `cuBLASLt` fuse `Bias + GELU` directly in the GEMM epilogue (`~0.24 ms/batch` free on BGE-Base).
 
 3. **Direct `mmq` Shared-Memory Tiled Quantized GEMM Kernels (Large-Batch `M >= 16`):**
    - `DP4A` MMVQ already covers `M < 16` decode without materializing weights; adding `mmq`-style Tensor Core / `dp4a` tiled GEMM kernels for `M >= 16` would eliminate the `[N, K]` BF16 dequantization scratch pass on large quantized models.
@@ -278,3 +280,16 @@ Five coordinated backend optimizations lifted `google/gemma-4-E2B-it` past `xla:
    - Ablation on Gemma-4 E2B (`-num_embedders=2`): `streams=1` → `535 passages/s` (`18.7s`), default `streams=2` → **`570 passages/s`** (`17.5s`, **+6.5%**). On BGE-Base (`-num_embedders=4`): `streams=2` holds **`6.7K passages/s`**, while `streams=4` drops to `6.0K`.
 6. **Dynamic-Shape Peephole Fusion Fix (`compile_opt.go`, `exec_fused.go`):**
    - Replaced `shapesGuaranteedEqual` (which rejected any dynamic shape containing a static axis with `AxisNames[i] == ""`) with `shapesMatchForBinaryFusion` + runtime shape-equality guards, lifting Gemma-4 E2B `-dynamic=true` from `496 → 568 passages/s` (**+14.5%**) and eliminating all 25 residual `Add`s/batch on dynamic BGE-Base.
+
+### Follow-Up 4: CUDA Graph Capture/Replay + Per-Lane Shared VRAM Arena
+
+Added automatic CUDA Graph stream capture, per-lane shared VRAM arena allocation, and `cuGraphExecUpdate_v2` in-place pointer updates (`internal/driver/graph.go`, `graph_arena.go`, `exec_cudagraph.go`, `exec_lanes.go`; opt-out via `GOMLX_BACKEND="cuda:nograph"`):
+
+- **Upfront Sizing & Zero-Alloc Arena Capture (`graph_arena.go`):** Estimates peak live working VRAM + op scratch headroom from compile-time static shapes or dynamic axis-name bindings before `cuStreamBeginCapture`, then satisfies *all* intermediate and op-internal scratch allocations during capture from a 256-byte-aligned best-fit coalescing free-list inside the lane's single grow-only `lane.graphArena` (zero `cuMemAllocAsync` graph nodes; auto-grows and recaptures once if exceeded).
+- **Capture-on-First-Run & Adaptive Input Staging (`exec_cudagraph.go`):** Preloads needed PTX modules and warms `cuBLAS`/`cuBLASLt` once per lane before capture so graphs capture on run #1. Pre-stages only small integer/bool inputs (`<= 64 KiB`, e.g., tokens/positions/masks), keeps read-only weights/biases/gammas and donated KV caches bound directly with zero copies (`outSourceDonatedInput`), updates changed direct pointers via `cuGraphExecUpdate_v2`, and adaptively promotes changing non-donated float inputs `<= 4 MiB`.
+- **Isolated Dedicated Lane Streams & Lowest-Index Acquisition (`exec_lanes.go`):** Every `execLane` owns a dedicated `StreamNonBlocking` stream (isolated from `devCtx.ComputeStream()` so background GC cleanups never collide with capture), and `acquireExecLane` prefers the lowest-index idle lane so single-threaded callers reuse `lane 0` (100% cache hit) while multi-embedder workloads spread across `streams=2`.
+- **Impact (RTX 5090, `modeltests -warmup=2`, `cuda` vs `cuda:nograph`):**
+  - `minilm-l6-v2-gguf F16`: `9.4 →` **`4.3 ms`** (**2.19×**, `1.13×` of `xla:cuda`), `Q4_0`: `6.9 →` **`4.5 ms`** (**1.53×**, `1.07×` of `xla:cuda`), `Q8_0`: `6.6 →` **`4.6 ms`** (**1.43×**, **`1.05×` of `xla:cuda`**).
+  - `baai-bge-small-en-v1.5`: `11.1 →` **`7.3 ms`** (**1.52×**); `bge-base-en-v1.5-gguf Q4_0`: `15.3 →` **`12.9 ms`** (**1.19×**, `1.13×` of `xla:cuda`).
+  - `gemma4-e4b`: `97.6 →` **`101.7 tok/s`** (`2.9 → 2.8 s`, **+4%**); `qwen3.5-4b`: **`108.2 tok/s`** (`2.8 s`).
+  - Zero regression on large-batch `benchmark_embed`: `gemma-4-E2B-it` **`570 items/s`** (`17.5s`), `bge-base-en-v1.5-gguf` **`6.6K–6.7K items/s`** (`1.5s`).

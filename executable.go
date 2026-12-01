@@ -17,6 +17,7 @@ type Executable struct {
 	mainFn      *compiledFunc
 	compiledMap map[*Function]*compiledFunc
 	allCompiled []*compiledFunc
+	graphCaches []*laneGraphCache // indexed by execLane.index (exclusively owned while lane is acquired)
 
 	lifecycle   xsync.Lifecycle
 	trackHandle *xsync.WeakHandle[Executable]
@@ -35,6 +36,40 @@ func (e *Executable) Finalize() {
 			e.trackHandle.Untrack()
 			e.trackHandle = nil
 		}
+		if e.backend != nil && e.backend.lifecycle.Enter() {
+			e.destroyGraphsInContextLocked()
+			e.backend.lifecycle.Leave()
+		}
+		for _, cf := range e.allCompiled {
+			for id, cb := range cf.constBufs {
+				_ = cb.Finalize()
+				delete(cf.constBufs, id)
+			}
+			cf.constBufs = nil
+			for id, mb := range cf.mergedWeights {
+				_ = mb.Finalize()
+				delete(cf.mergedWeights, id)
+			}
+			cf.mergedWeights = nil
+		}
+		e.allCompiled = nil
+		e.compiledMap = nil
+	})
+}
+
+// finalizeFromBackend is called exclusively from Backend.Finalize() while the CUDA primary
+// context is still alive (after all Execute() calls have exited) so cached CUgraphExec handles
+// are destroyed before devCtx.Release().
+func (e *Executable) finalizeFromBackend() {
+	if e == nil {
+		return
+	}
+	e.lifecycle.Finalize(func() {
+		if e.trackHandle != nil {
+			e.trackHandle.Untrack()
+			e.trackHandle = nil
+		}
+		e.destroyGraphsInContextLocked()
 		for _, cf := range e.allCompiled {
 			for id, cb := range cf.constBufs {
 				_ = cb.Finalize()
@@ -128,6 +163,16 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 	execErr := b.devCtx.WithContext(func() error {
 		stream := lane.stream
 		var err error
+		if b.cfg.useCUDAGraph && b.api.HasGraphAPI() && e.mainFn.graphCapturable && b.profiler == nil {
+			var handled bool
+			outBufs, handled, err = e.execWithCUDAGraphInContext(lane, cudaInputs, donate, deviceNum, consumedDonate)
+			if err != nil {
+				return err
+			}
+			if handled {
+				return b.api.StreamSynchronize(stream)
+			}
+		}
 		outBufs, err = e.execFuncInContextWithProf(e.mainFn, cudaInputs, donate, nil, deviceNum, stream, consumedDonate, profStepsPtr)
 		if err != nil {
 			for _, st := range profSteps {

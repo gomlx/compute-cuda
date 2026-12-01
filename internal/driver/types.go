@@ -78,6 +78,45 @@ type Function uintptr
 // MemPool corresponds to CUmemoryPool (opaque pointer).
 type MemPool uintptr
 
+// Graph corresponds to CUgraph (opaque pointer).
+type Graph uintptr
+
+// GraphExec corresponds to CUgraphExec (opaque pointer).
+type GraphExec uintptr
+
+// StreamCaptureMode corresponds to CUstreamCaptureMode.
+type StreamCaptureMode uint32
+
+const (
+	StreamCaptureModeGlobal      StreamCaptureMode = 0
+	StreamCaptureModeThreadLocal StreamCaptureMode = 1
+	StreamCaptureModeRelaxed     StreamCaptureMode = 2
+)
+
+// StreamCaptureStatus corresponds to CUstreamCaptureStatus.
+type StreamCaptureStatus uint32
+
+const (
+	StreamCaptureStatusNone        StreamCaptureStatus = 0
+	StreamCaptureStatusActive      StreamCaptureStatus = 1
+	StreamCaptureStatusInvalidated StreamCaptureStatus = 2
+)
+
+// GraphExecUpdateResult corresponds to CUgraphExecUpdateResult.
+type GraphExecUpdateResult uint32
+
+const (
+	GraphExecUpdateSuccess GraphExecUpdateResult = 0
+)
+
+// GraphExecUpdateResultInfo matches CUDA's CUgraphExecUpdateResultInfo (24 bytes on 64-bit).
+type GraphExecUpdateResultInfo struct {
+	Result        GraphExecUpdateResult
+	_             uint32
+	ErrorNode     uintptr
+	ErrorFromNode uintptr
+}
+
 // MemPoolAttr corresponds to CUmemPool_attribute.
 type MemPoolAttr uint32
 

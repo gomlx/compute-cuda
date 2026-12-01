@@ -103,6 +103,13 @@ type bufferStorage struct {
 	freed   bool
 	tracked bool
 
+	// Arena-owned storage (used during CUDA Graph capture): never calls cuMemFree / cuMemFreeAsync.
+	// When arena != nil, releasing this storage returns [arenaOffset, arenaOffset+arenaSize) to the arena free-list.
+	arenaOwned  bool
+	arena       *graphCaptureArena
+	arenaOffset uintptr
+	arenaSize   uintptr
+
 	// Intrusive doubly-linked list fields guarded by backend.buffers.shards[shardIdx].mu.
 	shardIdx uint32
 	prev     *bufferStorage
@@ -126,8 +133,19 @@ func (s *bufferStorage) freeLocked() error {
 	s.freed = true
 	ptr := s.ptr
 	s.ptr = 0
+	arenaOwned := s.arenaOwned
+	arena := s.arena
+	arenaOff := s.arenaOffset
+	arenaSize := s.arenaSize
+	s.arena = nil
 	s.mu.Unlock()
 
+	if arenaOwned {
+		if arena != nil && arenaSize > 0 {
+			arena.free(arenaOff, arenaSize)
+		}
+		return nil
+	}
 	if ptr == 0 || s.backend == nil || s.backend.devCtx == nil {
 		return nil
 	}
@@ -156,8 +174,19 @@ func (s *bufferStorage) releaseOnStreamInContextLocked(stream driver.Stream) err
 	s.freed = true
 	ptr := s.ptr
 	s.ptr = 0
+	arenaOwned := s.arenaOwned
+	arena := s.arena
+	arenaOff := s.arenaOffset
+	arenaSize := s.arenaSize
+	s.arena = nil
 	s.mu.Unlock()
 
+	if arenaOwned {
+		if arena != nil && arenaSize > 0 {
+			arena.free(arenaOff, arenaSize)
+		}
+		return nil
+	}
 	if ptr == 0 || s.backend == nil || s.backend.api == nil {
 		return nil
 	}
@@ -283,7 +312,14 @@ func (b *Backend) newDeviceBufferOnStreamInContextLocked(deviceNum compute.Devic
 // newExecBufferOnStreamInContextLocked allocates a short-lived execution intermediate GPU buffer
 // without bufferTracker or runtime.AddCleanup overhead (deterministically freed by execFuncInContext,
 // or promoted via promoteToTrackedLocked if returned to the user).
+// During CUDA Graph capture on a lane, allocations are satisfied from the lane's pre-allocated
+// graph VRAM arena with zero CUDA API calls.
 func (b *Backend) newExecBufferOnStreamInContextLocked(deviceNum compute.DeviceNum, shape shapes.Shape, stream driver.Stream) (*Buffer, error) {
+	if lane := b.laneForStream(stream); lane != nil && lane.activeArena != nil {
+		if buf, ok := lane.activeArena.tryAllocBuffer(b, deviceNum, shape); ok {
+			return buf, nil
+		}
+	}
 	return b.allocBufferOnStreamInContextLocked(deviceNum, shape, stream, false)
 }
 

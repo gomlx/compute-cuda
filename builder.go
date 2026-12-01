@@ -63,6 +63,11 @@ type compiledFunc struct {
 	multiDenseSkipped map[int]int
 	mergedWeights     map[int]*Buffer
 	constHoisted      []bool
+
+	// Compile-time CUDA Graph capture metadata.
+	graphCapturable  bool
+	usesCuBLAS       bool
+	neededPTXModules []string
 }
 
 // Builder implements compute.Builder for the CUDA backend.
@@ -424,8 +429,10 @@ func (b *Builder) Compile() (compute.Executable, error) {
 		mainFn:      mainCF,
 		compiledMap: compiledMap,
 		allCompiled: allCompiled,
+		graphCaches: make([]*laneGraphCache, len(b.backend.allLanes)),
 	}
 	exec.hoistConstExprsLocked(mainCF, deviceNum)
+	analyzeCUDAGraphEligibility(mainCF)
 	exec.trackHandle = b.backend.execTracker.Track(exec)
 	return exec, nil
 }

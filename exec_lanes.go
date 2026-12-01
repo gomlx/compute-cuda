@@ -3,6 +3,9 @@
 package cudabackend
 
 import (
+	"sync"
+	"unsafe"
+
 	"github.com/gomlx/compute-cuda/internal/cublas"
 	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/pkg/errors"
@@ -29,6 +32,15 @@ type execLane struct {
 	cublasLtHandle      cublas.LtHandle
 	cublasLtPlans       map[cublas.LtPlanKey]*cublas.LtPlan
 	cublasLtUnavailable bool
+
+	// Per-lane grow-only VRAM arena shared across CUDA Graphs captured on this lane.
+	// Only one graph executes on a lane at a time, so all executables on this lane reuse
+	// the same arena without duplicating scratch VRAM.
+	graphArenaPtr driver.DevicePtr
+	graphArenaCap uintptr
+	graphArenaGen uint64
+	activeArena   *graphCaptureArena
+	cublasWarmed  bool
 }
 
 func (b *Backend) initExecLanes(numStreams int) error {
@@ -39,53 +51,61 @@ func (b *Backend) initExecLanes(numStreams int) error {
 		numStreams = maxNumExecStreams
 	}
 	lanes := make([]*execLane, numStreams)
-	lanes[0] = &execLane{
-		backend:    b,
-		index:      0,
-		stream:     b.devCtx.ComputeStream(),
-		ownsStream: false,
-	}
-	if numStreams > 1 {
-		err := b.devCtx.WithContext(func() error {
-			for i := 1; i < numStreams; i++ {
-				s, sErr := b.api.StreamCreate(driver.StreamNonBlocking)
-				if sErr != nil {
-					for j := 1; j < i; j++ {
-						_ = b.api.StreamDestroy(lanes[j].stream)
-					}
-					return sErr
+	// Every execution lane owns its own dedicated non-blocking CUstream, completely isolated
+	// from devCtx.ComputeStream() (which may be used concurrently by GC buffer cleanups and
+	// Buffer.Finalize()). This prevents stream-capture collisions during CUDA Graph capture.
+	err := b.devCtx.WithContext(func() error {
+		for i := range numStreams {
+			s, sErr := b.api.StreamCreate(driver.StreamNonBlocking)
+			if sErr != nil {
+				for j := range i {
+					_ = b.api.StreamDestroy(lanes[j].stream)
 				}
-				lanes[i] = &execLane{
-					backend:    b,
-					index:      i,
-					stream:     s,
-					ownsStream: true,
-				}
+				return sErr
 			}
-			return nil
-		})
-		if err != nil {
-			return err
+			lanes[i] = &execLane{
+				backend:    b,
+				index:      i,
+				stream:     s,
+				ownsStream: true,
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 
-	ch := make(chan *execLane, numStreams)
-	for _, l := range lanes {
-		ch <- l
-	}
 	b.allLanes = lanes
-	b.execLanes = ch
+	b.laneBusy = make([]bool, numStreams)
+	b.laneCond = sync.NewCond(&b.laneMu)
 	return nil
 }
 
-// acquireExecLane obtains an exclusive execution lane from the bounded FIFO pool.
+// acquireExecLane obtains an exclusive execution lane, preferring the lowest-index idle lane
+// so single-threaded callers consistently reuse lane 0 (maximizing CUDA Graph and arena cache
+// locality) while concurrent callers spread across lanes 0..N-1 and block when all are busy.
 func (b *Backend) acquireExecLane() *execLane {
-	return <-b.execLanes
+	b.laneMu.Lock()
+	for {
+		for i, busy := range b.laneBusy {
+			if !busy {
+				b.laneBusy[i] = true
+				lane := b.allLanes[i]
+				b.laneMu.Unlock()
+				return lane
+			}
+		}
+		b.laneCond.Wait()
+	}
 }
 
-// releaseExecLane returns an execution lane to the FIFO pool.
+// releaseExecLane returns an execution lane to the pool and wakes one waiting caller.
 func (b *Backend) releaseExecLane(l *execLane) {
-	b.execLanes <- l
+	b.laneMu.Lock()
+	b.laneBusy[l.index] = false
+	b.laneCond.Signal()
+	b.laneMu.Unlock()
 }
 
 // laneForStream returns the execLane owning stream (lock-free scan over <= 8 immutable lanes).
@@ -193,9 +213,90 @@ func (l *execLane) destroyInContext(api *driver.API) {
 		_ = api.MemFree(l.cublasWorkspace)
 		l.cublasWorkspace = 0
 	}
+	if l.graphArenaPtr != 0 {
+		_ = api.MemFree(l.graphArenaPtr)
+		l.graphArenaPtr = 0
+		l.graphArenaCap = 0
+	}
 	if l.ownsStream && l.stream != 0 {
 		_ = api.StreamDestroy(l.stream)
 		l.stream = 0
 		l.ownsStream = false
 	}
+}
+
+// ensureGraphArenaInContext guarantees this lane's shared VRAM arena is at least neededBytes.
+// When reallocation is required, synchronizes the lane stream first and increments graphArenaGen
+// so any previously captured CUDA Graph referencing the old base pointer is invalidated.
+func (l *execLane) ensureGraphArenaInContext(neededBytes uintptr) (driver.DevicePtr, uint64, error) {
+	if neededBytes == 0 {
+		return l.graphArenaPtr, l.graphArenaGen, nil
+	}
+	if l.graphArenaCap >= neededBytes && l.graphArenaPtr != 0 {
+		return l.graphArenaPtr, l.graphArenaGen, nil
+	}
+	newCap := alignUp256(neededBytes)
+	if newCap < 64<<10 {
+		newCap = 64 << 10
+	}
+	if grown := alignUp256(l.graphArenaCap + l.graphArenaCap/2); grown > newCap {
+		newCap = grown
+	}
+	api := l.backend.api
+	if l.graphArenaPtr != 0 {
+		if err := api.StreamSynchronize(l.stream); err != nil {
+			return 0, 0, err
+		}
+		if err := api.MemFree(l.graphArenaPtr); err != nil {
+			return 0, 0, err
+		}
+		l.graphArenaPtr = 0
+		l.graphArenaCap = 0
+	}
+	ptr, err := api.MemAlloc(newCap)
+	if err != nil {
+		return 0, 0, err
+	}
+	l.graphArenaPtr = ptr
+	l.graphArenaCap = newCap
+	l.graphArenaGen++
+	return l.graphArenaPtr, l.graphArenaGen, nil
+}
+
+// warmupCuBLASForCaptureInContext ensures cuBLAS/cuBLASLt handles are initialized and have
+// completed any lazy one-time internal library loading BEFORE cuStreamBeginCapture starts.
+func (l *execLane) warmupCuBLASForCaptureInContext() error {
+	if l.cublasWarmed {
+		return nil
+	}
+	err := l.withCuBLASInContext(func(api *cublas.API, h cublas.Handle) error {
+		// Use a tiny 256-byte region of cublasWorkspace (or a temporary device alloc) for a
+		// 1x1 dummy GEMM to force cuBLAS's one-time context initialization before stream capture.
+		tmp, aErr := l.backend.api.MemAlloc(256)
+		if aErr != nil {
+			return aErr
+		}
+		defer func() { _ = l.backend.api.MemFree(tmp) }()
+		_ = l.backend.api.MemsetD8Async(tmp, 0, 256, l.stream)
+		alpha := float32(1)
+		beta := float32(0)
+		if gErr := api.GemmEx(
+			h, cublas.OpN, cublas.OpN, 1, 1, 1,
+			unsafe.Pointer(&alpha),
+			tmp, cublas.DataR32F, 1,
+			tmp+64, cublas.DataR32F, 1,
+			unsafe.Pointer(&beta),
+			tmp+128, cublas.DataR32F, 1,
+			cublas.Compute32F, cublas.GemmDefault,
+		); gErr != nil {
+			return gErr
+		}
+		return l.backend.api.StreamSynchronize(l.stream)
+	})
+	if err != nil {
+		return err
+	}
+	_, _, _, _ = l.initCuBLASLtInContext()
+	l.cublasWarmed = true
+	return nil
 }

@@ -41,6 +41,7 @@ type backendConfig struct {
 	deviceOrdinal int
 	tf32          bool
 	numStreams    int
+	useCUDAGraph  bool
 }
 
 func parseConfig(raw string) (backendConfig, error) {
@@ -48,6 +49,7 @@ func parseConfig(raw string) (backendConfig, error) {
 		deviceOrdinal: 0,
 		tf32:          true,
 		numStreams:    defaultNumExecStreams,
+		useCUDAGraph:  true,
 	}
 	trimmed := strings.TrimSpace(raw)
 	trimmed = strings.TrimPrefix(trimmed, BackendName+":")
@@ -98,8 +100,20 @@ func parseConfig(raw string) (backendConfig, error) {
 				return cfg, errors.Errorf("cuda backend: invalid streams value %q (must be 1..%d)", val, maxNumExecStreams)
 			}
 			cfg.numStreams = n
+		case "graph":
+			if !hasVal || val == "" {
+				cfg.useCUDAGraph = true
+			} else {
+				b, err := strconv.ParseBool(val)
+				if err != nil {
+					return cfg, errors.Errorf("cuda backend: invalid graph value %q (expected true/false)", val)
+				}
+				cfg.useCUDAGraph = b
+			}
+		case "nograph":
+			cfg.useCUDAGraph = false
 		default:
-			return cfg, errors.Errorf("cuda backend: unknown config option %q (supported: device=<N>, tf32[=<bool>], notf32, streams=<1..%d>)", opt, maxNumExecStreams)
+			return cfg, errors.Errorf("cuda backend: unknown config option %q (supported: device=<N>, tf32[=<bool>], notf32, streams=<1..%d>, graph[=<bool>], nograph)", opt, maxNumExecStreams)
 		}
 	}
 	return cfg, nil
@@ -113,7 +127,9 @@ type Backend struct {
 	devCtx       *driver.DeviceContext
 	ptxReg         *ptx.Registry
 	allLanes       []*execLane
-	execLanes      chan *execLane
+	laneMu         sync.Mutex
+	laneCond       *sync.Cond
+	laneBusy       []bool
 	mergedWeightMu sync.Mutex
 	mergedWeights  map[mergedWeightKey]*Buffer
 	deviceInfos     []driver.DeviceInfo
@@ -496,7 +512,7 @@ func (b *Backend) Finalize() {
 	}
 	b.lifecycle.Finalize(func() {
 		for _, exec := range b.execTracker.Drain() {
-			exec.Finalize()
+			exec.finalizeFromBackend()
 		}
 		b.drainMergedWeightsLocked()
 		// Destroy per-lane cuBLAS/cuBLASLt handles, workspaces, and streams, unload PTX modules,
@@ -510,7 +526,7 @@ func (b *Backend) Finalize() {
 			})
 		}
 		b.allLanes = nil
-		b.execLanes = nil
+		b.laneBusy = nil
 		if b.ptxReg != nil {
 			b.ptxReg.UnloadAll()
 			b.ptxReg = nil

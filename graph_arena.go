@@ -1,0 +1,296 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+package cudabackend
+
+import (
+	"slices"
+
+	"github.com/gomlx/compute"
+	"github.com/gomlx/compute-cuda/internal/driver"
+	"github.com/gomlx/compute/shapes"
+)
+
+const graphArenaAlignment uintptr = 256
+
+func alignUp256(n uintptr) uintptr {
+	if n == 0 {
+		return 0
+	}
+	return (n + graphArenaAlignment - 1) &^ (graphArenaAlignment - 1)
+}
+
+type arenaFreeBlock struct {
+	offset uintptr
+	size   uintptr
+}
+
+// graphCaptureArena sub-allocates 256-byte aligned slices out of a lane's pre-allocated
+// VRAM arena during CUDA Graph stream capture. Every intermediate and op-internal scratch
+// buffer uses this free-list allocator instead of calling cuMemAllocAsync/cuMemFreeAsync,
+// yielding deterministic fixed addresses, optimal peak VRAM reuse, and zero memory-pool
+// nodes inside the captured CUgraph.
+type graphCaptureArena struct {
+	basePtr    driver.DevicePtr
+	cap        uintptr
+	highWater  uintptr
+	overflowed bool
+	freeList   []arenaFreeBlock
+}
+
+func newGraphCaptureArena(basePtr driver.DevicePtr, capacity, reservedPrefix uintptr) *graphCaptureArena {
+	start := alignUp256(reservedPrefix)
+	return &graphCaptureArena{
+		basePtr:   basePtr,
+		cap:       capacity,
+		highWater: start,
+	}
+}
+
+// allocRaw allocates an aligned [offset, offset+alignedSize) slice inside the arena.
+// Returns ok=false (and marks overflowed=true while updating highWater for sizing) if
+// the allocation exceeds capacity.
+func (a *graphCaptureArena) allocRaw(byteSize uintptr) (offset, alignedSize uintptr, ok bool) {
+	if byteSize == 0 {
+		return 0, 0, true
+	}
+	alignedSize = alignUp256(byteSize)
+
+	// Best-fit search over coalesced free blocks.
+	bestIdx := -1
+	bestSize := ^uintptr(0)
+	for i, blk := range a.freeList {
+		if blk.size >= alignedSize && blk.size < bestSize {
+			bestIdx = i
+			bestSize = blk.size
+			if blk.size == alignedSize {
+				break
+			}
+		}
+	}
+	if bestIdx >= 0 {
+		blk := a.freeList[bestIdx]
+		offset = blk.offset
+		if blk.size == alignedSize {
+			a.freeList = slices.Delete(a.freeList, bestIdx, bestIdx+1)
+		} else {
+			a.freeList[bestIdx].offset += alignedSize
+			a.freeList[bestIdx].size -= alignedSize
+		}
+		return offset, alignedSize, true
+	}
+
+	offset = a.highWater
+	next := offset + alignedSize
+	a.highWater = next
+	if next > a.cap {
+		a.overflowed = true
+		return 0, 0, false
+	}
+	return offset, alignedSize, true
+}
+
+// free returns [offset, offset+size) to the free-list and coalesces adjacent blocks.
+func (a *graphCaptureArena) free(offset, size uintptr) {
+	if size == 0 {
+		return
+	}
+	end := offset + size
+	// Find sorted insertion point by offset.
+	idx := 0
+	for idx < len(a.freeList) && a.freeList[idx].offset < offset {
+		idx++
+	}
+	// Try merging with previous block.
+	mergedPrev := false
+	if idx > 0 && a.freeList[idx-1].offset+a.freeList[idx-1].size == offset {
+		a.freeList[idx-1].size += size
+		mergedPrev = true
+		idx--
+	}
+	if !mergedPrev {
+		a.freeList = slices.Insert(a.freeList, idx, arenaFreeBlock{offset: offset, size: size})
+	}
+	// Try merging with next block.
+	if idx+1 < len(a.freeList) && a.freeList[idx].offset+a.freeList[idx].size == a.freeList[idx+1].offset {
+		a.freeList[idx].size += a.freeList[idx+1].size
+		a.freeList = slices.Delete(a.freeList, idx+1, idx+2)
+	}
+	// Reclaim trailing free block back to highWater when possible.
+	if last := len(a.freeList) - 1; last >= 0 && a.freeList[last].offset+a.freeList[last].size == a.highWater {
+		a.highWater = a.freeList[last].offset
+		a.freeList = a.freeList[:last]
+	}
+	_ = end
+}
+
+// tryAllocBuffer allocates a Buffer backed by this arena (zero CUDA API calls).
+// Returns ok=false if the arena is full (caller falls back to stream-ordered alloc and
+// later grows the arena).
+func (a *graphCaptureArena) tryAllocBuffer(b *Backend, deviceNum compute.DeviceNum, shape shapes.Shape) (*Buffer, bool) {
+	byteSize := uintptr(shape.ByteSize())
+	if byteSize == 0 {
+		storage := &bufferStorage{
+			backend:    b,
+			deviceNum:  deviceNum,
+			byteSize:   0,
+			ptr:        0,
+			arenaOwned: true,
+		}
+		storage.refs.Store(1)
+		return &Buffer{
+			backend:   b,
+			shape:     shape.Clone(),
+			deviceNum: deviceNum,
+			storage:   storage,
+		}, true
+	}
+	off, aligned, ok := a.allocRaw(byteSize)
+	if !ok {
+		return nil, false
+	}
+	storage := &bufferStorage{
+		backend:     b,
+		deviceNum:   deviceNum,
+		byteSize:    byteSize,
+		ptr:         a.basePtr + driver.DevicePtr(off),
+		arenaOwned:  true,
+		arena:       a,
+		arenaOffset: off,
+		arenaSize:   aligned,
+	}
+	storage.refs.Store(1)
+	return &Buffer{
+		backend:   b,
+		shape:     shape.Clone(),
+		deviceNum: deviceNum,
+		storage:   storage,
+	}, true
+}
+
+// estimateGraphArenaBytes computes an upfront peak VRAM estimate for capturing cf with concrete
+// paramShapes, using compile-time static shapes or dynamic axis-name propagation plus liveness
+// linear scan and op-internal scratch headroom (merged GEMM outputs, SDPA scores, GGML dequant).
+func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stagedPrefix uintptr) uintptr {
+	// Resolve dynamic axis-name -> concrete dimension bindings from parameter shapes.
+	var axisBindings map[string]int
+	for i, ps := range cf.inputShapes {
+		if !ps.IsDynamic() || i >= len(paramShapes) {
+			continue
+		}
+		cs := paramShapes[i]
+		for d, dim := range ps.Dimensions {
+			if dim == shapes.DynamicDim && d < len(ps.AxisNames) && ps.AxisNames[d] != "" && d < cs.Rank() {
+				if axisBindings == nil {
+					axisBindings = make(map[string]int)
+				}
+				axisBindings[ps.AxisNames[d]] = cs.Dimensions[d]
+			}
+		}
+	}
+
+	resolveBytes := func(s shapes.Shape) uintptr {
+		if s.IsZeroSize() {
+			return 0
+		}
+		if !s.IsDynamic() {
+			return alignUp256(uintptr(s.ByteSize()))
+		}
+		elems := int64(1)
+		for d, dim := range s.Dimensions {
+			if dim >= 0 {
+				elems *= int64(dim)
+				continue
+			}
+			if d < len(s.AxisNames) && axisBindings != nil {
+				if v, ok := axisBindings[s.AxisNames[d]]; ok && v >= 0 {
+					elems *= int64(v)
+					continue
+				}
+			}
+			// Unknown dynamic axis: conservative fallback estimate (16 elements).
+			elems *= 16
+		}
+		return alignUp256(uintptr(elems) * uintptr(s.DType.Size()))
+	}
+
+	nodeBytes := make([]uintptr, len(cf.nodes))
+	var live, peak uintptr
+	var maxScratch uintptr
+
+	for step, node := range cf.nodes {
+		if !cf.live[step] {
+			continue
+		}
+		if _, skipped := cf.multiDenseSkipped[step]; skipped {
+			continue
+		}
+		switch node.opType {
+		case compute.OpTypeParameter, compute.OpTypeConstant, compute.OpTypeBitcast,
+			compute.OpTypeIdentity, compute.OpTypeReshape, compute.OpTypeDynamicReshape,
+			compute.OpTypeOptimizationBarrier:
+			// Zero-copy or external storage; doesn't add new arena bytes.
+		default:
+			if cf.hostOnly != nil && cf.hostOnly[step] {
+				continue
+			}
+			if len(node.multiOutputs) > 0 {
+				var sum uintptr
+				for _, proj := range node.multiOutputs {
+					sum += resolveBytes(proj.shape)
+				}
+				nodeBytes[step] = sum
+				live += sum
+			} else {
+				nb := resolveBytes(node.shape)
+				nodeBytes[step] = nb
+				live += nb
+			}
+		}
+
+		// Estimate op-internal scratch peaks for ops that allocate temporary buffers.
+		var scratch uintptr
+		if spec, ok := cf.fusedGatedDense[step]; ok {
+			// Double-width [M, 2*halfDim] merged GEMM output.
+			scratch = nodeBytes[step] * 2
+			_ = spec
+		} else if spec, ok := cf.fusedMultiDense[step]; ok {
+			// Merged [M, totalOut] GEMM output + split outputs.
+			var sumOut uintptr
+			for _, id := range spec.memberIDs {
+				b := resolveBytes(cf.nodes[id].shape)
+				nodeBytes[id] = b
+				sumOut += b
+			}
+			live += sumOut - nodeBytes[step]
+			scratch = sumOut
+		} else if node.opType == compute.OpTypeFusedQuantizedDense && len(node.inputs) >= 2 {
+			// BF16/FP32 dequantized weight scratch [N, K] + optional BF16 x cast.
+			wShape := node.inputs[1].shape
+			if wShape.Rank() == 2 && !wShape.IsDynamic() {
+				// Worst-case 4x expansion from Q4 to BF16/F32.
+				scratch = alignUp256(uintptr(wShape.ByteSize()) * 4)
+			}
+		} else if node.opType == compute.OpTypeFusedScaledDotProductAttention {
+			// BHSD transposes + attention scores (capped at 64 MiB in hybrid SDPA).
+			scratch = nodeBytes[step]*4 + (4 << 20)
+		}
+		if scratch > maxScratch {
+			maxScratch = scratch
+		}
+		if live+scratch > peak {
+			peak = live + scratch
+		}
+
+		// Release operands whose lastUse is this step.
+		for _, in := range node.inputs {
+			if cf.lastUse[in.id] == step && !cf.isOutput[in.id] && nodeBytes[in.id] > 0 {
+				live -= nodeBytes[in.id]
+				nodeBytes[in.id] = 0
+			}
+		}
+	}
+
+	// Add 25% fragmentation headroom + staged input prefix.
+	total := alignUp256(stagedPrefix) + peak + peak/4 + maxScratch/4 + (64 << 10)
+	return alignUp256(total)
+}

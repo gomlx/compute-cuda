@@ -76,6 +76,17 @@ type API struct {
 		kernelParams unsafe.Pointer,
 		extra unsafe.Pointer,
 	) Result
+
+	// CUDA Graph symbols (bound optionally in bindGraphSymbols).
+	hasGraphAPI                 bool
+	cuStreamBeginCapture        func(stream Stream, mode StreamCaptureMode) Result
+	cuStreamEndCapture          func(stream Stream, graph *Graph) Result
+	cuStreamIsCapturing         func(stream Stream, status *StreamCaptureStatus) Result
+	cuGraphInstantiateWithFlags func(graphExec *GraphExec, graph Graph, flags uint64) Result
+	cuGraphExecUpdate           func(graphExec GraphExec, graph Graph, resultInfo *GraphExecUpdateResultInfo) Result
+	cuGraphLaunch               func(graphExec GraphExec, stream Stream) Result
+	cuGraphDestroy              func(graph Graph) Result
+	cuGraphExecDestroy          func(graphExec GraphExec) Result
 }
 
 var (
@@ -151,6 +162,7 @@ func loadInternal() (*API, error) {
 		_ = lib.Close()
 		return nil, errors.Wrap(err, "binding CUDA module/launch symbols")
 	}
+	api.bindGraphSymbols()
 
 	if res := api.cuInit(0); res != Success {
 		resErr := api.resultErr("cuInit", res)
