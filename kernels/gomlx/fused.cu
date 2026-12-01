@@ -2189,3 +2189,217 @@ extern "C" __global__ void fused_rope_vec8_bf16(
 ) {
     rope_vec8_half_impl<false>(x, cos_raw, sin_raw, out, spec);
 }
+
+// ============================================================================
+// 8. Fused GLU Activation (merged [num_rows, 2*half_dim] -> [num_rows, half_dim])
+//    and Multi-Output Column Split (+ optional bias) for Sibling FusedDense Fusion
+// ============================================================================
+
+template <typename T, bool IsF16, bool IsBF16>
+__device__ __forceinline__ void glu_act_scalar_impl(
+    const T* __restrict__ in, T* __restrict__ out, uint64_t num_rows, uint64_t half_dim, uint32_t act
+) {
+    const uint64_t total = num_rows * half_dim;
+    const uint64_t row_stride = half_dim << 1;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (; idx < total; idx += stride) {
+        uint64_t row = idx / half_dim;
+        uint64_t col = idx % half_dim;
+        uint64_t base = row * row_stride + col;
+        float g = load_norm_val<T, float, IsF16, IsBF16>(in, base);
+        float u = load_norm_val<T, float, IsF16, IsBF16>(in, base + half_dim);
+        store_norm_val<T, float, IsF16, IsBF16>(out, idx, apply_act_f32(g, act) * u);
+    }
+}
+
+extern "C" __global__ void fused_glu_act_f32(const float* in, float* out, uint64_t num_rows, uint64_t half_dim, uint32_t act) {
+    glu_act_scalar_impl<float, false, false>(in, out, num_rows, half_dim, act);
+}
+
+extern "C" __global__ void fused_glu_act_f16(const uint16_t* in, uint16_t* out, uint64_t num_rows, uint64_t half_dim, uint32_t act) {
+    glu_act_scalar_impl<uint16_t, true, false>(in, out, num_rows, half_dim, act);
+}
+
+extern "C" __global__ void fused_glu_act_bf16(const uint16_t* in, uint16_t* out, uint64_t num_rows, uint64_t half_dim, uint32_t act) {
+    glu_act_scalar_impl<uint16_t, false, true>(in, out, num_rows, half_dim, act);
+}
+
+extern "C" __global__ void fused_glu_act_f64(const double* in, double* out, uint64_t num_rows, uint64_t half_dim, uint32_t act) {
+    const uint64_t total = num_rows * half_dim;
+    const uint64_t row_stride = half_dim << 1;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (; idx < total; idx += stride) {
+        uint64_t row = idx / half_dim;
+        uint64_t col = idx % half_dim;
+        uint64_t base = row * row_stride + col;
+        out[idx] = apply_act_f64(in[base], act) * in[base + half_dim];
+    }
+}
+
+// 128-bit vectorized GLU activation (half_dim % 4 == 0 for F32, half_dim % 8 == 0 for F16/BF16).
+extern "C" __global__ void fused_glu_act_vec4_f32(
+    const float* __restrict__ in, float* __restrict__ out, uint64_t num_rows, uint64_t half_dim, uint32_t act
+) {
+    const uint64_t half_vecs = half_dim >> 2;
+    const uint64_t total_vecs = num_rows * half_vecs;
+    const uint64_t row_stride = half_dim << 1;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (; idx < total_vecs; idx += stride) {
+        uint64_t row = idx / half_vecs;
+        uint64_t v = idx % half_vecs;
+        uint64_t base = row * row_stride + (v << 2);
+        float4 g = *reinterpret_cast<const float4*>(in + base);
+        float4 u = *reinterpret_cast<const float4*>(in + base + half_dim);
+        float4 y;
+        y.x = apply_act_f32(g.x, act) * u.x;
+        y.y = apply_act_f32(g.y, act) * u.y;
+        y.z = apply_act_f32(g.z, act) * u.z;
+        y.w = apply_act_f32(g.w, act) * u.w;
+        *reinterpret_cast<float4*>(out + (idx << 2)) = y;
+    }
+}
+
+template <bool IsF16>
+__device__ __forceinline__ void glu_act_vec8_half_impl(
+    const uint16_t* __restrict__ in, uint16_t* __restrict__ out, uint64_t num_rows, uint64_t half_dim, uint32_t act
+) {
+    const uint64_t half_vecs = half_dim >> 3;
+    const uint64_t total_vecs = num_rows * half_vecs;
+    const uint64_t row_stride = half_dim << 1;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+
+    auto process_elem = [&](float g, float u) -> uint16_t {
+        float y;
+        switch (act) {
+            case ACT_GELU_APPROX: {
+                float inner = SQRT_2_OVER_PI_F32 * (g + 0.044715f * g * g * g);
+                y = 0.5f * g * (1.0f + fast_tanhf(inner)) * u;
+                break;
+            }
+            case ACT_SILU:
+                y = (g / (1.0f + expf(-g))) * u;
+                break;
+            case ACT_GELU:
+                y = (0.5f * g * (1.0f + erff(g * INV_SQRT_2_F32))) * u;
+                break;
+            case ACT_RELU:
+                y = (g > 0.0f ? g : 0.0f) * u;
+                break;
+            default:
+                y = apply_act_f32(g, act) * u;
+                break;
+        }
+        return rope_f32_to_half<IsF16>(y);
+    };
+
+    for (; idx < total_vecs; idx += stride) {
+        uint64_t row = idx / half_vecs;
+        uint64_t v = idx % half_vecs;
+        uint64_t base = row * row_stride + (v << 3);
+        uint4 gv = *reinterpret_cast<const uint4*>(in + base);
+        uint4 uv = *reinterpret_cast<const uint4*>(in + base + half_dim);
+        uint32_t gw[4] = {gv.x, gv.y, gv.z, gv.w};
+        uint32_t uw[4] = {uv.x, uv.y, uv.z, uv.w};
+        uint32_t ow[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float g0 = rope_half_to_f32<IsF16>(static_cast<uint16_t>(gw[i] & 0xFFFFU));
+            float u0 = rope_half_to_f32<IsF16>(static_cast<uint16_t>(uw[i] & 0xFFFFU));
+            float g1 = rope_half_to_f32<IsF16>(static_cast<uint16_t>(gw[i] >> 16));
+            float u1 = rope_half_to_f32<IsF16>(static_cast<uint16_t>(uw[i] >> 16));
+            uint16_t y0 = process_elem(g0, u0);
+            uint16_t y1 = process_elem(g1, u1);
+            ow[i] = static_cast<uint32_t>(y0) | (static_cast<uint32_t>(y1) << 16);
+        }
+        *reinterpret_cast<uint4*>(out + (idx << 3)) = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+    }
+}
+
+extern "C" __global__ void fused_glu_act_vec8_f16(
+    const uint16_t* in, uint16_t* out, uint64_t num_rows, uint64_t half_dim, uint32_t act
+) {
+    glu_act_vec8_half_impl<true>(in, out, num_rows, half_dim, act);
+}
+
+extern "C" __global__ void fused_glu_act_vec8_bf16(
+    const uint16_t* in, uint16_t* out, uint64_t num_rows, uint64_t half_dim, uint32_t act
+) {
+    glu_act_vec8_half_impl<false>(in, out, num_rows, half_dim, act);
+}
+
+struct SplitMultiSpec {
+    uint64_t out_ptrs[4];
+    uint64_t bias_ptrs[4];
+    uint64_t offsets[4];
+    uint64_t dims[4];
+    uint64_t num_rows;
+    uint64_t total_out;
+    uint32_t count;
+    uint32_t _pad;
+};
+
+// 128-bit dtype-agnostic column split for bias-free sibling projections (offsets/dims/total_out in uint4 units).
+extern "C" __global__ void fused_split_multi_nobias_b16(const uint4* __restrict__ merged, SplitMultiSpec spec) {
+    const uint64_t total = spec.num_rows * spec.total_out;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (; idx < total; idx += stride) {
+        uint64_t row = idx / spec.total_out;
+        uint64_t col = idx % spec.total_out;
+        uint4 v = merged[idx];
+        for (uint32_t k = 0; k < spec.count; ++k) {
+            if (col < spec.offsets[k] + spec.dims[k]) {
+                uint64_t local_col = col - spec.offsets[k];
+                reinterpret_cast<uint4*>(spec.out_ptrs[k])[row * spec.dims[k] + local_col] = v;
+                break;
+            }
+        }
+    }
+}
+
+template <typename T, typename Acc, bool IsF16, bool IsBF16>
+__device__ __forceinline__ void split_multi_bias_impl(const T* __restrict__ merged, SplitMultiSpec spec) {
+    const uint64_t total = spec.num_rows * spec.total_out;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (; idx < total; idx += stride) {
+        uint64_t row = idx / spec.total_out;
+        uint64_t col = idx % spec.total_out;
+        for (uint32_t k = 0; k < spec.count; ++k) {
+            if (col < spec.offsets[k] + spec.dims[k]) {
+                uint64_t local_col = col - spec.offsets[k];
+                uint64_t dst_idx = row * spec.dims[k] + local_col;
+                T* out_p = reinterpret_cast<T*>(spec.out_ptrs[k]);
+                const T* bias_p = reinterpret_cast<const T*>(spec.bias_ptrs[k]);
+                if (bias_p != nullptr) {
+                    Acc v = load_norm_val<T, Acc, IsF16, IsBF16>(merged, idx) +
+                            load_norm_val<T, Acc, IsF16, IsBF16>(bias_p, local_col);
+                    store_norm_val<T, Acc, IsF16, IsBF16>(out_p, dst_idx, v);
+                } else {
+                    out_p[dst_idx] = merged[idx];
+                }
+                break;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void fused_split_multi_bias_f32(const float* merged, SplitMultiSpec spec) {
+    split_multi_bias_impl<float, float, false, false>(merged, spec);
+}
+
+extern "C" __global__ void fused_split_multi_bias_f64(const double* merged, SplitMultiSpec spec) {
+    split_multi_bias_impl<double, double, false, false>(merged, spec);
+}
+
+extern "C" __global__ void fused_split_multi_bias_f16(const uint16_t* merged, SplitMultiSpec spec) {
+    split_multi_bias_impl<uint16_t, float, true, false>(merged, spec);
+}
+
+extern "C" __global__ void fused_split_multi_bias_bf16(const uint16_t* merged, SplitMultiSpec spec) {
+    split_multi_bias_impl<uint16_t, float, false, true>(merged, spec);
+}

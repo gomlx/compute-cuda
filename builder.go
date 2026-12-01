@@ -32,9 +32,10 @@ type irNode struct {
 	paramName       string
 	isCaptured      bool
 	captureIdx      int
-	constBytes      []byte    // host copy of constant payload (uploaded once at Compile)
-	constBuf        *Buffer   // pre-uploaded GPU buffer (e.g., from ConstantFromBuffer)
-	data            any       // op-specific immutable parameter struct
+	constBytes      []byte           // host copy of constant payload (uploaded once at Compile)
+	constBuf        *Buffer          // pre-uploaded GPU buffer (e.g., from ConstantFromBuffer)
+	sharedConst     *sharedConstData // cross-builder shared constant storage
+	data            any              // op-specific immutable parameter struct
 	isMultiOutput   bool      // true for parent node producing multiple outputs
 	multiOutputs    []*irNode // projection nodes referencing this parent node
 	parentNode      *irNode   // non-nil for projection nodes of a multi-output op
@@ -56,8 +57,12 @@ type compiledFunc struct {
 	nodeHasDynamic []bool
 	live           []bool
 	hostOnly       []bool
-	fusedActMul    map[int]compute.ActivationType
-	constHoisted   []bool
+	fusedActMul       map[int]compute.ActivationType
+	fusedGatedDense   map[int]fusedGatedDenseSpec
+	fusedMultiDense   map[int]fusedMultiDenseSpec
+	multiDenseSkipped map[int]int
+	mergedWeights     map[int]*Buffer
+	constHoisted      []bool
 }
 
 // Builder implements compute.Builder for the CUDA backend.
@@ -123,13 +128,20 @@ func (b *Builder) NewFunction(name string) (compute.Function, error) {
 	return fn, nil
 }
 
-// OpShape returns the shape of a computation value belonging to any function in this builder.
+// OpShape returns the shape of a computation value belonging to any function in this builder,
+// or a shared constant created on the same backend.
 func (b *Builder) OpShape(op compute.Value) (shapes.Shape, error) {
 	if b.backend.IsFinalized() {
 		return shapes.Invalid(), errors.Wrapf(compute.ErrBackendFinalized, "backend %q: OpShape", BackendName)
 	}
 	n, ok := op.(*irNode)
-	if !ok || n == nil || n.fn == nil || n.fn.builder != b {
+	if !ok || n == nil || n.fn == nil {
+		return shapes.Invalid(), errors.Errorf("backend %q: OpShape: invalid value %T", BackendName, op)
+	}
+	if n.fn.builder != b {
+		if n.opType == compute.OpTypeConstant && n.sharedConst != nil && n.sharedConst.backend == b.backend {
+			return n.shape.Clone(), nil
+		}
 		return shapes.Invalid(), errors.Errorf("backend %q: OpShape: invalid value %T", BackendName, op)
 	}
 	return n.shape.Clone(), nil
@@ -285,6 +297,15 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 			node.constBytes = nil
 			continue
 		}
+		if node.sharedConst != nil {
+			cb, err := node.sharedConst.aliasBufferLocked(deviceNum)
+			if err != nil {
+				cleanupConsts()
+				return nil, errors.Wrapf(err, "backend %q: Compile(%q): shared constant %s", BackendName, b.name, node.shape)
+			}
+			constBufs[node.id] = cb
+			continue
+		}
 		if node.constBuf != nil {
 			constBufs[node.id] = node.constBuf
 			node.constBuf = nil
@@ -330,23 +351,31 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		constBufs[node.id] = cb
 	}
 
-	return &compiledFunc{
-		fn:             fn,
-		name:           fn.name,
-		nodes:          fn.nodes,
-		constBufs:      constBufs,
-		inputNames:     inputNames,
-		inputShapes:    inputShapes,
-		outputIDs:      outputIDs,
-		outputShapes:   outputShapes,
-		lastUse:        lastUse,
-		isOutput:       isOutput,
-		nodeHasDynamic: nodeHasDynamic,
-		live:           live,
-		hostOnly:       hostOnly,
-		fusedActMul:    fusedActMul,
-		constHoisted:   make([]bool, len(fn.nodes)),
-	}, nil
+	cf := &compiledFunc{
+		fn:                fn,
+		name:              fn.name,
+		nodes:             fn.nodes,
+		constBufs:         constBufs,
+		inputNames:        inputNames,
+		inputShapes:       inputShapes,
+		outputIDs:         outputIDs,
+		outputShapes:      outputShapes,
+		lastUse:           lastUse,
+		isOutput:          isOutput,
+		nodeHasDynamic:    nodeHasDynamic,
+		live:              live,
+		hostOnly:          hostOnly,
+		fusedActMul:       fusedActMul,
+		fusedGatedDense:   optState.fusedGatedDense,
+		fusedMultiDense:   optState.fusedMultiDense,
+		multiDenseSkipped: optState.multiDenseSkipped,
+		constHoisted:      make([]bool, len(fn.nodes)),
+	}
+	if err := b.backend.prepareMergedWeightsLocked(cf, deviceNum); err != nil {
+		cleanupConsts()
+		return nil, err
+	}
+	return cf, nil
 }
 
 // Compile validates and lowers the recorded graph (and all sub-functions/closures) into a runnable *Executable.
@@ -414,6 +443,7 @@ type Function struct {
 	returned        bool
 	capturedParents []*irNode
 	capturedLocals  []*irNode
+	importedConsts  map[*sharedConstData]*irNode
 
 	knownAxes   sets.Set[string]
 	axisSources map[string]dynamicAxisSource
@@ -582,6 +612,21 @@ func (f *Function) unwrapNode(v compute.Value, op string) (*irNode, error) {
 	if n.fn.isAncestorOf(f) {
 		return f.captureFromAncestor(n)
 	}
+	if n.opType == compute.OpTypeConstant && n.sharedConst != nil && n.sharedConst.backend == f.builder.backend {
+		if f.importedConsts == nil {
+			f.importedConsts = make(map[*sharedConstData]*irNode)
+		}
+		if existing, ok := f.importedConsts[n.sharedConst]; ok {
+			return existing, nil
+		}
+		local := f.addNode(&irNode{
+			opType:      compute.OpTypeConstant,
+			shape:       n.shape.Clone(),
+			sharedConst: n.sharedConst,
+		})
+		f.importedConsts[n.sharedConst] = local
+		return local, nil
+	}
 	return nil, errors.Errorf("backend %q: %s: value does not belong to function %q or its ancestors", BackendName, op, f.name)
 }
 
@@ -619,7 +664,13 @@ func (f *Function) Shape(v compute.Value) (shapes.Shape, error) {
 		return shapes.Invalid(), errors.Wrapf(compute.ErrBackendFinalized, "backend %q: Function.Shape", BackendName)
 	}
 	n, ok := v.(*irNode)
-	if !ok || n == nil || n.fn == nil || n.fn.builder != f.builder {
+	if !ok || n == nil || n.fn == nil {
+		return shapes.Invalid(), errors.Errorf("backend %q: Shape: invalid value %T", BackendName, v)
+	}
+	if n.fn.builder != f.builder {
+		if n.opType == compute.OpTypeConstant && n.sharedConst != nil && n.sharedConst.backend == f.builder.backend {
+			return n.shape.Clone(), nil
+		}
 		return shapes.Invalid(), errors.Errorf("backend %q: Shape: invalid value %T", BackendName, v)
 	}
 	return n.shape.Clone(), nil
@@ -683,10 +734,18 @@ func (f *Function) Constant(flat any, dims ...int) (compute.Value, error) {
 	}
 	copied := make([]byte, len(srcBytes))
 	copy(copied, srcBytes)
+	scalarIntVal, hasScalarInt := decodeScalarIntBytes(shape, copied)
+	sc := &sharedConstData{
+		backend:      f.builder.backend,
+		shape:        shape.Clone(),
+		bytes:        copied,
+		hasScalarInt: hasScalarInt,
+		scalarIntVal: scalarIntVal,
+	}
 	return f.addNode(&irNode{
-		opType:     compute.OpTypeConstant,
-		shape:      shape,
-		constBytes: copied,
+		opType:      compute.OpTypeConstant,
+		shape:       shape,
+		sharedConst: sc,
 	}), nil
 }
 
@@ -723,10 +782,15 @@ func (f *Function) ConstantFromBuffer(buf compute.Buffer, donate bool) (compute.
 		return nil, errors.Wrapf(err, "backend %q: ConstantFromBuffer", BackendName)
 	}
 
+	sc := &sharedConstData{
+		backend: b,
+		shape:   constBuf.shape.Clone(),
+		buf:     constBuf,
+	}
 	return f.addNode(&irNode{
-		opType:   compute.OpTypeConstant,
-		shape:    constBuf.shape.Clone(),
-		constBuf: constBuf,
+		opType:      compute.OpTypeConstant,
+		shape:       constBuf.shape.Clone(),
+		sharedConst: sc,
 	}), nil
 }
 

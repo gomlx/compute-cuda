@@ -53,3 +53,15 @@ type RoPESpec struct {
 	Inverse       uint32
 	CosIsF32      uint32
 }
+
+// SplitMultiSpec matches struct SplitMultiSpec in kernels/gomlx/fused.cu (152 bytes, 8-byte aligned).
+type SplitMultiSpec struct {
+	OutPtrs  [4]uint64
+	BiasPtrs [4]uint64
+	Offsets  [4]uint64
+	Dims     [4]uint64
+	NumRows  uint64
+	TotalOut uint64
+	Count    uint32
+	_        uint32
+}

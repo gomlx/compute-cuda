@@ -1,0 +1,167 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+package cudabackend
+
+import (
+	"runtime"
+	"sync"
+	"unsafe"
+
+	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/shapes"
+	"github.com/pkg/errors"
+)
+
+// sharedConstData holds constant storage that may be shared across multiple Builders
+// and Executables on the same Backend when Capabilities.SharedConstants is true.
+type sharedConstData struct {
+	mu           sync.Mutex
+	backend      *Backend
+	shape        shapes.Shape
+	buf          *Buffer
+	bytes        []byte
+	hasScalarInt bool
+	scalarIntVal int64
+	finalized    bool
+}
+
+// aliasBufferLocked returns a zero-copy aliased *Buffer referencing this constant's GPU memory,
+// uploading host bytes to VRAM lazily on first use. Caller must hold backend.lifecycle.Enter().
+func (sc *sharedConstData) aliasBufferLocked(deviceNum compute.DeviceNum) (*Buffer, error) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+
+	if sc.finalized {
+		return nil, errors.Errorf("backend %q: shared constant %s has been finalized", BackendName, sc.shape)
+	}
+	if sc.buf == nil {
+		b := sc.backend
+		var cb *Buffer
+		err := b.devCtx.WithContext(func() error {
+			copyStream := b.devCtx.CopyStream()
+			var allocErr error
+			cb, allocErr = b.newDeviceBufferOnStreamInContextLocked(deviceNum, sc.shape, copyStream)
+			if allocErr != nil {
+				return allocErr
+			}
+			if len(sc.bytes) == 0 {
+				return nil
+			}
+			dstPtr, ptrErr := cb.devicePtrLocked()
+			if ptrErr != nil {
+				_ = cb.finalizeOnStreamInContextLocked(copyStream)
+				return ptrErr
+			}
+			if err := b.api.MemcpyHtoDAsync(dstPtr, unsafe.Pointer(unsafe.SliceData(sc.bytes)), uintptr(len(sc.bytes)), copyStream); err != nil {
+				_ = cb.finalizeOnStreamInContextLocked(copyStream)
+				return err
+			}
+			if err := b.api.StreamSynchronize(copyStream); err != nil {
+				_ = cb.finalizeOnStreamInContextLocked(copyStream)
+				return err
+			}
+			return nil
+		})
+		runtime.KeepAlive(sc.bytes)
+		if err != nil {
+			return nil, err
+		}
+		if sc.hasScalarInt {
+			cb.hasHostScalarInt = true
+			cb.hostScalarInt = sc.scalarIntVal
+		}
+		sc.buf = cb
+		sc.bytes = nil
+	}
+	alias, err := sc.buf.aliasWithShapeLocked(sc.shape)
+	if err != nil {
+		return nil, err
+	}
+	if sc.hasScalarInt {
+		alias.hasHostScalarInt = true
+		alias.hostScalarInt = sc.scalarIntVal
+	}
+	return alias, nil
+}
+
+// finalize releases the shared constant's own reference to its GPU buffer and evicts any
+// cached merged weights derived from it. Already-compiled Executables retain their own
+// buffer aliases until Executive.Finalize().
+func (sc *sharedConstData) finalize() {
+	if sc == nil {
+		return
+	}
+	sc.mu.Lock()
+	if sc.finalized {
+		sc.mu.Unlock()
+		return
+	}
+	sc.finalized = true
+	buf := sc.buf
+	sc.buf = nil
+	sc.bytes = nil
+	b := sc.backend
+	sc.mu.Unlock()
+
+	if buf != nil {
+		if buf.storage != nil && b != nil {
+			b.evictMergedWeightsForStorage(buf.storage)
+		}
+		_ = buf.Finalize()
+	}
+}
+
+// Finalize implements the SharedConstants finalizer contract (graphimpl.FinalizeConstantValue).
+func (n *irNode) Finalize() {
+	if n != nil && n.sharedConst != nil {
+		n.sharedConst.finalize()
+	}
+}
+
+// mergedWeightKey uniquely identifies a merged sibling FusedDense weight matrix in VRAM.
+const maxMergedDenseSiblings = 4
+
+type mergedWeightKey struct {
+	count    int
+	storages [maxMergedDenseSiblings]*bufferStorage
+	offsets  [maxMergedDenseSiblings]uintptr
+	layout   compute.DenseLayout
+}
+
+func (b *Backend) evictMergedWeightsForStorage(s *bufferStorage) {
+	if s == nil {
+		return
+	}
+	var toFree []*Buffer
+	b.mergedWeightMu.Lock()
+	for k, buf := range b.mergedWeights {
+		matched := false
+		for i := range k.count {
+			if k.storages[i] == s {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			toFree = append(toFree, buf)
+			delete(b.mergedWeights, k)
+		}
+	}
+	b.mergedWeightMu.Unlock()
+	for _, buf := range toFree {
+		_ = buf.Finalize()
+	}
+}
+
+func (b *Backend) drainMergedWeightsLocked() {
+	b.mergedWeightMu.Lock()
+	toFree := make([]*Buffer, 0, len(b.mergedWeights))
+	for k, buf := range b.mergedWeights {
+		toFree = append(toFree, buf)
+		delete(b.mergedWeights, k)
+	}
+	b.mergedWeightMu.Unlock()
+	for _, buf := range toFree {
+		_ = buf.finalizeLocked()
+	}
+}

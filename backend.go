@@ -22,7 +22,6 @@ import (
 	"unsafe"
 
 	"github.com/gomlx/compute"
-	"github.com/gomlx/compute-cuda/internal/cublas"
 	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/dtypes"
@@ -41,12 +40,14 @@ func init() {
 type backendConfig struct {
 	deviceOrdinal int
 	tf32          bool
+	numStreams    int
 }
 
 func parseConfig(raw string) (backendConfig, error) {
 	cfg := backendConfig{
 		deviceOrdinal: 0,
 		tf32:          true,
+		numStreams:    defaultNumExecStreams,
 	}
 	trimmed := strings.TrimSpace(raw)
 	trimmed = strings.TrimPrefix(trimmed, BackendName+":")
@@ -88,8 +89,17 @@ func parseConfig(raw string) (backendConfig, error) {
 			}
 		case "notf32":
 			cfg.tf32 = false
+		case "streams":
+			if !hasVal || val == "" {
+				return cfg, errors.Errorf("cuda backend: option %q requires an integer value in 1..%d (e.g., streams=2)", opt, maxNumExecStreams)
+			}
+			n, err := strconv.Atoi(val)
+			if err != nil || n < 1 || n > maxNumExecStreams {
+				return cfg, errors.Errorf("cuda backend: invalid streams value %q (must be 1..%d)", val, maxNumExecStreams)
+			}
+			cfg.numStreams = n
 		default:
-			return cfg, errors.Errorf("cuda backend: unknown config option %q (supported: device=<N>, tf32[=<bool>], notf32)", opt)
+			return cfg, errors.Errorf("cuda backend: unknown config option %q (supported: device=<N>, tf32[=<bool>], notf32, streams=<1..%d>)", opt, maxNumExecStreams)
 		}
 	}
 	return cfg, nil
@@ -101,11 +111,12 @@ type Backend struct {
 	cfg          backendConfig
 	api          *driver.API
 	devCtx       *driver.DeviceContext
-	ptxReg       *ptx.Registry
-	cublasMu     sync.Mutex
-	cublasAPI    *cublas.API
-	cublasHandle cublas.Handle
-	deviceInfos  []driver.DeviceInfo
+	ptxReg         *ptx.Registry
+	allLanes       []*execLane
+	execLanes      chan *execLane
+	mergedWeightMu sync.Mutex
+	mergedWeights  map[mergedWeightKey]*Buffer
+	deviceInfos     []driver.DeviceInfo
 	capabilities compute.Capabilities
 	useMemPool   bool
 	memPool      driver.MemPool
@@ -311,6 +322,7 @@ func New(config string) (compute.Backend, error) {
 			compute.OpTypeFusedQuantizedDenseVJP:         true,
 		},
 		Functions:       true,
+		SharedConstants: true,
 		DynamicAxes:     true,
 		DynamicShapes:   compute.DynamicShapesNative,
 		DynamicDimDType: dtypes.Int64,
@@ -353,7 +365,7 @@ func New(config string) (compute.Backend, error) {
 		}
 	}
 
-	return &Backend{
+	b := &Backend{
 		config:       config,
 		cfg:          cfg,
 		api:          api,
@@ -364,7 +376,12 @@ func New(config string) (compute.Backend, error) {
 		useMemPool:   useMemPool,
 		memPool:      memPool,
 		profiler:     newOpProfilerFromEnv(),
-	}, nil
+	}
+	if err := b.initExecLanes(cfg.numStreams); err != nil {
+		_ = devCtx.Release()
+		return nil, errors.Wrapf(err, "backend %q: initializing execution stream lanes", BackendName)
+	}
+	return b, nil
 }
 
 // Name returns the short name of the backend ("cuda").
@@ -481,18 +498,19 @@ func (b *Backend) Finalize() {
 		for _, exec := range b.execTracker.Drain() {
 			exec.Finalize()
 		}
-		// Unload cached CUDA modules, destroy cuBLAS handle, and free all live GPU buffers BEFORE releasing the primary context.
-		b.cublasMu.Lock()
-		blasAPI := b.cublasAPI
-		blasHandle := b.cublasHandle
-		b.cublasHandle = 0
-		b.cublasAPI = nil
-		b.cublasMu.Unlock()
-		if blasAPI != nil && blasHandle != 0 && b.devCtx != nil {
+		b.drainMergedWeightsLocked()
+		// Destroy per-lane cuBLAS/cuBLASLt handles, workspaces, and streams, unload PTX modules,
+		// and free all live GPU buffers BEFORE releasing the primary context.
+		if b.devCtx != nil {
 			_ = b.devCtx.WithContext(func() error {
-				return blasAPI.Destroy(blasHandle)
+				for _, l := range b.allLanes {
+					l.destroyInContext(b.api)
+				}
+				return nil
 			})
 		}
+		b.allLanes = nil
+		b.execLanes = nil
 		if b.ptxReg != nil {
 			b.ptxReg.UnloadAll()
 			b.ptxReg = nil

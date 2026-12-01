@@ -165,6 +165,9 @@ func (e *Executable) execFusedActivationInContext(node *irNode, in, out *Buffer,
 }
 
 func (e *Executable) execFusedActMulInContext(actType compute.ActivationType, gate, up, out *Buffer, stream driver.Stream) error {
+	if !gate.shape.Equal(up.shape) {
+		return errors.Errorf("backend %q: FusedActMul input shape mismatch: %s vs %s", BackendName, gate.shape, up.shape)
+	}
 	n := uint64(out.shape.Size())
 	if n == 0 {
 		return nil
@@ -411,6 +414,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	}
 	if p.residualMode != layerNormResidualNone {
 		resBuf = inBufs[idx]
+		if !xBuf.shape.Equal(resBuf.shape) {
+			return errors.Errorf("backend %q: FusedLayerNorm residual shape mismatch: %s vs %s", BackendName, xBuf.shape, resBuf.shape)
+		}
 	}
 
 	var temps []*Buffer
@@ -856,6 +862,27 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, out
 	M := xBuf.shape.Size() / K
 	N := wBuf.shape.Size() / K
 	rhsTrans := p.options.WeightLayout == compute.DenseLayoutOutputsInput
+
+	// Fast path: fuse GEMM + bias + ReLU/GELU(approx) in a single cuBLASLt Tensor Core call.
+	if p.hasBias || p.options.Activation.Type != compute.ActivationNone {
+		accDT := xBuf.shape.DType
+		if accDT == dtypes.Float16 || accDT == dtypes.BFloat16 {
+			accDT = dtypes.Float32
+		}
+		handled, err := e.tryExecCuBLASLtGemmEpilogueInContext(
+			xBuf, wBuf, out, biasBuf,
+			M, N, K,
+			false, rhsTrans,
+			accDT, p.options.Activation.Type,
+			stream,
+		)
+		if err != nil {
+			return err
+		}
+		if handled {
+			return nil
+		}
+	}
 
 	if err := e.execFloatGemmInContext(xBuf, wBuf, out, M, N, K, false, rhsTrans, deviceNum, stream); err != nil {
 		return err

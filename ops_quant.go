@@ -25,9 +25,10 @@ type fusedQuantizedDenseParams struct {
 	wGGMLType     compute.GGMLQuantType
 	xHasQuant     bool
 	xScheme       compute.QuantizationScheme
-	xGGMLType     compute.GGMLQuantType
-	outHasQuant   bool
-	weightLayout  compute.DenseLayout
+	xGGMLType       compute.GGMLQuantType
+	outHasQuant     bool
+	quantizedMatmul bool
+	weightLayout    compute.DenseLayout
 	activation    compute.ActivationConfig
 	wScaleIdx     int
 	wZPIdx        int
@@ -194,9 +195,10 @@ func (f *Function) FusedQuantizedDense(x, weight, bias compute.Value, options co
 		info:         info,
 		wScheme:      options.WeightQuantization.Scheme,
 		wGGMLType:    options.WeightQuantization.GGMLType,
-		xHasQuant:    options.XQuantization != nil,
-		outHasQuant:  options.OutputQuantization != nil,
-		weightLayout: options.WeightLayout,
+		xHasQuant:       options.XQuantization != nil,
+		outHasQuant:     options.OutputQuantization != nil,
+		quantizedMatmul: options.QuantizedMatmul,
+		weightLayout:    options.WeightLayout,
 		activation:   options.Activation,
 		wScaleIdx:    wScaleIdx,
 		wZPIdx:       wZPIdx,

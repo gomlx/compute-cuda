@@ -4,6 +4,7 @@ package cudabackend
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/dtypes/bfloat16"
+	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/shapes"
 )
 
@@ -605,6 +607,566 @@ func TestFuseLayerNormResidualPreAndPost(t *testing.T) {
 						t.Fatalf("(%d,%d): got=%v want=%v diff=%v", r, c, got[r*tc.normSize+c].Float32(), want, diff)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestSharedConstantsAndSiblingDenseFusion(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "")
+	defer b.Finalize()
+
+	if !b.Capabilities().SharedConstants {
+		t.Fatalf("expected SharedConstants=true")
+	}
+
+	const M, K, halfN = 4, 32, 16
+	xF32 := make([]float32, M*K)
+	for i := range xF32 {
+		xF32[i] = float32((i%11)-5) * 0.1
+	}
+
+	t.Run("GatedMLP_OutputsInput_And_InputOutputs", func(t *testing.T) {
+		for _, layout := range []compute.DenseLayout{compute.DenseLayoutOutputsInput, compute.DenseLayoutInputOutputs} {
+			name := "OutputsInput"
+			if layout == compute.DenseLayoutInputOutputs {
+				name = "InputOutputs"
+			}
+			t.Run(name, func(t *testing.T) {
+				wGate := make([]float32, K*halfN)
+				wUp := make([]float32, K*halfN)
+				for i := range wGate {
+					wGate[i] = float32((i%13)-6) * 0.05
+					wUp[i] = float32((i%7)-3) * 0.07
+				}
+				wDims := []int{halfN, K}
+				if layout == compute.DenseLayoutInputOutputs {
+					wDims = []int{K, halfN}
+				}
+				wGateBuf, _ := b.BufferFromFlatData(0, wGate, shapes.Make(dtypes.Float32, wDims...))
+				wUpBuf, _ := b.BufferFromFlatData(0, wUp, shapes.Make(dtypes.Float32, wDims...))
+
+				// Build first graph with donated constant weights, then reuse them as SharedConstants in a second graph.
+				b1 := b.Builder("gated_mlp_1")
+				f1 := b1.Main()
+				px1, _ := f1.Parameter("x", shapes.Make(dtypes.Float32, M, K), nil)
+				wgConst, err := f1.ConstantFromBuffer(wGateBuf, true)
+				if err != nil {
+					t.Fatalf("ConstantFromBuffer(wGate): %+v", err)
+				}
+				wuConst, err := f1.ConstantFromBuffer(wUpBuf, true)
+				if err != nil {
+					t.Fatalf("ConstantFromBuffer(wUp): %+v", err)
+				}
+				defer func() {
+					wgConst.(interface{ Finalize() }).Finalize()
+					wuConst.(interface{ Finalize() }).Finalize()
+				}()
+
+				buildGated := func(f compute.Function, px, wg, wu compute.Value) compute.Value {
+					cfg := compute.DenseConfig{WeightLayout: layout}
+					g, err := f.FusedDense(px, wg, nil, cfg)
+					if err != nil {
+						t.Fatalf("FusedDense(gate): %+v", err)
+					}
+					u, err := f.FusedDense(px, wu, nil, cfg)
+					if err != nil {
+						t.Fatalf("FusedDense(up): %+v", err)
+					}
+					ga, err := f.FusedActivation(g, compute.ActivationConfig{Type: compute.ActivationSilu})
+					if err != nil {
+						t.Fatalf("FusedActivation: %+v", err)
+					}
+					out, err := f.Mul(ga, u)
+					if err != nil {
+						t.Fatalf("Mul: %+v", err)
+					}
+					return out
+				}
+
+				out1 := buildGated(f1, px1, wgConst, wuConst)
+				_ = f1.Return([]compute.Value{out1}, nil)
+				exec1, err := b1.Compile()
+				if err != nil {
+					t.Fatalf("Compile 1: %+v", err)
+				}
+				defer exec1.Finalize()
+
+				ce1 := exec1.(*Executable)
+				if len(ce1.mainFn.fusedGatedDense) != 1 {
+					t.Fatalf("expected 1 fusedGatedDense node in exec1, got %d", len(ce1.mainFn.fusedGatedDense))
+				}
+
+				// Second graph reusing wgConst and wuConst across Builders (SharedConstants) with different M=2!
+				b2 := b.Builder("gated_mlp_2")
+				f2 := b2.Main()
+				px2, _ := f2.Parameter("x", shapes.Make(dtypes.Float32, 2, K), nil)
+				out2 := buildGated(f2, px2, wgConst, wuConst)
+				_ = f2.Return([]compute.Value{out2}, nil)
+				exec2, err := b2.Compile()
+				if err != nil {
+					t.Fatalf("Compile 2 (SharedConstants): %+v", err)
+				}
+				defer exec2.Finalize()
+
+				ce2 := exec2.(*Executable)
+				if len(ce2.mainFn.fusedGatedDense) != 1 {
+					t.Fatalf("expected 1 fusedGatedDense node in exec2, got %d", len(ce2.mainFn.fusedGatedDense))
+				}
+				// Verify both compiled graphs share the exact same merged weight storage in VRAM!
+				var s1, s2 *bufferStorage
+				for _, mb := range ce1.mainFn.mergedWeights {
+					s1 = mb.storage
+				}
+				for _, mb := range ce2.mainFn.mergedWeights {
+					s2 = mb.storage
+				}
+				if s1 == nil || s1 != s2 {
+					t.Fatalf("expected exec1 and exec2 to share cached merged weight storage, got %p vs %p", s1, s2)
+				}
+
+				// Execute exec1 and verify against exact FP64 reference.
+				bx, _ := b.BufferFromFlatData(0, xF32, shapes.Make(dtypes.Float32, M, K))
+				defer func() { _ = bx.Finalize() }()
+				outs, err := exec1.Execute([]compute.Buffer{bx}, nil, 0)
+				if err != nil {
+					t.Fatalf("Execute 1: %+v", err)
+				}
+				defer func() { _ = outs[0].Finalize() }()
+				got := make([]float32, M*halfN)
+				if err := outs[0].ToFlatData(got); err != nil {
+					t.Fatalf("ToFlatData: %+v", err)
+				}
+				for r := range M {
+					for c := range halfN {
+						var gSum, uSum float64
+						for k := range K {
+							xv := float64(xF32[r*K+k])
+							var wg, wu float64
+							if layout == compute.DenseLayoutOutputsInput {
+								wg = float64(wGate[c*K+k])
+								wu = float64(wUp[c*K+k])
+							} else {
+								wg = float64(wGate[k*halfN+c])
+								wu = float64(wUp[k*halfN+c])
+							}
+							gSum += xv * wg
+							uSum += xv * wu
+						}
+						want := (gSum / (1.0 + math.Exp(-gSum))) * uSum
+						if diff := math.Abs(float64(got[r*halfN+c]) - want); diff > 1e-2 {
+							t.Fatalf("(%d,%d): got=%v want=%v diff=%v", r, c, got[r*halfN+c], want, diff)
+						}
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("MultiDense_QKV_NoBias_And_WithBias", func(t *testing.T) {
+		for _, withBias := range []bool{false, true} {
+			name := "NoBias"
+			if withBias {
+				name = "WithBias"
+			}
+			t.Run(name, func(t *testing.T) {
+				const qDim, kvDim = 24, 16
+				wQ := make([]float32, qDim*K)
+				wK := make([]float32, kvDim*K)
+				wV := make([]float32, kvDim*K)
+				for i := range wQ {
+					wQ[i] = float32((i%9)-4) * 0.05
+				}
+				for i := range wK {
+					wK[i] = float32((i%7)-3) * 0.06
+				}
+				for i := range wV {
+					wV[i] = float32((i%11)-5) * 0.04
+				}
+				bQ := make([]float32, qDim)
+				bK := make([]float32, kvDim)
+				bV := make([]float32, kvDim)
+				for i := range bQ {
+					bQ[i] = float32(i) * 0.1
+				}
+				for i := range bK {
+					bK[i] = -float32(i) * 0.05
+				}
+				for i := range bV {
+					bV[i] = float32(i%5) * 0.2
+				}
+
+				builder := b.Builder("qkv_multidense")
+				f := builder.Main()
+				px, _ := f.Parameter("x", shapes.Make(dtypes.Float32, M, K), nil)
+				cWQ, _ := f.Constant(wQ, qDim, K)
+				cWK, _ := f.Constant(wK, kvDim, K)
+				cWV, _ := f.Constant(wV, kvDim, K)
+				var cBQ, cBK, cBV compute.Value
+				if withBias {
+					cBQ, _ = f.Constant(bQ, qDim)
+					cBK, _ = f.Constant(bK, kvDim)
+					cBV, _ = f.Constant(bV, kvDim)
+				}
+				cfg := compute.DenseConfig{WeightLayout: compute.DenseLayoutOutputsInput}
+				q, _ := f.FusedDense(px, cWQ, cBQ, cfg)
+				k, _ := f.FusedDense(px, cWK, cBK, cfg)
+				v, _ := f.FusedDense(px, cWV, cBV, cfg)
+				_ = f.Return([]compute.Value{q, k, v}, nil)
+
+				exec, err := builder.Compile()
+				if err != nil {
+					t.Fatalf("Compile: %+v", err)
+				}
+				defer exec.Finalize()
+
+				ce := exec.(*Executable)
+				if len(ce.mainFn.fusedMultiDense) != 1 || len(ce.mainFn.multiDenseSkipped) != 2 {
+					t.Fatalf("expected 1 fusedMultiDense + 2 skipped members, got %d / %d",
+						len(ce.mainFn.fusedMultiDense), len(ce.mainFn.multiDenseSkipped))
+				}
+
+				bx, _ := b.BufferFromFlatData(0, xF32, shapes.Make(dtypes.Float32, M, K))
+				defer func() { _ = bx.Finalize() }()
+				outs, err := exec.Execute([]compute.Buffer{bx}, nil, 0)
+				if err != nil {
+					t.Fatalf("Execute: %+v", err)
+				}
+				for _, o := range outs {
+					defer func() { _ = o.Finalize() }()
+				}
+
+				checkOut := func(label string, buf compute.Buffer, w []float32, bias []float32, outDim int) {
+					got := make([]float32, M*outDim)
+					if err := buf.ToFlatData(got); err != nil {
+						t.Fatalf("ToFlatData(%s): %+v", label, err)
+					}
+					for r := range M {
+						for c := range outDim {
+							var sum float64
+							if withBias {
+								sum = float64(bias[c])
+							}
+							for kk := range K {
+								sum += float64(xF32[r*K+kk]) * float64(w[c*K+kk])
+							}
+							if diff := math.Abs(float64(got[r*outDim+c]) - sum); diff > 1e-2 {
+								t.Fatalf("%s(%d,%d): got=%v want=%v diff=%v", label, r, c, got[r*outDim+c], sum, diff)
+							}
+						}
+					}
+				}
+				checkOut("Q", outs[0], wQ, bQ, qDim)
+				checkOut("K", outs[1], wK, bK, kvDim)
+				checkOut("V", outs[2], wV, bV, kvDim)
+			})
+		}
+	})
+}
+
+func TestConcurrentMultiStreamExecution(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=2")
+	defer b.Finalize()
+
+	if len(b.allLanes) != 2 {
+		t.Fatalf("expected 2 execution lanes, got %d", len(b.allLanes))
+	}
+
+	const M, K, N = 16, 32, 32
+	wData := make([]float32, N*K)
+	bData := make([]float32, N)
+	for i := range wData {
+		wData[i] = float32((i%11)-5) * 0.05
+	}
+	for i := range bData {
+		bData[i] = float32(i%7) * 0.1
+	}
+
+	builder := b.Builder("concurrent_dense_lt")
+	f := builder.Main()
+	px, _ := f.Parameter("x", shapes.Make(dtypes.Float32, M, K), nil)
+	cw, _ := f.Constant(wData, N, K)
+	cb, _ := f.Constant(bData, N)
+	y, err := f.FusedDense(px, cw, cb, compute.DenseConfig{
+		WeightLayout: compute.DenseLayoutOutputsInput,
+		Activation:   compute.ActivationConfig{Type: compute.ActivationRelu},
+	})
+	if err != nil {
+		t.Fatalf("FusedDense: %+v", err)
+	}
+	_ = f.Return([]compute.Value{y}, nil)
+	exec, err := builder.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %+v", err)
+	}
+	defer exec.Finalize()
+
+	// Launch 6 goroutines (> 2 lanes) concurrently to test FIFO throttling + race-free per-lane cuBLASLt/streams.
+	const numWorkers = 6
+	const iters = 8
+	errCh := make(chan error, numWorkers)
+	for w := range numWorkers {
+		go func(workerID int) {
+			xData := make([]float32, M*K)
+			for i := range xData {
+				xData[i] = float32(((i+workerID)%9)-4) * 0.1
+			}
+			for range iters {
+				bx, err := b.BufferFromFlatData(0, xData, shapes.Make(dtypes.Float32, M, K))
+				if err != nil {
+					errCh <- err
+					return
+				}
+				outs, err := exec.Execute([]compute.Buffer{bx}, []bool{true}, 0)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				got := make([]float32, M*N)
+				if err := outs[0].ToFlatData(got); err != nil {
+					_ = outs[0].Finalize()
+					errCh <- err
+					return
+				}
+				_ = outs[0].Finalize()
+				// Verify first element matches reference.
+				sum := float64(bData[0])
+				for k := range K {
+					sum += float64(xData[k]) * float64(wData[k])
+				}
+				if sum < 0 {
+					sum = 0
+				}
+				if math.Abs(float64(got[0])-sum) > 1e-2 {
+					errCh <- fmt.Errorf("worker %d mismatch: got=%v want=%v", workerID, got[0], sum)
+					return
+				}
+			}
+			errCh <- nil
+		}(w)
+	}
+	for range numWorkers {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent worker failed: %+v", err)
+		}
+	}
+}
+
+func TestDynamicShapeFusions(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "")
+	defer b.Finalize()
+
+	const (
+		K       = 16
+		halfDim = 16
+	)
+	wGateData := make([]float32, halfDim*K)
+	wUpData := make([]float32, halfDim*K)
+	gammaData := make([]float32, K)
+	for i := range wGateData {
+		wGateData[i] = float32((i%7)-3) * 0.05
+		wUpData[i] = float32(((i*3)%7)-3) * 0.05
+	}
+	for i := range gammaData {
+		gammaData[i] = 1.0 + float32(i)*0.01
+	}
+
+	dynShape := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, K}, []string{"B", ""})
+	builder := b.Builder("dyn_fusions")
+	f := builder.Main()
+
+	x, err := f.Parameter("x", dynShape, nil)
+	if err != nil {
+		t.Fatalf("Parameter(x): %+v", err)
+	}
+	res, err := f.Parameter("res", dynShape, nil)
+	if err != nil {
+		t.Fatalf("Parameter(res): %+v", err)
+	}
+	wGate, _ := f.Constant(wGateData, halfDim, K)
+	wUp, _ := f.Constant(wUpData, halfDim, K)
+	gamma, _ := f.Constant(gammaData, K)
+
+	// Pre-norm residual Add + RMSNorm -> should fuse into FusedLayerNorm(residualMode=Pre).
+	sum, err := f.Add(x, res)
+	if err != nil {
+		t.Fatalf("Add: %+v", err)
+	}
+	normed, err := f.FusedLayerNorm(sum, gamma, nil, compute.FusedLayerNormConfig{
+		Axes:    []int{-1},
+		Epsilon: 1e-5,
+		RMSNorm: true,
+	})
+	if err != nil {
+		t.Fatalf("FusedLayerNorm: %+v", err)
+	}
+	// Sibling gate + up -> FusedActivation + Mul -> should fuse into fusedGatedDense even with dynamic M.
+	gate, err := f.FusedDense(normed, wGate, nil, compute.DenseConfig{WeightLayout: compute.DenseLayoutOutputsInput})
+	if err != nil {
+		t.Fatalf("FusedDense(gate): %+v", err)
+	}
+	up, err := f.FusedDense(normed, wUp, nil, compute.DenseConfig{WeightLayout: compute.DenseLayoutOutputsInput})
+	if err != nil {
+		t.Fatalf("FusedDense(up): %+v", err)
+	}
+	act, err := f.FusedActivation(gate, compute.ActivationConfig{Type: compute.ActivationSilu})
+	if err != nil {
+		t.Fatalf("FusedActivation: %+v", err)
+	}
+	out, err := f.Mul(act, up)
+	if err != nil {
+		t.Fatalf("Mul: %+v", err)
+	}
+	if err := f.Return([]compute.Value{out}, nil); err != nil {
+		t.Fatalf("Return: %+v", err)
+	}
+
+	execRaw, err := builder.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %+v", err)
+	}
+	exec := execRaw.(*Executable)
+	defer exec.Finalize()
+
+	cf := exec.mainFn
+	if cf.live[sum.(*irNode).id] {
+		t.Errorf("expected pre-norm residual Add to be fused in dynamic graph")
+	}
+	if cf.live[act.(*irNode).id] || cf.live[gate.(*irNode).id] || cf.live[up.(*irNode).id] {
+		t.Errorf("expected gate/up/act to be fused into fusedGatedDense in dynamic graph")
+	}
+	if _, ok := cf.fusedGatedDense[out.(*irNode).id]; !ok {
+		t.Errorf("expected out node in fusedGatedDense for dynamic graph")
+	}
+
+	// Execute with M=3 and M=7 to verify dynamic runtime execution.
+	for _, M := range []int{3, 7} {
+		xIn := make([]float32, M*K)
+		rIn := make([]float32, M*K)
+		for i := range xIn {
+			xIn[i] = float32((i%11)-5) * 0.1
+			rIn[i] = float32(((i*2)%9)-4) * 0.05
+		}
+		bx, _ := b.BufferFromFlatData(0, xIn, shapes.Make(dtypes.Float32, M, K))
+		br, _ := b.BufferFromFlatData(0, rIn, shapes.Make(dtypes.Float32, M, K))
+		outs, err := exec.Execute([]compute.Buffer{bx, br}, []bool{true, true}, 0)
+		if err != nil {
+			t.Fatalf("Execute(M=%d): %+v", M, err)
+		}
+		got := make([]float32, M*halfDim)
+		if err := outs[0].ToFlatData(got); err != nil {
+			_ = outs[0].Finalize()
+			t.Fatalf("ToFlatData(M=%d): %+v", M, err)
+		}
+		_ = outs[0].Finalize()
+		for i, v := range got {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				t.Fatalf("M=%d: non-finite output at %d: %v", M, i, v)
+			}
+		}
+	}
+}
+
+func TestGGMLDP4AMMVQ(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "")
+	defer b.Finalize()
+	if !b.devCtx.Info().SupportsDP4A() {
+		t.Skip("device does not support DP4A")
+	}
+
+	// M=12 (<16) with K=768 (24 Q4_0/Q8_0 blocks/row) exercises the full Q8_1 BlockQ8_1 (40-byte)
+	// allocation and DP4A MMVQ kernel across multiple blocks per warp.
+	const (
+		M = 12
+		K = 768
+		N = 64
+	)
+	xData := make([]float32, M*K)
+	for i := range xData {
+		xData[i] = float32(((i*13)%19)-9) * 0.1
+	}
+
+	// Build valid Q4_0 and Q8_0 weights and compare QuantizedMatmul=true (DP4A) vs false (FP32).
+	for _, ggmlType := range []compute.GGMLQuantType{compute.GGMLQ4_0, compute.GGMLQ8_0} {
+		t.Run(ggmlType.String(), func(t *testing.T) {
+			bpb := ggmlType.BytesPerBlock()
+			blocksPerRow := K / ggmlType.ValuesPerBlock()
+			bytesPerRow := blocksPerRow * bpb
+			wBytes := make([]uint8, N*bytesPerRow)
+			for n := range N {
+				for blk := range blocksPerRow {
+					off := n*bytesPerRow + blk*bpb
+					dBits := float16.FromFloat32(0.05 + float32((n+blk)%5)*0.01).Bits()
+					wBytes[off] = uint8(dBits)
+					wBytes[off+1] = uint8(dBits >> 8)
+					for j := 2; j < bpb; j++ {
+						wBytes[off+j] = uint8((n*31 + blk*17 + j*7) & 0xFF)
+					}
+				}
+			}
+
+			run := func(quantizedMatmul bool) []float32 {
+				builder := b.Builder(fmt.Sprintf("dp4a_%s_%v", ggmlType, quantizedMatmul))
+				f := builder.Main()
+				x, err := f.Parameter("x", shapes.Make(dtypes.Float32, M, K), nil)
+				if err != nil {
+					t.Fatalf("Parameter(x): %+v", err)
+				}
+				w, err := f.Parameter("w", shapes.Make(dtypes.Uint8, N, bytesPerRow), nil)
+				if err != nil {
+					t.Fatalf("Parameter(w): %+v", err)
+				}
+				y, err := f.FusedQuantizedDense(x, w, nil, compute.FusedQuantizedDenseConfig{
+					WeightLayout: compute.DenseLayoutOutputsInput,
+					WeightQuantization: &compute.Quantization{
+						Scheme:   compute.QuantGGML,
+						GGMLType: ggmlType,
+					},
+					QuantizedMatmul: quantizedMatmul,
+				})
+				if err != nil {
+					t.Fatalf("FusedQuantizedDense: %+v", err)
+				}
+				_ = f.Return([]compute.Value{y}, nil)
+				exec, err := builder.Compile()
+				if err != nil {
+					t.Fatalf("Compile: %+v", err)
+				}
+				defer exec.Finalize()
+
+				bx, _ := b.BufferFromFlatData(0, xData, shapes.Make(dtypes.Float32, M, K))
+				bw, _ := b.BufferFromFlatData(0, wBytes, shapes.Make(dtypes.Uint8, N, bytesPerRow))
+				outs, err := exec.Execute([]compute.Buffer{bx, bw}, []bool{true, true}, 0)
+				if err != nil {
+					t.Fatalf("Execute: %+v", err)
+				}
+				got := make([]float32, M*N)
+				if err := outs[0].ToFlatData(got); err != nil {
+					_ = outs[0].Finalize()
+					t.Fatalf("ToFlatData: %+v", err)
+				}
+				_ = outs[0].Finalize()
+				return got
+			}
+
+			ref := run(false)
+			got := run(true)
+			var maxAbs, maxRef float64
+			for i := range got {
+				if math.IsNaN(float64(got[i])) || math.IsInf(float64(got[i]), 0) {
+					t.Fatalf("non-finite DP4A output at %d: %v", i, got[i])
+				}
+				diff := math.Abs(float64(got[i] - ref[i]))
+				if diff > maxAbs {
+					maxAbs = diff
+				}
+				if a := math.Abs(float64(ref[i])); a > maxRef {
+					maxRef = a
+				}
+			}
+			// Q8_1 dynamic activation quantization should stay well within ~2% relative of FP32 reference.
+			if maxAbs > 0.05*math.Max(1.0, maxRef) {
+				t.Errorf("%s DP4A mismatch: maxAbs=%v (maxRef=%v)", ggmlType, maxAbs, maxRef)
 			}
 		})
 	}

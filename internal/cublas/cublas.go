@@ -23,6 +23,7 @@ type API struct {
 	cublasGetVersion           func(handle Handle, version *int32) Status
 	cublasSetStream            func(handle Handle, stream driver.Stream) Status
 	cublasSetMathMode          func(handle Handle, mode MathMode) Status
+	cublasSetWorkspace         func(handle Handle, workspace driver.DevicePtr, workspaceSizeInBytes uintptr) Status
 	cublasGetStatusName        func(status Status) *byte
 	cublasGetStatusString      func(status Status) *byte
 	cublasGemmEx               func(handle Handle, transa, transb Operation, m, n, k int32, alpha unsafe.Pointer, A driver.DevicePtr, Atype DataType, lda int32, B driver.DevicePtr, Btype DataType, ldb int32, beta unsafe.Pointer, C driver.DevicePtr, Ctype DataType, ldc int32, computeType ComputeType, algo GemmAlgo) Status
@@ -112,9 +113,10 @@ func loadInternal() (*API, error) {
 			return nil, errors.Wrap(err, "binding cuBLAS symbols")
 		}
 	}
-	// Optional diagnostic helpers (CUDA 11.4+).
+	// Optional diagnostic and workspace helpers (CUDA 11.4+).
 	_, _ = lib.RegisterFuncFallback(&api.cublasGetStatusName, "cublasGetStatusName")
 	_, _ = lib.RegisterFuncFallback(&api.cublasGetStatusString, "cublasGetStatusString")
+	_, _ = lib.RegisterFuncFallback(&api.cublasSetWorkspace, "cublasSetWorkspace_v2")
 	return api, nil
 }
 
@@ -192,6 +194,21 @@ func (a *API) SetStream(h Handle, s driver.Stream) error {
 // SetMathMode sets the cuBLAS math mode on the handle.
 func (a *API) SetMathMode(h Handle, mode MathMode) error {
 	return a.statusErr("cublasSetMathMode", a.cublasSetMathMode(h, mode))
+}
+
+// HasSetWorkspace reports whether cublasSetWorkspace_v2 is available in the loaded cuBLAS library.
+func (a *API) HasSetWorkspace() bool {
+	return a != nil && a.cublasSetWorkspace != nil
+}
+
+// SetWorkspace attaches a user-managed device workspace buffer to the cuBLAS handle
+// (NVIDIA recommends 32 MiB on Hopper/Blackwell for optimal Tensor Core / split-K heuristics).
+// No-op if cublasSetWorkspace_v2 is not present in the loaded library.
+func (a *API) SetWorkspace(h Handle, workspace driver.DevicePtr, sizeBytes uintptr) error {
+	if a.cublasSetWorkspace == nil {
+		return nil
+	}
+	return a.statusErr("cublasSetWorkspace_v2", a.cublasSetWorkspace(h, workspace, sizeBytes))
 }
 
 // GemmEx executes C = alpha * op(A) * op(B) + beta * C in column-major layout.

@@ -18,30 +18,15 @@ import (
 	"github.com/pkg/errors"
 )
 
-// withCuBLASInContext lazily initializes the backend's cuBLAS handle on computeStream and invokes fn
-// while holding b.cublasMu (a cuBLAS handle is not safe for concurrent CPU submission).
-// Caller MUST already be inside b.devCtx.WithContext.
-func (b *Backend) withCuBLASInContext(stream driver.Stream, fn func(api *cublas.API, h cublas.Handle) error) error {
-	b.cublasMu.Lock()
-	defer b.cublasMu.Unlock()
+// cublasWorkspaceBytes is the per-handle cuBLAS/cuBLASLt device workspace size (32 MiB,
+// NVIDIA's recommended minimum for Hopper/Blackwell split-K and Tensor Core heuristics).
+const cublasWorkspaceBytes uintptr = 32 << 20
 
-	if b.cublasAPI == nil {
-		api, err := cublas.Load()
-		if err != nil {
-			return errors.Wrapf(err, "backend %q: loading cuBLAS", BackendName)
-		}
-		h, err := api.Create()
-		if err != nil {
-			return errors.Wrapf(err, "backend %q: creating cuBLAS handle", BackendName)
-		}
-		if err := api.SetStream(h, stream); err != nil {
-			_ = api.Destroy(h)
-			return errors.Wrapf(err, "backend %q: binding cuBLAS stream", BackendName)
-		}
-		b.cublasAPI = api
-		b.cublasHandle = h
-	}
-	return fn(b.cublasAPI, b.cublasHandle)
+// withCuBLASInContext invokes fn on the cuBLAS handle bound to stream's execution lane.
+// Because each execution lane is exclusively owned by one goroutine via b.execLanes, no
+// global cuBLAS mutex is needed. Caller MUST already be inside b.devCtx.WithContext.
+func (b *Backend) withCuBLASInContext(stream driver.Stream, fn func(api *cublas.API, h cublas.Handle) error) error {
+	return b.laneForStream(stream).withCuBLASInContext(fn)
 }
 
 // isIdentityPermIgnoringOnes reports whether permutation perm is equivalent to an identity layout

@@ -17,9 +17,12 @@ const (
 
 // compileOptState holds mutable compilation state shared across registered graphPasses.
 type compileOptState struct {
-	live        []bool
-	isOutput    []bool
-	fusedActMul map[int]compute.ActivationType
+	live              []bool
+	isOutput          []bool
+	fusedActMul       map[int]compute.ActivationType
+	fusedGatedDense   map[int]fusedGatedDenseSpec
+	fusedMultiDense   map[int]fusedMultiDenseSpec
+	multiDenseSkipped map[int]int // skipped member node ID -> lead node ID
 }
 
 // countUses counts live consumers of each node (including closure captures and function outputs).
@@ -69,6 +72,9 @@ func (s *compileOptState) pruneDead(fn *Function) {
 		node := fn.nodes[id]
 		if node.parentNode != nil {
 			mark(node.parentNode.id)
+		}
+		if leadID, ok := s.multiDenseSkipped[id]; ok {
+			mark(leadID)
 		}
 		for _, in := range node.inputs {
 			mark(in.id)
@@ -122,18 +128,23 @@ func runGraphPasses(fn *Function, state *compileOptState) {
 func init() {
 	registerGraphPass(100, &scalarBroadcastFoldPass{})
 	registerGraphPass(90, &fuseActMulPass{})
+	registerGraphPass(85, &fuseSiblingDensePass{})
 	registerGraphPass(80, &fuseLayerNormResidualPass{})
 }
 
-func shapesGuaranteedEqual(a, b shapes.Shape) bool {
-	if !a.Equal(b) {
+// shapesMatchForBinaryFusion reports whether two operands of an already-validated elementwise
+// binary op (Add/Mul) have compatible shapes for fusion (i.e. neither was scalar-folded by
+// ScalarBroadcastFold, and all known dimensions match). Unnamed dynamic dimensions are allowed
+// because compute.StandardOps Add/Mul require identical runtime shapes (and the fused executors
+// also validate runtime shape equality).
+func shapesMatchForBinaryFusion(a, b shapes.Shape) bool {
+	if a.DType != b.DType || a.Rank() != b.Rank() {
 		return false
 	}
-	if a.IsDynamic() {
-		for _, ax := range a.AxisNames {
-			if ax == "" {
-				return false
-			}
+	for i, da := range a.Dimensions {
+		db := b.Dimensions[i]
+		if da >= 0 && db >= 0 && da != db {
+			return false
 		}
 	}
 	return true
@@ -207,7 +218,7 @@ func (*fuseActMulPass) Apply(fn *Function, state *compileOptState) bool {
 			return compute.ActivationNone, false
 		}
 		gate := cand.inputs[0]
-		if !shapesGuaranteedEqual(gate.shape, other.shape) {
+		if !shapesMatchForBinaryFusion(gate.shape, other.shape) {
 			return compute.ActivationNone, false
 		}
 		return p.cfg.Type, true
@@ -274,7 +285,7 @@ func (*fuseLayerNormResidualPass) Apply(fn *Function, state *compileOptState) bo
 			continue
 		}
 		in0, in1 := addNode.inputs[0], addNode.inputs[1]
-		if in0 == in1 || !shapesGuaranteedEqual(in0.shape, in1.shape) || in0.shape.DType != node.shape.DType {
+		if in0 == in1 || !shapesMatchForBinaryFusion(in0.shape, in1.shape) || in0.shape.DType != node.shape.DType {
 			continue
 		}
 		newInputs := make([]*irNode, len(node.inputs)+1)
@@ -305,7 +316,7 @@ func (*fuseLayerNormResidualPass) Apply(fn *Function, state *compileOptState) bo
 		if p.residualMode != layerNormResidualNone {
 			return false
 		}
-		if !shapesGuaranteedEqual(cand.shape, res.shape) {
+		if !shapesMatchForBinaryFusion(cand.shape, res.shape) {
 			return false
 		}
 		return true
@@ -407,6 +418,15 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 			continue
 		}
 		if cf.nodeHasDynamic[step] || node.shape.IsDynamic() || !isPureConstExprOp(node.opType) {
+			continue
+		}
+		if _, isGD := cf.fusedGatedDense[step]; isGD {
+			continue
+		}
+		if _, isMD := cf.fusedMultiDense[step]; isMD {
+			continue
+		}
+		if _, isSkipped := cf.multiDenseSkipped[step]; isSkipped {
 			continue
 		}
 		if node.shape.ByteSize() > maxHoistSingleTensorBytes {
@@ -523,8 +543,10 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 	}
 
 	var hoistedBufs []*Buffer
+	lane := e.backend.acquireExecLane()
+	defer e.backend.releaseExecLane(lane)
 	err := e.backend.devCtx.WithContext(func() error {
-		stream := e.backend.devCtx.ComputeStream()
+		stream := lane.stream
 		var execErr error
 		hoistedBufs, execErr = e.execFuncInContext(hoistCF, nil, nil, nil, deviceNum, stream)
 		if execErr != nil {
@@ -575,6 +597,9 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 		node := cf.nodes[id]
 		if node.parentNode != nil {
 			mark(node.parentNode.id)
+		}
+		if leadID, ok := cf.multiDenseSkipped[id]; ok {
+			mark(leadID)
 		}
 		for _, in := range node.inputs {
 			mark(in.id)

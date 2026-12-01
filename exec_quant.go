@@ -154,7 +154,16 @@ func (e *Executable) execQuantizedGatherInContext(node *irNode, inBufs []*Buffer
 	return err
 }
 
-func (e *Executable) execFusedQuantizedDenseInContext(node *irNode, inBufs []*Buffer, out *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) error {
+func (e *Executable) execFusedQuantizedDenseInContext(
+	node *irNode,
+	inBufs []*Buffer,
+	out *Buffer,
+	xBF16Cached *Buffer,
+	keepXBF16 bool,
+	xBF16Produced **Buffer,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
 	if out.shape.IsZeroSize() {
 		return nil
 	}
@@ -328,7 +337,18 @@ func (e *Executable) execFusedQuantizedDenseInContext(node *irNode, inBufs []*Bu
 			p.activation.Type != compute.ActivationSwiGLU &&
 			(xDTVal == dtypes.Float32 || xDTVal == dtypes.Float16 || xDTVal == dtypes.BFloat16) &&
 			xDTVal == outDTVal {
-			return e.execGGMLDequantGemmInContext(p, xBuf, wBuf, inBufs, out, M, K, N, spec.VPB, spec.BPBW, spec.WBytesPerRow, deviceNum, stream)
+			return e.execGGMLDequantGemmInContext(p, xBuf, wBuf, inBufs, out, xBF16Cached, keepXBF16, xBF16Produced, M, K, N, spec.VPB, spec.BPBW, spec.WBytesPerRow, deviceNum, stream)
+		}
+
+		// DP4A MMVQ fast path for M = 1..15 decode when QuantizedMatmul hint is enabled:
+		// quantizes x[M, K] once into L1-resident Q8_1 blocks (40 bytes / 32 floats) and runs
+		// hardware __dp4a dot products across 4–8 GGML blocks in parallel per warp without
+		// materializing [N, K] dequantized weights in VRAM.
+		dp4aType := p.wGGMLType == compute.GGMLQ4_0 || p.wGGMLType == compute.GGMLQ4_1 ||
+			p.wGGMLType == compute.GGMLQ8_0 || p.wGGMLType == compute.GGMLQ4_K
+		if !p.xHasQuant && !p.outHasQuant && p.quantizedMatmul && dp4aType &&
+			K%32 == 0 && e.backend.devCtx.Info().SupportsDP4A() {
+			return e.execGGMLDP4AMMVQInContext(xPtr, wPtr, biasPtr, outScalePtr, outZPPtr, outPtr, M, K, grid, spec, deviceNum, stream)
 		}
 
 		kernelName := "quant_dense_ggml_float"
@@ -401,6 +421,63 @@ func (e *Executable) execFusedQuantizedDenseInContext(node *irNode, inBufs []*Bu
 	return err
 }
 
+// execGGMLDP4AMMVQInContext quantizes float activations x[M, K] into Q8_1 blocks (40 bytes / 32 elems)
+// and computes Y = x @ dequant(W)^T via hardware __dp4a without materializing [N, K] float weights.
+func (e *Executable) execGGMLDP4AMMVQInContext(
+	xPtr, wPtr, biasPtr, outScalePtr, outZPPtr, outPtr driver.DevicePtr,
+	M, K uint64,
+	outGrid uint32,
+	spec ptx.QuantDenseSpec,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
+	const blockQ8_1Bytes = 40
+	totalQ8Blocks := M * (K / 32)
+	q8Buf, err := e.backend.newExecBufferOnStreamInContextLocked(
+		deviceNum, shapes.Make(dtypes.Uint8, int(totalQ8Blocks*blockQ8_1Bytes)), stream,
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = q8Buf.finalizeOnStreamInContextLocked(stream) }()
+
+	q8Ptr, err := q8Buf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	fnQuant, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, "quant_x_to_q8_1")
+	if err != nil {
+		return err
+	}
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(xPtr))
+	ka.PushUint64(uint64(q8Ptr))
+	ka.PushUint64(totalQ8Blocks)
+	ka.PushUint32(spec.XDT)
+	if err := e.backend.api.LaunchKernel(fnQuant, warpGridForOutputs(totalQ8Blocks), 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr()); err != nil {
+		runtime.KeepAlive(ka)
+		return err
+	}
+	runtime.KeepAlive(ka)
+
+	fnMMVQ, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, "quant_dense_ggml_dp4a_q8_1")
+	if err != nil {
+		return err
+	}
+	ka.Reset()
+	ka.PushUint64(uint64(q8Ptr))
+	ka.PushUint64(uint64(wPtr))
+	ka.PushUint64(uint64(biasPtr))
+	ka.PushUint64(uint64(outScalePtr))
+	ka.PushUint64(uint64(outZPPtr))
+	ka.PushUint64(uint64(outPtr))
+	arena.PushValue(ka, spec)
+	err = e.backend.api.LaunchKernel(fnMMVQ, outGrid, 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
 // execGGMLDequantGemmInContext dequantizes a GGML weight matrix W[N, K] into a stream-ordered
 // temporary float buffer and multiplies X[M, K] @ W^T via cuBLAS Tensor Cores, followed by the
 // fused bias+activation epilogue when needed.
@@ -409,6 +486,9 @@ func (e *Executable) execGGMLDequantGemmInContext(
 	xBuf, wBuf *Buffer,
 	inBufs []*Buffer,
 	out *Buffer,
+	xBF16Cached *Buffer,
+	keepXBF16 bool,
+	xBF16Produced **Buffer,
 	M, K, N uint64,
 	vpb, bpb uint32,
 	wBytesPerRow uint64,
@@ -478,11 +558,19 @@ func (e *Executable) execGGMLDequantGemmInContext(
 	aBuf := xBuf
 	cBuf := out
 	if workDT != dt {
-		aBuf, err = e.convertTempInContext(xBuf, workDT, deviceNum, stream)
-		if err != nil {
-			return err
+		if workDT == dtypes.BFloat16 && xBF16Cached != nil {
+			aBuf = xBF16Cached
+		} else {
+			aBuf, err = e.convertTempInContext(xBuf, workDT, deviceNum, stream)
+			if err != nil {
+				return err
+			}
+			if workDT == dtypes.BFloat16 && keepXBF16 && xBF16Produced != nil {
+				*xBF16Produced = aBuf
+			} else {
+				temps = append(temps, aBuf)
+			}
 		}
-		temps = append(temps, aBuf)
 		if !useBF16TensorCore {
 			cShape := out.shape.Clone()
 			cShape.DType = workDT
@@ -491,6 +579,28 @@ func (e *Executable) execGGMLDequantGemmInContext(
 				return err
 			}
 			temps = append(temps, cBuf)
+		}
+	}
+
+	var biasBuf *Buffer
+	if p.biasIdx >= 0 {
+		biasBuf = inBufs[p.biasIdx]
+	}
+
+	// Fast path: fuse GEMM + bias + ReLU/GELU(approx) in a single cuBLASLt Tensor Core call.
+	if cBuf == out && (biasBuf != nil || p.activation.Type != compute.ActivationNone) {
+		handled, err := e.tryExecCuBLASLtGemmEpilogueInContext(
+			aBuf, wDeq, out, biasBuf,
+			int(M), int(N), int(K),
+			false, true,
+			dtypes.Float32, p.activation.Type,
+			stream,
+		)
+		if err != nil {
+			return err
+		}
+		if handled {
+			return nil
 		}
 	}
 

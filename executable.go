@@ -41,6 +41,11 @@ func (e *Executable) Finalize() {
 				delete(cf.constBufs, id)
 			}
 			cf.constBufs = nil
+			for id, mb := range cf.mergedWeights {
+				_ = mb.Finalize()
+				delete(cf.mergedWeights, id)
+			}
+			cf.mergedWeights = nil
 		}
 		e.allCompiled = nil
 		e.compiledMap = nil
@@ -118,8 +123,10 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 	if b.profiler != nil {
 		profStepsPtr = &profSteps
 	}
+	lane := b.acquireExecLane()
+	defer b.releaseExecLane(lane)
 	execErr := b.devCtx.WithContext(func() error {
-		stream := b.devCtx.ComputeStream()
+		stream := lane.stream
 		var err error
 		outBufs, err = e.execFuncInContextWithProf(e.mainFn, cudaInputs, donate, nil, deviceNum, stream, consumedDonate, profStepsPtr)
 		if err != nil {
@@ -190,8 +197,17 @@ func (e *Executable) execFuncInContextWithProf(
 
 	nodeBufs := make([]*Buffer, len(cf.nodes))
 	owned := make([]bool, len(cf.nodes))
+	var bf16CastCache map[int]*Buffer // ephemeral F32->BF16 casts shared across sibling FusedQuantizedDense calls
+
+	freeCastCache := func() {
+		for id, cb := range bf16CastCache {
+			_ = cb.finalizeOnStreamInContextLocked(stream)
+			delete(bf16CastCache, id)
+		}
+	}
 
 	cleanupOnErr := func() {
+		freeCastCache()
 		for id, buf := range nodeBufs {
 			if buf != nil && owned[id] {
 				_ = buf.finalizeOnStreamInContextLocked(stream)
@@ -265,6 +281,9 @@ func (e *Executable) execFuncInContextWithProf(
 		if node.parentNode != nil || !cf.live[node.id] {
 			continue
 		}
+		if _, skipped := cf.multiDenseSkipped[node.id]; skipped {
+			continue
+		}
 		if node.isCaptured {
 			nodeBufs[node.id] = capturedBufs[node.captureIdx]
 			owned[node.id] = false
@@ -324,6 +343,23 @@ func (e *Executable) execFuncInContextWithProf(
 			owned[node.id] = true
 
 		case isBinaryElementwiseOp(node.opType):
+			if gdSpec, isGD := cf.fusedGatedDense[node.id]; isGD {
+				xBuf := nodeBufs[node.inputs[0].id]
+				outShape := makeDenseOutShape(xBuf.shape, gdSpec.halfDim)
+				outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				if err != nil {
+					cleanupOnErr()
+					return nil, err
+				}
+				if err = e.execFusedGatedDenseInContext(gdSpec, xBuf, cf.mergedWeights[node.id], outBuf, deviceNum, stream); err != nil {
+					_ = outBuf.finalizeOnStreamInContextLocked(stream)
+					cleanupOnErr()
+					return nil, err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+				break
+			}
 			inBufs := gatherInputs(node)
 			outShape, sErr := nodeOutShape(step, node, inBufs)
 			if sErr != nil {
@@ -1274,6 +1310,42 @@ func (e *Executable) execFuncInContextWithProf(
 			owned[node.id] = true
 
 		case node.opType == compute.OpTypeFusedDense:
+			if mdSpec, isMD := cf.fusedMultiDense[node.id]; isMD {
+				xBuf := nodeBufs[node.inputs[0].id]
+				count := len(mdSpec.memberIDs)
+				var biasBufs []*Buffer
+				if mdSpec.hasBias {
+					biasBufs = make([]*Buffer, count)
+					for i := range count {
+						biasBufs[i] = nodeBufs[node.inputs[1+count+i].id]
+					}
+				}
+				outBufs := make([]*Buffer, count)
+				for i, nOut := range mdSpec.memberDims {
+					outShape := makeDenseOutShape(xBuf.shape, nOut)
+					ob, aErr := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+					if aErr != nil {
+						for j := range i {
+							_ = outBufs[j].finalizeOnStreamInContextLocked(stream)
+						}
+						cleanupOnErr()
+						return nil, aErr
+					}
+					outBufs[i] = ob
+				}
+				if err = e.execFusedMultiDenseInContext(mdSpec, xBuf, cf.mergedWeights[node.id], biasBufs, outBufs, deviceNum, stream); err != nil {
+					for _, ob := range outBufs {
+						_ = ob.finalizeOnStreamInContextLocked(stream)
+					}
+					cleanupOnErr()
+					return nil, err
+				}
+				for i, memID := range mdSpec.memberIDs {
+					nodeBufs[memID] = outBufs[i]
+					owned[memID] = true
+				}
+				break
+			}
 			inBufs := gatherInputs(node)
 			outShape, sErr := nodeOutShape(step, node, inBufs)
 			if sErr != nil {
@@ -1369,10 +1441,25 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, err
 			}
-			if err = e.execFusedQuantizedDenseInContext(node, inBufs, outBuf, deviceNum, stream); err != nil {
+			xNodeID := node.inputs[0].id
+			var xBF16Cached *Buffer
+			if bf16CastCache != nil {
+				xBF16Cached = bf16CastCache[xNodeID]
+			}
+			var xBF16Produced *Buffer
+			if err = e.execFusedQuantizedDenseInContext(node, inBufs, outBuf, xBF16Cached, cf.lastUse[xNodeID] > step, &xBF16Produced, deviceNum, stream); err != nil {
+				if xBF16Produced != nil {
+					_ = xBF16Produced.finalizeOnStreamInContextLocked(stream)
+				}
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
+			}
+			if xBF16Produced != nil {
+				if bf16CastCache == nil {
+					bf16CastCache = make(map[int]*Buffer)
+				}
+				bf16CastCache[xNodeID] = xBF16Produced
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
@@ -1408,9 +1495,15 @@ func (e *Executable) execFuncInContextWithProf(
 
 		// Eagerly release intermediate buffers whose last consumer was this step.
 		for _, in := range node.inputs {
-			if owned[in.id] && !cf.isOutput[in.id] && cf.lastUse[in.id] == step && nodeBufs[in.id] != nil {
-				_ = nodeBufs[in.id].finalizeOnStreamInContextLocked(stream)
-				nodeBufs[in.id] = nil
+			if cf.lastUse[in.id] == step {
+				if cb, ok := bf16CastCache[in.id]; ok {
+					_ = cb.finalizeOnStreamInContextLocked(stream)
+					delete(bf16CastCache, in.id)
+				}
+				if owned[in.id] && !cf.isOutput[in.id] && nodeBufs[in.id] != nil {
+					_ = nodeBufs[in.id].finalizeOnStreamInContextLocked(stream)
+					nodeBufs[in.id] = nil
+				}
 			}
 		}
 		for _, capList := range node.closureCaptures {
@@ -1422,6 +1515,7 @@ func (e *Executable) execFuncInContextWithProf(
 			}
 		}
 	}
+	freeCastCache()
 
 	// Assemble independently-owned output buffers (zero-copy ref-counted aliases when shared).
 	outputs := make([]*Buffer, len(cf.outputIDs))
