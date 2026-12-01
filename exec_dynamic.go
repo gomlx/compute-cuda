@@ -75,6 +75,7 @@ func resolveConcreteShape(node *irNode, inBufs []*Buffer) (shapes.Shape, error) 
 		node.opType == compute.OpTypeBatchNormForInference,
 		node.opType == compute.OpTypeFusedSoftmax,
 		node.opType == compute.OpTypeFusedLayerNorm,
+		node.opType == compute.OpTypeFusedRoPE,
 		node.opType == compute.OpTypeFusedScaledDotProductAttention:
 		s := inBufs[0].shape.Clone()
 		s.DType = node.shape.DType

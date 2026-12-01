@@ -39,3 +39,17 @@ type SDPASpec struct {
 	HasBias         uint32
 	HasSeqLens      uint32
 }
+
+// RoPESpec matches struct RoPESpec in kernels/gomlx/fused.cu (176 bytes, 8-byte aligned).
+type RoPESpec struct {
+	OuterDims     [MaxBroadcastRank]uint64
+	CosRowStrides [MaxBroadcastRank]uint64
+	TotalRows     uint64
+	HeadDim       uint64
+	DimStart      uint64
+	RotaryHalfDim uint64
+	OuterRank     uint32
+	Interleaved   uint32
+	Inverse       uint32
+	CosIsF32      uint32
+}

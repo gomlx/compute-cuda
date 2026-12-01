@@ -17,8 +17,8 @@ All measurements below were collected on **NVIDIA GeForce RTX 5090 (`sm_120`, 31
 | `baai-bge-small-en-v1.5` | FP32 | `183.8 ms` | **`117.3 ms`** | 1.6× |
 | `bge-base-en-v1.5-gguf` | `Q4_0` | `285.0 ms` | **`50.6–76.9 ms`** | 3.7–5.6× |
 | `minilm-l6-v2-gguf` (13 quants) | `Q2_K`..`Q8_0` | — | **`27–31 ms`** each | — |
-| `qwen3.5-4b` (32-tok decode) | BF16 | `14.2 s` | **`4.1–4.2 s`** (~73 tok/s) | **3.4×** |
-| `gemma4-e4b` (32-tok decode) | BF16 | `22.2 s` | **`6.1–7.1 s`** (~48 tok/s) | **3.1–3.6×** |
+| `qwen3.5-4b` (32-tok decode) | BF16 | `14.2 s` | **`3.4 s`** (~93 tok/s) | **4.2×** |
+| `gemma4-e4b` (32-tok decode) | BF16 | `22.2 s` | **`3.3 s`** (~88–97 tok/s) | **6.7×** |
 | `kalm-gemma3-12b` | BF16 | `1.7 s` | **`554 ms`** | **3.1×** |
 
 ### MS MARCO GGUF Batch Embedding Benchmark (Warmed-Up Steady-State)
@@ -196,7 +196,7 @@ After all optimizations above, `GOMLX_OP_PROFILE` on `bge-base-en-v1.5.Q4_0.gguf
 
 ---
 
-## 5. Gemma-4 E2B BF16 Transformer Optimizations (`309 → 513 passages/s`)
+## 5. Gemma-4 E2B BF16 Transformer Optimizations (`309 → 535 passages/s`)
 
 Benchmark workload on RTX 5090 (`sm_120`):
 ```bash
@@ -211,26 +211,28 @@ GOEXPERIMENT=simd GOMLX_BACKEND=cuda go run github.com/gomlx/go-huggingface/exam
 | Initial (`cuda`, pre-RMSNorm) | `309` | `~32.4s` | `~2.5s` | Decomposed RMSNorm, scalar GQA SDPA, unfused GeGLU, scalar elementwise/strided ops |
 | + Fused `RMSNorm` (`FusedLayerNormConfig`) | `368` | `27.1s` | `2.5s` | Eliminated decomposed RMSNorm subgraphs (`-20.6 ms/batch`) |
 | + GQA cuBLAS SDPA + Vec LayerNorm + GeGLU Fusion + Vec Binary + Const Hoisting | `493` | `20.3s` | `2.3s` | 8:1 GQA Tensor Core SDPA (`307→71µs`), warp/block vec LayerNorm (`30→16µs`), `fused_act_mul`, vec binary/scalar |
-| + Switch Hoisting + `tanh.approx.f32` + Vec `strided_copy_b16` + 1 MiB Hoist Cap + In-Place LayerNorm | **`513`** *(steady `525`)* | **`19.5s`** | **`2.3s`** | 128-bit `Slice`/`Broadcast`/`Concat` (`2.4–3.1×`), 100% static RoPE/mask hoisting, `FusedDense` now **81.8%** of GPU time |
-| Reference: `xla:cuda` | `559` | `17.9s` | `~90s` | Warmed-up XLA JIT (`cuda` reaches **92%** of XLA steady-state, **4.7× faster** end-to-end incl. warmup) |
+| + Switch Hoisting + `tanh.approx.f32` + Vec `strided_copy_b16` + 1 MiB Hoist Cap + In-Place LayerNorm | `513` *(steady `525`)* | `19.5s` | `2.3s` | 128-bit `Slice`/`Broadcast`/`Concat` (`2.4–3.1×`), 100% static RoPE/mask hoisting, `FusedDense` at 81.8% of GPU time |
+| + Residual-Add LayerNorm/RMSNorm Fusion + `FusedRoPE` (`-dynamic=false`) | **`535`** *(steady `545`)* | **`18.7s`** | **`2.2s`** | Eliminated all 105 residual `Add`s and ~450 decomposed RoPE kernels/batch (`FusedRoPE` `9.4µs` avg; `FusedDense` now **85.2%** of GPU time) |
+| + Residual-Add LayerNorm/RMSNorm Fusion + `FusedRoPE` (`-dynamic=true`) | **`505`** *(steady `515`)* | **`19.8s`** | **`2.3s`** | Single dynamic graph for all 11 shapes |
+| Reference: `xla:cuda` (`-dynamic=false`) | `559` | `17.9s` | `~90s` | Warmed-up XLA JIT (`cuda` reaches **95.7%** of XLA steady-state, **5.1× faster** end-to-end incl. warmup) |
 
-*(Side effect on LLM decode in `go-huggingface/modeltests`: `gemma4-e4b` inference dropped `7.1s → 3.7s` at `81.4 tok/s`, and `qwen3.5-4b` dropped `4.2s → 3.5s` with `288/288` exact token match.)*
+*(Side effect on LLM decode in `go-huggingface/modeltests`: `gemma4-e4b` inference dropped `22.2s → 7.1s → 3.7s → 3.3s` at up to `97.0 tok/s` with improved BF16 precision from FP32 `cos`/`sin` tables, and `qwen3.5-4b` dropped `14.2s → 4.2s → 3.4s` with `288/288` exact token match.)*
 
-### Final `GOMLX_OP_PROFILE` on `google/gemma-4-E2B-it` (`bucket=4192`, 17 runs, `94.55 ms/run` profiled)
+### Final `GOMLX_OP_PROFILE` on `google/gemma-4-E2B-it` (`bucket=4192`, 17 runs, `90.54 ms/run` profiled, `-num_embedders=1`)
 
 | OpType | Calls / 17 runs | Total (ms) | Avg (µs) | Share |
 |---|---:|---:|---:|---:|
-| `FusedDense` | 4692 | `1314.78` | `280.2` | **81.8%** |
-| `Mul` *(incl. fused GeGLU)* | 5253 | `102.78` | `19.6` | **6.4%** |
-| `FusedLayerNorm` | 4114 | `65.89` | `16.0` | **4.1%** |
-| `FusedScaledDotProductAttention` | 595 | `44.06` | `74.0` | **2.7%** |
-| `Add` | 2652 | `25.44` | `9.6` | **1.6%** |
-| `Slice` / `BroadcastInDim` / `Concatenate` | 4766 | `29.75` | `5.6–9.0` | **1.9%** |
-| Everything else | — | `~24.6` | — | **1.5%** |
+| `FusedDense` | 4692 | `1312.06` | `279.6` | **85.2%** |
+| `Mul` *(incl. fused GeGLU)* | 1853 | `83.88` | `45.3` | **5.4%** |
+| `FusedLayerNorm` *(incl. fused residual-add)* | 4114 | `69.36` | `16.9` | **4.5%** |
+| `FusedScaledDotProductAttention` | 595 | `42.54` | `71.5` | **2.8%** |
+| `FusedRoPE` | 850 | `7.98` | `9.4` | **0.5%** |
+| `Gather` | 51 | `7.53` | `147.6` | **0.5%** |
+| Everything else (`LogicalAnd`, `Reshape`, `Slice`, `LessThan`, …) | — | `15.86` | — | **1.0%** |
 
-*Note: `FusedActivation`, `Iota`, `Cos`, `Sin`, `Pow`, `Div`, `GreaterOrEqual`, and `Pad` dropped to **0 calls** per batch.*
+*Note: `Add`, `BroadcastInDim`, `FusedActivation`, `Iota`, `Cos`, `Sin`, `Pow`, `Div`, `GreaterOrEqual`, and `Pad` all dropped to **0 calls** per batch; `Concatenate` and `Sub` dropped to **1 call** per batch.*
 
-### Follow-Up: Priority-Ordered `graphPass` Registry & Residual-Add + LayerNorm/RMSNorm Fusion
+### Follow-Up 1: Priority-Ordered `graphPass` Registry & Residual-Add + LayerNorm/RMSNorm Fusion
 
 Introduced a priority-ordered compile-time IR pass registry (`registerGraphPass` / `runGraphPasses` in `compile_opt.go`, modeled after `gobackend/optimization.go`):
 
@@ -240,3 +242,19 @@ Introduced a priority-ordered compile-time IR pass registry (`registerGraphPass`
    - **Pre-norm (`residualMode=1`):** Fuses single-consumer equal-shaped `Add(a, b)` → `FusedLayerNorm` (BERT/BGE, both LayerNorm and RMSNorm).
    - **Post-norm (`residualMode=2`):** Fuses single-consumer `FusedLayerNorm(x)` → `Add(residual, ln)` (Gemma-2/3/4 post-attention, post-FFN, and PLE blocks).
    - Eliminates all **105 residual `Add` launches/batch** on `google/gemma-4-E2B-it` (`Add`: `2652 → 850` calls / 17 runs, `25.44 → 5.12 ms`; combined `Add + FusedLayerNorm` `91.33 → 77.13 ms`, **`-0.84 ms/run`**).
+
+### Follow-Up 2: `FusedRoPE` (`OpTypeFusedRoPE` + `FusedRoPEConfig`)
+
+Added a first-class `FusedRoPE(x, cos, sin, FusedRoPEConfig)` backend operation across `compute`, `compute-cuda`, and `gomlx`:
+- **128-Bit Vectorized & General CUDA Kernels (`exec_rope.go`, `kernels/gomlx/fused.cu`, `internal/ptx/fused_specs.go`):**
+  - `fused_rope_vec4_f32` (4 pairs/thread via `float4`) and `fused_rope_vec8_{f16,bf16}` (8 pairs/thread via `uint4`) for full split-half RoPE (Llama, Gemma, Qwen, Mistral, Phi), with host-side outer-axis collapsing + leading broadcast stripping and in-place input reuse.
+  - General fallback kernels (`fused_rope_{f32,f64,f16,bf16}`) supporting interleaved pairing, `DimStart` + partial RoPE pass-through (Qwen3.5), `Inverse` (single-kernel autodiff VJP), dynamic shapes, and `Float32` `cos`/`sin` tables for `Float16`/`BFloat16` activations (eliminating BF16 angle quantization and 2 `ConvertDType` ops).
+- **Microbenchmark (`backendtest.BenchmarkRoPE`):**
+
+| Shape / DType | `cuda` Decomposed | `cuda` Fused | `cuda` Speedup | `go` Decomposed | `go` Fused | `go` Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `BSHD 16×64×8×128 F32` | `33.8 µs` | **`9.50 µs`** | **3.56×** | `1.03 ms` | **`266 µs`** | **3.88×** |
+| `BSHD 64×64×8×256 BF16` | `54.6 µs` | **`14.3 µs`** | **3.81×** | `8.23 ms` | **`1.31 ms`** | **6.27×** |
+| `BHSD 16×8×64×128 F32` | `33.2 µs` | **`9.87 µs`** | **3.36×** | `423 µs` | **`223 µs`** | **1.90×** |
+
+- **End-to-End Impact on `google/gemma-4-E2B-it`:** Replaced ~450 decomposed RoPE kernels/batch (`Slice`, `BroadcastInDim`, 4×`Mul`, `Sub`, `Add`, `Concatenate`) with 50 `FusedRoPE` launches averaging **`9.4 µs`** (`7.98 ms` total across 17 runs, `0.5%` of GPU time), reducing total profiled GPU time from `94.55 → 90.54 ms/run` (`-4.01 ms/run` combined with residual-add fusion) and lifting throughput to **`535 passages/s`** (`545` steady, **95.7% of `xla:cuda`**).

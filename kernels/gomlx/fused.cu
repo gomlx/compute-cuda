@@ -1918,3 +1918,274 @@ DEFINE_TOPK(u8, uint8_t, 0)
 DEFINE_TOPK(u16, uint16_t, 0)
 DEFINE_TOPK(u32, uint32_t, 0)
 DEFINE_TOPK(u64, uint64_t, 0)
+
+// ============================================================================
+// 7. FusedRoPE (split-half & interleaved, partial RoPE, inverse, FP32/FP64/FP16/BF16)
+// ============================================================================
+
+struct RoPESpec {
+    uint64_t outer_dims[MAX_BCAST_RANK];
+    uint64_t cos_row_strides[MAX_BCAST_RANK];
+    uint64_t total_rows;
+    uint64_t head_dim;
+    uint64_t dim_start;
+    uint64_t rotary_half_dim;
+    uint32_t outer_rank;
+    uint32_t interleaved;
+    uint32_t inverse;
+    uint32_t cos_is_f32;
+};
+
+__device__ __forceinline__ uint64_t decode_rope_cos_row(uint64_t row, const RoPESpec& spec) {
+    uint64_t cos_row = 0;
+    if (spec.outer_rank == 0U) {
+        return 0;
+    }
+    if (row <= 0xFFFFFFFFULL) {
+        uint32_t rem = static_cast<uint32_t>(row);
+        for (int d = static_cast<int>(spec.outer_rank) - 1; d > 0; --d) {
+            uint32_t dim = static_cast<uint32_t>(spec.outer_dims[d]);
+            uint32_t coord = rem % dim;
+            rem /= dim;
+            cos_row += static_cast<uint64_t>(coord) * spec.cos_row_strides[d];
+        }
+        uint32_t dim0 = static_cast<uint32_t>(spec.outer_dims[0]);
+        uint32_t coord0 = rem % dim0;
+        cos_row += static_cast<uint64_t>(coord0) * spec.cos_row_strides[0];
+        return cos_row;
+    }
+    uint64_t rem = row;
+    for (int d = static_cast<int>(spec.outer_rank) - 1; d > 0; --d) {
+        uint64_t dim = spec.outer_dims[d];
+        uint64_t coord = rem % dim;
+        rem /= dim;
+        cos_row += coord * spec.cos_row_strides[d];
+    }
+    uint64_t coord0 = rem % spec.outer_dims[0];
+    cos_row += coord0 * spec.cos_row_strides[0];
+    return cos_row;
+}
+
+template <typename T, typename Acc, bool IsF16, bool IsBF16>
+__device__ __forceinline__ void rope_general_impl(
+    const T* x, const void* cos_raw, const void* sin_raw, T* out, RoPESpec spec
+) {
+    const uint64_t head_dim = spec.head_dim;
+    const uint64_t half_dim = spec.rotary_half_dim;
+    const uint64_t dim_start = spec.dim_start;
+    const uint64_t work_per_row = head_dim - half_dim;
+    const uint64_t total_work = spec.total_rows * work_per_row;
+    const bool in_place = (x == out);
+
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (; idx < total_work; idx += stride) {
+        uint64_t row = idx / work_per_row;
+        uint64_t w = idx % work_per_row;
+        uint64_t row_base = row * head_dim;
+
+        if (w < dim_start) {
+            if (!in_place) {
+                out[row_base + w] = x[row_base + w];
+            }
+            continue;
+        }
+        uint64_t j = w - dim_start;
+        if (j < half_dim) {
+            uint64_t cos_row = decode_rope_cos_row(row, spec);
+            uint64_t cs_idx = cos_row * half_dim + j;
+            uint64_t idx1, idx2;
+            if (spec.interleaved) {
+                idx1 = row_base + dim_start + (j << 1);
+                idx2 = idx1 + 1ULL;
+            } else {
+                idx1 = row_base + dim_start + j;
+                idx2 = idx1 + half_dim;
+            }
+            Acc x1 = load_norm_val<T, Acc, IsF16, IsBF16>(x, idx1);
+            Acc x2 = load_norm_val<T, Acc, IsF16, IsBF16>(x, idx2);
+            Acc c, s;
+            if ((IsF16 || IsBF16) && spec.cos_is_f32) {
+                c = static_cast<Acc>(reinterpret_cast<const float*>(cos_raw)[cs_idx]);
+                s = static_cast<Acc>(reinterpret_cast<const float*>(sin_raw)[cs_idx]);
+            } else {
+                c = load_norm_val<T, Acc, IsF16, IsBF16>(reinterpret_cast<const T*>(cos_raw), cs_idx);
+                s = load_norm_val<T, Acc, IsF16, IsBF16>(reinterpret_cast<const T*>(sin_raw), cs_idx);
+            }
+            if (spec.inverse) {
+                s = -s;
+            }
+            Acc y1 = x1 * c - x2 * s;
+            Acc y2 = x1 * s + x2 * c;
+            store_norm_val<T, Acc, IsF16, IsBF16>(out, idx1, y1);
+            store_norm_val<T, Acc, IsF16, IsBF16>(out, idx2, y2);
+        } else {
+            if (!in_place) {
+                uint64_t col = w + half_dim;
+                out[row_base + col] = x[row_base + col];
+            }
+        }
+    }
+}
+
+extern "C" __global__ void fused_rope_f32(
+    const float* x, const void* cos_raw, const void* sin_raw, float* out, RoPESpec spec
+) {
+    rope_general_impl<float, float, false, false>(x, cos_raw, sin_raw, out, spec);
+}
+
+extern "C" __global__ void fused_rope_f64(
+    const double* x, const void* cos_raw, const void* sin_raw, double* out, RoPESpec spec
+) {
+    rope_general_impl<double, double, false, false>(x, cos_raw, sin_raw, out, spec);
+}
+
+extern "C" __global__ void fused_rope_f16(
+    const uint16_t* x, const void* cos_raw, const void* sin_raw, uint16_t* out, RoPESpec spec
+) {
+    rope_general_impl<uint16_t, float, true, false>(x, cos_raw, sin_raw, out, spec);
+}
+
+extern "C" __global__ void fused_rope_bf16(
+    const uint16_t* x, const void* cos_raw, const void* sin_raw, uint16_t* out, RoPESpec spec
+) {
+    rope_general_impl<uint16_t, float, false, true>(x, cos_raw, sin_raw, out, spec);
+}
+
+// 128-bit vectorized split-half RoPE for full headDim (dim_start==0, 2*half_dim==head_dim, half_dim%4==0).
+extern "C" __global__ void fused_rope_vec4_f32(
+    const float* x, const float* __restrict__ cos_tbl, const float* __restrict__ sin_tbl,
+    float* out, RoPESpec spec
+) {
+    const uint64_t half_dim = spec.rotary_half_dim;
+    const uint64_t head_dim = spec.head_dim;
+    const uint64_t half_vecs = half_dim >> 2;
+    const uint64_t total_work = spec.total_rows * half_vecs;
+    const float sgn = spec.inverse ? -1.0f : 1.0f;
+
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (; idx < total_work; idx += stride) {
+        uint64_t row = idx / half_vecs;
+        uint64_t v = idx % half_vecs;
+        uint64_t cos_row = decode_rope_cos_row(row, spec);
+        uint64_t row_base = row * head_dim + (v << 2);
+        uint64_t cs_base = cos_row * half_dim + (v << 2);
+
+        float4 x1 = *reinterpret_cast<const float4*>(x + row_base);
+        float4 x2 = *reinterpret_cast<const float4*>(x + row_base + half_dim);
+        float4 c  = *reinterpret_cast<const float4*>(cos_tbl + cs_base);
+        float4 s  = *reinterpret_cast<const float4*>(sin_tbl + cs_base);
+        s.x *= sgn; s.y *= sgn; s.z *= sgn; s.w *= sgn;
+
+        float4 y1, y2;
+        y1.x = x1.x * c.x - x2.x * s.x;
+        y1.y = x1.y * c.y - x2.y * s.y;
+        y1.z = x1.z * c.z - x2.z * s.z;
+        y1.w = x1.w * c.w - x2.w * s.w;
+        y2.x = x1.x * s.x + x2.x * c.x;
+        y2.y = x1.y * s.y + x2.y * c.y;
+        y2.z = x1.z * s.z + x2.z * c.z;
+        y2.w = x1.w * s.w + x2.w * c.w;
+
+        *reinterpret_cast<float4*>(out + row_base) = y1;
+        *reinterpret_cast<float4*>(out + row_base + half_dim) = y2;
+    }
+}
+
+template <bool IsF16>
+__device__ __forceinline__ float rope_half_to_f32(uint16_t h) {
+    return IsF16 ? f16_to_f32(h) : bf16_to_f32(h);
+}
+
+template <bool IsF16>
+__device__ __forceinline__ uint16_t rope_f32_to_half(float v) {
+    return IsF16 ? f32_to_f16(v) : f32_to_bf16(v);
+}
+
+// 128-bit vectorized split-half RoPE for F16/BF16 (8 pairs per thread, half_dim%8==0).
+template <bool IsF16>
+__device__ __forceinline__ void rope_vec8_half_impl(
+    const uint16_t* x, const void* cos_raw, const void* sin_raw, uint16_t* out, RoPESpec spec
+) {
+    const uint64_t half_dim = spec.rotary_half_dim;
+    const uint64_t head_dim = spec.head_dim;
+    const uint64_t half_vecs = half_dim >> 3;
+    const uint64_t total_work = spec.total_rows * half_vecs;
+    const float sgn = spec.inverse ? -1.0f : 1.0f;
+
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (; idx < total_work; idx += stride) {
+        uint64_t row = idx / half_vecs;
+        uint64_t v = idx % half_vecs;
+        uint64_t cos_row = decode_rope_cos_row(row, spec);
+        uint64_t row_base = row * head_dim + (v << 3);
+        uint64_t cs_base = cos_row * half_dim + (v << 3);
+
+        uint4 x1_v = *reinterpret_cast<const uint4*>(x + row_base);
+        uint4 x2_v = *reinterpret_cast<const uint4*>(x + row_base + half_dim);
+        uint32_t x1_w[4] = {x1_v.x, x1_v.y, x1_v.z, x1_v.w};
+        uint32_t x2_w[4] = {x2_v.x, x2_v.y, x2_v.z, x2_v.w};
+
+        float cf[8], sf[8];
+        if (spec.cos_is_f32) {
+            const float* cp = reinterpret_cast<const float*>(cos_raw) + cs_base;
+            const float* sp = reinterpret_cast<const float*>(sin_raw) + cs_base;
+            float4 c0 = *reinterpret_cast<const float4*>(cp);
+            float4 c1 = *reinterpret_cast<const float4*>(cp + 4);
+            float4 s0 = *reinterpret_cast<const float4*>(sp);
+            float4 s1 = *reinterpret_cast<const float4*>(sp + 4);
+            cf[0] = c0.x; cf[1] = c0.y; cf[2] = c0.z; cf[3] = c0.w;
+            cf[4] = c1.x; cf[5] = c1.y; cf[6] = c1.z; cf[7] = c1.w;
+            sf[0] = s0.x * sgn; sf[1] = s0.y * sgn; sf[2] = s0.z * sgn; sf[3] = s0.w * sgn;
+            sf[4] = s1.x * sgn; sf[5] = s1.y * sgn; sf[6] = s1.z * sgn; sf[7] = s1.w * sgn;
+        } else {
+            uint4 cv = *reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(cos_raw) + cs_base);
+            uint4 sv = *reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(sin_raw) + cs_base);
+            uint32_t cw[4] = {cv.x, cv.y, cv.z, cv.w};
+            uint32_t sw[4] = {sv.x, sv.y, sv.z, sv.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                cf[2*i]     = rope_half_to_f32<IsF16>(static_cast<uint16_t>(cw[i] & 0xFFFFU));
+                cf[2*i + 1] = rope_half_to_f32<IsF16>(static_cast<uint16_t>(cw[i] >> 16));
+                sf[2*i]     = rope_half_to_f32<IsF16>(static_cast<uint16_t>(sw[i] & 0xFFFFU)) * sgn;
+                sf[2*i + 1] = rope_half_to_f32<IsF16>(static_cast<uint16_t>(sw[i] >> 16)) * sgn;
+            }
+        }
+
+        uint32_t y1_w[4], y2_w[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float a1 = rope_half_to_f32<IsF16>(static_cast<uint16_t>(x1_w[i] & 0xFFFFU));
+            float a2 = rope_half_to_f32<IsF16>(static_cast<uint16_t>(x2_w[i] & 0xFFFFU));
+            float b1 = rope_half_to_f32<IsF16>(static_cast<uint16_t>(x1_w[i] >> 16));
+            float b2 = rope_half_to_f32<IsF16>(static_cast<uint16_t>(x2_w[i] >> 16));
+
+            uint16_t o1_lo = rope_f32_to_half<IsF16>(a1 * cf[2*i] - a2 * sf[2*i]);
+            uint16_t o2_lo = rope_f32_to_half<IsF16>(a1 * sf[2*i] + a2 * cf[2*i]);
+            uint16_t o1_hi = rope_f32_to_half<IsF16>(b1 * cf[2*i + 1] - b2 * sf[2*i + 1]);
+            uint16_t o2_hi = rope_f32_to_half<IsF16>(b1 * sf[2*i + 1] + b2 * cf[2*i + 1]);
+
+            y1_w[i] = static_cast<uint32_t>(o1_lo) | (static_cast<uint32_t>(o1_hi) << 16);
+            y2_w[i] = static_cast<uint32_t>(o2_lo) | (static_cast<uint32_t>(o2_hi) << 16);
+        }
+
+        uint4 y1_v = make_uint4(y1_w[0], y1_w[1], y1_w[2], y1_w[3]);
+        uint4 y2_v = make_uint4(y2_w[0], y2_w[1], y2_w[2], y2_w[3]);
+        *reinterpret_cast<uint4*>(out + row_base) = y1_v;
+        *reinterpret_cast<uint4*>(out + row_base + half_dim) = y2_v;
+    }
+}
+
+extern "C" __global__ void fused_rope_vec8_f16(
+    const uint16_t* x, const void* cos_raw, const void* sin_raw, uint16_t* out, RoPESpec spec
+) {
+    rope_vec8_half_impl<true>(x, cos_raw, sin_raw, out, spec);
+}
+
+extern "C" __global__ void fused_rope_vec8_bf16(
+    const uint16_t* x, const void* cos_raw, const void* sin_raw, uint16_t* out, RoPESpec spec
+) {
+    rope_vec8_half_impl<false>(x, cos_raw, sin_raw, out, spec);
+}

@@ -1246,6 +1246,33 @@ func (e *Executable) execFuncInContextWithProf(
 			}
 			e.assignMultiOutputs(cf, node, outs, nodeBufs, owned, stream)
 
+		case node.opType == compute.OpTypeFusedRoPE:
+			inBufs := gatherInputs(node)
+			outShape, sErr := nodeOutShape(step, node, inBufs)
+			if sErr != nil {
+				cleanupOnErr()
+				return nil, sErr
+			}
+			outBuf := tryReuseInputLocked(step, outShape, node.inputs[0])
+			inBufs[0] = nodeBufs[node.inputs[0].id]
+			if outBuf != nil && inBufs[0] == nil {
+				inBufs[0] = outBuf
+			}
+			if outBuf == nil {
+				outBuf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				if err != nil {
+					cleanupOnErr()
+					return nil, err
+				}
+			}
+			if err = e.execFusedRoPEInContext(node, inBufs[0], inBufs[1], inBufs[2], outBuf, stream); err != nil {
+				_ = outBuf.finalizeOnStreamInContextLocked(stream)
+				cleanupOnErr()
+				return nil, err
+			}
+			nodeBufs[node.id] = outBuf
+			owned[node.id] = true
+
 		case node.opType == compute.OpTypeFusedDense:
 			inBufs := gatherInputs(node)
 			outShape, sErr := nodeOutShape(step, node, inBufs)

@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/gomlx/compute"
+	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapeinference"
 	"github.com/gomlx/compute/shapes"
@@ -97,6 +98,13 @@ type fusedTopKParams struct {
 	k        int
 	axis     int
 	smallest bool
+}
+
+type fusedRoPEParams struct {
+	seqAxis     int
+	dimStart    int
+	interleaved bool
+	inverse     bool
 }
 
 // FusedActivation applies the configured activation function (including SwiGLU).
@@ -836,4 +844,48 @@ func (f *Function) FusedTopK(operand compute.Value, k int, cfg compute.FusedTopK
 		smallest: cfg.Smallest,
 	})
 	return projs[0], projs[1], nil
+}
+
+// FusedRoPE applies Rotary Position Embeddings to x using pre-computed cos and sin tables.
+func (f *Function) FusedRoPE(x, cos, sin compute.Value, config compute.FusedRoPEConfig) (compute.Value, error) {
+	if err := f.checkWritable("FusedRoPE"); err != nil {
+		return nil, err
+	}
+	xn, err := f.unwrapNode(x, "FusedRoPE(x)")
+	if err != nil {
+		return nil, err
+	}
+	cosn, err := f.unwrapNode(cos, "FusedRoPE(cos)")
+	if err != nil {
+		return nil, err
+	}
+	sinn, err := f.unwrapNode(sin, "FusedRoPE(sin)")
+	if err != nil {
+		return nil, err
+	}
+	if !isFusedFloatDType(xn.shape.DType) {
+		return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedRoPE unsupported dtype %s", BackendName, xn.shape.DType)
+	}
+	outShape, err := shapeinference.FusedRoPE(xn.shape, cosn.shape, sinn.shape, config)
+	if err != nil {
+		return nil, err
+	}
+	if xn.shape.Rank()-1 > ptx.MaxBroadcastRank {
+		return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedRoPE outer rank %d exceeds max %d", BackendName, xn.shape.Rank()-1, ptx.MaxBroadcastRank)
+	}
+	seqAxis := config.SeqAxis
+	if seqAxis < 0 {
+		seqAxis += xn.shape.Rank()
+	}
+	return f.addNode(&irNode{
+		opType: compute.OpTypeFusedRoPE,
+		shape:  outShape,
+		inputs: []*irNode{xn, cosn, sinn},
+		data: fusedRoPEParams{
+			seqAxis:     seqAxis,
+			dimStart:    config.DimStart,
+			interleaved: config.Interleaved,
+			inverse:     config.Inverse,
+		},
+	}), nil
 }

@@ -379,7 +379,8 @@ func isPureConstExprOp(op compute.OpType) bool {
 		compute.OpTypeCumMax,
 		compute.OpTypeFusedActivation,
 		compute.OpTypeFusedSoftmax,
-		compute.OpTypeFusedLayerNorm:
+		compute.OpTypeFusedLayerNorm,
+		compute.OpTypeFusedRoPE:
 		return true
 	}
 	return false
