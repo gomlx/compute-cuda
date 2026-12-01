@@ -22,6 +22,7 @@ func alignUp256(n uintptr) uintptr {
 type arenaFreeBlock struct {
 	offset uintptr
 	size   uintptr
+	stream driver.Stream
 }
 
 // graphCaptureArena sub-allocates 256-byte aligned slices out of a lane's pre-allocated
@@ -30,11 +31,12 @@ type arenaFreeBlock struct {
 // yielding deterministic fixed addresses, optimal peak VRAM reuse, and zero memory-pool
 // nodes inside the captured CUgraph.
 type graphCaptureArena struct {
-	basePtr    driver.DevicePtr
-	cap        uintptr
-	highWater  uintptr
-	overflowed bool
-	freeList   []arenaFreeBlock
+	basePtr     driver.DevicePtr
+	cap         uintptr
+	highWater   uintptr
+	overflowed  bool
+	multiStream bool
+	freeList    []arenaFreeBlock
 }
 
 func newGraphCaptureArena(basePtr driver.DevicePtr, capacity, reservedPrefix uintptr) *graphCaptureArena {
@@ -47,18 +49,23 @@ func newGraphCaptureArena(basePtr driver.DevicePtr, capacity, reservedPrefix uin
 }
 
 // allocRaw allocates an aligned [offset, offset+alignedSize) slice inside the arena.
+// In multi-stream capture mode, only free blocks last released on the exact same stream
+// are eligible for reuse (guaranteeing FIFO ordering with zero cross-stream VRAM races).
 // Returns ok=false (and marks overflowed=true while updating highWater for sizing) if
 // the allocation exceeds capacity.
-func (a *graphCaptureArena) allocRaw(byteSize uintptr) (offset, alignedSize uintptr, ok bool) {
+func (a *graphCaptureArena) allocRaw(byteSize uintptr, stream driver.Stream) (offset, alignedSize uintptr, ok bool) {
 	if byteSize == 0 {
 		return 0, 0, true
 	}
 	alignedSize = alignUp256(byteSize)
 
-	// Best-fit search over coalesced free blocks.
+	// Best-fit search over coalesced free blocks compatible with stream.
 	bestIdx := -1
 	bestSize := ^uintptr(0)
 	for i, blk := range a.freeList {
+		if a.multiStream && blk.stream != stream {
+			continue
+		}
 		if blk.size >= alignedSize && blk.size < bestSize {
 			bestIdx = i
 			bestSize = blk.size
@@ -89,44 +96,48 @@ func (a *graphCaptureArena) allocRaw(byteSize uintptr) (offset, alignedSize uint
 	return offset, alignedSize, true
 }
 
-// free returns [offset, offset+size) to the free-list and coalesces adjacent blocks.
-func (a *graphCaptureArena) free(offset, size uintptr) {
+// free returns [offset, offset+size) to the free-list tagged with stream and coalesces
+// adjacent blocks owned by the same stream.
+func (a *graphCaptureArena) free(offset, size uintptr, stream driver.Stream) {
 	if size == 0 {
 		return
 	}
-	end := offset + size
 	// Find sorted insertion point by offset.
 	idx := 0
 	for idx < len(a.freeList) && a.freeList[idx].offset < offset {
 		idx++
 	}
-	// Try merging with previous block.
+	// Try merging with previous block (only if same stream in multi-stream mode).
 	mergedPrev := false
-	if idx > 0 && a.freeList[idx-1].offset+a.freeList[idx-1].size == offset {
+	if idx > 0 && a.freeList[idx-1].offset+a.freeList[idx-1].size == offset &&
+		(!a.multiStream || a.freeList[idx-1].stream == stream) {
 		a.freeList[idx-1].size += size
 		mergedPrev = true
 		idx--
 	}
 	if !mergedPrev {
-		a.freeList = slices.Insert(a.freeList, idx, arenaFreeBlock{offset: offset, size: size})
+		a.freeList = slices.Insert(a.freeList, idx, arenaFreeBlock{offset: offset, size: size, stream: stream})
 	}
-	// Try merging with next block.
-	if idx+1 < len(a.freeList) && a.freeList[idx].offset+a.freeList[idx].size == a.freeList[idx+1].offset {
+	// Try merging with next block (only if same stream in multi-stream mode).
+	if idx+1 < len(a.freeList) && a.freeList[idx].offset+a.freeList[idx].size == a.freeList[idx+1].offset &&
+		(!a.multiStream || a.freeList[idx].stream == a.freeList[idx+1].stream) {
 		a.freeList[idx].size += a.freeList[idx+1].size
 		a.freeList = slices.Delete(a.freeList, idx+1, idx+2)
 	}
-	// Reclaim trailing free block back to highWater when possible.
-	if last := len(a.freeList) - 1; last >= 0 && a.freeList[last].offset+a.freeList[last].size == a.highWater {
-		a.highWater = a.freeList[last].offset
-		a.freeList = a.freeList[:last]
+	// Reclaim trailing free block back to highWater only in single-stream mode (shrinking
+	// highWater in multi-stream mode would allow another concurrent stream to bump-allocate it).
+	if !a.multiStream {
+		if last := len(a.freeList) - 1; last >= 0 && a.freeList[last].offset+a.freeList[last].size == a.highWater {
+			a.highWater = a.freeList[last].offset
+			a.freeList = a.freeList[:last]
+		}
 	}
-	_ = end
 }
 
 // tryAllocBuffer allocates a Buffer backed by this arena (zero CUDA API calls).
 // Returns ok=false if the arena is full (caller falls back to stream-ordered alloc and
 // later grows the arena).
-func (a *graphCaptureArena) tryAllocBuffer(b *Backend, deviceNum compute.DeviceNum, shape shapes.Shape) (*Buffer, bool) {
+func (a *graphCaptureArena) tryAllocBuffer(b *Backend, deviceNum compute.DeviceNum, shape shapes.Shape, stream driver.Stream) (*Buffer, bool) {
 	byteSize := uintptr(shape.ByteSize())
 	if byteSize == 0 {
 		storage := &bufferStorage{
@@ -144,7 +155,7 @@ func (a *graphCaptureArena) tryAllocBuffer(b *Backend, deviceNum compute.DeviceN
 			storage:   storage,
 		}, true
 	}
-	off, aligned, ok := a.allocRaw(byteSize)
+	off, aligned, ok := a.allocRaw(byteSize, stream)
 	if !ok {
 		return nil, false
 	}

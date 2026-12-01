@@ -16,7 +16,7 @@ import (
 	"github.com/pkg/errors"
 )
 
-func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel, bias, out *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) error {
+func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel, bias, res, out *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) error {
 	if out.shape.IsZeroSize() {
 		return nil
 	}
@@ -34,10 +34,10 @@ func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel, bias,
 		if err := e.backend.api.MemsetD8Async(outPtr, 0, uintptr(out.shape.ByteSize()), stream); err != nil {
 			return err
 		}
-		if bias != nil || p.activation != compute.ActivationNone {
+		if bias != nil || res != nil || p.activation != compute.ActivationNone {
 			N := out.shape.Dimensions[p.axes.OutputChannels]
 			M := out.shape.Size() / N
-			return e.launchConvBiasActInContext(out, bias, M, N, p.activation, stream)
+			return e.launchConvBiasActInContext(out, bias, res, M, N, p.activation, stream)
 		}
 		return nil
 	}
@@ -49,7 +49,7 @@ func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel, bias,
 		(p.channelGroupCount == 1 || rank < ptx.MaxBroadcastRank)
 
 	if canUseIm2ColGEMM {
-		if handled, err := e.tryExecConv2DNHWCInContext(p, input, kernel, bias, out, deviceNum, stream); err != nil || handled {
+		if handled, err := e.tryExecConv2DNHWCInContext(p, input, kernel, bias, res, out, deviceNum, stream); err != nil || handled {
 			return err
 		}
 		if err := e.execConvIm2ColGEMMInContext(p, input, kernel, out, deviceNum, stream); err != nil {
@@ -60,20 +60,20 @@ func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel, bias,
 			return err
 		}
 	}
-	if bias != nil || p.activation != compute.ActivationNone {
+	if bias != nil || res != nil || p.activation != compute.ActivationNone {
 		N := out.shape.Dimensions[p.axes.OutputChannels]
 		M := out.shape.Size() / N
-		return e.launchConvBiasActInContext(out, bias, M, N, p.activation, stream)
+		return e.launchConvBiasActInContext(out, bias, res, M, N, p.activation, stream)
 	}
 	return nil
 }
 
-func (e *Executable) launchConvBiasActInContext(out, bias *Buffer, M, N int, act compute.ActivationType, stream driver.Stream) error {
+func (e *Executable) launchConvBiasActInContext(out, bias, res *Buffer, M, N int, act compute.ActivationType, stream driver.Stream) error {
 	outPtr, err := out.devicePtrLocked()
 	if err != nil {
 		return err
 	}
-	var biasPtr driver.DevicePtr
+	var biasPtr, resPtr driver.DevicePtr
 	var hasBias uint32
 	if bias != nil {
 		biasPtr, err = bias.devicePtrLocked()
@@ -82,7 +82,57 @@ func (e *Executable) launchConvBiasActInContext(out, bias *Buffer, M, N int, act
 		}
 		hasBias = 1
 	}
+	if res != nil {
+		resPtr, err = res.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+	}
 	total := uint64(M) * uint64(N)
+	if res != nil {
+		if out.shape.DType == dtypes.Float32 && N%4 == 0 && total/4 <= 0xFFFFFFFF &&
+			uint64(outPtr)%16 == 0 && uint64(resPtr)%16 == 0 && (hasBias == 0 || uint64(biasPtr)%16 == 0) {
+			fnVec, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_bias_act_res_vec4_f32")
+			if err != nil {
+				return err
+			}
+			totalVec4 := uint32(total / 4)
+			ka := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka)
+			ka.PushUint64(uint64(outPtr))
+			ka.PushUint64(uint64(biasPtr))
+			ka.PushUint64(uint64(resPtr))
+			ka.PushUint32(totalVec4)
+			ka.PushUint32(uint32(N / 4))
+			ka.PushUint32(hasBias)
+			ka.PushUint32(uint32(act))
+			grid := ptx.Grid1D(uint64(totalVec4), ptx.DefaultBlockSize)
+			err = e.backend.api.LaunchKernel(fnVec, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return err
+		}
+		suffix, ok := ptx.DTypeSuffix(out.shape.DType)
+		if !ok {
+			return errors.Wrapf(compute.ErrNotImplemented, "backend %q: ConvGeneral bias/act/res dtype %s", BackendName, out.shape.DType)
+		}
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_bias_act_res_"+suffix)
+		if err != nil {
+			return err
+		}
+		ka := arena.GetKernelArgs()
+		defer arena.PutKernelArgs(ka)
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(uint64(biasPtr))
+		ka.PushUint64(uint64(resPtr))
+		ka.PushUint64(uint64(M))
+		ka.PushUint64(uint64(N))
+		ka.PushUint32(hasBias)
+		ka.PushUint32(uint32(act))
+		grid := ptx.Grid1D(total, ptx.DefaultBlockSize)
+		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
 	if out.shape.DType == dtypes.Float32 && N%4 == 0 && total/4 <= 0xFFFFFFFF &&
 		uint64(outPtr)%16 == 0 && (hasBias == 0 || uint64(biasPtr)%16 == 0) {
 		fnVec, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_bias_act_vec4_f32")
@@ -234,7 +284,7 @@ func (e *Executable) launchIm2Col2DNHWCInContext(
 //     ZERO transpose of dOut and ZERO transpose of dK.
 func (e *Executable) tryExecConv2DNHWCInContext(
 	p convGeneralParams,
-	input, kernel, bias, out *Buffer,
+	input, kernel, bias, res, out *Buffer,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) (bool, error) {
@@ -278,8 +328,32 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 		oH, oW, cOut := out.shape.Dimensions[1], out.shape.Dimensions[2], out.shape.Dimensions[3]
 		kH, kW := kernel.shape.Dimensions[0], kernel.shape.Dimensions[1]
 
+		// Zero-copy 1x1 stride-1 pad-0 NHWC pointwise convolution: direct cuBLASLt/cuBLAS GEMM
+		// on input[B*H*W, C_in] @ kernel[C_in, C_out] with zero im2col!
+		if kH == 1 && kW == 1 && sH == 1 && sW == 1 && padH == 0 && padW == 0 &&
+			inDilH == 1 && inDilW == 1 && kDilH == 1 && kDilW == 1 && iH == oH && iW == oW {
+			M := B * oH * oW
+			K := cIn
+			N := cOut
+			rhsTrans := isHWOI
+			if res == nil && (bias != nil || p.activation != compute.ActivationNone) {
+				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(input, kernel, out, bias, M, N, K, false, rhsTrans, accDT, p.activation, stream); err != nil {
+					return true, err
+				} else if ok {
+					return true, nil
+				}
+			}
+			if err := e.execCuBLASGemmInContext(input, kernel, out, 1, M, N, K, false, rhsTrans, accDT, stream); err != nil {
+				return true, err
+			}
+			if bias != nil || res != nil || p.activation != compute.ActivationNone {
+				return true, e.launchConvBiasActInContext(out, bias, res, M, N, p.activation, stream)
+			}
+			return true, nil
+		}
+
 		// Direct shared-memory 3x3 stride-1 pad-1 kernel for small C_in (zero im2col!).
-		if isHWIO && kH == 3 && kW == 3 && sH == 1 && sW == 1 &&
+		if res == nil && isHWIO && kH == 3 && kW == 3 && sH == 1 && sW == 1 &&
 			inDilH == 1 && inDilW == 1 && kDilH == 1 && kDilW == 1 &&
 			iH == oH && iW == oW && padH == 1 && padW == 1 &&
 			len(p.paddings) >= 2 && p.paddings[0][1] == 1 && p.paddings[1][1] == 1 {
@@ -289,7 +363,7 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 		}
 
 		// Optional cuDNN implicit-GEMM / Tensor Core 2D NHWC convolution (zero im2col!).
-		if handled, err := e.tryExecCuDNNConv2DFwdInContext(p, input, kernel, bias, out, isHWOI, deviceNum, stream); err != nil || handled {
+		if handled, err := e.tryExecCuDNNConv2DFwdInContext(p, input, kernel, bias, res, out, isHWOI, deviceNum, stream); err != nil || handled {
 			return true, err
 		}
 
@@ -330,18 +404,20 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 				wBuf = tmp
 			}
 		}
-		if bias != nil || p.activation != compute.ActivationNone {
+		if res == nil && (bias != nil || p.activation != compute.ActivationNone) {
 			if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(colBuf, wBuf, out, bias, M, N, K, false, rhsTrans, accDT, p.activation, stream); err != nil {
 				return true, err
 			} else if ok {
 				return true, nil
 			}
-			if err := e.execCuBLASGemmInContext(colBuf, wBuf, out, 1, M, N, K, false, rhsTrans, accDT, stream); err != nil {
-				return true, err
-			}
-			return true, e.launchConvBiasActInContext(out, bias, M, N, p.activation, stream)
 		}
-		return true, e.execCuBLASGemmInContext(colBuf, wBuf, out, 1, M, N, K, false, rhsTrans, accDT, stream)
+		if err := e.execCuBLASGemmInContext(colBuf, wBuf, out, 1, M, N, K, false, rhsTrans, accDT, stream); err != nil {
+			return true, err
+		}
+		if bias != nil || res != nil || p.activation != compute.ActivationNone {
+			return true, e.launchConvBiasActInContext(out, bias, res, M, N, p.activation, stream)
+		}
+		return true, nil
 	}
 
 	// Pattern 2: 2D NHWC weight gradient (dKernel):
@@ -352,14 +428,22 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 		axes.KernelInputChannels == 0 && axes.KernelSpatial[0] == 1 && axes.KernelSpatial[1] == 2 && axes.KernelOutputChannels == 3 &&
 		axes.OutputSpatial[0] == 0 && axes.OutputSpatial[1] == 1 && axes.OutputBatch == 2 && axes.OutputChannels == 3
 	if isDKernel {
-		// Optional cuDNN implicit-GEMM / Tensor Core backward filter (zero im2col!).
-		if handled, err := e.tryExecCuDNNConv2DBwdFilterInContext(p, input, kernel, out, deviceNum, stream); err != nil || handled {
-			return true, err
-		}
 		B := input.shape.Dimensions[0]
 		iH, iW, cIn := input.shape.Dimensions[1], input.shape.Dimensions[2], input.shape.Dimensions[3]
 		vH, vW, cOut := kernel.shape.Dimensions[1], kernel.shape.Dimensions[2], kernel.shape.Dimensions[3]
 		kH, kW := out.shape.Dimensions[0], out.shape.Dimensions[1]
+
+		// Zero-copy 1x1 stride-1 pad-0 dKernel: direct input^T @ dOut GEMM!
+		if kH == 1 && kW == 1 && sH == 1 && sW == 1 && kDilH == 1 && kDilW == 1 &&
+			padH == 0 && padW == 0 && inDilH == 1 && inDilW == 1 && iH == vH && iW == vW {
+			Mv := B * vH * vW
+			return true, e.execCuBLASGemmInContext(input, kernel, out, 1, cIn, cOut, Mv, true, false, accDT, stream)
+		}
+
+		// Optional cuDNN implicit-GEMM / Tensor Core backward filter (zero im2col!).
+		if handled, err := e.tryExecCuDNNConv2DBwdFilterInContext(p, input, kernel, out, deviceNum, stream); err != nil || handled {
+			return true, err
+		}
 		Mv := B * vH * vW
 		Kdk := kH * kW * cIn
 		N := cOut
@@ -705,8 +789,8 @@ func (e *Executable) execReduceWindowInContext(node *irNode, in, out *Buffer, st
 		return err
 	}
 
-	// Fast 128-bit vectorized 2x2 stride-2 NHWC MaxPool for Float32.
-	if rank == 4 && out.shape.DType == dtypes.Float32 && op == 2 &&
+	// Fast 128-bit vectorized 2x2 stride-2 NHWC MaxPool / SumPool (MeanPool) for Float32.
+	if rank == 4 && out.shape.DType == dtypes.Float32 && (op == 0 || op == 2) &&
 		in.shape.Dimensions[3]%4 == 0 && total/4 <= 0xFFFFFFFF &&
 		uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
 		w0, w1, w2, w3 := 1, 1, 1, 1
@@ -739,7 +823,11 @@ func (e *Executable) execReduceWindowInContext(node *irNode, in, out *Buffer, st
 			dilOK && padZero &&
 			in.shape.Dimensions[1] >= out.shape.Dimensions[1]*2 &&
 			in.shape.Dimensions[2] >= out.shape.Dimensions[2]*2 {
-			fnFast, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, "reduce_window_max_2x2_s2_nhwc_vec4_f32")
+			kname := "reduce_window_max_2x2_s2_nhwc_vec4_f32"
+			if op == 0 {
+				kname = "reduce_window_sum_2x2_s2_nhwc_vec4_f32"
+			}
+			fnFast, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, kname)
 			if err != nil {
 				return err
 			}

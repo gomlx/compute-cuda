@@ -396,6 +396,35 @@ func layerNormAxisPlan(rank int, axes []int) (isTrailing bool, perm, invPerm []i
 	return false, perm, invPerm
 }
 
+// layerNormMidAxes checks whether non-trailing axes form a strictly ascending contiguous middle block
+// [a0 .. a1] with a1 < rank-1 (e.g., axes=[1,2] for NHWC spatial LayerNorm [B, H, W, C]).
+func layerNormMidAxes(dims []int, axes []int) (outer, normSize, inner uint64, ok bool) {
+	if len(axes) == 0 {
+		return 0, 0, 0, false
+	}
+	a0 := axes[0]
+	for i, a := range axes {
+		if a != a0+i {
+			return 0, 0, 0, false
+		}
+	}
+	a1 := axes[len(axes)-1]
+	if a1 >= len(dims)-1 {
+		return 0, 0, 0, false
+	}
+	outer, normSize, inner = 1, 1, 1
+	for d := range a0 {
+		outer *= uint64(dims[d])
+	}
+	for d := a0; d <= a1; d++ {
+		normSize *= uint64(dims[d])
+	}
+	for d := a1 + 1; d < len(dims); d++ {
+		inner *= uint64(dims[d])
+	}
+	return outer, normSize, inner, inner > 1 && normSize > 0 && outer > 0
+}
+
 func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer, out *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) error {
 	if out.shape.IsZeroSize() {
 		return nil
@@ -423,6 +452,148 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	defer func() { e.freeTempsInContext(temps, stream) }()
 
 	isTrailing, perm, invPerm := layerNormAxisPlan(xBuf.shape.Rank(), p.axes)
+	// Fast zero-transpose direct split-S FP32 kernel for contiguous middle axes (e.g., NHWC spatial axes=[1,2]).
+	if !isTrailing && (out.shape.DType == dtypes.Float32 || out.shape.DType == dtypes.Float16 || out.shape.DType == dtypes.BFloat16) {
+		if midOuter, midNorm, midInner, ok := layerNormMidAxes(xBuf.shape.Dimensions, p.axes); ok {
+			inPtr, err := xBuf.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			outPtr, err := out.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			var gammaPtr, betaPtr, resPtr driver.DevicePtr
+			var hasGamma, hasBeta, isRMS uint32
+			if gammaBuf != nil {
+				gammaPtr, err = gammaBuf.devicePtrLocked()
+				if err != nil {
+					return err
+				}
+				hasGamma = 1
+			}
+			if betaBuf != nil {
+				betaPtr, err = betaBuf.devicePtrLocked()
+				if err != nil {
+					return err
+				}
+				hasBeta = 1
+			}
+			if resBuf != nil {
+				resPtr, err = resBuf.devicePtrLocked()
+				if err != nil {
+					return err
+				}
+			}
+			if p.isRMSNorm {
+				isRMS = 1
+			}
+			gridX := uint32((midInner + 31) / 32)
+			gridY := uint32(min(midOuter, uint64(65535)))
+			// Single-pass register-cached kernel for Float32 when midNorm <= 256 (zero stats alloc/memset).
+			if out.shape.DType == dtypes.Float32 && midNorm <= 256 {
+				fnReg, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_layernorm_mid_reg_f32")
+				if err != nil {
+					return err
+				}
+				ka := arena.GetKernelArgs()
+				defer arena.PutKernelArgs(ka)
+				ka.PushUint64(uint64(inPtr))
+				ka.PushUint64(uint64(gammaPtr))
+				ka.PushUint64(uint64(betaPtr))
+				ka.PushUint64(uint64(resPtr))
+				ka.PushUint64(uint64(outPtr))
+				ka.PushUint64(midOuter)
+				ka.PushUint64(midNorm)
+				ka.PushUint64(midInner)
+				ka.PushFloat32(float32(p.epsilon))
+				ka.PushFloat32(float32(p.gammaOffset))
+				ka.PushUint32(hasGamma)
+				ka.PushUint32(hasBeta)
+				ka.PushUint32(isRMS)
+				ka.PushUint32(p.residualMode)
+				err = e.backend.api.LaunchKernel(fnReg, gridX, gridY, 1, 32, 16, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				return err
+			}
+			// Split Norm across gridZ so high-SM GPUs saturate even when Outer*gridX is small (e.g. B=32, C=32).
+			baseBlocks := uint64(gridX) * uint64(gridY)
+			splitS := uint32(1)
+			if midNorm >= 128 && baseBlocks < 512 {
+				want := (512 + baseBlocks - 1) / baseBlocks
+				maxSplits := midNorm / 64
+				if want > maxSplits {
+					want = maxSplits
+				}
+				if want > 32 {
+					want = 32
+				}
+				if want > 1 {
+					splitS = uint32(want)
+				}
+			}
+			statsBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Float32, int(midOuter*midInner*3)), stream)
+			if err != nil {
+				return err
+			}
+			temps = append(temps, statsBuf)
+			statsPtr, err := statsBuf.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			if splitS > 1 {
+				if err := e.backend.api.MemsetD8Async(statsPtr, 0, uintptr(statsBuf.shape.ByteSize()), stream); err != nil {
+					return err
+				}
+			}
+			suffix, _ := ptx.DTypeSuffix(out.shape.DType)
+			fnStats, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_layernorm_mid_stats_"+suffix)
+			if err != nil {
+				return err
+			}
+			ka := arena.GetKernelArgs()
+			ka.PushUint64(uint64(inPtr))
+			ka.PushUint64(uint64(resPtr))
+			ka.PushUint64(uint64(statsPtr))
+			ka.PushUint64(midOuter)
+			ka.PushUint64(midNorm)
+			ka.PushUint64(midInner)
+			ka.PushUint32(isRMS)
+			ka.PushUint32(p.residualMode)
+			err = e.backend.api.LaunchKernel(fnStats, gridX, gridY, splitS, 32, 8, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			arena.PutKernelArgs(ka)
+			if err != nil {
+				return err
+			}
+
+			fnApply, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_layernorm_mid_apply_"+suffix)
+			if err != nil {
+				return err
+			}
+			ka2 := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka2)
+			ka2.PushUint64(uint64(inPtr))
+			ka2.PushUint64(uint64(gammaPtr))
+			ka2.PushUint64(uint64(betaPtr))
+			ka2.PushUint64(uint64(resPtr))
+			ka2.PushUint64(uint64(statsPtr))
+			ka2.PushUint64(uint64(outPtr))
+			ka2.PushUint64(midOuter)
+			ka2.PushUint64(midNorm)
+			ka2.PushUint64(midInner)
+			ka2.PushFloat32(float32(p.epsilon))
+			ka2.PushFloat32(float32(p.gammaOffset))
+			ka2.PushUint32(hasGamma)
+			ka2.PushUint32(hasBeta)
+			ka2.PushUint32(isRMS)
+			ka2.PushUint32(p.residualMode)
+			err = e.backend.api.LaunchKernel(fnApply, gridX, gridY, splitS, 32, 8, 1, 0, stream, ka2.ParamsPtr())
+			runtime.KeepAlive(ka2)
+			return err
+		}
+	}
+
 	workIn := xBuf
 	workRes := resBuf
 	workOut := out
@@ -668,6 +839,183 @@ func (e *Executable) execFusedLayerNormVJPInContext(node *irNode, inBufs []*Buff
 	defer func() { e.freeTempsInContext(temps, stream) }()
 
 	isTrailing, perm, invPerm := layerNormAxisPlan(xBuf.shape.Rank(), p.axes)
+	// Fast zero-transpose split-S FP32 VJP for Float32 contiguous middle axes (e.g., NHWC spatial axes=[1,2]).
+	if !isTrailing && xBuf.shape.DType == dtypes.Float32 {
+		if midOuter, midNorm, midInner, ok := layerNormMidAxes(xBuf.shape.Dimensions, p.axes); ok {
+			xPtr, err := xBuf.devicePtrLocked()
+			if err != nil {
+				cleanupOuts()
+				return nil, err
+			}
+			dyPtr, err := dyBuf.devicePtrLocked()
+			if err != nil {
+				cleanupOuts()
+				return nil, err
+			}
+			dxPtr, err := dxBuf.devicePtrLocked()
+			if err != nil {
+				cleanupOuts()
+				return nil, err
+			}
+			var gammaPtr, dGammaPtr, dBetaPtr driver.DevicePtr
+			var hasGamma, hasDGamma, hasDBeta, isRMS uint32
+			if gammaBuf != nil {
+				gammaPtr, err = gammaBuf.devicePtrLocked()
+				if err != nil {
+					cleanupOuts()
+					return nil, err
+				}
+				hasGamma = 1
+			}
+			if dGammaBuf != nil {
+				dGammaPtr, err = dGammaBuf.devicePtrLocked()
+				if err != nil {
+					cleanupOuts()
+					return nil, err
+				}
+				if err := e.backend.api.MemsetD8Async(dGammaPtr, 0, uintptr(dGammaBuf.shape.ByteSize()), stream); err != nil {
+					cleanupOuts()
+					return nil, err
+				}
+				hasDGamma = 1
+			}
+			if dBetaBuf != nil {
+				dBetaPtr, err = dBetaBuf.devicePtrLocked()
+				if err != nil {
+					cleanupOuts()
+					return nil, err
+				}
+				if err := e.backend.api.MemsetD8Async(dBetaPtr, 0, uintptr(dBetaBuf.shape.ByteSize()), stream); err != nil {
+					cleanupOuts()
+					return nil, err
+				}
+				hasDBeta = 1
+			}
+			if p.isRMSNorm {
+				isRMS = 1
+			}
+			gridX := uint32((midInner + 31) / 32)
+			gridY := uint32(min(midOuter, uint64(65535)))
+			if midNorm <= 256 {
+				fnReg, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_layernorm_vjp_mid_reg_f32")
+				if err != nil {
+					cleanupOuts()
+					return nil, err
+				}
+				ka := arena.GetKernelArgs()
+				ka.PushUint64(uint64(xPtr))
+				ka.PushUint64(uint64(dyPtr))
+				ka.PushUint64(uint64(gammaPtr))
+				ka.PushUint64(uint64(dxPtr))
+				ka.PushUint64(uint64(dGammaPtr))
+				ka.PushUint64(uint64(dBetaPtr))
+				ka.PushUint64(midOuter)
+				ka.PushUint64(midNorm)
+				ka.PushUint64(midInner)
+				ka.PushFloat32(float32(p.epsilon))
+				ka.PushFloat32(float32(p.gammaOffset))
+				ka.PushUint32(hasGamma)
+				ka.PushUint32(hasDGamma)
+				ka.PushUint32(hasDBeta)
+				ka.PushUint32(isRMS)
+				err = e.backend.api.LaunchKernel(fnReg, gridX, gridY, 1, 32, 16, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				arena.PutKernelArgs(ka)
+				if err != nil {
+					cleanupOuts()
+					return nil, err
+				}
+				return outBufs, nil
+			}
+			baseBlocks := uint64(gridX) * uint64(gridY)
+			splitS := uint32(1)
+			if midNorm >= 128 && baseBlocks < 512 {
+				want := (512 + baseBlocks - 1) / baseBlocks
+				maxSplits := midNorm / 64
+				if want > maxSplits {
+					want = maxSplits
+				}
+				if want > 32 {
+					want = 32
+				}
+				if want > 1 {
+					splitS = uint32(want)
+				}
+			}
+			statsBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Float32, int(midOuter*midInner*5)), stream)
+			if err != nil {
+				cleanupOuts()
+				return nil, err
+			}
+			temps = append(temps, statsBuf)
+			statsPtr, err := statsBuf.devicePtrLocked()
+			if err != nil {
+				cleanupOuts()
+				return nil, err
+			}
+			if splitS > 1 {
+				if err := e.backend.api.MemsetD8Async(statsPtr, 0, uintptr(statsBuf.shape.ByteSize()), stream); err != nil {
+					cleanupOuts()
+					return nil, err
+				}
+			}
+			fnStats, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_layernorm_vjp_mid_stats_f32")
+			if err != nil {
+				cleanupOuts()
+				return nil, err
+			}
+			ka := arena.GetKernelArgs()
+			ka.PushUint64(uint64(xPtr))
+			ka.PushUint64(uint64(dyPtr))
+			ka.PushUint64(uint64(gammaPtr))
+			ka.PushUint64(uint64(statsPtr))
+			ka.PushUint64(midOuter)
+			ka.PushUint64(midNorm)
+			ka.PushUint64(midInner)
+			ka.PushFloat32(float32(p.gammaOffset))
+			ka.PushUint32(hasGamma)
+			ka.PushUint32(isRMS)
+			err = e.backend.api.LaunchKernel(fnStats, gridX, gridY, splitS, 32, 8, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			arena.PutKernelArgs(ka)
+			if err != nil {
+				cleanupOuts()
+				return nil, err
+			}
+
+			fnApply, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_layernorm_vjp_mid_apply_f32")
+			if err != nil {
+				cleanupOuts()
+				return nil, err
+			}
+			ka2 := arena.GetKernelArgs()
+			ka2.PushUint64(uint64(xPtr))
+			ka2.PushUint64(uint64(dyPtr))
+			ka2.PushUint64(uint64(gammaPtr))
+			ka2.PushUint64(uint64(statsPtr))
+			ka2.PushUint64(uint64(dxPtr))
+			ka2.PushUint64(uint64(dGammaPtr))
+			ka2.PushUint64(uint64(dBetaPtr))
+			ka2.PushUint64(midOuter)
+			ka2.PushUint64(midNorm)
+			ka2.PushUint64(midInner)
+			ka2.PushFloat32(float32(p.epsilon))
+			ka2.PushFloat32(float32(p.gammaOffset))
+			ka2.PushUint32(hasGamma)
+			ka2.PushUint32(hasDGamma)
+			ka2.PushUint32(hasDBeta)
+			ka2.PushUint32(isRMS)
+			err = e.backend.api.LaunchKernel(fnApply, gridX, gridY, splitS, 32, 8, 1, 0, stream, ka2.ParamsPtr())
+			runtime.KeepAlive(ka2)
+			arena.PutKernelArgs(ka2)
+			if err != nil {
+				cleanupOuts()
+				return nil, err
+			}
+			return outBufs, nil
+		}
+	}
+
 	workX := xBuf
 	workDY := dyBuf
 	workDX := dxBuf
@@ -1049,7 +1397,7 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, out
 	return err
 }
 
-func (e *Executable) execFusedDenseVJPInContext(node *irNode, inBufs []*Buffer, deviceNum compute.DeviceNum, stream driver.Stream) ([]*Buffer, error) {
+func (e *Executable) execFusedDenseVJPInContext(node *irNode, inBufs []*Buffer, deviceNum compute.DeviceNum, stream driver.Stream, forkSched *graphForkScheduler) ([]*Buffer, error) {
 	p := node.data.(fusedDenseVJPParams)
 	xBuf := inBufs[0]
 	wBuf := inBufs[1]
@@ -1060,24 +1408,46 @@ func (e *Executable) execFusedDenseVJPInContext(node *irNode, inBufs []*Buffer, 
 		biasBuf = inBufs[4]
 	}
 
+	// When capturing a multi-stream CUDA Graph with ActivationNone and dedicated bwdCuBLASHandle
+	// on forkStreams[0] (stream 1), run dW and dBias on stream 1 concurrently with stream 0's
+	// backward pass (dx stays on stream 0).
+	dwStream := stream
+	forkDW := false
+	if forkSched != nil && p.options.Activation.Type == compute.ActivationNone &&
+		len(node.multiOutputs) >= 2 {
+		lane := e.backend.laneForStream(stream)
+		if lane != nil && lane.bwdCuBLASHandle != 0 && len(lane.forkStreams) > 0 &&
+			!forkSched.feedsHeavyNode(node.multiOutputs[1].id) &&
+			(!p.hasBias || (len(node.multiOutputs) >= 3 && !forkSched.feedsHeavyNode(node.multiOutputs[2].id))) {
+			if err := forkSched.syncStreamFrom(1, 0); err == nil {
+				dwStream = lane.forkStreams[0]
+				forkDW = true
+				forkSched.markNodeReadOnStream(node.inputs[0], 1)
+				forkSched.markNodeReadOnStream(node.inputs[3], 1)
+			}
+		}
+	}
+
 	dxBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, xBuf.shape, stream)
 	if err != nil {
 		return nil, err
 	}
-	dWBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, wBuf.shape, stream)
+	dWBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, wBuf.shape, dwStream)
 	if err != nil {
 		_ = dxBuf.finalizeOnStreamInContextLocked(stream)
 		return nil, err
 	}
 	outBufs := []*Buffer{dxBuf, dWBuf}
 	cleanupOuts := func() {
-		for _, ob := range outBufs {
-			_ = ob.finalizeOnStreamInContextLocked(stream)
+		_ = dxBuf.finalizeOnStreamInContextLocked(stream)
+		_ = dWBuf.finalizeOnStreamInContextLocked(dwStream)
+		if len(outBufs) >= 3 {
+			_ = outBufs[2].finalizeOnStreamInContextLocked(dwStream)
 		}
 	}
 	var dBiasBuf *Buffer
 	if p.hasBias {
-		dBiasBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, biasBuf.shape, stream)
+		dBiasBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, biasBuf.shape, dwStream)
 		if err != nil {
 			cleanupOuts()
 			return nil, err
@@ -1156,7 +1526,7 @@ func (e *Executable) execFusedDenseVJPInContext(node *irNode, inBufs []*Buffer, 
 			cleanupOuts()
 			return nil, err
 		}
-		if err := e.execFloatGemmInContext(xBuf, dZBuf, dWBuf, K, N, M, true, false, deviceNum, stream); err != nil {
+		if err := e.execFloatGemmInContext(xBuf, dZBuf, dWBuf, K, N, M, true, false, deviceNum, dwStream); err != nil {
 			cleanupOuts()
 			return nil, err
 		}
@@ -1166,7 +1536,7 @@ func (e *Executable) execFusedDenseVJPInContext(node *irNode, inBufs []*Buffer, 
 			cleanupOuts()
 			return nil, err
 		}
-		if err := e.execFloatGemmInContext(dZBuf, xBuf, dWBuf, N, K, M, true, false, deviceNum, stream); err != nil {
+		if err := e.execFloatGemmInContext(dZBuf, xBuf, dWBuf, N, K, M, true, false, deviceNum, dwStream); err != nil {
 			cleanupOuts()
 			return nil, err
 		}
@@ -1184,6 +1554,40 @@ func (e *Executable) execFusedDenseVJPInContext(node *irNode, inBufs []*Buffer, 
 			cleanupOuts()
 			return nil, err
 		}
+		// Fast 2D coalesced multi-block leading-axis reduction for Float32 with large M
+		// (avoids uncoalesced stride-N reads and low SM occupancy in fused_sum_rows_f32).
+		if dBiasBuf.shape.DType == dtypes.Float32 && M >= 64 {
+			fnLead, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleReduce, "reduce_sum_leading_f32")
+			if err != nil {
+				cleanupOuts()
+				return nil, err
+			}
+			gridX := uint32((uint64(N) + 31) / 32)
+			gridY := uint32(min(uint64(256), max(uint64(1), (uint64(M)+31)/32)))
+			if gridY > 1 {
+				if err := e.backend.api.MemsetD8Async(dBiasPtr, 0, uintptr(dBiasBuf.shape.ByteSize()), dwStream); err != nil {
+					cleanupOuts()
+					return nil, err
+				}
+			}
+			ka := arena.GetKernelArgs()
+			ka.PushUint64(uint64(dZPtr))
+			ka.PushUint64(uint64(dBiasPtr))
+			ka.PushUint64(uint64(M))
+			ka.PushUint64(uint64(N))
+			err = e.backend.api.LaunchKernel(fnLead, gridX, gridY, 1, 32, 8, 1, 0, dwStream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			arena.PutKernelArgs(ka)
+			if err != nil {
+				cleanupOuts()
+				return nil, err
+			}
+			if forkDW {
+				forkSched.markProjectionOnStream(node.multiOutputs[1].id, 1)
+				forkSched.markProjectionOnStream(node.multiOutputs[2].id, 1)
+			}
+			return outBufs, nil
+		}
 		suffix, ok := ptx.DTypeSuffix(dBiasBuf.shape.DType)
 		if !ok {
 			cleanupOuts()
@@ -1199,12 +1603,18 @@ func (e *Executable) execFusedDenseVJPInContext(node *irNode, inBufs []*Buffer, 
 		ka.PushUint64(uint64(dBiasPtr))
 		ka.PushUint64(uint64(M))
 		ka.PushUint64(uint64(N))
-		err = e.backend.api.LaunchKernel(fn, cappedGrid(uint64(N)), 1, 1, 256, 1, 1, 0, stream, ka.ParamsPtr())
+		err = e.backend.api.LaunchKernel(fn, cappedGrid(uint64(N)), 1, 1, 256, 1, 1, 0, dwStream, ka.ParamsPtr())
 		runtime.KeepAlive(ka)
 		arena.PutKernelArgs(ka)
 		if err != nil {
 			cleanupOuts()
 			return nil, err
+		}
+	}
+	if forkDW {
+		forkSched.markProjectionOnStream(node.multiOutputs[1].id, 1)
+		if p.hasBias && len(node.multiOutputs) >= 3 {
+			forkSched.markProjectionOnStream(node.multiOutputs[2].id, 1)
 		}
 	}
 	return outBufs, nil

@@ -236,9 +236,17 @@ func (e *Executable) execFuncInContextWithProf(
 	profSteps *[]profStep,
 ) ([]*Buffer, error) {
 	b := e.backend
+	baseStream := stream
 	if consumedDonate == nil {
 		consumedDonate = make([]bool, len(paramBufs))
 	}
+	var forkSched *graphForkScheduler
+	if profSteps == nil {
+		if lane := b.laneForStream(baseStream); lane != nil && lane.activeArena != nil {
+			forkSched = newGraphForkScheduler(b, lane, cf, baseStream, len(paramBufs))
+		}
+	}
+	curStreamIdx := 0
 
 	nodeBufs := make([]*Buffer, len(cf.nodes))
 	owned := make([]bool, len(cf.nodes))
@@ -246,7 +254,7 @@ func (e *Executable) execFuncInContextWithProf(
 
 	freeCastCache := func() {
 		for id, cb := range bf16CastCache {
-			_ = cb.finalizeOnStreamInContextLocked(stream)
+			_ = cb.finalizeOnStreamInContextLocked(baseStream)
 			delete(bf16CastCache, id)
 		}
 	}
@@ -255,7 +263,7 @@ func (e *Executable) execFuncInContextWithProf(
 		freeCastCache()
 		for id, buf := range nodeBufs {
 			if buf != nil && owned[id] {
-				_ = buf.finalizeOnStreamInContextLocked(stream)
+				_ = buf.finalizeOnStreamInContextLocked(baseStream)
 				nodeBufs[id] = nil
 			}
 		}
@@ -272,6 +280,12 @@ func (e *Executable) execFuncInContextWithProf(
 			inBuf := nodeBufs[in.id]
 			if inBuf == nil || !inBuf.shape.Equal(outShape) || !inBuf.isUniquelyOwnedLocked() {
 				continue
+			}
+			if forkSched != nil {
+				ok, rErr := forkSched.allowInPlaceReuse(in, curStreamIdx)
+				if rErr != nil || !ok {
+					continue
+				}
 			}
 			if owned[in.id] && !cf.isOutput[in.id] {
 				nodeBufs[in.id] = nil
@@ -333,6 +347,15 @@ func (e *Executable) execFuncInContextWithProf(
 			nodeBufs[node.id] = capturedBufs[node.captureIdx]
 			owned[node.id] = false
 			continue
+		}
+
+		if forkSched != nil {
+			var fErr error
+			stream, curStreamIdx, fErr = forkSched.prepareStep(cf, node)
+			if fErr != nil {
+				cleanupOnErr()
+				return nil, fErr
+			}
 		}
 
 		var evStart driver.Event
@@ -967,11 +990,17 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, err
 			}
-			var biasBuf *Buffer
-			if len(inBufs) >= 3 {
-				biasBuf = inBufs[2]
+			var biasBuf, resBuf *Buffer
+			cp := node.data.(convGeneralParams)
+			inIdx := 2
+			if cp.hasBias && inIdx < len(inBufs) {
+				biasBuf = inBufs[inIdx]
+				inIdx++
 			}
-			if err = e.execConvGeneralInContext(node, inBufs[0], inBufs[1], biasBuf, outBuf, deviceNum, stream); err != nil {
+			if cp.hasResidual && inIdx < len(inBufs) {
+				resBuf = inBufs[inIdx]
+			}
+			if err = e.execConvGeneralInContext(node, inBufs[0], inBufs[1], biasBuf, resBuf, outBuf, deviceNum, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
@@ -1415,7 +1444,7 @@ func (e *Executable) execFuncInContextWithProf(
 			owned[node.id] = true
 
 		case node.opType == compute.OpTypeFusedDenseVJP:
-			outs, err := e.execFusedDenseVJPInContext(node, gatherInputs(node), deviceNum, stream)
+			outs, err := e.execFusedDenseVJPInContext(node, gatherInputs(node), deviceNum, stream, forkSched)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -1542,6 +1571,10 @@ func (e *Executable) execFuncInContextWithProf(
 			}
 		}
 
+		if forkSched != nil {
+			forkSched.finishStep(node, curStreamIdx)
+		}
+
 		// Eagerly release intermediate buffers whose last consumer was this step.
 		for _, in := range node.inputs {
 			if cf.lastUse[in.id] == step {
@@ -1550,7 +1583,9 @@ func (e *Executable) execFuncInContextWithProf(
 					delete(bf16CastCache, in.id)
 				}
 				if owned[in.id] && !cf.isOutput[in.id] && nodeBufs[in.id] != nil {
-					_ = nodeBufs[in.id].finalizeOnStreamInContextLocked(stream)
+					if forkSched == nil || forkSched.canRecycleArenaBlock(in.id, curStreamIdx) {
+						_ = nodeBufs[in.id].finalizeOnStreamInContextLocked(stream)
+					}
 					nodeBufs[in.id] = nil
 				}
 			}
@@ -1558,10 +1593,19 @@ func (e *Executable) execFuncInContextWithProf(
 		for _, capList := range node.closureCaptures {
 			for _, cn := range capList {
 				if owned[cn.id] && !cf.isOutput[cn.id] && cf.lastUse[cn.id] == step && nodeBufs[cn.id] != nil {
-					_ = nodeBufs[cn.id].finalizeOnStreamInContextLocked(stream)
+					if forkSched == nil || forkSched.canRecycleArenaBlock(cn.id, curStreamIdx) {
+						_ = nodeBufs[cn.id].finalizeOnStreamInContextLocked(stream)
+					}
 					nodeBufs[cn.id] = nil
 				}
 			}
+		}
+	}
+	stream = baseStream
+	if forkSched != nil {
+		if err := forkSched.joinAll(); err != nil {
+			cleanupOnErr()
+			return nil, err
 		}
 	}
 	freeCastCache()

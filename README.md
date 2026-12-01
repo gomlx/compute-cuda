@@ -39,7 +39,7 @@ Comma- or semicolon-separated options can be passed via `GOMLX_BACKEND` or `comp
 |---|---|---|
 | `device=<N>` | `0` | CUDA device ordinal to target (`0 .. deviceCount-1`). |
 | `tf32`, `tf32=<bool>`, `notf32` | `true` | Enable TF32 Tensor Core math for FP32 GEMMs and BF16 Tensor Core prefill for low-bit (`<= 6-bit`) GGML weights on Ampere+ GPUs (`cc >= 80`). Use `notf32` / `tf32=false` for strict IEEE FP32 GEMMs. |
-| `streams=<1..8>` | `2` | Number of concurrent execution lanes (dedicated CUDA streams + cuBLAS/cuBLASLt handles + 32 MiB workspaces). Single-threaded callers reuse lane `0` for CUDA Graph locality while concurrent callers overlap across lanes. |
+| `streams=<1..8>` | `2` | Number of concurrent execution lanes (dedicated CUDA streams + cuBLAS/cuBLASLt handles + 64 MiB workspaces). Single-threaded callers reuse lane `0` for CUDA Graph locality while concurrent callers overlap across lanes. |
 | `graph`, `graph=<bool>`, `nograph` | `true` | Enable automatic CUDA Graph capture/replay using a per-lane shared VRAM arena. Use `nograph` / `graph=false` to force eager kernel dispatch (automatically bypassed when `GOMLX_OP_PROFILE` is set or a graph contains host-sync ops). |
 | `cudnn`, `cudnn=<bool>`, `nocudnn` | `true` | Use optional NVIDIA cuDNN (`libcudnn.so.9`/`.8` or `cudnn64_9.dll`, if installed) for large 2D NHWC convolutions (`im2col` >= 20 MiB); smaller convolutions use built-in direct/im2col + `cuBLASLt` kernels. Silently falls back to built-in kernels when cuDNN is absent; use `nocudnn` / `cudnn=false` to disable. |
 

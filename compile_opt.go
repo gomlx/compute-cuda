@@ -482,6 +482,48 @@ func (*fuseConvBiasActPass) Apply(fn *Function, state *compileOptState) bool {
 		modified = true
 	}
 
+	if modified {
+		state.pruneDead(fn)
+		useCount = state.countUses(fn)
+	}
+
+	// 3. Fuse ConvGeneral[+Bias] + equal-shaped residual Add (e.g., U-Net / ResNet residual blocks).
+	for step, node := range fn.nodes {
+		if !state.live[step] || node.opType != compute.OpTypeAdd || len(node.inputs) != 2 {
+			continue
+		}
+		if !isFusedFloatDType(node.shape.DType) || node.shape.Rank() != 4 {
+			continue
+		}
+		a, b := node.inputs[0], node.inputs[1]
+		var convNode, resNode *irNode
+		if state.live[a.id] && useCount[a.id] == 1 && !state.isOutput[a.id] && is2DNHWCForwardConvNode(a) {
+			p := a.data.(convGeneralParams)
+			if !p.hasResidual && p.activation == compute.ActivationNone && a != b && shapesMatchForBinaryFusion(a.shape, b.shape) {
+				convNode, resNode = a, b
+			}
+		}
+		if convNode == nil && state.live[b.id] && useCount[b.id] == 1 && !state.isOutput[b.id] && is2DNHWCForwardConvNode(b) {
+			p := b.data.(convGeneralParams)
+			if !p.hasResidual && p.activation == compute.ActivationNone && a != b && shapesMatchForBinaryFusion(b.shape, a.shape) {
+				convNode, resNode = b, a
+			}
+		}
+		if convNode == nil {
+			continue
+		}
+		p := convNode.data.(convGeneralParams)
+		p.hasResidual = true
+		newInputs := make([]*irNode, len(convNode.inputs)+1)
+		copy(newInputs, convNode.inputs)
+		newInputs[len(convNode.inputs)] = resNode
+		node.opType = compute.OpTypeConvGeneral
+		node.inputs = newInputs
+		node.data = p
+		state.live[convNode.id] = false
+		modified = true
+	}
+
 	return modified
 }
 

@@ -1412,3 +1412,313 @@ func TestFuseConvBiasActAndVecMaxPool(t *testing.T) {
 		}
 	})
 }
+
+func TestMiddleAxisLayerNormAndVJP(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "")
+	defer b.Finalize()
+
+	for _, tc := range []struct {
+		name  string
+		B     int
+		H, W  int
+		C     int
+		isRMS bool
+	}{
+		{"RegCached_LN_8x8", 2, 8, 8, 16, false},       // norm=64 <= 256
+		{"RegCached_RMS_16x16", 2, 16, 16, 32, true},   // norm=256 <= 256
+		{"SplitS_LN_20x20", 2, 20, 20, 32, false},      // norm=400 > 256
+		{"SplitS_RMS_20x20_UnalignedC", 2, 20, 20, 19, true}, // non-multiple-of-32 inner
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			normSize := tc.H * tc.W
+			xShape := shapes.Make(dtypes.Float32, tc.B, tc.H, tc.W, tc.C)
+			gbShape := shapes.Make(dtypes.Float32, tc.H, tc.W)
+			cfg := compute.FusedLayerNormConfig{
+				Axes:        []int{1, 2},
+				Epsilon:     1e-5,
+				RMSNorm:     tc.isRMS,
+				GammaOffset: 0.5,
+			}
+
+			bld := b.Builder("mid_ln_" + tc.name)
+			f := bld.Main()
+			px, _ := f.Parameter("x", xShape, nil)
+			pg, _ := f.Parameter("gamma", gbShape, nil)
+			pb, _ := f.Parameter("beta", gbShape, nil)
+			pdy, _ := f.Parameter("dy", xShape, nil)
+			y, err := f.FusedLayerNorm(px, pg, pb, cfg)
+			if err != nil {
+				t.Fatalf("FusedLayerNorm: %+v", err)
+			}
+			dx, dg, db, err := f.FusedLayerNormVJP(px, pdy, pg, pb, cfg)
+			if err != nil {
+				t.Fatalf("FusedLayerNormVJP: %+v", err)
+			}
+			_ = f.Return([]compute.Value{y, dx, dg, db}, nil)
+			exec, err := bld.Compile()
+			if err != nil {
+				t.Fatalf("Compile: %+v", err)
+			}
+			defer exec.Finalize()
+
+			xData := make([]float32, xShape.Size())
+			dyData := make([]float32, xShape.Size())
+			gData := make([]float32, gbShape.Size())
+			bData := make([]float32, gbShape.Size())
+			for i := range xData {
+				xData[i] = float32((i*17+3)%29-14)*0.1 + 1.5
+				dyData[i] = float32((i*13+5)%23-11) * 0.05
+			}
+			for i := range gData {
+				gData[i] = float32((i*7)%11-5) * 0.1
+				bData[i] = float32((i*5)%9-4) * 0.1
+			}
+			bx, _ := b.BufferFromFlatData(0, xData, xShape)
+			bg, _ := b.BufferFromFlatData(0, gData, gbShape)
+			bb, _ := b.BufferFromFlatData(0, bData, gbShape)
+			bdy, _ := b.BufferFromFlatData(0, dyData, xShape)
+			defer func() { _ = bx.Finalize(); _ = bg.Finalize(); _ = bb.Finalize(); _ = bdy.Finalize() }()
+
+			outs, err := exec.Execute([]compute.Buffer{bx, bg, bb, bdy}, nil, 0)
+			if err != nil {
+				t.Fatalf("Execute: %+v", err)
+			}
+			defer func() {
+				for _, o := range outs {
+					_ = o.Finalize()
+				}
+			}()
+
+			gotY := make([]float32, xShape.Size())
+			gotDX := make([]float32, xShape.Size())
+			gotDG := make([]float32, gbShape.Size())
+			gotDB := make([]float32, gbShape.Size())
+			_ = outs[0].ToFlatData(gotY)
+			_ = outs[1].ToFlatData(gotDX)
+			_ = outs[2].ToFlatData(gotDG)
+			_ = outs[3].ToFlatData(gotDB)
+
+			wantDG := make([]float64, normSize)
+			wantDB := make([]float64, normSize)
+			for o := range tc.B {
+				for c := range tc.C {
+					var mean float64
+					if !tc.isRMS {
+						for s := range normSize {
+							mean += float64(xData[(o*normSize+s)*tc.C+c])
+						}
+						mean /= float64(normSize)
+					}
+					var sq float64
+					for s := range normSize {
+						d := float64(xData[(o*normSize+s)*tc.C+c]) - mean
+						sq += d * d
+					}
+					invStd := 1.0 / math.Sqrt(sq/float64(normSize)+cfg.Epsilon)
+					var sumDYG, sumDYGXHat float64
+					for s := range normSize {
+						off := (o*normSize+s)*tc.C + c
+						xHat := (float64(xData[off]) - mean) * invStd
+						g := float64(gData[s]) + cfg.GammaOffset
+						dyv := float64(dyData[off])
+						sumDYG += dyv * g
+						sumDYGXHat += dyv * g * xHat
+						wantY := xHat*g + float64(bData[s])
+						if math.Abs(float64(gotY[off])-wantY) > 1e-4 {
+							t.Fatalf("y[%d] = %v, want %v", off, gotY[off], wantY)
+						}
+						wantDG[s] += dyv * xHat
+						wantDB[s] += dyv
+					}
+					c1 := 0.0
+					if !tc.isRMS {
+						c1 = sumDYG / float64(normSize)
+					}
+					c2 := sumDYGXHat / float64(normSize)
+					for s := range normSize {
+						off := (o*normSize+s)*tc.C + c
+						xHat := (float64(xData[off]) - mean) * invStd
+						g := float64(gData[s]) + cfg.GammaOffset
+						wantDX := invStd * (float64(dyData[off])*g - c1 - xHat*c2)
+						if math.Abs(float64(gotDX[off])-wantDX) > 2e-4 {
+							t.Fatalf("dx[%d] = %v, want %v", off, gotDX[off], wantDX)
+						}
+					}
+				}
+			}
+			for s := range normSize {
+				if math.Abs(float64(gotDG[s])-wantDG[s]) > 5e-3 {
+					t.Fatalf("dGamma[%d] = %v, want %v", s, gotDG[s], wantDG[s])
+				}
+				if math.Abs(float64(gotDB[s])-wantDB[s]) > 5e-3 {
+					t.Fatalf("dBeta[%d] = %v, want %v", s, gotDB[s], wantDB[s])
+				}
+			}
+		})
+	}
+}
+
+func TestFuseConvBiasResidualAndSumPool(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "")
+	defer b.Finalize()
+
+	t.Run("conv_bias_residual_fusion", func(t *testing.T) {
+		const B, H, W, cIn, cOut = 2, 6, 6, 4, 8
+		xShape := shapes.Make(dtypes.Float32, B, H, W, cIn)
+		kShape := shapes.Make(dtypes.Float32, 3, 3, cIn, cOut)
+		bShape := shapes.Make(dtypes.Float32, 1, 1, 1, cOut)
+		outShape := shapes.Make(dtypes.Float32, B, H, W, cOut)
+
+		bld := b.Builder("conv_bias_res")
+		f := bld.Main()
+		px, _ := f.Parameter("x", xShape, nil)
+		pk, _ := f.Parameter("k", kShape, nil)
+		pb, _ := f.Parameter("bias", bShape, nil)
+		pres, _ := f.Parameter("res", outShape, nil)
+		axes := compute.ConvolveAxesConfig{
+			InputBatch: 0, InputSpatial: []int{1, 2}, InputChannels: 3,
+			KernelSpatial: []int{0, 1}, KernelInputChannels: 2, KernelOutputChannels: 3,
+			OutputBatch: 0, OutputSpatial: []int{1, 2}, OutputChannels: 3,
+		}
+		conv, err := f.ConvGeneral(px, pk, axes, []int{1, 1}, [][2]int{{1, 1}, {1, 1}}, nil, nil, 1, 1)
+		if err != nil {
+			t.Fatalf("ConvGeneral: %+v", err)
+		}
+		bCast, _ := f.BroadcastInDim(pb, outShape, []int{0, 1, 2, 3})
+		added, _ := f.Add(conv, bCast)
+		out, _ := f.Add(added, pres)
+		_ = f.Return([]compute.Value{out}, nil)
+
+		execRaw, err := bld.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		exec := execRaw.(*Executable)
+		defer exec.Finalize()
+
+		cf := exec.mainFn
+		if cf.live[added.(*irNode).id] {
+			t.Errorf("expected bias Add node to be dead after FuseConvBiasAct")
+		}
+		outNode := cf.nodes[out.(*irNode).id]
+		if outNode.opType != compute.OpTypeConvGeneral {
+			t.Fatalf("expected fused output op to be ConvGeneral, got %s", outNode.opType)
+		}
+		cp := outNode.data.(convGeneralParams)
+		if !cp.hasBias || !cp.hasResidual {
+			t.Fatalf("expected hasBias=true && hasResidual=true, got hasBias=%v hasResidual=%v", cp.hasBias, cp.hasResidual)
+		}
+
+		xData := make([]float32, xShape.Size())
+		kData := make([]float32, kShape.Size())
+		bData := make([]float32, cOut)
+		rData := make([]float32, outShape.Size())
+		for i := range xData {
+			xData[i] = float32((i%11)-5) * 0.1
+		}
+		for i := range kData {
+			kData[i] = float32((i%7)-3) * 0.15
+		}
+		for i := range bData {
+			bData[i] = float32(i-3) * 0.2
+		}
+		for i := range rData {
+			rData[i] = float32((i%13)-6) * 0.07
+		}
+		bx, _ := b.BufferFromFlatData(0, xData, xShape)
+		bk, _ := b.BufferFromFlatData(0, kData, kShape)
+		bb, _ := b.BufferFromFlatData(0, bData, bShape)
+		br, _ := b.BufferFromFlatData(0, rData, outShape)
+		defer func() { _ = bx.Finalize(); _ = bk.Finalize(); _ = bb.Finalize(); _ = br.Finalize() }()
+
+		outs, err := exec.Execute([]compute.Buffer{bx, bk, bb, br}, nil, 0)
+		if err != nil {
+			t.Fatalf("Execute: %+v", err)
+		}
+		defer func() { _ = outs[0].Finalize() }()
+
+		got := make([]float32, outShape.Size())
+		_ = outs[0].ToFlatData(got)
+		for bi := range B {
+			for oh := range H {
+				for ow := range W {
+					for co := range cOut {
+						acc := float64(bData[co])
+						for kh := range 3 {
+							ih := oh + kh - 1
+							if ih < 0 || ih >= H {
+								continue
+							}
+							for kw := range 3 {
+								iw := ow + kw - 1
+								if iw < 0 || iw >= W {
+									continue
+								}
+								for ci := range cIn {
+									acc += float64(xData[((bi*H+ih)*W+iw)*cIn+ci]) * float64(kData[((kh*3+kw)*cIn+ci)*cOut+co])
+								}
+							}
+						}
+						idx := ((bi*H+oh)*W+ow)*cOut + co
+						want := acc + float64(rData[idx])
+						if math.Abs(float64(got[idx])-want) > 2e-3 {
+							t.Fatalf("out[%d] = %v, want %v", idx, got[idx], want)
+						}
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("vec4_2x2_sumpool", func(t *testing.T) {
+		const B, H, W, C = 2, 6, 6, 8
+		inShape := shapes.Make(dtypes.Float32, B, H, W, C)
+		outShape := shapes.Make(dtypes.Float32, B, H/2, W/2, C)
+
+		bld := b.Builder("vec4_sumpool")
+		f := bld.Main()
+		px, _ := f.Parameter("x", inShape, nil)
+		pooled, err := f.ReduceWindow(px, compute.ReduceOpSum, []int{1, 2, 2, 1}, []int{1, 2, 2, 1}, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("ReduceWindow(Sum): %+v", err)
+		}
+		_ = f.Return([]compute.Value{pooled}, nil)
+		exec, err := bld.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		defer exec.Finalize()
+
+		inData := make([]float32, inShape.Size())
+		for i := range inData {
+			inData[i] = float32((i%17)-8) * 0.25
+		}
+		bx, _ := b.BufferFromFlatData(0, inData, inShape)
+		defer func() { _ = bx.Finalize() }()
+
+		outs, err := exec.Execute([]compute.Buffer{bx}, nil, 0)
+		if err != nil {
+			t.Fatalf("Execute: %+v", err)
+		}
+		defer func() { _ = outs[0].Finalize() }()
+
+		got := make([]float32, outShape.Size())
+		_ = outs[0].ToFlatData(got)
+		for bi := range B {
+			for oh := range H / 2 {
+				for ow := range W / 2 {
+					for c := range C {
+						want := inData[((bi*H+(2*oh))*W+(2*ow))*C+c] +
+							inData[((bi*H+(2*oh))*W+(2*ow+1))*C+c] +
+							inData[((bi*H+(2*oh+1))*W+(2*ow))*C+c] +
+							inData[((bi*H+(2*oh+1))*W+(2*ow+1))*C+c]
+						sIdx := ((bi*(H/2)+oh)*(W/2)+ow)*C + c
+						if math.Abs(float64(got[sIdx]-want)) > 1e-5 {
+							t.Fatalf("sumpool[%d] = %v, want %v", sIdx, got[sIdx], want)
+						}
+					}
+				}
+			}
+		}
+	})
+}

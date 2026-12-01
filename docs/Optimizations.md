@@ -357,3 +357,41 @@ To close the remaining `batch_size=128` / `256` gap vs `xla:cuda`, we implemente
 | **256** | — | `819.6 µs` | `704.6 µs` | **`704.4 µs`** | `728.3 µs` | **3.3% faster** (**1.03×**) |
 
 Moving-average accuracy matches `xla:cuda` across all 4 batch sizes (`92.3–96.4%`), and even with `cuda:nocudnn` (zero cuDNN dependency), `cuda` beats `xla:cuda` at `BS=32` and `BS=64` and stays within 4% at `BS=128`.
+
+### Follow-Up 7: FlowMatching U-Net Training — Zero-Transpose Middle-Axis LayerNorm/VJP, Multi-Stream CUDA Graph Fork/Join, `Conv+Bias+Residual` Fusion & 64 MiB Workspace
+
+Next we benchmarked the 4-stage U-Net diffusion model in `gomlx/examples/FlowMatching/demo` (`batch_size=32, image_size=64, channels=[32, 64, 96, 128]`, 4 residual blocks/stage, spatial `LayerNorm(axes=[1,2])`, `Swish`, `MeanPool`, `AdamW`, `EMA`):
+
+```bash
+GOMLX_BACKEND=cuda go run github.com/gomlx/gomlx/examples/FlowMatching/demo/ -set="train_steps=200" -eval=false
+```
+
+Baseline before these optimizations on RTX 5090 was **`20.1 ms`** median train step for `cuda` vs **`11.5–11.7 ms`** for `xla:cuda`. Profiling revealed four major bottlenecks (`LayerNorm`/`VJP` transposes, sequential optimizer/EMA & weight-gradient chains, cuDNN workspace cap, and residual `Add` traffic), which we eliminated step by step:
+
+1. **Direct Contiguous-Middle-Axis (`[Outer, Norm, Inner]`) `FusedLayerNorm` & `FusedLayerNormVJP` (`kernels/gomlx/fused.cu`, `exec_fused.go`):**
+   - FlowMatching applies spatial `LayerNorm` over NHWC axes `[1, 2]` (`36` fwd + `36` VJP/step), which previously performed 2 full-tensor transposes on forward and 3 on VJP (`>1 GB/step` wasted).
+   - Added pure-FP32 shifted-variance (`d = x - x0`, zero FP64 instructions — avoiding RTX consumer 1/64× FP64 throughput) split-S two-kernel kernels (`fused_layernorm_mid_stats`/`apply_{f32,f16,bf16}`, `fused_layernorm_vjp_mid_stats`/`apply_f32` with fused warp-reduced `dGamma`/`dBeta` and race-free in-place `out == x` support via `stats[2] = x0`), plus zero-spill `#pragma unroll` single-pass register-cached `fused_layernorm_mid_reg_f32` and `fused_layernorm_vjp_mid_reg_f32` for `normSize <= 256` (Stages 2 & 3).
+   - **Impact:** `FusedLayerNorm` **`1.91 → 0.67 ms/step`** (**2.85×**), `FusedLayerNormVJP` **`4.08 → 1.34 ms/step`** (**3.04×**).
+2. **`FusedDenseVJP` 2D Coalesced `dBias`, Zero-Copy `1×1` NHWC Conv & Vectorized `2×2` NHWC SumPool (`exec_fused.go`, `exec_conv.go`, `kernels/gomlx/conv_pool_bn.cu`):**
+   - Switched `FusedDenseVJP`'s `dBias` (`Float32 && M >= 64`) from uncoalesced `fused_sum_rows_f32` to 2D coalesced `reduce_sum_leading_f32` (`FusedDenseVJP` `1.31 → 0.84 ms/step`, **1.56×**).
+   - Added direct zero-copy `cuBLASLt`/`cuBLAS` GEMM fast paths for `1×1` stride-1 pad-0 NHWC convs (fwd, `dInput`, `dKernel`) and 128-bit `float4` `reduce_window_sum_2x2_s2_nhwc_vec4_f32` (`MeanPool`).
+   - Combined Steps 1–2 cut FlowMatching **`20.1 → 15.4 ms`**.
+3. **Multi-Stream CUDA Graph Fork/Join Capture (`exec_graph_fork.go`, `exec_lanes.go`, `graph_arena.go`, `buffer.go`, `exec_cudagraph.go`, `executable.go`, `exec_fused.go`):**
+   - Added `numGraphForkStreams = 8` auxiliary `StreamNonBlocking` streams + `EventDisableTiming` events per `execLane`, stream-tagged arena free-list recycling (`graphCaptureArena.multiStream`), and donated-parameter WAR synchronization (`paramLastRead`).
+   - Dedicated `bwdCuBLASHandle`, `bwdCuDNNHandle`, `bwdCuDNNPlans`, and separate `32 MiB` `bwdWorkspace` on `forkStreams[0]` (stream `1`) overlap all `36` `ConvGeneral` `dKernel` ops and all `22` `FusedDenseVJP` `dW`/`dBias` projections concurrently with stream 0's `dInput` + `LayerNormVJP` critical path.
+   - Backward reachability (`!feedsHeavy`) distributes all non-scalar pure-PTX tail chains (`~3,250` AdamW + EMA + `ReduceSum` ops/step) across fork streams `2..8`, keeping shared scalars (`Size() <= 1`) on stream 0 so per-parameter chains never serialize.
+   - **Impact:** Cut FlowMatching **`-1.9 ms/step`** total (`-0.8 ms` from optimizer/EMA tail forking + `-1.1 ms` from parallel `dKernel`/`dW`/`dBias` overlap) and also dropped MNIST CNN further (**`336 → 254 µs`** at `BS=32`, **`386 → 305 µs`** at `BS=64`, **`491 → 421 µs`** at `BS=128`)!
+4. **64 MiB Per-Lane Workspace + 32 MiB `BwdFilter` Cap (`exec_dot.go`, `exec_cudnn.go`):**
+   - Probing FlowMatching's UpBlock conv `up0_3x3_64->32` (`[32,64,64,64] -> [32,64,64,32]`) revealed cuDNN `IMPLICIT_PRECOMP_GEMM` (`algo=1`, `88.0 µs`) required `32.1 MiB` workspace — `0.1 MiB` above our previous `32 MiB` limit, forcing fallback to `algo=0` (`288.3 µs`, **3.3× slower**), whereas `BwdFilter` preferred `algo=0` (`122.8 µs` at `<= 32 MiB`) over `algo=1` (`209.2 µs` at `50.5 MiB`).
+   - Bumped `cublasWorkspaceBytes` to `64 MiB` while capping `BwdFilter` plans at `32 MiB`, cutting FlowMatching **`14.6 → 13.7 ms`** (`-0.9 ms/step`).
+5. **`ConvGeneral + Bias + Residual` Fusion (`compile_opt.go`, `ops_conv.go`, `exec_conv.go`, `exec_cudnn.go`, `kernels/gomlx/fused.cu`):**
+   - Extended `FuseConvBiasAct` (Pass 3) to fuse `Add(ConvGeneral[+Bias], residual)` into `fused_bias_act_res_vec4_f32` / `fused_bias_act_res_{f32,f16,bf16}`, eliminating 36 large U-Net residual `Add` launches and cutting FlowMatching **`13.7 → 13.1 ms`** (`-0.6 ms/step`).
+
+#### Head-to-Head FlowMatching & Updated MNIST CNN Results (RTX 5090)
+
+| Benchmark | `cuda` (Before) | **`cuda` (After)** | `xla:cuda` | `cuda` vs `xla:cuda` | Notes |
+|---|---:|---:|---:|---|---|
+| **FlowMatching U-Net (`train_steps=200 -eval=false`)** | `20.1 ms` | **`12.0 ms`** (**1.68×**) | `11.7 ms` | Within **`2.5%`** (`+0.3 ms`) | `~1.0 GiB` MaxRSS vs `3.0 GiB` (**3× less RAM**), matching loss (`0.834–0.876` vs `0.879`) |
+| **MNIST CNN `BS=32` (`train_steps=2_000`)** | `336.0 µs` *(orig `499.8 µs`)* | **`254 µs`** (**1.97×** vs orig) | `395.5 µs` | **35.8% faster** (**1.56×**) | Matching accuracy (`92.77%`) |
+| **MNIST CNN `BS=64` (`train_steps=2_000`)** | `386.3 µs` *(orig `~726 µs`)* | **`305 µs`** (**2.38×** vs orig) | `421.2 µs` | **27.6% faster** (**1.38×**) | Matching accuracy (`94.13%`) |
+| **MNIST CNN `BS=128` (`train_steps=2_000`)** | `491.6 µs` | **`421 µs`** | `510.9 µs` | **17.6% faster** (**1.21×**) | Matching accuracy (`95.41%`) |

@@ -396,3 +396,205 @@ func TestCUDAGraphDynamicShapesAndConcurrentMultiStream(t *testing.T) {
 		t.Errorf("expected at least 2 cached dynamic GraphExecs across shapes/lanes, got %d", n)
 	}
 }
+
+func TestCUDAGraphMultiStreamForkJoin(t *testing.T) {
+	bGraph := newInternalBackendOrSkip(t, "streams=1")
+	defer bGraph.Finalize()
+	if !bGraph.api.HasGraphAPI() {
+		t.Skip("CUDA Graph API unavailable")
+	}
+	bEager := newInternalBackendOrSkip(t, "streams=1,nograph")
+	defer bEager.Finalize()
+
+	// Build a training-like graph exercising all multi-stream CUDA Graph fork paths:
+	// - ConvGeneral forward + dKernel backward (forked onto stream 1 with bwdCuBLAS/bwdCuDNN)
+	// - FusedDenseVJP (dW + dBias forked onto stream 1)
+	// - >= 32 pure-PTX optimizer tail ops updating donated parameters across fork streams 2..8
+	// - Shared scalar parameter (lr) kept on stream 0
+	const (
+		B, H, W, C = 2, 4, 4, 8
+		numOpt     = 10
+		optSize    = 64
+	)
+	xShape := shapes.Make(dtypes.Float32, B, H, W, C)
+	kShape := shapes.Make(dtypes.Float32, 3, 3, C, C)
+	dInShape := shapes.Make(dtypes.Float32, 16, 16)
+	dWShape := shapes.Make(dtypes.Float32, 16, 16)
+	dBShape := shapes.Make(dtypes.Float32, 16)
+	optShape := shapes.Make(dtypes.Float32, optSize)
+	scalarShape := shapes.Make(dtypes.Float32)
+
+	build := func(b *Backend) *Executable {
+		bld := b.Builder("cudagraph_multistream_fork")
+		f := bld.Main()
+		px, _ := f.Parameter("x", xShape, nil)
+		pk, _ := f.Parameter("k", kShape, nil)
+		pdx, _ := f.Parameter("dx_in", dInShape, nil)
+		pdw, _ := f.Parameter("dw_in", dWShape, nil)
+		pdb, _ := f.Parameter("db_in", dBShape, nil)
+		pdy, _ := f.Parameter("dy_in", dInShape, nil)
+		plr, _ := f.Parameter("lr", scalarShape, nil)
+		optParams := make([]compute.Value, numOpt)
+		for i := range numOpt {
+			optParams[i], _ = f.Parameter(fmt.Sprintf("p%d", i), optShape, nil)
+		}
+
+		// Forward conv + dKernel backward conv (NHWC/HWIO axes matching isForkBwdConvDKernel).
+		fwdAxes := compute.ConvolveAxesConfig{
+			InputBatch: 0, InputSpatial: []int{1, 2}, InputChannels: 3,
+			KernelSpatial: []int{0, 1}, KernelInputChannels: 2, KernelOutputChannels: 3,
+			OutputBatch: 0, OutputSpatial: []int{1, 2}, OutputChannels: 3,
+		}
+		convY, err := f.ConvGeneral(px, pk, fwdAxes, []int{1, 1}, [][2]int{{1, 1}, {1, 1}}, nil, nil, 1, 1)
+		if err != nil {
+			t.Fatalf("ConvGeneral fwd: %+v", err)
+		}
+		bwdKAxes := compute.ConvolveAxesConfig{
+			InputChannels: 0, InputSpatial: []int{1, 2}, InputBatch: 3,
+			KernelInputChannels: 0, KernelSpatial: []int{1, 2}, KernelOutputChannels: 3,
+			OutputSpatial: []int{0, 1}, OutputBatch: 2, OutputChannels: 3,
+		}
+		dKernel, err := f.ConvGeneral(px, convY, bwdKAxes, []int{1, 1}, [][2]int{{1, 1}, {1, 1}}, nil, nil, 1, 1)
+		if err != nil {
+			t.Fatalf("ConvGeneral dKernel: %+v", err)
+		}
+		lrK, _ := f.BroadcastInDim(plr, kShape, nil)
+		stepK, _ := f.Mul(dKernel, lrK)
+		newK, _ := f.Sub(pk, stepK)
+
+		// FusedDenseVJP (dW and dBias forked onto stream 1, dx on stream 0).
+		denseY, err := f.FusedDense(pdx, pdw, pdb, compute.DenseConfig{})
+		if err != nil {
+			t.Fatalf("FusedDense: %+v", err)
+		}
+		denseDX, denseDW, denseDB, err := f.FusedDenseVJP(pdx, pdw, pdb, denseY, pdy, compute.DenseConfig{})
+		if err != nil {
+			t.Fatalf("FusedDenseVJP: %+v", err)
+		}
+		lrW, _ := f.BroadcastInDim(plr, dWShape, nil)
+		stepW, _ := f.Mul(denseDW, lrW)
+		newW, _ := f.Sub(pdw, stepW)
+		lrB, _ := f.BroadcastInDim(plr, dBShape, nil)
+		stepB, _ := f.Mul(denseDB, lrB)
+		newB, _ := f.Sub(pdb, stepB)
+
+		// 10 independent 5-op Adam-like tail chains (50 pure-PTX tail ops >= minForkEligibleNodes).
+		lrOpt, _ := f.BroadcastInDim(plr, optShape, nil)
+		epsVal, _ := f.Constant([]float32{1e-5})
+		epsOpt, _ := f.BroadcastInDim(epsVal, optShape, nil)
+		outs := []compute.Value{denseDX, newK, newW, newB}
+		for i := range numOpt {
+			p := optParams[i]
+			sq, _ := f.Mul(p, p)
+			den, _ := f.Sqrt(sq)
+			denEps, _ := f.Add(den, epsOpt)
+			upd, _ := f.Div(p, denEps)
+			scaled, _ := f.Mul(upd, lrOpt)
+			newP, _ := f.Sub(p, scaled)
+			outs = append(outs, newP)
+		}
+		_ = f.Return(outs, nil)
+		execRaw, err := bld.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		return execRaw.(*Executable)
+	}
+
+	execGraph := build(bGraph)
+	defer execGraph.Finalize()
+	execEager := build(bEager)
+	defer execEager.Finalize()
+
+	makeInputs := func(b *Backend) []compute.Buffer {
+		fill := func(n int, scale float32, offset int) []float32 {
+			d := make([]float32, n)
+			for i := range d {
+				d[i] = float32(((i+offset)*11)%19-9) * scale
+			}
+			return d
+		}
+		mustBuf := func(data []float32, sh shapes.Shape) compute.Buffer {
+			buf, err := b.BufferFromFlatData(0, data, sh)
+			if err != nil {
+				t.Fatalf("BufferFromFlatData: %+v", err)
+			}
+			return buf
+		}
+		ins := []compute.Buffer{
+			mustBuf(fill(xShape.Size(), 0.05, 1), xShape),
+			mustBuf(fill(kShape.Size(), 0.02, 2), kShape),
+			mustBuf(fill(dInShape.Size(), 0.05, 3), dInShape),
+			mustBuf(fill(dWShape.Size(), 0.05, 4), dWShape),
+			mustBuf(fill(dBShape.Size(), 0.05, 5), dBShape),
+			mustBuf(fill(dInShape.Size(), 0.05, 6), dInShape),
+			mustBuf([]float32{0.01}, scalarShape),
+		}
+		for i := range numOpt {
+			ins = append(ins, mustBuf(fill(optSize, 0.1, 10+i), optShape))
+		}
+		return ins
+	}
+
+	gIns := makeInputs(bGraph)
+	eIns := makeInputs(bEager)
+	defer func() {
+		for _, buf := range gIns {
+			if buf != nil {
+				_ = buf.Finalize()
+			}
+		}
+		for _, buf := range eIns {
+			if buf != nil {
+				_ = buf.Finalize()
+			}
+		}
+	}()
+
+	// Donate k, dw, db, and all optParams across 4 multi-step iterations to test WAR sync & graph replay.
+	donate := make([]bool, len(gIns))
+	donate[1] = true
+	donate[3] = true
+	donate[4] = true
+	for i := 7; i < len(donate); i++ {
+		donate[i] = true
+	}
+
+	for step := range 4 {
+		gOuts, err := execGraph.Execute(gIns, donate, 0)
+		if err != nil {
+			t.Fatalf("step %d graph Execute: %+v", step, err)
+		}
+		eOuts, err := execEager.Execute(eIns, donate, 0)
+		if err != nil {
+			t.Fatalf("step %d eager Execute: %+v", step, err)
+		}
+		for i := range gOuts {
+			gShape, err := gOuts[i].Shape()
+			if err != nil {
+				t.Fatalf("step %d out[%d] Shape: %+v", step, i, err)
+			}
+			gData := make([]float32, gShape.Size())
+			eData := make([]float32, gShape.Size())
+			_ = gOuts[i].ToFlatData(gData)
+			_ = eOuts[i].ToFlatData(eData)
+			for j := range gData {
+				if math.Abs(float64(gData[j]-eData[j])) > 1e-4 {
+					t.Fatalf("step %d out[%d][%d]: graph=%v eager=%v", step, i, j, gData[j], eData[j])
+				}
+			}
+		}
+		// Feed donated state outputs back into next iteration (freeing non-state output denseDX).
+		_ = gOuts[0].Finalize()
+		_ = eOuts[0].Finalize()
+		gIns[1], eIns[1] = gOuts[1], eOuts[1]
+		gIns[3], eIns[3] = gOuts[2], eOuts[2]
+		gIns[4], eIns[4] = gOuts[3], eOuts[3]
+		for i := range numOpt {
+			gIns[7+i], eIns[7+i] = gOuts[4+i], eOuts[4+i]
+		}
+	}
+	if n := totalCachedGraphExecs(execGraph); n < 1 {
+		t.Errorf("expected multi-stream CUDA Graph to be captured and cached, got %d", n)
+	}
+}

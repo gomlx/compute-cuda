@@ -570,6 +570,39 @@ extern "C" __global__ void reduce_window_max_2x2_s2_nhwc_vec4_f32(
     out[idx] = res;
 }
 
+extern "C" __global__ void reduce_window_sum_2x2_s2_nhwc_vec4_f32(
+    const float4* __restrict__ in,
+    float4* __restrict__ out,
+    uint32_t total_vec4,
+    uint32_t in_h,
+    uint32_t in_w,
+    uint32_t out_h,
+    uint32_t out_w,
+    uint32_t c_vec4) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_vec4) return;
+    uint32_t tmp = idx / c_vec4;
+    uint32_t c4 = idx - tmp * c_vec4;
+    uint32_t tmp2 = tmp / out_w;
+    uint32_t ow = tmp - tmp2 * out_w;
+    uint32_t b = tmp2 / out_h;
+    uint32_t oh = tmp2 - b * out_h;
+
+    uint64_t row0 = (static_cast<uint64_t>(b) * in_h + (oh << 1)) * in_w + (ow << 1);
+    uint64_t row1 = row0 + in_w;
+    float4 v00 = in[row0 * c_vec4 + c4];
+    float4 v01 = in[(row0 + 1U) * c_vec4 + c4];
+    float4 v10 = in[row1 * c_vec4 + c4];
+    float4 v11 = in[(row1 + 1U) * c_vec4 + c4];
+
+    float4 res;
+    res.x = v00.x + v01.x + v10.x + v11.x;
+    res.y = v00.y + v01.y + v10.y + v11.y;
+    res.z = v00.z + v01.z + v10.z + v11.z;
+    res.w = v00.w + v01.w + v10.w + v11.w;
+    out[idx] = res;
+}
+
 // ============================================================================
 // 4. SelectAndScatter (Max / Min; ties break to first index; overlapping windows sum)
 // ============================================================================

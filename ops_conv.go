@@ -20,6 +20,7 @@ type convGeneralParams struct {
 	channelGroupCount int
 	batchGroupCount   int
 	hasBias           bool
+	hasResidual       bool
 	activation        compute.ActivationType
 }
 

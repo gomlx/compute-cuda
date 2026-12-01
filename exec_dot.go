@@ -18,15 +18,16 @@ import (
 	"github.com/pkg/errors"
 )
 
-// cublasWorkspaceBytes is the per-handle cuBLAS/cuBLASLt device workspace size (32 MiB,
-// NVIDIA's recommended minimum for Hopper/Blackwell split-K and Tensor Core heuristics).
-const cublasWorkspaceBytes uintptr = 32 << 20
+// cublasWorkspaceBytes is the per-handle cuBLAS/cuBLASLt/cuDNN device workspace size (64 MiB,
+// unlocking Hopper/Blackwell split-K Tensor Core GEMM heuristics and cuDNN IMPLICIT_PRECOMP_GEMM
+// on large spatial convolutions like 64x64x64 that need >32 MiB precomputed index tables).
+const cublasWorkspaceBytes uintptr = 64 << 20
 
 // withCuBLASInContext invokes fn on the cuBLAS handle bound to stream's execution lane.
 // Because each execution lane is exclusively owned by one goroutine via b.execLanes, no
 // global cuBLAS mutex is needed. Caller MUST already be inside b.devCtx.WithContext.
 func (b *Backend) withCuBLASInContext(stream driver.Stream, fn func(api *cublas.API, h cublas.Handle) error) error {
-	return b.laneForStream(stream).withCuBLASInContext(fn)
+	return b.laneForStream(stream).withCuBLASOnStreamInContext(stream, fn)
 }
 
 // isIdentityPermIgnoringOnes reports whether permutation perm is equivalent to an identity layout

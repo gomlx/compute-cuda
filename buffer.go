@@ -142,7 +142,7 @@ func (s *bufferStorage) freeLocked() error {
 
 	if arenaOwned {
 		if arena != nil && arenaSize > 0 {
-			arena.free(arenaOff, arenaSize)
+			arena.free(arenaOff, arenaSize, 0)
 		}
 		return nil
 	}
@@ -183,7 +183,7 @@ func (s *bufferStorage) releaseOnStreamInContextLocked(stream driver.Stream) err
 
 	if arenaOwned {
 		if arena != nil && arenaSize > 0 {
-			arena.free(arenaOff, arenaSize)
+			arena.free(arenaOff, arenaSize, stream)
 		}
 		return nil
 	}
@@ -316,7 +316,7 @@ func (b *Backend) newDeviceBufferOnStreamInContextLocked(deviceNum compute.Devic
 // graph VRAM arena with zero CUDA API calls.
 func (b *Backend) newExecBufferOnStreamInContextLocked(deviceNum compute.DeviceNum, shape shapes.Shape, stream driver.Stream) (*Buffer, error) {
 	if lane := b.laneForStream(stream); lane != nil && lane.activeArena != nil {
-		if buf, ok := lane.activeArena.tryAllocBuffer(b, deviceNum, shape); ok {
+		if buf, ok := lane.activeArena.tryAllocBuffer(b, deviceNum, shape, stream); ok {
 			return buf, nil
 		}
 	}

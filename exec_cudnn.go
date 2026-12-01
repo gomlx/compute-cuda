@@ -43,24 +43,25 @@ func (e *Executable) cudnnMathType(dt dtypes.DType) cudnn.MathType {
 	return cudnn.MathTensorOp
 }
 
-func getOrCreateCuDNNPlan(lane *execLane, api *cudnn.API, h cudnn.Handle, key cudnn.Conv2DPlanKey, wsSize uintptr) *cudnn.Conv2DPlan {
-	if plan, ok := lane.cudnnPlans[key]; ok {
+func getOrCreateCuDNNPlan(lane *execLane, stream driver.Stream, api *cudnn.API, h cudnn.Handle, key cudnn.Conv2DPlanKey, wsSize uintptr) *cudnn.Conv2DPlan {
+	plans := lane.cudnnPlansForStream(stream)
+	if plan, ok := plans[key]; ok {
 		return plan
 	}
 	plan, err := api.CreateConv2DPlan(h, key, wsSize)
 	if err != nil {
 		plan = nil
 	}
-	if len(lane.cudnnPlans) >= maxCachedCuDNNPlans {
-		for k, old := range lane.cudnnPlans {
+	if len(plans) >= maxCachedCuDNNPlans {
+		for k, old := range plans {
 			if old != nil {
 				api.DestroyConv2DPlan(old)
 			}
-			delete(lane.cudnnPlans, k)
+			delete(plans, k)
 			break
 		}
 	}
-	lane.cudnnPlans[key] = plan
+	plans[key] = plan
 	return plan
 }
 
@@ -70,7 +71,7 @@ func getOrCreateCuDNNPlan(lane *execLane, api *cudnn.API, h cudnn.Handle, key cu
 // Returns (true, nil) if executed, (false, nil) to fall back to im2col + cuBLAS, or (true, err).
 func (e *Executable) tryExecCuDNNConv2DFwdInContext(
 	p convGeneralParams,
-	input, kernel, bias, out *Buffer,
+	input, kernel, bias, res, out *Buffer,
 	isHWOI bool,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
@@ -127,7 +128,7 @@ func (e *Executable) tryExecCuDNNConv2DFwdInContext(
 	}
 
 	lane := e.backend.laneForStream(stream)
-	api, h, ws, wsSize := lane.initCuDNNInContext()
+	api, h, ws, wsSize := lane.initCuDNNOnStreamInContext(stream)
 	if api == nil {
 		return false, nil
 	}
@@ -136,7 +137,7 @@ func (e *Executable) tryExecCuDNNConv2DFwdInContext(
 	// Ampere/Hopper/Blackwell) + vectorized fused_bias_act rather than cuDNN's deprecated
 	// cudnnConvolutionBiasActivationForward (which falls back to slower non-Tensor-Core kernels
 	// on newer GPUs — e.g. 59.8us vs 23.3us + 4us on RTX 5090).
-	postBiasAct := bias != nil || p.activation != compute.ActivationNone
+	postBiasAct := bias != nil || res != nil || p.activation != compute.ActivationNone
 	key := cudnn.Conv2DPlanKey{
 		Kind:        cudnn.Conv2DFwd,
 		DataType:    cudnnDT,
@@ -158,7 +159,7 @@ func (e *Executable) tryExecCuDNNConv2DFwdInContext(
 		DilH:        int32(dH),
 		DilW:        int32(dW),
 	}
-	plan := getOrCreateCuDNNPlan(lane, api, h, key, wsSize)
+	plan := getOrCreateCuDNNPlan(lane, stream, api, h, key, wsSize)
 	if plan == nil {
 		return false, nil
 	}
@@ -199,7 +200,7 @@ func (e *Executable) tryExecCuDNNConv2DFwdInContext(
 	}
 	if postBiasAct {
 		M := B * oH * oW
-		return true, e.launchConvBiasActInContext(out, bias, M, cOut, p.activation, stream)
+		return true, e.launchConvBiasActInContext(out, bias, res, M, cOut, p.activation, stream)
 	}
 	return true, nil
 }
@@ -263,7 +264,7 @@ func (e *Executable) tryExecCuDNNConv2DBwdFilterInContext(
 	}
 
 	lane := e.backend.laneForStream(stream)
-	api, h, ws, wsSize := lane.initCuDNNInContext()
+	api, h, ws, wsSize := lane.initCuDNNOnStreamInContext(stream)
 	if api == nil {
 		return false, nil
 	}
@@ -289,7 +290,11 @@ func (e *Executable) tryExecCuDNNConv2DBwdFilterInContext(
 		DilH:        int32(fwdDilH),
 		DilW:        int32(fwdDilW),
 	}
-	plan := getOrCreateCuDNNPlan(lane, api, h, key, wsSize)
+	// Cap BwdFilter workspace at 32 MiB: on large spatial convs (e.g. 64x64x64->32),
+	// cuDNN's heuristic picks ALGO_1 (>35 MiB ws) which can be slower than zero-workspace
+	// ALGO_0 on Ampere/Hopper/Blackwell (e.g. 209us vs 123us on RTX 5090).
+	bwdWSLimit := min(wsSize, uintptr(32<<20))
+	plan := getOrCreateCuDNNPlan(lane, stream, api, h, key, bwdWSLimit)
 	if plan == nil {
 		return false, nil
 	}

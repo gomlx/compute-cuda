@@ -600,6 +600,61 @@ extern "C" __global__ void fused_bias_act_vec4_f32(float4* __restrict__ out, con
     out[idx] = v;
 }
 
+extern "C" __global__ void fused_bias_act_res_vec4_f32(
+    float4* __restrict__ out,
+    const float4* __restrict__ bias,
+    const float4* __restrict__ res,
+    uint32_t total_vec4,
+    uint32_t n_vec4,
+    uint32_t has_bias,
+    uint32_t act) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_vec4) return;
+    float4 v = out[idx];
+    if (has_bias) {
+        float4 b = bias[idx % n_vec4];
+        v.x += b.x;
+        v.y += b.y;
+        v.z += b.z;
+        v.w += b.w;
+    }
+    float4 r = res[idx];
+    v.x += r.x;
+    v.y += r.y;
+    v.z += r.z;
+    v.w += r.w;
+    if (act == 1U) {
+        v.x = v.x > 0.0f ? v.x : 0.0f;
+        v.y = v.y > 0.0f ? v.y : 0.0f;
+        v.z = v.z > 0.0f ? v.z : 0.0f;
+        v.w = v.w > 0.0f ? v.w : 0.0f;
+    } else if (act != 0U) {
+        v.x = apply_act_f32(v.x, act);
+        v.y = apply_act_f32(v.y, act);
+        v.z = apply_act_f32(v.z, act);
+        v.w = apply_act_f32(v.w, act);
+    }
+    out[idx] = v;
+}
+
+#define DEFINE_FUSED_BIAS_ACT_RES(SUFFIX, T, LOAD_EXPR, STORE_EXPR, ACT_FN) \
+extern "C" __global__ void fused_bias_act_res_##SUFFIX( \
+    T* __restrict__ out, const T* __restrict__ bias, const T* __restrict__ res, \
+    uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act) { \
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; \
+    uint64_t total = M * N; \
+    if (idx >= total) return; \
+    float v = LOAD_EXPR(out[idx]); \
+    if (has_bias) v += LOAD_EXPR(bias[idx % N]); \
+    v += LOAD_EXPR(res[idx]); \
+    out[idx] = STORE_EXPR(ACT_FN(v, act)); \
+}
+
+#define FBAR_ID(v) (v)
+DEFINE_FUSED_BIAS_ACT_RES(f32,  float,    FBAR_ID,     FBAR_ID,     apply_act_f32)
+DEFINE_FUSED_BIAS_ACT_RES(f16,  uint16_t, f16_to_f32,  f32_to_f16,  apply_act_f32)
+DEFINE_FUSED_BIAS_ACT_RES(bf16, uint16_t, bf16_to_f32, f32_to_bf16, apply_act_f32)
+
 extern "C" __global__ void fused_bias_act_f64(double* out, const double* bias, uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act) {
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     uint64_t total = M * N;
@@ -1541,6 +1596,479 @@ extern "C" __global__ void fused_layernorm_vjp_gb_tiled_f32(
             if (gridDim.y == 1U) dBeta[c] = tot;
             else atomicAdd(&dBeta[c], tot);
         }
+    }
+}
+
+// Direct contiguous-middle-axis LayerNorm/RMSNorm for layout [Outer, Norm, Inner]
+// (e.g., NHWC spatial LayerNorm with axes=[1,2] where Outer=B, Norm=H*W, Inner=C).
+// Uses pure FP32 shifted-variance two-kernel split-S execution for full SM occupancy on
+// high-SM GPUs (zero FP64 instructions, zero transposes, 100% coalesced Inner accesses,
+// and 100% race-free in-place out==x support via stats[o, c, 2] = x0).
+// Launch both with blockDim = (32, 8, 1), gridDim = ((Inner+31)/32, min(Outer, 65535), splitS).
+#define DEFINE_LAYERNORM_MID(SUFFIX, T, LOAD_EXPR, STORE_EXPR)                                            \
+extern "C" __global__ void fused_layernorm_mid_stats_##SUFFIX(                                            \
+    const T* __restrict__ x,                                                                              \
+    const T* __restrict__ res,                                                                            \
+    float* __restrict__ stats,                                                                            \
+    uint64_t outer,                                                                                       \
+    uint64_t norm_size,                                                                                   \
+    uint64_t inner,                                                                                       \
+    uint32_t is_rms,                                                                                      \
+    uint32_t res_mode) {                                                                                  \
+    __shared__ float s_sum[8][32];                                                                        \
+    __shared__ float s_sum2[8][32];                                                                       \
+    uint32_t tx = threadIdx.x;                                                                            \
+    uint32_t ty = threadIdx.y;                                                                            \
+    uint64_t c = static_cast<uint64_t>(blockIdx.x) * 32ULL + tx;                                          \
+    bool valid_c = (c < inner);                                                                           \
+    uint64_t chunk = (norm_size + gridDim.z - 1ULL) / gridDim.z;                                          \
+    uint64_t s_start = static_cast<uint64_t>(blockIdx.z) * chunk;                                         \
+    uint64_t s_end = s_start + chunk;                                                                     \
+    if (s_end > norm_size) s_end = norm_size;                                                             \
+    for (uint64_t o = blockIdx.y; o < outer; o += gridDim.y) {                                            \
+        uint64_t base = o * norm_size * inner + c;                                                        \
+        float x0 = 0.0f;                                                                                  \
+        if (valid_c && !is_rms) {                                                                         \
+            x0 = LOAD_EXPR(x[base]);                                                                      \
+            if (res_mode == 1U) x0 += LOAD_EXPR(res[base]);                                               \
+        }                                                                                                 \
+        float sum = 0.0f;                                                                                 \
+        float sum2 = 0.0f;                                                                                \
+        if (valid_c) {                                                                                    \
+            for (uint64_t s = s_start + ty; s < s_end; s += 8ULL) {                                       \
+                uint64_t off = base + s * inner;                                                          \
+                float v = LOAD_EXPR(x[off]);                                                              \
+                if (res_mode == 1U) v += LOAD_EXPR(res[off]);                                             \
+                float d = v - x0;                                                                         \
+                sum += d;                                                                                 \
+                sum2 = fmaf(d, d, sum2);                                                                  \
+            }                                                                                             \
+        }                                                                                                 \
+        s_sum[ty][tx] = sum;                                                                              \
+        s_sum2[ty][tx] = sum2;                                                                            \
+        __syncthreads();                                                                                  \
+        if (ty == 0U && valid_c) {                                                                        \
+            float tot_s = s_sum[0][tx] + s_sum[1][tx] + s_sum[2][tx] + s_sum[3][tx] +                     \
+                          s_sum[4][tx] + s_sum[5][tx] + s_sum[6][tx] + s_sum[7][tx];                      \
+            float tot_s2 = s_sum2[0][tx] + s_sum2[1][tx] + s_sum2[2][tx] + s_sum2[3][tx] +                \
+                           s_sum2[4][tx] + s_sum2[5][tx] + s_sum2[6][tx] + s_sum2[7][tx];                 \
+            uint64_t st_off = (o * inner + c) * 3ULL;                                                     \
+            if (gridDim.z == 1U) {                                                                        \
+                stats[st_off + 0ULL] = tot_s;                                                             \
+                stats[st_off + 1ULL] = tot_s2;                                                            \
+                stats[st_off + 2ULL] = x0;                                                                \
+            } else {                                                                                      \
+                atomicAdd(&stats[st_off + 0ULL], tot_s);                                                  \
+                atomicAdd(&stats[st_off + 1ULL], tot_s2);                                                 \
+                if (blockIdx.z == 0U) stats[st_off + 2ULL] = x0;                                          \
+            }                                                                                             \
+        }                                                                                                 \
+        __syncthreads();                                                                                  \
+    }                                                                                                     \
+}                                                                                                         \
+                                                                                                          \
+extern "C" __global__ void fused_layernorm_mid_apply_##SUFFIX(                                            \
+    const T* __restrict__ x,                                                                              \
+    const T* __restrict__ gamma,                                                                          \
+    const T* __restrict__ beta,                                                                           \
+    const T* __restrict__ res,                                                                            \
+    const float* __restrict__ stats,                                                                      \
+    T* __restrict__ out,                                                                                  \
+    uint64_t outer,                                                                                       \
+    uint64_t norm_size,                                                                                   \
+    uint64_t inner,                                                                                       \
+    float epsilon,                                                                                        \
+    float gamma_offset,                                                                                   \
+    uint32_t has_gamma,                                                                                   \
+    uint32_t has_beta,                                                                                    \
+    uint32_t is_rms,                                                                                      \
+    uint32_t res_mode) {                                                                                  \
+    uint32_t tx = threadIdx.x;                                                                            \
+    uint32_t ty = threadIdx.y;                                                                            \
+    uint64_t c = static_cast<uint64_t>(blockIdx.x) * 32ULL + tx;                                          \
+    if (c >= inner) return;                                                                               \
+    uint64_t chunk = (norm_size + gridDim.z - 1ULL) / gridDim.z;                                          \
+    uint64_t s_start = static_cast<uint64_t>(blockIdx.z) * chunk;                                         \
+    uint64_t s_end = s_start + chunk;                                                                     \
+    if (s_end > norm_size) s_end = norm_size;                                                             \
+    float inv_n = 1.0f / static_cast<float>(norm_size);                                                   \
+    for (uint64_t o = blockIdx.y; o < outer; o += gridDim.y) {                                            \
+        uint64_t st_off = (o * inner + c) * 3ULL;                                                         \
+        float mean_d = is_rms ? 0.0f : (stats[st_off + 0ULL] * inv_n);                                    \
+        float x0 = is_rms ? 0.0f : stats[st_off + 2ULL];                                                  \
+        float mean = is_rms ? 0.0f : (x0 + mean_d);                                                       \
+        float var = stats[st_off + 1ULL] * inv_n - mean_d * mean_d;                                       \
+        if (var < 0.0f) var = 0.0f;                                                                       \
+        float inv_std = rsqrtf(var + epsilon);                                                            \
+        uint64_t base = o * norm_size * inner + c;                                                        \
+        for (uint64_t s = s_start + ty; s < s_end; s += 8ULL) {                                           \
+            uint64_t off = base + s * inner;                                                              \
+            float v = LOAD_EXPR(x[off]);                                                                  \
+            if (res_mode == 1U) v += LOAD_EXPR(res[off]);                                                 \
+            float y = (v - mean) * inv_std;                                                               \
+            if (has_gamma) y *= (LOAD_EXPR(gamma[s]) + gamma_offset);                                     \
+            if (has_beta)  y += LOAD_EXPR(beta[s]);                                                       \
+            if (res_mode == 2U) y += LOAD_EXPR(res[off]);                                                 \
+            out[off] = STORE_EXPR(y);                                                                     \
+        }                                                                                                 \
+    }                                                                                                     \
+}
+
+#define LN_MID_ID(v) (v)
+DEFINE_LAYERNORM_MID(f32,  float,    LN_MID_ID,  LN_MID_ID)
+DEFINE_LAYERNORM_MID(f16,  uint16_t, f16_to_f32, f32_to_f16)
+DEFINE_LAYERNORM_MID(bf16, uint16_t, bf16_to_f32, f32_to_bf16)
+
+// Direct contiguous-middle-axis LayerNorm/RMSNorm VJP for Float32 layout [Outer, Norm, Inner].
+// Pure FP32 shifted-variance split-S two-kernel path: zero FP64 instructions, zero transposes,
+// full SM occupancy, 100% coalesced Inner accesses, and fused warp-reduced dGamma/dBeta.
+// Launch both with blockDim = (32, 8, 1), gridDim = ((Inner+31)/32, min(Outer, 65535), splitS).
+extern "C" __global__ void fused_layernorm_vjp_mid_stats_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ dy,
+    const float* __restrict__ gamma,
+    float* __restrict__ stats,
+    uint64_t outer,
+    uint64_t norm_size,
+    uint64_t inner,
+    float gamma_offset,
+    uint32_t has_gamma,
+    uint32_t is_rms) {
+    __shared__ float s_d[8][32];
+    __shared__ float s_d2[8][32];
+    __shared__ float s_dyg[8][32];
+    __shared__ float s_dygd[8][32];
+
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint64_t c = static_cast<uint64_t>(blockIdx.x) * 32ULL + tx;
+    bool valid_c = (c < inner);
+    uint64_t chunk = (norm_size + gridDim.z - 1ULL) / gridDim.z;
+    uint64_t s_start = static_cast<uint64_t>(blockIdx.z) * chunk;
+    uint64_t s_end = s_start + chunk;
+    if (s_end > norm_size) s_end = norm_size;
+
+    for (uint64_t o = blockIdx.y; o < outer; o += gridDim.y) {
+        uint64_t base = o * norm_size * inner + c;
+        float x0 = (valid_c && !is_rms) ? x[base] : 0.0f;
+        float sum_d = 0.0f;
+        float sum_d2 = 0.0f;
+        float sum_dyg = 0.0f;
+        float sum_dygd = 0.0f;
+        if (valid_c) {
+            for (uint64_t s = s_start + ty; s < s_end; s += 8ULL) {
+                uint64_t off = base + s * inner;
+                float d = x[off] - x0;
+                float dyv = dy[off];
+                float g = has_gamma ? (gamma[s] + gamma_offset) : 1.0f;
+                float dyg = dyv * g;
+                sum_d += d;
+                sum_d2 = fmaf(d, d, sum_d2);
+                sum_dyg += dyg;
+                sum_dygd = fmaf(dyg, d, sum_dygd);
+            }
+        }
+        s_d[ty][tx] = sum_d;
+        s_d2[ty][tx] = sum_d2;
+        s_dyg[ty][tx] = sum_dyg;
+        s_dygd[ty][tx] = sum_dygd;
+        __syncthreads();
+        if (ty == 0U && valid_c) {
+            float td = s_d[0][tx] + s_d[1][tx] + s_d[2][tx] + s_d[3][tx] +
+                       s_d[4][tx] + s_d[5][tx] + s_d[6][tx] + s_d[7][tx];
+            float td2 = s_d2[0][tx] + s_d2[1][tx] + s_d2[2][tx] + s_d2[3][tx] +
+                        s_d2[4][tx] + s_d2[5][tx] + s_d2[6][tx] + s_d2[7][tx];
+            float tdyg = s_dyg[0][tx] + s_dyg[1][tx] + s_dyg[2][tx] + s_dyg[3][tx] +
+                         s_dyg[4][tx] + s_dyg[5][tx] + s_dyg[6][tx] + s_dyg[7][tx];
+            float tdygd = s_dygd[0][tx] + s_dygd[1][tx] + s_dygd[2][tx] + s_dygd[3][tx] +
+                          s_dygd[4][tx] + s_dygd[5][tx] + s_dygd[6][tx] + s_dygd[7][tx];
+            uint64_t st_off = (o * inner + c) * 5ULL;
+            if (gridDim.z == 1U) {
+                stats[st_off + 0ULL] = td;
+                stats[st_off + 1ULL] = td2;
+                stats[st_off + 2ULL] = tdyg;
+                stats[st_off + 3ULL] = tdygd;
+                stats[st_off + 4ULL] = x0;
+            } else {
+                atomicAdd(&stats[st_off + 0ULL], td);
+                atomicAdd(&stats[st_off + 1ULL], td2);
+                atomicAdd(&stats[st_off + 2ULL], tdyg);
+                atomicAdd(&stats[st_off + 3ULL], tdygd);
+                if (blockIdx.z == 0U) stats[st_off + 4ULL] = x0;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void fused_layernorm_vjp_mid_apply_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ dy,
+    const float* __restrict__ gamma,
+    const float* __restrict__ stats,
+    float* __restrict__ dx,
+    float* __restrict__ dgamma,
+    float* __restrict__ dbeta,
+    uint64_t outer,
+    uint64_t norm_size,
+    uint64_t inner,
+    float epsilon,
+    float gamma_offset,
+    uint32_t has_gamma,
+    uint32_t has_dgamma,
+    uint32_t has_dbeta,
+    uint32_t is_rms) {
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint64_t c = static_cast<uint64_t>(blockIdx.x) * 32ULL + tx;
+    bool valid_c = (c < inner);
+    uint64_t chunk = (norm_size + gridDim.z - 1ULL) / gridDim.z;
+    uint64_t s_start = static_cast<uint64_t>(blockIdx.z) * chunk;
+    uint64_t s_end = s_start + chunk;
+    if (s_end > norm_size) s_end = norm_size;
+    float inv_n = 1.0f / static_cast<float>(norm_size);
+
+    for (uint64_t o = blockIdx.y; o < outer; o += gridDim.y) {
+        float mean = 0.0f;
+        float inv_std = 0.0f;
+        float c1 = 0.0f;
+        float c2 = 0.0f;
+        if (valid_c) {
+            uint64_t st_off = (o * inner + c) * 5ULL;
+            float mean_d = is_rms ? 0.0f : (stats[st_off + 0ULL] * inv_n);
+            float x0 = is_rms ? 0.0f : stats[st_off + 4ULL];
+            mean = is_rms ? 0.0f : (x0 + mean_d);
+            float var = stats[st_off + 1ULL] * inv_n - mean_d * mean_d;
+            if (var < 0.0f) var = 0.0f;
+            inv_std = rsqrtf(var + epsilon);
+            float tot_dyg = stats[st_off + 2ULL];
+            float tot_dygd = stats[st_off + 3ULL];
+            c1 = is_rms ? 0.0f : (tot_dyg * inv_n);
+            c2 = ((tot_dygd - mean_d * tot_dyg) * inv_std) * inv_n;
+        }
+        uint64_t base = o * norm_size * inner + c;
+        for (uint64_t s = s_start + ty; s < s_end; s += 8ULL) {
+            float dg_lane = 0.0f;
+            float db_lane = 0.0f;
+            if (valid_c) {
+                uint64_t off = base + s * inner;
+                float xv = x[off];
+                float dyv = dy[off];
+                float g = has_gamma ? (gamma[s] + gamma_offset) : 1.0f;
+                float x_hat = (xv - mean) * inv_std;
+                dx[off] = inv_std * (dyv * g - c1 - x_hat * c2);
+                if (has_dgamma) dg_lane = dyv * x_hat;
+                if (has_dbeta)  db_lane = dyv;
+            }
+            if (has_dgamma || has_dbeta) {
+                #pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    if (has_dgamma) dg_lane += __shfl_down_sync(0xFFFFFFFFu, dg_lane, offset);
+                    if (has_dbeta)  db_lane += __shfl_down_sync(0xFFFFFFFFu, db_lane, offset);
+                }
+                if (tx == 0U) {
+                    if (has_dgamma) atomicAdd(&dgamma[s], dg_lane);
+                    if (has_dbeta)  atomicAdd(&dbeta[s], db_lane);
+                }
+            }
+        }
+    }
+}
+
+// Single-pass register-cached middle-axis LayerNorm/RMSNorm for Float32 when norm_size <= 256.
+// Eliminates stats scratch buffer, MemsetD8Async, and second read pass over x.
+// Launch with blockDim = (32, 16, 1), gridDim = ((Inner+31)/32, min(Outer, 65535), 1).
+extern "C" __global__ void fused_layernorm_mid_reg_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ gamma,
+    const float* __restrict__ beta,
+    const float* __restrict__ res,
+    float* __restrict__ out,
+    uint64_t outer,
+    uint64_t norm_size,
+    uint64_t inner,
+    float epsilon,
+    float gamma_offset,
+    uint32_t has_gamma,
+    uint32_t has_beta,
+    uint32_t is_rms,
+    uint32_t res_mode) {
+    __shared__ float s_sum[16][32];
+    __shared__ float s_sum2[16][32];
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint64_t c = static_cast<uint64_t>(blockIdx.x) * 32ULL + tx;
+    bool valid_c = (c < inner);
+    float inv_n = 1.0f / static_cast<float>(norm_size);
+
+    for (uint64_t o = blockIdx.y; o < outer; o += gridDim.y) {
+        uint64_t base = o * norm_size * inner + c;
+        float vals[16];
+        float x0 = 0.0f;
+        if (valid_c && !is_rms) {
+            x0 = x[base];
+            if (res_mode == 1U) x0 += res[base];
+        }
+        float sum_d = 0.0f;
+        float sum_d2 = 0.0f;
+        if (valid_c) {
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                uint64_t s = static_cast<uint64_t>(k) * 16ULL + ty;
+                if (s < norm_size) {
+                    uint64_t off = base + s * inner;
+                    float v = x[off];
+                    if (res_mode == 1U) v += res[off];
+                    vals[k] = v;
+                    float d = v - x0;
+                    sum_d += d;
+                    sum_d2 = fmaf(d, d, sum_d2);
+                }
+            }
+        }
+        s_sum[ty][tx] = sum_d;
+        s_sum2[ty][tx] = sum_d2;
+        __syncthreads();
+        for (uint32_t stride = 8U; stride > 0U; stride >>= 1) {
+            if (ty < stride) {
+                s_sum[ty][tx] += s_sum[ty + stride][tx];
+                s_sum2[ty][tx] += s_sum2[ty + stride][tx];
+            }
+            __syncthreads();
+        }
+        float mean_d = is_rms ? 0.0f : (s_sum[0][tx] * inv_n);
+        float mean = is_rms ? 0.0f : (x0 + mean_d);
+        float var = s_sum2[0][tx] * inv_n - mean_d * mean_d;
+        if (var < 0.0f) var = 0.0f;
+        float inv_std = rsqrtf(var + epsilon);
+        if (valid_c) {
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                uint64_t s = static_cast<uint64_t>(k) * 16ULL + ty;
+                if (s < norm_size) {
+                    float y = (vals[k] - mean) * inv_std;
+                    if (has_gamma) y *= (gamma[s] + gamma_offset);
+                    if (has_beta)  y += beta[s];
+                    uint64_t off = base + s * inner;
+                    if (res_mode == 2U) y += res[off];
+                    out[off] = y;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Single-pass register-cached middle-axis LayerNorm/RMSNorm VJP for Float32 when norm_size <= 256.
+// Eliminates stats scratch buffer, stats MemsetD8Async, and second read pass over x and dy.
+// Launch with blockDim = (32, 16, 1), gridDim = ((Inner+31)/32, min(Outer, 65535), 1).
+extern "C" __global__ void fused_layernorm_vjp_mid_reg_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ dy,
+    const float* __restrict__ gamma,
+    float* __restrict__ dx,
+    float* __restrict__ dgamma,
+    float* __restrict__ dbeta,
+    uint64_t outer,
+    uint64_t norm_size,
+    uint64_t inner,
+    float epsilon,
+    float gamma_offset,
+    uint32_t has_gamma,
+    uint32_t has_dgamma,
+    uint32_t has_dbeta,
+    uint32_t is_rms) {
+    __shared__ float s_d[16][32];
+    __shared__ float s_d2[16][32];
+    __shared__ float s_dyg[16][32];
+    __shared__ float s_dygd[16][32];
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint64_t c = static_cast<uint64_t>(blockIdx.x) * 32ULL + tx;
+    bool valid_c = (c < inner);
+    float inv_n = 1.0f / static_cast<float>(norm_size);
+
+    for (uint64_t o = blockIdx.y; o < outer; o += gridDim.y) {
+        uint64_t base = o * norm_size * inner + c;
+        float x_reg[16];
+        float dy_reg[16];
+        float x0 = (valid_c && !is_rms) ? x[base] : 0.0f;
+        float sum_d = 0.0f;
+        float sum_d2 = 0.0f;
+        float sum_dyg = 0.0f;
+        float sum_dygd = 0.0f;
+        if (valid_c) {
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                uint64_t s = static_cast<uint64_t>(k) * 16ULL + ty;
+                if (s < norm_size) {
+                    uint64_t off = base + s * inner;
+                    float xv = x[off];
+                    float dyv = dy[off];
+                    float g = has_gamma ? (gamma[s] + gamma_offset) : 1.0f;
+                    x_reg[k] = xv;
+                    dy_reg[k] = dyv;
+                    float d = xv - x0;
+                    float dyg = dyv * g;
+                    sum_d += d;
+                    sum_d2 = fmaf(d, d, sum_d2);
+                    sum_dyg += dyg;
+                    sum_dygd = fmaf(dyg, d, sum_dygd);
+                }
+            }
+        }
+        s_d[ty][tx] = sum_d;
+        s_d2[ty][tx] = sum_d2;
+        s_dyg[ty][tx] = sum_dyg;
+        s_dygd[ty][tx] = sum_dygd;
+        __syncthreads();
+        for (uint32_t stride = 8U; stride > 0U; stride >>= 1) {
+            if (ty < stride) {
+                s_d[ty][tx] += s_d[ty + stride][tx];
+                s_d2[ty][tx] += s_d2[ty + stride][tx];
+                s_dyg[ty][tx] += s_dyg[ty + stride][tx];
+                s_dygd[ty][tx] += s_dygd[ty + stride][tx];
+            }
+            __syncthreads();
+        }
+        float mean_d = is_rms ? 0.0f : (s_d[0][tx] * inv_n);
+        float mean = is_rms ? 0.0f : (x0 + mean_d);
+        float var = s_d2[0][tx] * inv_n - mean_d * mean_d;
+        if (var < 0.0f) var = 0.0f;
+        float inv_std = rsqrtf(var + epsilon);
+        float tot_dyg = s_dyg[0][tx];
+        float tot_dygd = s_dygd[0][tx];
+        float c1 = is_rms ? 0.0f : (tot_dyg * inv_n);
+        float c2 = ((tot_dygd - mean_d * tot_dyg) * inv_std) * inv_n;
+
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            uint64_t s = static_cast<uint64_t>(k) * 16ULL + ty;
+            if (s < norm_size) {
+                float dg_lane = 0.0f;
+                float db_lane = 0.0f;
+                if (valid_c) {
+                    float x_hat = (x_reg[k] - mean) * inv_std;
+                    float dyv = dy_reg[k];
+                    float g = has_gamma ? (gamma[s] + gamma_offset) : 1.0f;
+                    dx[base + s * inner] = inv_std * (dyv * g - c1 - x_hat * c2);
+                    if (has_dgamma) dg_lane = dyv * x_hat;
+                    if (has_dbeta)  db_lane = dyv;
+                }
+                if (has_dgamma || has_dbeta) {
+                    #pragma unroll
+                    for (int offset = 16; offset > 0; offset >>= 1) {
+                        if (has_dgamma) dg_lane += __shfl_down_sync(0xFFFFFFFFu, dg_lane, offset);
+                        if (has_dbeta)  db_lane += __shfl_down_sync(0xFFFFFFFFu, db_lane, offset);
+                    }
+                    if (tx == 0U) {
+                        if (has_dgamma) atomicAdd(&dgamma[s], dg_lane);
+                        if (has_dbeta)  atomicAdd(&dbeta[s], db_lane);
+                    }
+                }
+            }
+        }
+        __syncthreads();
     }
 }
 

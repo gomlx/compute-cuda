@@ -15,6 +15,7 @@ import (
 const (
 	defaultNumExecStreams = 2
 	maxNumExecStreams     = 8
+	numGraphForkStreams   = 8
 )
 
 // execLane holds a dedicated CUDA compute stream and per-stream cuBLAS / cuBLASLt handles
@@ -46,6 +47,18 @@ type execLane struct {
 	graphArenaGen uint64
 	activeArena   *graphCaptureArena
 	cublasWarmed  bool
+
+	// Auxiliary non-blocking streams & events used only during CUDA Graph capture to
+	// fork/join independent pure-PTX elementwise chains (e.g., per-parameter AdamW + EMA
+	// updates) and backward-filter ConvGeneral (dKernel) ops in parallel across SMs inside
+	// the captured CUgraph DAG.
+	forkStreams     []driver.Stream
+	forkEvents      []driver.Event
+	bwdCuBLASHandle cublas.Handle
+	bwdCuDNNHandle  cudnn.Handle
+	bwdCuDNNPlans   map[cudnn.Conv2DPlanKey]*cudnn.Conv2DPlan
+	bwdWorkspace    driver.DevicePtr
+	bwdWarmed       bool
 }
 
 func (b *Backend) initExecLanes(numStreams int) error {
@@ -119,13 +132,63 @@ func (b *Backend) laneForStream(stream driver.Stream) *execLane {
 		if l.stream == stream {
 			return l
 		}
+		for _, fs := range l.forkStreams {
+			if fs == stream {
+				return l
+			}
+		}
 	}
 	return b.allLanes[0]
 }
 
-// withCuBLASInContext lazily initializes this lane's cuBLAS handle + 32 MiB workspace and runs fn.
+// initGraphForkStreamsInContext lazily creates auxiliary non-blocking streams and events
+// for multi-stream CUDA Graph DAG capture on this lane. Must be called outside capture.
+func (l *execLane) initGraphForkStreamsInContext() error {
+	if len(l.forkStreams) == numGraphForkStreams && len(l.forkEvents) == numGraphForkStreams+1 {
+		return nil
+	}
+	api := l.backend.api
+	streams := make([]driver.Stream, 0, numGraphForkStreams)
+	events := make([]driver.Event, 0, numGraphForkStreams+1)
+	cleanup := func() {
+		for _, s := range streams {
+			_ = api.StreamDestroy(s)
+		}
+		for _, ev := range events {
+			_ = api.EventDestroy(ev)
+		}
+	}
+	for range numGraphForkStreams {
+		s, err := api.StreamCreate(driver.StreamNonBlocking)
+		if err != nil {
+			cleanup()
+			return err
+		}
+		streams = append(streams, s)
+	}
+	for range numGraphForkStreams + 1 {
+		ev, err := api.EventCreate(driver.EventDisableTiming)
+		if err != nil {
+			cleanup()
+			return err
+		}
+		events = append(events, ev)
+	}
+	l.forkStreams = streams
+	l.forkEvents = events
+	return nil
+}
+
+// withCuBLASInContext lazily initializes this lane's cuBLAS handle + workspace and runs fn.
 // Caller must already own this lane and be inside b.devCtx.WithContext.
 func (l *execLane) withCuBLASInContext(fn func(api *cublas.API, h cublas.Handle) error) error {
+	return l.withCuBLASOnStreamInContext(l.stream, fn)
+}
+
+func (l *execLane) withCuBLASOnStreamInContext(stream driver.Stream, fn func(api *cublas.API, h cublas.Handle) error) error {
+	if len(l.forkStreams) > 0 && stream == l.forkStreams[0] && l.bwdCuBLASHandle != 0 && l.cublasAPI != nil {
+		return fn(l.cublasAPI, l.bwdCuBLASHandle)
+	}
 	if l.cublasAPI == nil {
 		api, err := cublas.Load()
 		if err != nil {
@@ -187,6 +250,17 @@ func (l *execLane) initCuBLASLtInContext() (*cublas.LtAPI, cublas.LtHandle, driv
 }
 
 func (l *execLane) initCuDNNInContext() (*cudnn.API, cudnn.Handle, driver.DevicePtr, uintptr) {
+	return l.initCuDNNOnStreamInContext(l.stream)
+}
+
+func (l *execLane) initCuDNNOnStreamInContext(stream driver.Stream) (*cudnn.API, cudnn.Handle, driver.DevicePtr, uintptr) {
+	if len(l.forkStreams) > 0 && stream == l.forkStreams[0] && l.bwdCuDNNHandle != 0 && l.cudnnAPI != nil {
+		var wsSize uintptr
+		if l.bwdWorkspace != 0 {
+			wsSize = 32 << 20
+		}
+		return l.cudnnAPI, l.bwdCuDNNHandle, l.bwdWorkspace, wsSize
+	}
 	if l.cudnnUnavailable {
 		return nil, 0, 0, 0
 	}
@@ -222,6 +296,51 @@ func (l *execLane) initCuDNNInContext() (*cudnn.API, cudnn.Handle, driver.Device
 	return l.cudnnAPI, l.cudnnHandle, l.cublasWorkspace, wsSize
 }
 
+func (l *execLane) cudnnPlansForStream(stream driver.Stream) map[cudnn.Conv2DPlanKey]*cudnn.Conv2DPlan {
+	if len(l.forkStreams) > 0 && stream == l.forkStreams[0] && l.bwdCuDNNPlans != nil {
+		return l.bwdCuDNNPlans
+	}
+	return l.cudnnPlans
+}
+
+// initBwdHandlesForCaptureInContext initializes dedicated cuBLAS/cuDNN handles and a 32 MiB
+// workspace bound to forkStreams[0] so ConvGeneral dKernel ops can execute concurrently with
+// stream-0 backward ops inside a captured CUDA Graph without workspace races.
+func (l *execLane) initBwdHandlesForCaptureInContext(wantCuDNN bool) {
+	if l.bwdWarmed || len(l.forkStreams) == 0 {
+		return
+	}
+	const bwdWSBytes uintptr = 32 << 20
+	if l.bwdWorkspace == 0 {
+		if ws, err := l.backend.api.MemAlloc(bwdWSBytes); err == nil && ws != 0 {
+			l.bwdWorkspace = ws
+		}
+	}
+	if l.cublasAPI != nil && l.bwdCuBLASHandle == 0 {
+		if h, err := l.cublasAPI.Create(); err == nil {
+			if l.cublasAPI.SetStream(h, l.forkStreams[0]) == nil {
+				if l.cublasAPI.HasSetWorkspace() && l.bwdWorkspace != 0 {
+					_ = l.cublasAPI.SetWorkspace(h, l.bwdWorkspace, bwdWSBytes)
+				}
+				l.bwdCuBLASHandle = h
+			} else {
+				_ = l.cublasAPI.Destroy(h)
+			}
+		}
+	}
+	if wantCuDNN && l.cudnnAPI != nil && l.bwdCuDNNHandle == 0 {
+		if h, err := l.cudnnAPI.Create(); err == nil {
+			if l.cudnnAPI.SetStream(h, l.forkStreams[0]) == nil {
+				l.bwdCuDNNHandle = h
+				l.bwdCuDNNPlans = make(map[cudnn.Conv2DPlanKey]*cudnn.Conv2DPlan)
+			} else {
+				_ = l.cudnnAPI.Destroy(h)
+			}
+		}
+	}
+	l.bwdWarmed = true
+}
+
 // destroyInContext destroys all per-lane cuBLAS/cuBLASLt/cuDNN handles, workspaces, and owned streams.
 // Called exclusively from Backend.Finalize() after all in-flight operations have completed.
 func (l *execLane) destroyInContext(api *driver.API) {
@@ -232,6 +351,17 @@ func (l *execLane) destroyInContext(api *driver.API) {
 		_ = api.StreamSynchronize(l.stream)
 	}
 	if l.cudnnAPI != nil {
+		for k, plan := range l.bwdCuDNNPlans {
+			if plan != nil {
+				l.cudnnAPI.DestroyConv2DPlan(plan)
+			}
+			delete(l.bwdCuDNNPlans, k)
+		}
+		l.bwdCuDNNPlans = nil
+		if l.bwdCuDNNHandle != 0 {
+			_ = l.cudnnAPI.Destroy(l.bwdCuDNNHandle)
+			l.bwdCuDNNHandle = 0
+		}
 		for k, plan := range l.cudnnPlans {
 			if plan != nil {
 				l.cudnnAPI.DestroyConv2DPlan(plan)
@@ -259,10 +389,20 @@ func (l *execLane) destroyInContext(api *driver.API) {
 		}
 		l.cublasLtAPI = nil
 	}
-	if l.cublasAPI != nil && l.cublasHandle != 0 {
-		_ = l.cublasAPI.Destroy(l.cublasHandle)
-		l.cublasHandle = 0
+	if l.cublasAPI != nil {
+		if l.bwdCuBLASHandle != 0 {
+			_ = l.cublasAPI.Destroy(l.bwdCuBLASHandle)
+			l.bwdCuBLASHandle = 0
+		}
+		if l.cublasHandle != 0 {
+			_ = l.cublasAPI.Destroy(l.cublasHandle)
+			l.cublasHandle = 0
+		}
 		l.cublasAPI = nil
+	}
+	if l.bwdWorkspace != 0 {
+		_ = api.MemFree(l.bwdWorkspace)
+		l.bwdWorkspace = 0
 	}
 	if l.cublasWorkspace != 0 {
 		_ = api.MemFree(l.cublasWorkspace)
@@ -278,6 +418,18 @@ func (l *execLane) destroyInContext(api *driver.API) {
 		l.stream = 0
 		l.ownsStream = false
 	}
+	for _, s := range l.forkStreams {
+		if s != 0 {
+			_ = api.StreamDestroy(s)
+		}
+	}
+	l.forkStreams = nil
+	for _, ev := range l.forkEvents {
+		if ev != 0 {
+			_ = api.EventDestroy(ev)
+		}
+	}
+	l.forkEvents = nil
 }
 
 // ensureGraphArenaInContext guarantees this lane's shared VRAM arena is at least neededBytes.

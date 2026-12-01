@@ -176,6 +176,9 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			addMod(ptx.ModuleFused)
 			addMod(ptx.ModuleShape)
 			addMod(ptx.ModuleConvert)
+			if node.opType == compute.OpTypeFusedDenseVJP {
+				addMod(ptx.ModuleReduce)
+			}
 		case compute.OpTypeFusedQuantizedDense, compute.OpTypeFusedQuantizedDenseVJP, compute.OpTypeQuantizedGather:
 			cf.usesCuBLAS = true
 			addMod(ptx.ModuleQuant)
@@ -396,6 +399,14 @@ func (e *Executable) execWithCUDAGraphInContext(
 	}
 	if e.mainFn.usesCuDNN && b.cfg.useCuDNN {
 		_, _, _, _ = lane.initCuDNNInContext()
+	}
+	// Pre-create auxiliary fork streams/events outside capture so multi-stream DAG capture
+	// can fork independent pure-PTX tail chains (e.g. AdamW + EMA updates) and ConvGeneral
+	// dKernel ops across SMs.
+	if len(e.mainFn.nodes) >= minForkEligibleNodes {
+		if err := lane.initGraphForkStreamsInContext(); err == nil && e.mainFn.usesCuDNN {
+			lane.initBwdHandlesForCaptureInContext(b.cfg.useCuDNN)
+		}
 	}
 
 	// 3. Ensure lane's shared VRAM arena is large enough using upfront shape/liveness estimation.
