@@ -193,10 +193,84 @@ func (e *Executable) execBinaryInContext(op compute.OpType, lhs, rhs, out *Buffe
 	if !ok {
 		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: binary op %s", BackendName, op)
 	}
-	suffix, ok := ptx.DTypeSuffix(out.shape.DType)
+	dt := out.shape.DType
+	suffix, ok := ptx.DTypeSuffix(dt)
 	if !ok {
-		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: %s unsupported dtype %s", BackendName, op, out.shape.DType)
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: %s unsupported dtype %s", BackendName, op, dt)
 	}
+
+	var vecElems uint64
+	switch dt {
+	case dtypes.Float32:
+		vecElems = 4
+	case dtypes.Float16, dtypes.BFloat16:
+		vecElems = 8
+	}
+
+	// Fast 128-bit vectorized same-shape float path.
+	if !needsBcast && vecElems > 0 && n%vecElems == 0 &&
+		uint64(lhsPtr)%16 == 0 && uint64(rhsPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleBinary, "binary_vec_"+suffix)
+		if err != nil {
+			return err
+		}
+		nVecs := n / vecElems
+		ka := arena.GetKernelArgs()
+		defer arena.PutKernelArgs(ka)
+		ka.PushUint64(uint64(lhsPtr))
+		ka.PushUint64(uint64(rhsPtr))
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(nVecs)
+		ka.PushUint32(binCode)
+		grid := ptx.Grid1D(nVecs, ptx.DefaultBlockSize)
+		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
+
+	// Fast scalar-operand broadcast path for F32/F16/BF16 (avoids per-element broadcast div/mod).
+	if needsBcast && vecElems > 0 && (rhs.shape.Size() == 1 || lhs.shape.Size() == 1) {
+		tensorPtr, scalarPtr := lhsPtr, rhsPtr
+		var rhsScalar uint32 = 1
+		if rhs.shape.Size() != 1 {
+			tensorPtr, scalarPtr = rhsPtr, lhsPtr
+			rhsScalar = 0
+		}
+		ka := arena.GetKernelArgs()
+		defer arena.PutKernelArgs(ka)
+		if n%vecElems == 0 && uint64(tensorPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
+			fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleBinary, "binary_scalar_vec_"+suffix)
+			if err != nil {
+				return err
+			}
+			nVecs := n / vecElems
+			ka.PushUint64(uint64(tensorPtr))
+			ka.PushUint64(uint64(scalarPtr))
+			ka.PushUint64(uint64(outPtr))
+			ka.PushUint64(nVecs)
+			ka.PushUint32(binCode)
+			ka.PushUint32(rhsScalar)
+			grid := ptx.Grid1D(nVecs, ptx.DefaultBlockSize)
+			err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return err
+		}
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleBinary, "binary_scalar_"+suffix)
+		if err != nil {
+			return err
+		}
+		ka.PushUint64(uint64(tensorPtr))
+		ka.PushUint64(uint64(scalarPtr))
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(n)
+		ka.PushUint32(binCode)
+		ka.PushUint32(rhsScalar)
+		grid := ptx.Grid1D(n, ptx.DefaultBlockSize)
+		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
+
 	kname := "binary_" + suffix
 	if needsBcast {
 		kname = "binary_bcast_" + suffix

@@ -193,3 +193,39 @@ After all optimizations above, `GOMLX_OP_PROFILE` on `bge-base-en-v1.5.Q4_0.gguf
 
 10. **GPU-Native `NonZero` and Radix/Bitonic `Sort`:**
     - `NonZero` and `Sort` currently synchronize to host for compaction/sorting. If future models (e.g., detection, sparse MoE routing with dynamic token dispatch) make them hot, replacing them with GPU prefix-sum compaction and cub-style radix sort removes those host syncs.
+
+---
+
+## 5. Gemma-4 E2B BF16 Transformer Optimizations (`309 → 513 passages/s`)
+
+Benchmark workload on RTX 5090 (`sm_120`):
+```bash
+GOEXPERIMENT=simd GOMLX_BACKEND=cuda go run github.com/gomlx/go-huggingface/examples/msmarco/benchmark_embed/ \
+  -bucket=4192 -model google/gemma-4-E2B-it -limit 1000 -num_embedders=2 -warmup -dynamic=false
+```
+
+### Progression Summary
+
+| Stage | Throughput (passages/s) | Total (10K passages) | Warmup | Key Change |
+|---|---:|---:|---:|---|
+| Initial (`cuda`, pre-RMSNorm) | `309` | `~32.4s` | `~2.5s` | Decomposed RMSNorm, scalar GQA SDPA, unfused GeGLU, scalar elementwise/strided ops |
+| + Fused `RMSNorm` (`FusedLayerNormConfig`) | `368` | `27.1s` | `2.5s` | Eliminated decomposed RMSNorm subgraphs (`-20.6 ms/batch`) |
+| + GQA cuBLAS SDPA + Vec LayerNorm + GeGLU Fusion + Vec Binary + Const Hoisting | `493` | `20.3s` | `2.3s` | 8:1 GQA Tensor Core SDPA (`307→71µs`), warp/block vec LayerNorm (`30→16µs`), `fused_act_mul`, vec binary/scalar |
+| + Switch Hoisting + `tanh.approx.f32` + Vec `strided_copy_b16` + 1 MiB Hoist Cap + In-Place LayerNorm | **`513`** *(steady `525`)* | **`19.5s`** | **`2.3s`** | 128-bit `Slice`/`Broadcast`/`Concat` (`2.4–3.1×`), 100% static RoPE/mask hoisting, `FusedDense` now **81.8%** of GPU time |
+| Reference: `xla:cuda` | `559` | `17.9s` | `~90s` | Warmed-up XLA JIT (`cuda` reaches **92%** of XLA steady-state, **4.7× faster** end-to-end incl. warmup) |
+
+*(Side effect on LLM decode in `go-huggingface/modeltests`: `gemma4-e4b` inference dropped `7.1s → 3.7s` at `81.4 tok/s`, and `qwen3.5-4b` dropped `4.2s → 3.5s` with `288/288` exact token match.)*
+
+### Final `GOMLX_OP_PROFILE` on `google/gemma-4-E2B-it` (`bucket=4192`, 17 runs, `94.55 ms/run` profiled)
+
+| OpType | Calls / 17 runs | Total (ms) | Avg (µs) | Share |
+|---|---:|---:|---:|---:|
+| `FusedDense` | 4692 | `1314.78` | `280.2` | **81.8%** |
+| `Mul` *(incl. fused GeGLU)* | 5253 | `102.78` | `19.6` | **6.4%** |
+| `FusedLayerNorm` | 4114 | `65.89` | `16.0` | **4.1%** |
+| `FusedScaledDotProductAttention` | 595 | `44.06` | `74.0` | **2.7%** |
+| `Add` | 2652 | `25.44` | `9.6` | **1.6%** |
+| `Slice` / `BroadcastInDim` / `Concatenate` | 4766 | `29.75` | `5.6–9.0` | **1.9%** |
+| Everything else | — | `~24.6` | — | **1.5%** |
+
+*Note: `FusedActivation`, `Iota`, `Cos`, `Sin`, `Pow`, `Div`, `GreaterOrEqual`, and `Pad` dropped to **0 calls** per batch.*

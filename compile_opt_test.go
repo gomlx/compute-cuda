@@ -4,11 +4,13 @@ package cudabackend
 
 import (
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/bfloat16"
 	"github.com/gomlx/compute/shapes"
 )
 
@@ -225,5 +227,244 @@ func TestDynamicDimSizeHostOnly(t *testing.T) {
 	}
 	if gotDim[0] != 2 {
 		t.Errorf("dimBEscaped = %d, want 2", gotDim[0])
+	}
+}
+
+func TestFuseActMulGeGLU(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "")
+	defer b.Finalize()
+
+	for _, reverseOrder := range []bool{false, true} {
+		name := "act_lhs"
+		if reverseOrder {
+			name = "act_rhs"
+		}
+		t.Run(name, func(t *testing.T) {
+			const n = 32 // multiple of 8 -> exercises vectorized BF16 kernel
+			shape := shapes.Make(dtypes.BFloat16, 2, 16)
+			builder := b.Builder("geglu_" + name)
+			fn := builder.Main()
+
+			gate, err := fn.Parameter("gate", shape, nil)
+			if err != nil {
+				t.Fatalf("Parameter(gate): %+v", err)
+			}
+			up, err := fn.Parameter("up", shape, nil)
+			if err != nil {
+				t.Fatalf("Parameter(up): %+v", err)
+			}
+			act, err := fn.FusedActivation(gate, compute.ActivationConfig{Type: compute.ActivationGeluApproximate})
+			if err != nil {
+				t.Fatalf("FusedActivation: %+v", err)
+			}
+			var mul compute.Value
+			if reverseOrder {
+				mul, err = fn.Mul(up, act)
+			} else {
+				mul, err = fn.Mul(act, up)
+			}
+			if err != nil {
+				t.Fatalf("Mul: %+v", err)
+			}
+			if err := fn.Return([]compute.Value{mul}, nil); err != nil {
+				t.Fatalf("Return: %+v", err)
+			}
+			execRaw, err := builder.Compile()
+			if err != nil {
+				t.Fatalf("Compile: %+v", err)
+			}
+			exec := execRaw.(*Executable)
+			defer exec.Finalize()
+
+			cf := exec.mainFn
+			if cf.live[act.(*irNode).id] {
+				t.Errorf("expected FusedActivation node to be folded into Mul")
+			}
+			if gotAct, ok := cf.fusedActMul[mul.(*irNode).id]; !ok || gotAct != compute.ActivationGeluApproximate {
+				t.Errorf("expected Mul node in fusedActMul with ActivationGeluApprox, got ok=%v act=%v", ok, gotAct)
+			}
+
+			gIn := make([]bfloat16.BFloat16, n)
+			uIn := make([]bfloat16.BFloat16, n)
+			for i := range n {
+				gIn[i] = bfloat16.FromFloat32(float32(i-16) * 0.2)
+				uIn[i] = bfloat16.FromFloat32(float32(i+1) * 0.1)
+			}
+			bg, _ := b.BufferFromFlatData(0, gIn, shape)
+			bu, _ := b.BufferFromFlatData(0, uIn, shape)
+			defer func() { _ = bg.Finalize(); _ = bu.Finalize() }()
+
+			outs, err := exec.Execute([]compute.Buffer{bg, bu}, []bool{false, false}, 0)
+			if err != nil {
+				t.Fatalf("Execute: %+v", err)
+			}
+			defer func() { _ = outs[0].Finalize() }()
+
+			got := make([]bfloat16.BFloat16, n)
+			if err := outs[0].ToFlatData(got); err != nil {
+				t.Fatalf("ToFlatData: %+v", err)
+			}
+			const sqrt2OverPi = 0.79788456080286535587989211986876
+			for i := range n {
+				gv := float64(gIn[i].Float32())
+				uv := float64(uIn[i].Float32())
+				inner := sqrt2OverPi * (gv + 0.044715*gv*gv*gv)
+				want := 0.5 * gv * (1.0 + math.Tanh(inner)) * uv
+				diff := math.Abs(float64(got[i].Float32()) - want)
+				tol := math.Max(2e-2, math.Abs(want)*2e-2)
+				if diff > tol {
+					t.Errorf("idx %d: got=%v want=%v diff=%v", i, got[i].Float32(), want, diff)
+				}
+			}
+		})
+	}
+}
+
+func TestConstExprHoisting(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "")
+	defer b.Finalize()
+
+	shape := shapes.Make(dtypes.Float32, 16)
+	builder := b.Builder("const_hoist")
+	fn := builder.Main()
+
+	x, err := fn.Parameter("x", shape, nil)
+	if err != nil {
+		t.Fatalf("Parameter: %+v", err)
+	}
+	iotaNode, err := fn.Iota(shape, 0)
+	if err != nil {
+		t.Fatalf("Iota: %+v", err)
+	}
+	cosNode, err := fn.Cos(iotaNode)
+	if err != nil {
+		t.Fatalf("Cos: %+v", err)
+	}
+	out, err := fn.Mul(x, cosNode)
+	if err != nil {
+		t.Fatalf("Mul: %+v", err)
+	}
+	if err := fn.Return([]compute.Value{out}, nil); err != nil {
+		t.Fatalf("Return: %+v", err)
+	}
+	execRaw, err := builder.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %+v", err)
+	}
+	exec := execRaw.(*Executable)
+	defer exec.Finalize()
+
+	cf := exec.mainFn
+	if !cf.constHoisted[cosNode.(*irNode).id] {
+		t.Errorf("expected cosNode to be hoisted into constBufs at Compile()")
+	}
+	if cf.live[iotaNode.(*irNode).id] {
+		t.Errorf("expected intermediate iotaNode to be pruned after hoisting cosNode")
+	}
+
+	inData := make([]float32, 16)
+	for i := range inData {
+		inData[i] = float32(i + 1)
+	}
+	bx, _ := b.BufferFromFlatData(0, inData, shape)
+	defer func() { _ = bx.Finalize() }()
+
+	outs, err := exec.Execute([]compute.Buffer{bx}, []bool{false}, 0)
+	if err != nil {
+		t.Fatalf("Execute: %+v", err)
+	}
+	defer func() { _ = outs[0].Finalize() }()
+
+	got := make([]float32, 16)
+	if err := outs[0].ToFlatData(got); err != nil {
+		t.Fatalf("ToFlatData: %+v", err)
+	}
+	for i := range got {
+		want := float32(i+1) * float32(math.Cos(float64(i)))
+		if math.Abs(float64(got[i]-want)) > 1e-4 {
+			t.Errorf("idx %d: got=%v want=%v", i, got[i], want)
+		}
+	}
+}
+
+func TestVectorizedLayerNormAndScalarMul(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "")
+	defer b.Finalize()
+
+	// Exercise both warp-per-row (normSize=256) and block-per-row (normSize=1536) RMSNorm
+	// plus vectorized scalar-broadcast Mul on BFloat16.
+	for _, normSize := range []int{256, 512, 1536} {
+		shape := shapes.Make(dtypes.BFloat16, 4, normSize)
+		gShape := shapes.Make(dtypes.BFloat16, normSize)
+		builder := b.Builder("vec_rmsnorm")
+		fn := builder.Main()
+
+		x, _ := fn.Parameter("x", shape, nil)
+		g, _ := fn.Parameter("g", gShape, nil)
+		s, _ := fn.Parameter("s", shapes.Make(dtypes.BFloat16), nil)
+		y, err := fn.FusedLayerNorm(x, g, nil, compute.FusedLayerNormConfig{
+			Axes:        []int{-1},
+			Epsilon:     1e-6,
+			RMSNorm:     true,
+			GammaOffset: 1.0,
+		})
+		if err != nil {
+			t.Fatalf("FusedLayerNorm(%d): %+v", normSize, err)
+		}
+		scaled, err := fn.Mul(y, s)
+		if err != nil {
+			t.Fatalf("Mul(scalar): %+v", err)
+		}
+		if err := fn.Return([]compute.Value{scaled}, nil); err != nil {
+			t.Fatalf("Return: %+v", err)
+		}
+		exec, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		defer exec.Finalize()
+
+		xData := make([]bfloat16.BFloat16, 4*normSize)
+		gData := make([]bfloat16.BFloat16, normSize)
+		for i := range xData {
+			xData[i] = bfloat16.FromFloat32(float32((i%17)-8) * 0.25)
+		}
+		for i := range gData {
+			gData[i] = bfloat16.FromFloat32(float32(i%5) * 0.1)
+		}
+		scaleVal := bfloat16.FromFloat32(0.5)
+		bx, _ := b.BufferFromFlatData(0, xData, shape)
+		bg, _ := b.BufferFromFlatData(0, gData, gShape)
+		bs, _ := b.BufferFromFlatData(0, []bfloat16.BFloat16{scaleVal}, shapes.Make(dtypes.BFloat16))
+		defer func() { _ = bx.Finalize(); _ = bg.Finalize(); _ = bs.Finalize() }()
+
+		outs, err := exec.Execute([]compute.Buffer{bx, bg, bs}, []bool{true, false, false}, 0)
+		if err != nil {
+			t.Fatalf("Execute(%d): %+v", normSize, err)
+		}
+		defer func() { _ = outs[0].Finalize() }()
+
+		got := make([]bfloat16.BFloat16, 4*normSize)
+		if err := outs[0].ToFlatData(got); err != nil {
+			t.Fatalf("ToFlatData: %+v", err)
+		}
+		for r := range 4 {
+			var sumSq float64
+			for c := range normSize {
+				v := float64(xData[r*normSize+c].Float32())
+				sumSq += v * v
+			}
+			invRMS := 1.0 / math.Sqrt(sumSq/float64(normSize)+1e-6)
+			for c := range normSize {
+				xv := float64(xData[r*normSize+c].Float32())
+				gv := float64(gData[c].Float32()) + 1.0
+				want := xv * invRMS * gv * float64(scaleVal.Float32())
+				diff := math.Abs(float64(got[r*normSize+c].Float32()) - want)
+				tol := math.Max(2e-2, math.Abs(want)*2e-2)
+				if diff > tol {
+					t.Fatalf("normSize=%d (%d,%d): got=%v want=%v diff=%v", normSize, r, c, got[r*normSize+c].Float32(), want, diff)
+				}
+			}
+		}
 	}
 }

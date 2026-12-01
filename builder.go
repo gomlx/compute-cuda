@@ -43,19 +43,21 @@ type irNode struct {
 
 // compiledFunc holds compiled execution metadata and VRAM constants for one Function or closure.
 type compiledFunc struct {
-	fn              *Function
-	name            string
-	nodes           []*irNode
-	constBufs       map[int]*Buffer
-	inputNames      []string
-	inputShapes     []shapes.Shape
-	outputIDs       []int
-	outputShapes    []shapes.Shape
+	fn             *Function
+	name           string
+	nodes          []*irNode
+	constBufs      map[int]*Buffer
+	inputNames     []string
+	inputShapes    []shapes.Shape
+	outputIDs      []int
+	outputShapes   []shapes.Shape
 	lastUse        []int
 	isOutput       []bool
 	nodeHasDynamic []bool
 	live           []bool
 	hostOnly       []bool
+	fusedActMul    map[int]compute.ActivationType
+	constHoisted   []bool
 }
 
 // Builder implements compute.Builder for the CUDA backend.
@@ -182,6 +184,14 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		}
 	}
 
+	isOutput := make([]bool, len(fn.nodes))
+	for _, outID := range outputIDs {
+		isOutput[outID] = true
+	}
+
+	// Peephole fusion: merge Mul(FusedActivation(gate, act), up) into a single fused_act_mul op.
+	fusedActMul := fuseActMulPass(fn, live, isOutput)
+
 	// Compute last-use index for each live node (including closure captures) so intermediate VRAM
 	// can be freed eagerly during execution.
 	lastUse := make([]int, len(fn.nodes))
@@ -211,9 +221,7 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		}
 		nodeHasDynamic[step] = hasDyn
 	}
-	isOutput := make([]bool, len(fn.nodes))
 	for _, outID := range outputIDs {
-		isOutput[outID] = true
 		lastUse[outID] = len(fn.nodes)
 	}
 
@@ -330,6 +338,8 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		nodeHasDynamic: nodeHasDynamic,
 		live:           live,
 		hostOnly:       hostOnly,
+		fusedActMul:    fusedActMul,
+		constHoisted:   make([]bool, len(fn.nodes)),
 	}, nil
 }
 
@@ -380,6 +390,7 @@ func (b *Builder) Compile() (compute.Executable, error) {
 		compiledMap: compiledMap,
 		allCompiled: allCompiled,
 	}
+	exec.hoistConstExprsLocked(mainCF, deviceNum)
 	exec.trackHandle = b.backend.execTracker.Track(exec)
 	return exec, nil
 }

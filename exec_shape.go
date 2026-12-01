@@ -126,6 +126,82 @@ func contiguousSliceByteOffset(inShape, outShape shapes.Shape, starts, limits, s
 	return uintptr(elemOff) * uintptr(inShape.DType.Size()), true
 }
 
+// collapseAndVectorizeStridedSpec simplifies spec by removing size-1 axes, merging adjacent
+// contiguous axes, and widening the innermost contiguous unit-stride dimension to 16/8/4-byte
+// vectorized transfers whenever alignment and stride divisibility allow.
+func collapseAndVectorizeStridedSpec(
+	spec ptx.StridedCopySpec,
+	n uint64,
+	elemBytes int,
+	inPtr, outPtr driver.DevicePtr,
+) (ptx.StridedCopySpec, uint64, int) {
+	var out ptx.StridedCopySpec
+	out.BaseOffset = spec.BaseOffset
+
+	// Step 1: drop dim==1 axes and merge adjacent axes with stride[prev] == dim[cur] * stride[cur].
+	rank := 0
+	for d := range int(spec.Rank) {
+		dim := spec.Dims[d]
+		stride := spec.Strides[d]
+		if dim <= 1 {
+			continue
+		}
+		if rank > 0 && out.Strides[rank-1] == int64(dim)*stride {
+			out.Dims[rank-1] *= dim
+			out.Strides[rank-1] = stride
+		} else {
+			out.Dims[rank] = dim
+			out.Strides[rank] = stride
+			rank++
+		}
+	}
+	if rank == 0 {
+		out.Rank = 1
+		out.Dims[0] = 1
+		out.Strides[0] = 0
+		return out, n, elemBytes
+	}
+	out.Rank = uint32(rank)
+
+	// Step 2: widen contiguous innermost axis (stride == 1) to 16, 8, or 4 bytes.
+	last := rank - 1
+	if out.Strides[last] == 1 && elemBytes < 16 {
+		for _, targetBytes := range [3]int{16, 8, 4} {
+			if targetBytes <= elemBytes || targetBytes%elemBytes != 0 {
+				continue
+			}
+			vec := uint64(targetBytes / elemBytes)
+			if uint64(inPtr)%uint64(targetBytes) != 0 || uint64(outPtr)%uint64(targetBytes) != 0 {
+				continue
+			}
+			if out.Dims[last]%vec != 0 || out.BaseOffset%int64(vec) != 0 {
+				continue
+			}
+			divisible := true
+			for d := range last {
+				if out.Strides[d]%int64(vec) != 0 {
+					divisible = false
+					break
+				}
+			}
+			if !divisible {
+				continue
+			}
+			out.Dims[last] /= vec
+			out.BaseOffset /= int64(vec)
+			for d := range last {
+				out.Strides[d] /= int64(vec)
+			}
+			// Drop the innermost axis if it collapsed to 1 and there are outer axes.
+			if out.Dims[last] == 1 && rank > 1 {
+				out.Rank = uint32(rank - 1)
+			}
+			return out, n / vec, targetBytes
+		}
+	}
+	return out, n, elemBytes
+}
+
 func (e *Executable) launchStridedKernelInContext(kernelPrefix string, in, out *Buffer, n uint64, spec ptx.StridedCopySpec, stream driver.Stream) error {
 	if n == 0 {
 		return nil
@@ -138,7 +214,7 @@ func (e *Executable) launchStridedKernelInContext(kernelPrefix string, in, out *
 	if err != nil {
 		return err
 	}
-	elemBytes := out.shape.DType.Size()
+	spec, n, elemBytes := collapseAndVectorizeStridedSpec(spec, n, out.shape.DType.Size(), inPtr, outPtr)
 	var kname string
 	if kernelPrefix == "strided_copy" {
 		kname = stridedCopyKernelName(elemBytes)

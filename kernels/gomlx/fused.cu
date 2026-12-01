@@ -41,6 +41,12 @@
 // Activation scalar math helpers
 // ============================================================================
 
+__device__ __forceinline__ float fast_tanhf(float x) {
+    float r;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
 __device__ __forceinline__ float apply_act_f32(float x, uint32_t act) {
     switch (act) {
         case ACT_NONE:
@@ -65,12 +71,12 @@ __device__ __forceinline__ float apply_act_f32(float x, uint32_t act) {
             return x * c;
         }
         case ACT_TANH:
-            return tanhf(x);
+            return fast_tanhf(x);
         case ACT_GELU:
             return 0.5f * x * (1.0f + erff(x * INV_SQRT_2_F32));
         case ACT_GELU_APPROX: {
             float inner = SQRT_2_OVER_PI_F32 * (x + 0.044715f * x * x * x);
-            return 0.5f * x * (1.0f + tanhf(inner));
+            return 0.5f * x * (1.0f + fast_tanhf(inner));
         }
         default:
             return x;
@@ -290,6 +296,134 @@ extern "C" __global__ void fused_act_f16(const uint16_t* x, uint16_t* out, uint6
 extern "C" __global__ void fused_act_bf16(const uint16_t* x, uint16_t* out, uint64_t n, uint32_t act) {
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < n) out[idx] = f32_to_bf16(apply_act_f32(bf16_to_f32(x[idx]), act));
+}
+
+// Helper to apply activation (and optional * up) across N floats with the switch hoisted outside the loop.
+template <int N, bool WithUp>
+__device__ __forceinline__ void apply_act_vec_f32(float v[N], const float u[N], uint32_t act) {
+    switch (act) {
+        case ACT_GELU_APPROX:
+            #pragma unroll
+            for (int k = 0; k < N; ++k) {
+                float x = v[k];
+                float inner = SQRT_2_OVER_PI_F32 * (x + 0.044715f * x * x * x);
+                float a = 0.5f * x * (1.0f + fast_tanhf(inner));
+                v[k] = WithUp ? (a * u[k]) : a;
+            }
+            return;
+        case ACT_SILU:
+            #pragma unroll
+            for (int k = 0; k < N; ++k) {
+                float x = v[k];
+                float a = x / (1.0f + expf(-x));
+                v[k] = WithUp ? (a * u[k]) : a;
+            }
+            return;
+        case ACT_GELU:
+            #pragma unroll
+            for (int k = 0; k < N; ++k) {
+                float x = v[k];
+                float a = 0.5f * x * (1.0f + erff(x * INV_SQRT_2_F32));
+                v[k] = WithUp ? (a * u[k]) : a;
+            }
+            return;
+        case ACT_RELU:
+            #pragma unroll
+            for (int k = 0; k < N; ++k) {
+                float a = v[k] > 0.0f ? v[k] : 0.0f;
+                v[k] = WithUp ? (a * u[k]) : a;
+            }
+            return;
+        default:
+            for (int k = 0; k < N; ++k) {
+                float a = apply_act_f32(v[k], act);
+                v[k] = WithUp ? (a * u[k]) : a;
+            }
+            return;
+    }
+}
+
+// 128-bit vectorized FusedActivation (4xF32, 8xF16, 8xBF16 per thread).
+extern "C" __global__ void fused_act_vec_f32(const float4* x, float4* out, uint64_t n_vecs, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n_vecs) return;
+    float4 v = x[idx];
+    float vals[4] = {v.x, v.y, v.z, v.w};
+    float dummy[4] = {};
+    apply_act_vec_f32<4, false>(vals, dummy, act);
+    out[idx] = make_float4(vals[0], vals[1], vals[2], vals[3]);
+}
+
+extern "C" __global__ void fused_act_vec_f16(const uint4* x, uint4* out, uint64_t n_vecs, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n_vecs) return;
+    float vals[8];
+    float dummy[8] = {};
+    unpack_f16x8(x[idx], vals);
+    apply_act_vec_f32<8, false>(vals, dummy, act);
+    out[idx] = pack_f16x8(vals);
+}
+
+extern "C" __global__ void fused_act_vec_bf16(const uint4* x, uint4* out, uint64_t n_vecs, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n_vecs) return;
+    float vals[8];
+    float dummy[8] = {};
+    unpack_bf16x8(x[idx], vals);
+    apply_act_vec_f32<8, false>(vals, dummy, act);
+    out[idx] = pack_bf16x8(vals);
+}
+
+// Fused gated activation: out = apply_act(gate, act) * up (e.g., GeGLU / SiGLU).
+extern "C" __global__ void fused_act_mul_f32(const float* gate, const float* up, float* out, uint64_t n, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = apply_act_f32(gate[idx], act) * up[idx];
+}
+
+extern "C" __global__ void fused_act_mul_f64(const double* gate, const double* up, double* out, uint64_t n, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = apply_act_f64(gate[idx], act) * up[idx];
+}
+
+extern "C" __global__ void fused_act_mul_f16(const uint16_t* gate, const uint16_t* up, uint16_t* out, uint64_t n, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = f32_to_f16(apply_act_f32(f16_to_f32(gate[idx]), act) * f16_to_f32(up[idx]));
+}
+
+extern "C" __global__ void fused_act_mul_bf16(const uint16_t* gate, const uint16_t* up, uint16_t* out, uint64_t n, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = f32_to_bf16(apply_act_f32(bf16_to_f32(gate[idx]), act) * bf16_to_f32(up[idx]));
+}
+
+extern "C" __global__ void fused_act_mul_vec_f32(const float4* gate, const float4* up, float4* out, uint64_t n_vecs, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n_vecs) return;
+    float4 g = gate[idx];
+    float4 u = up[idx];
+    float gv[4] = {g.x, g.y, g.z, g.w};
+    float uv[4] = {u.x, u.y, u.z, u.w};
+    apply_act_vec_f32<4, true>(gv, uv, act);
+    out[idx] = make_float4(gv[0], gv[1], gv[2], gv[3]);
+}
+
+extern "C" __global__ void fused_act_mul_vec_f16(const uint4* gate, const uint4* up, uint4* out, uint64_t n_vecs, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n_vecs) return;
+    float gv[8], uv[8];
+    unpack_f16x8(gate[idx], gv);
+    unpack_f16x8(up[idx], uv);
+    apply_act_vec_f32<8, true>(gv, uv, act);
+    out[idx] = pack_f16x8(gv);
+}
+
+extern "C" __global__ void fused_act_mul_vec_bf16(const uint4* gate, const uint4* up, uint4* out, uint64_t n_vecs, uint32_t act) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n_vecs) return;
+    float gv[8], uv[8];
+    unpack_bf16x8(gate[idx], gv);
+    unpack_bf16x8(up[idx], uv);
+    apply_act_vec_f32<8, true>(gv, uv, act);
+    out[idx] = pack_bf16x8(gv);
 }
 
 extern "C" __global__ void fused_swiglu_f32(const float* x, float* out, uint64_t num_rows, uint64_t half_dim) {
@@ -786,6 +920,236 @@ extern "C" __global__ void fused_layernorm_bf16(
     layernorm_fwd_impl<uint16_t, float, false, true>(x, gamma, beta, out, outer, norm_size, eps, gamma_offset, has_gamma, has_beta, is_rms);
 }
 
+// Fast 128-bit vectorized register-cached LayerNorm / RMSNorm kernels.
+// Mode: 0 = f32 (float4, 4 elems/vec), 1 = f16 (uint4, 8 elems/vec), 2 = bf16 (uint4, 8 elems/vec).
+template <int Mode>
+__device__ __forceinline__ void ln_load_vec(const uint4* ptr, uint64_t idx, float vals[8]) {
+    uint4 raw = ptr[idx];
+    if constexpr (Mode == 0) {
+        const float4* f = reinterpret_cast<const float4*>(&raw);
+        vals[0] = f->x; vals[1] = f->y; vals[2] = f->z; vals[3] = f->w;
+    } else if constexpr (Mode == 1) {
+        unpack_f16x8(raw, vals);
+    } else {
+        unpack_bf16x8(raw, vals);
+    }
+}
+
+template <int Mode>
+__device__ __forceinline__ void ln_store_vec(uint4* ptr, uint64_t idx, const float vals[8]) {
+    if constexpr (Mode == 0) {
+        float4 f = make_float4(vals[0], vals[1], vals[2], vals[3]);
+        ptr[idx] = *reinterpret_cast<const uint4*>(&f);
+    } else if constexpr (Mode == 1) {
+        ptr[idx] = pack_f16x8(vals);
+    } else {
+        ptr[idx] = pack_bf16x8(vals);
+    }
+}
+
+__device__ __forceinline__ float warp_reduce_sum_f32(float v) {
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFU, v, off);
+    }
+    return v;
+}
+
+// Warp-per-row vectorized LayerNorm / RMSNorm: 1 warp per row, 4 warps/block, 0 __syncthreads(),
+// 1 global read of x (cached in registers). Requires n_vecs <= 64 (<= 2 vecs per lane).
+template <int Mode>
+__device__ void layernorm_fwd_warp_vec_impl(
+    const uint4* x, const uint4* gamma, const uint4* beta, uint4* out,
+    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset,
+    uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+) {
+    constexpr int VEC = (Mode == 0) ? 4 : 8;
+    uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    uint32_t lane = threadIdx.x & 31U;
+    uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;
+    float inv_n = 1.0f / static_cast<float>(n_vecs * static_cast<uint64_t>(VEC));
+    float eps_f = static_cast<float>(eps);
+    float g_off = static_cast<float>(gamma_offset);
+
+    for (uint64_t row = warp_id; row < outer; row += num_warps) {
+        uint64_t base = row * n_vecs;
+        float reg[2][8];
+        int n_reg = 0;
+        float sum = 0.0f;
+        float sq_sum = 0.0f;
+
+        for (uint64_t c = lane; c < n_vecs; c += 32ULL) {
+            ln_load_vec<Mode>(x, base + c, reg[n_reg]);
+            #pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                float v = reg[n_reg][k];
+                if (!is_rms) sum += v;
+                else sq_sum += v * v;
+            }
+            n_reg++;
+        }
+
+        float mean = 0.0f;
+        if (!is_rms) {
+            mean = warp_reduce_sum_f32(sum) * inv_n;
+            sq_sum = 0.0f;
+            for (int r = 0; r < n_reg; ++r) {
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    float d = reg[r][k] - mean;
+                    reg[r][k] = d;
+                    sq_sum += d * d;
+                }
+            }
+        }
+        float inv_std = rsqrtf(warp_reduce_sum_f32(sq_sum) * inv_n + eps_f);
+
+        int r_idx = 0;
+        for (uint64_t c = lane; c < n_vecs; c += 32ULL) {
+            float gv[8], bv[8];
+            if (has_gamma) ln_load_vec<Mode>(gamma, c, gv);
+            if (has_beta) ln_load_vec<Mode>(beta, c, bv);
+            float ov[8];
+            #pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                float v = reg[r_idx][k] * inv_std;
+                if (has_gamma) v *= (gv[k] + g_off);
+                if (has_beta) v += bv[k];
+                ov[k] = v;
+            }
+            ln_store_vec<Mode>(out, base + c, ov);
+            r_idx++;
+        }
+    }
+}
+
+// Block-per-row vectorized register-cached LayerNorm / RMSNorm: 1 block per row (blockDim.x multiple of 32, <= 256),
+// warp-shuffle + small shared-memory reduction, 1 global read of x. Requires n_vecs <= 2 * blockDim.x (<= 512).
+template <int Mode>
+__device__ void layernorm_fwd_block_vec_impl(
+    const uint4* x, const uint4* gamma, const uint4* beta, uint4* out,
+    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset,
+    uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+) {
+    constexpr int VEC = (Mode == 0) ? 4 : 8;
+    __shared__ float s_warp[8];
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int num_warps = blockDim.x >> 5;
+    float inv_n = 1.0f / static_cast<float>(n_vecs * static_cast<uint64_t>(VEC));
+    float eps_f = static_cast<float>(eps);
+    float g_off = static_cast<float>(gamma_offset);
+
+    for (uint64_t row = blockIdx.x; row < outer; row += gridDim.x) {
+        uint64_t base = row * n_vecs;
+        float reg[2][8];
+        int n_reg = 0;
+        float sum = 0.0f;
+        float sq_sum = 0.0f;
+
+        for (uint64_t c = tid; c < n_vecs; c += blockDim.x) {
+            ln_load_vec<Mode>(x, base + c, reg[n_reg]);
+            #pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                float v = reg[n_reg][k];
+                if (!is_rms) sum += v;
+                else sq_sum += v * v;
+            }
+            n_reg++;
+        }
+
+        float mean = 0.0f;
+        if (!is_rms) {
+            float ws = warp_reduce_sum_f32(sum);
+            if (lane == 0) s_warp[warp_id] = ws;
+            __syncthreads();
+            float total = 0.0f;
+            if (warp_id == 0) {
+                total = (lane < num_warps) ? s_warp[lane] : 0.0f;
+                total = warp_reduce_sum_f32(total);
+                if (lane == 0) s_warp[0] = total;
+            }
+            __syncthreads();
+            mean = s_warp[0] * inv_n;
+
+            sq_sum = 0.0f;
+            for (int r = 0; r < n_reg; ++r) {
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    float d = reg[r][k] - mean;
+                    reg[r][k] = d;
+                    sq_sum += d * d;
+                }
+            }
+        }
+
+        float wsq = warp_reduce_sum_f32(sq_sum);
+        if (lane == 0) s_warp[warp_id] = wsq;
+        __syncthreads();
+        if (warp_id == 0) {
+            float total = (lane < num_warps) ? s_warp[lane] : 0.0f;
+            total = warp_reduce_sum_f32(total);
+            if (lane == 0) s_warp[0] = rsqrtf(total * inv_n + eps_f);
+        }
+        __syncthreads();
+        float inv_std = s_warp[0];
+
+        int r_idx = 0;
+        for (uint64_t c = tid; c < n_vecs; c += blockDim.x) {
+            float gv[8], bv[8];
+            if (has_gamma) ln_load_vec<Mode>(gamma, c, gv);
+            if (has_beta) ln_load_vec<Mode>(beta, c, bv);
+            float ov[8];
+            #pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                float v = reg[r_idx][k] * inv_std;
+                if (has_gamma) v *= (gv[k] + g_off);
+                if (has_beta) v += bv[k];
+                ov[k] = v;
+            }
+            ln_store_vec<Mode>(out, base + c, ov);
+            r_idx++;
+        }
+    }
+}
+
+extern "C" __global__ void fused_layernorm_warp_f32(
+    const uint4* x, const uint4* gamma, const uint4* beta, uint4* out,
+    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+) {
+    layernorm_fwd_warp_vec_impl<0>(x, gamma, beta, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms);
+}
+extern "C" __global__ void fused_layernorm_warp_f16(
+    const uint4* x, const uint4* gamma, const uint4* beta, uint4* out,
+    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+) {
+    layernorm_fwd_warp_vec_impl<1>(x, gamma, beta, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms);
+}
+extern "C" __global__ void fused_layernorm_warp_bf16(
+    const uint4* x, const uint4* gamma, const uint4* beta, uint4* out,
+    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+) {
+    layernorm_fwd_warp_vec_impl<2>(x, gamma, beta, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms);
+}
+extern "C" __global__ void fused_layernorm_block_f32(
+    const uint4* x, const uint4* gamma, const uint4* beta, uint4* out,
+    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+) {
+    layernorm_fwd_block_vec_impl<0>(x, gamma, beta, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms);
+}
+extern "C" __global__ void fused_layernorm_block_f16(
+    const uint4* x, const uint4* gamma, const uint4* beta, uint4* out,
+    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+) {
+    layernorm_fwd_block_vec_impl<1>(x, gamma, beta, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms);
+}
+extern "C" __global__ void fused_layernorm_block_bf16(
+    const uint4* x, const uint4* gamma, const uint4* beta, uint4* out,
+    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+) {
+    layernorm_fwd_block_vec_impl<2>(x, gamma, beta, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms);
+}
+
 // LayerNorm/RMSNorm VJP Stage 1: computes dx and saves per-row (mean, inv_std) for Stage 2 (dGamma/dBeta).
 template <typename T, typename Acc, bool IsF16, bool IsBF16>
 __device__ void layernorm_vjp_dx_impl(
@@ -1227,6 +1591,10 @@ extern "C" __global__ void fused_bshd_bhsd_b4(const uint32_t* in, uint32_t* out,
     bshd_bhsd_impl<uint32_t>(in, out, B, S, H, D, dir);
 }
 
+extern "C" __global__ void fused_bshd_bhsd_b16(const uint4* in, uint4* out, uint64_t B, uint64_t S, uint64_t H, uint64_t D_vec, uint32_t dir) {
+    bshd_bhsd_impl<uint4>(in, out, B, S, H, D_vec, dir);
+}
+
 // Single-pass in-place scale + causal/seqlen/bool/additive mask + bias + warp-shuffle softmax
 // on scores[B, H, S, KV]. Launches 4 warps (128 threads) per block, 1 warp per (b, h, q_pos) row.
 // For kv_len <= 256, keeps the entire row in registers (1 global read + 1 global write, 0 __syncthreads).
@@ -1278,9 +1646,9 @@ __device__ void sdpa_mask_softmax_impl(
         uint64_t mask_row_base = b * spec.mask_batch_stride + h * spec.mask_head_stride + q_pos * spec.mask_seq_stride;
         uint64_t bias_row_base = b * spec.bias_batch_stride + h * spec.bias_head_stride + q_pos * spec.bias_seq_stride;
 
-        if (kv_len <= 256ULL) {
-            // Fast register-resident path (up to 8 elements per warp lane).
-            float reg[8];
+        if (kv_len <= 512ULL) {
+            // Fast register-resident path (up to 16 elements per warp lane).
+            float reg[16];
             float row_max = -INFINITY;
             int n_reg = 0;
             for (uint64_t k = lane; k < kv_len; k += 32ULL) {

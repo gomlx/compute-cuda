@@ -126,15 +126,102 @@ func (e *Executable) execFusedActivationInContext(node *irNode, in, out *Buffer,
 		return err
 	}
 
+	n := uint64(out.shape.Size())
+	var vecElems uint64
+	switch out.shape.DType {
+	case dtypes.Float32:
+		vecElems = 4
+	case dtypes.Float16, dtypes.BFloat16:
+		vecElems = 8
+	}
+	if vecElems > 0 && n%vecElems == 0 && uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_act_vec_"+suffix)
+		if err != nil {
+			return err
+		}
+		nVecs := n / vecElems
+		ka.PushUint64(uint64(inPtr))
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(nVecs)
+		ka.PushUint32(uint32(p.cfg.Type))
+		grid := ptx.Grid1D(nVecs, ptx.DefaultBlockSize)
+		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
+
 	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_act_"+suffix)
 	if err != nil {
 		return err
 	}
-	n := uint64(out.shape.Size())
 	ka.PushUint64(uint64(inPtr))
 	ka.PushUint64(uint64(outPtr))
 	ka.PushUint64(n)
 	ka.PushUint32(uint32(p.cfg.Type))
+	grid := ptx.Grid1D(n, ptx.DefaultBlockSize)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
+func (e *Executable) execFusedActMulInContext(actType compute.ActivationType, gate, up, out *Buffer, stream driver.Stream) error {
+	n := uint64(out.shape.Size())
+	if n == 0 {
+		return nil
+	}
+	gatePtr, err := gate.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	upPtr, err := up.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	outPtr, err := out.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	suffix, ok := ptx.DTypeSuffix(out.shape.DType)
+	if !ok {
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedActMul dtype %s", BackendName, out.shape.DType)
+	}
+
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+
+	var vecElems uint64
+	switch out.shape.DType {
+	case dtypes.Float32:
+		vecElems = 4
+	case dtypes.Float16, dtypes.BFloat16:
+		vecElems = 8
+	}
+	if vecElems > 0 && n%vecElems == 0 && uint64(gatePtr)%16 == 0 && uint64(upPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_act_mul_vec_"+suffix)
+		if err != nil {
+			return err
+		}
+		nVecs := n / vecElems
+		ka.PushUint64(uint64(gatePtr))
+		ka.PushUint64(uint64(upPtr))
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(nVecs)
+		ka.PushUint32(uint32(actType))
+		grid := ptx.Grid1D(nVecs, ptx.DefaultBlockSize)
+		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
+
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_act_mul_"+suffix)
+	if err != nil {
+		return err
+	}
+	ka.PushUint64(uint64(gatePtr))
+	ka.PushUint64(uint64(upPtr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(n)
+	ka.PushUint32(uint32(actType))
 	grid := ptx.Grid1D(n, ptx.DefaultBlockSize)
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
@@ -377,15 +464,83 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	if !ok {
 		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLayerNorm dtype %s", BackendName, out.shape.DType)
 	}
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_layernorm_"+suffix)
-	if err != nil {
-		return err
-	}
 
 	var isRMS uint32
 	if p.isRMSNorm {
 		isRMS = 1
 	}
+
+	// Fast 128-bit vectorized register-cached paths for F32 (4 elems/vec) and F16/BF16 (8 elems/vec).
+	var vecElems uint64
+	switch out.shape.DType {
+	case dtypes.Float32:
+		vecElems = 4
+	case dtypes.Float16, dtypes.BFloat16:
+		vecElems = 8
+	}
+	aligned := uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 &&
+		(hasGamma == 0 || uint64(gammaPtr)%16 == 0) &&
+		(hasBeta == 0 || uint64(betaPtr)%16 == 0)
+	if vecElems > 0 && aligned && normSize > 0 && normSize%vecElems == 0 {
+		nVecs := normSize / vecElems
+		if nVecs <= 512 {
+			var kname string
+			var grid, block uint32
+			if nVecs <= 64 {
+				kname = "fused_layernorm_warp_" + suffix
+				grid = warpGridForOutputs(outer)
+				block = ptx.QuantWarpBlockSize
+			} else {
+				kname = "fused_layernorm_block_" + suffix
+				grid = cappedGrid(outer)
+				// Pick smallest multiple of 32 threads covering nVecs (up to 256, max 2 vecs/thread).
+				bt := ((nVecs + 31) / 32) * 32
+				if bt > 256 {
+					bt = 256
+				}
+				block = uint32(bt)
+			}
+			fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
+			if err != nil {
+				return err
+			}
+			ka := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka)
+			ka.PushUint64(uint64(inPtr))
+			ka.PushUint64(uint64(gammaPtr))
+			ka.PushUint64(uint64(betaPtr))
+			ka.PushUint64(uint64(outPtr))
+			ka.PushUint64(outer)
+			ka.PushUint64(nVecs)
+			ka.PushFloat64(p.epsilon)
+			ka.PushFloat64(p.gammaOffset)
+			ka.PushUint32(hasGamma)
+			ka.PushUint32(hasBeta)
+			ka.PushUint32(isRMS)
+			err = e.backend.api.LaunchKernel(fn, grid, 1, 1, block, 1, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			if err != nil {
+				return err
+			}
+			if !isTrailing {
+				inStrides := ptx.RowMajorStrides(workOut.shape.Dimensions)
+				var spec ptx.StridedCopySpec
+				spec.Rank = uint32(len(invPerm))
+				for i, axis := range invPerm {
+					spec.Dims[i] = uint64(out.shape.Dimensions[i])
+					spec.Strides[i] = int64(inStrides[axis])
+				}
+				return e.launchStridedKernelInContext("strided_copy", workOut, out, uint64(out.shape.Size()), spec, stream)
+			}
+			return nil
+		}
+	}
+
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_layernorm_"+suffix)
+	if err != nil {
+		return err
+	}
+
 	ka := arena.GetKernelArgs()
 	defer arena.PutKernelArgs(ka)
 	ka.PushUint64(uint64(inPtr))
@@ -1067,13 +1222,16 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 		return err
 	}
 
-	// Fast hybrid path for multi-token MHA (seqLen > 1, numHeads == numKVHeads, scores <= 64 MiB):
+	// Fast hybrid path for multi-token MHA and GQA/MQA (seqLen > 1, scores <= 64 MiB):
 	// Batched cuBLAS Tensor Core GEMM (Q @ K^T) -> single-pass warp-shuffle mask+softmax -> cuBLAS (P @ V).
+	// For GQA (numHeads = groupSize * numKVHeads), BHSD Q[B, KVH, groupSize, S, D] is viewed as
+	// [B*KVH, groupSize*S, D] so K and V are shared across each head group with zero copying.
 	outDT := out.shape.DType
 	nativeBF16 := e.backend.devCtx.Info().SupportsNativeBF16()
 	scoresBytes := batchSize * numHeads * seqLen * kvLen * uint64(outDT.Size())
 	const maxBatchedScoresBytes = 64 << 20
-	canBatchedGemm := seqLen > 1 && numHeads == numKVHeads && scoresBytes <= maxBatchedScoresBytes &&
+	canBatchedGemm := seqLen > 1 && kvLen > 0 && numKVHeads > 0 && numHeads%numKVHeads == 0 &&
+		scoresBytes <= maxBatchedScoresBytes &&
 		(outDT == dtypes.Float32 || outDT == dtypes.Float16 || (outDT == dtypes.BFloat16 && nativeBF16))
 	if canBatchedGemm {
 		return e.execFusedSDPABatchedGemmInContext(
@@ -1111,16 +1269,7 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 }
 
 func (e *Executable) launchBSHDBHSDInContext(in, out *Buffer, B, S, H, D uint64, dir uint32, stream driver.Stream) error {
-	elemBytes := in.shape.DType.Size()
-	var kname string
-	switch elemBytes {
-	case 2:
-		kname = "fused_bshd_bhsd_b2"
-	case 4:
-		kname = "fused_bshd_bhsd_b4"
-	default:
-		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: fused_bshd_bhsd unsupported elem size %d", BackendName, elemBytes)
-	}
+	elemBytes := uint64(in.shape.DType.Size())
 	inPtr, err := in.devicePtrLocked()
 	if err != nil {
 		return err
@@ -1129,11 +1278,27 @@ func (e *Executable) launchBSHDBHSDInContext(in, out *Buffer, B, S, H, D uint64,
 	if err != nil {
 		return err
 	}
+
+	var kname string
+	dArg := D
+	if (D*elemBytes)%16 == 0 && uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
+		kname = "fused_bshd_bhsd_b16"
+		dArg = (D * elemBytes) / 16
+	} else {
+		switch elemBytes {
+		case 2:
+			kname = "fused_bshd_bhsd_b2"
+		case 4:
+			kname = "fused_bshd_bhsd_b4"
+		default:
+			return errors.Wrapf(compute.ErrNotImplemented, "backend %q: fused_bshd_bhsd unsupported elem size %d", BackendName, elemBytes)
+		}
+	}
 	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
 	if err != nil {
 		return err
 	}
-	total := B * S * H * D
+	total := B * S * H * dArg
 	ka := arena.GetKernelArgs()
 	defer arena.PutKernelArgs(ka)
 	ka.PushUint64(uint64(inPtr))
@@ -1141,7 +1306,7 @@ func (e *Executable) launchBSHDBHSDInContext(in, out *Buffer, B, S, H, D uint64,
 	ka.PushUint64(B)
 	ka.PushUint64(S)
 	ka.PushUint64(H)
-	ka.PushUint64(D)
+	ka.PushUint64(dArg)
 	ka.PushUint32(dir)
 	err = e.backend.api.LaunchKernel(fn, ptx.Grid1D(total, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
@@ -1160,44 +1325,54 @@ func (e *Executable) execFusedSDPABatchedGemmInContext(
 	defer func() { e.freeTempsInContext(temps, stream) }()
 
 	dt := outBuf.shape.DType
-	B, H, S, KV, D := spec.BatchSize, spec.NumHeads, spec.SeqLen, spec.KVLen, spec.HeadDim
-	bh := int(B * H)
+	B, H, KVH, S, KV, D := spec.BatchSize, spec.NumHeads, spec.NumKVHeads, spec.SeqLen, spec.KVLen, spec.HeadDim
+	groupSize := H / KVH
+	bkv := int(B * KVH)
+	gs := int(groupSize * S)
 
 	qWork, kWork, vWork, oWork := qBuf, kBuf, vBuf, outBuf
+	needOutTranspose := false
 	if layout == compute.AttentionAxesLayoutBSHD {
 		var err error
-		qWork, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, int(B), int(H), int(S), int(D)), stream)
-		if err != nil {
-			return err
-		}
-		temps = append(temps, qWork)
-		if err := e.launchBSHDBHSDInContext(qBuf, qWork, B, S, H, D, 0, stream); err != nil {
-			return err
+		if H > 1 && S > 1 {
+			qWork, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, int(B), int(H), int(S), int(D)), stream)
+			if err != nil {
+				return err
+			}
+			temps = append(temps, qWork)
+			if err := e.launchBSHDBHSDInContext(qBuf, qWork, B, S, H, D, 0, stream); err != nil {
+				return err
+			}
+
+			oWork, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, int(B), int(H), int(S), int(D)), stream)
+			if err != nil {
+				return err
+			}
+			temps = append(temps, oWork)
+			needOutTranspose = true
 		}
 
-		kWork, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, int(B), int(H), int(KV), int(D)), stream)
-		if err != nil {
-			return err
-		}
-		temps = append(temps, kWork)
-		if err := e.launchBSHDBHSDInContext(kBuf, kWork, B, KV, H, D, 0, stream); err != nil {
-			return err
-		}
+		// When KVH == 1 (MQA, e.g. Gemma-4 E2B) or KV == 1, BSHD [B, KV, KVH, D] and BHSD [B, KVH, KV, D]
+		// have identical memory layouts, avoiding any copy or transpose kernel for K and V.
+		if KVH > 1 && KV > 1 {
+			kWork, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, int(B), int(KVH), int(KV), int(D)), stream)
+			if err != nil {
+				return err
+			}
+			temps = append(temps, kWork)
+			if err := e.launchBSHDBHSDInContext(kBuf, kWork, B, KV, KVH, D, 0, stream); err != nil {
+				return err
+			}
 
-		vWork, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, int(B), int(H), int(KV), int(D)), stream)
-		if err != nil {
-			return err
+			vWork, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, int(B), int(KVH), int(KV), int(D)), stream)
+			if err != nil {
+				return err
+			}
+			temps = append(temps, vWork)
+			if err := e.launchBSHDBHSDInContext(vBuf, vWork, B, KV, KVH, D, 0, stream); err != nil {
+				return err
+			}
 		}
-		temps = append(temps, vWork)
-		if err := e.launchBSHDBHSDInContext(vBuf, vWork, B, KV, H, D, 0, stream); err != nil {
-			return err
-		}
-
-		oWork, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, int(B), int(H), int(S), int(D)), stream)
-		if err != nil {
-			return err
-		}
-		temps = append(temps, oWork)
 	}
 
 	scoresBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, int(B), int(H), int(S), int(KV)), stream)
@@ -1206,8 +1381,9 @@ func (e *Executable) execFusedSDPABatchedGemmInContext(
 	}
 	temps = append(temps, scoresBuf)
 
-	// Step 1: scores[B*H, S, KV] = Q[B*H, S, D] @ K[B*H, KV, D]^T via batched cuBLAS Tensor Core GEMM.
-	if err := e.execCuBLASGemmInContext(qWork, kWork, scoresBuf, bh, int(S), int(KV), int(D), false, true, dtypes.Float32, stream); err != nil {
+	// Step 1: scores[B*KVH, groupSize*S, KV] = Q[B*KVH, groupSize*S, D] @ K[B*KVH, KV, D]^T via batched cuBLAS Tensor Core GEMM.
+	// In memory, [B, KVH, groupSize, S, KV] is identical to [B, H, S, KV].
+	if err := e.execCuBLASGemmInContext(qWork, kWork, scoresBuf, bkv, gs, int(KV), int(D), false, true, dtypes.Float32, stream); err != nil {
 		return err
 	}
 
@@ -1239,13 +1415,13 @@ func (e *Executable) execFusedSDPABatchedGemmInContext(
 		return err
 	}
 
-	// Step 3: oWork[B*H, S, D] = scores[B*H, S, KV] @ V[B*H, KV, D] via batched cuBLAS Tensor Core GEMM.
-	if err := e.execCuBLASGemmInContext(scoresBuf, vWork, oWork, bh, int(S), int(D), int(KV), false, false, dtypes.Float32, stream); err != nil {
+	// Step 3: oWork[B*KVH, groupSize*S, D] = scores[B*KVH, groupSize*S, KV] @ V[B*KVH, KV, D] via batched cuBLAS Tensor Core GEMM.
+	if err := e.execCuBLASGemmInContext(scoresBuf, vWork, oWork, bkv, gs, int(D), int(KV), false, false, dtypes.Float32, stream); err != nil {
 		return err
 	}
 
 	// Step 4: Transpose BHSD -> BSHD if needed.
-	if layout == compute.AttentionAxesLayoutBSHD {
+	if needOutTranspose {
 		return e.launchBSHDBHSDInContext(oWork, outBuf, B, S, H, D, 1, stream)
 	}
 	return nil

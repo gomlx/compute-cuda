@@ -288,6 +288,157 @@ DEFINE_BIN_KERNELS(u64, uint64_t, bin_u64)
 DEFINE_BIN_KERNELS(c64, float2, apply_bin_c64)
 DEFINE_BIN_KERNELS(c128, double2, apply_bin_c128)
 
+// --- 128-bit vectorized float binary kernels & scalar-broadcast fast paths ---
+template <int N>
+__device__ __forceinline__ void apply_bin_vec_f32(float a[N], const float b[N], uint32_t op) {
+    switch (op) {
+        case BIN_ADD:
+            #pragma unroll
+            for (int k = 0; k < N; ++k) a[k] = a[k] + b[k];
+            return;
+        case BIN_SUB:
+            #pragma unroll
+            for (int k = 0; k < N; ++k) a[k] = a[k] - b[k];
+            return;
+        case BIN_MUL:
+            #pragma unroll
+            for (int k = 0; k < N; ++k) a[k] = a[k] * b[k];
+            return;
+        case BIN_DIV:
+            #pragma unroll
+            for (int k = 0; k < N; ++k) a[k] = a[k] / b[k];
+            return;
+        default:
+            for (int k = 0; k < N; ++k) a[k] = apply_bin_f32(a[k], b[k], op);
+            return;
+    }
+}
+
+template <int N>
+__device__ __forceinline__ void apply_bin_scalar_vec_f32(float t[N], float s, uint32_t op, uint32_t rhs_scalar) {
+    switch (op) {
+        case BIN_ADD:
+            #pragma unroll
+            for (int k = 0; k < N; ++k) t[k] = t[k] + s;
+            return;
+        case BIN_MUL:
+            #pragma unroll
+            for (int k = 0; k < N; ++k) t[k] = t[k] * s;
+            return;
+        case BIN_SUB:
+            if (rhs_scalar) {
+                #pragma unroll
+                for (int k = 0; k < N; ++k) t[k] = t[k] - s;
+            } else {
+                #pragma unroll
+                for (int k = 0; k < N; ++k) t[k] = s - t[k];
+            }
+            return;
+        case BIN_DIV:
+            if (rhs_scalar) {
+                #pragma unroll
+                for (int k = 0; k < N; ++k) t[k] = t[k] / s;
+            } else {
+                #pragma unroll
+                for (int k = 0; k < N; ++k) t[k] = s / t[k];
+            }
+            return;
+        default:
+            if (rhs_scalar) {
+                for (int k = 0; k < N; ++k) t[k] = apply_bin_f32(t[k], s, op);
+            } else {
+                for (int k = 0; k < N; ++k) t[k] = apply_bin_f32(s, t[k], op);
+            }
+            return;
+    }
+}
+
+extern "C" __global__ void binary_vec_f32(const float4* a, const float4* b, float4* out, uint64_t n_vecs, uint32_t op) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vecs) return;
+    float4 av4 = a[i];
+    float4 bv4 = b[i];
+    float av[4] = {av4.x, av4.y, av4.z, av4.w};
+    float bv[4] = {bv4.x, bv4.y, bv4.z, bv4.w};
+    apply_bin_vec_f32<4>(av, bv, op);
+    out[i] = make_float4(av[0], av[1], av[2], av[3]);
+}
+
+extern "C" __global__ void binary_vec_f16(const uint4* a, const uint4* b, uint4* out, uint64_t n_vecs, uint32_t op) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vecs) return;
+    float av[8], bv[8];
+    unpack_f16x8(a[i], av);
+    unpack_f16x8(b[i], bv);
+    apply_bin_vec_f32<8>(av, bv, op);
+    out[i] = pack_f16x8(av);
+}
+
+extern "C" __global__ void binary_vec_bf16(const uint4* a, const uint4* b, uint4* out, uint64_t n_vecs, uint32_t op) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vecs) return;
+    float av[8], bv[8];
+    unpack_bf16x8(a[i], av);
+    unpack_bf16x8(b[i], bv);
+    apply_bin_vec_f32<8>(av, bv, op);
+    out[i] = pack_bf16x8(av);
+}
+
+// Scalar broadcast: tensor op scalar (rhs_scalar=1) or scalar op tensor (rhs_scalar=0).
+extern "C" __global__ void binary_scalar_f32(const float* tensor, const float* scalar, float* out, uint64_t n, uint32_t op, uint32_t rhs_scalar) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float s = scalar[0];
+    float t = tensor[i];
+    out[i] = rhs_scalar ? apply_bin_f32(t, s, op) : apply_bin_f32(s, t, op);
+}
+
+extern "C" __global__ void binary_scalar_f16(const uint16_t* tensor, const uint16_t* scalar, uint16_t* out, uint64_t n, uint32_t op, uint32_t rhs_scalar) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float s = f16_to_f32(scalar[0]);
+    float t = f16_to_f32(tensor[i]);
+    out[i] = f32_to_f16(rhs_scalar ? apply_bin_f32(t, s, op) : apply_bin_f32(s, t, op));
+}
+
+extern "C" __global__ void binary_scalar_bf16(const uint16_t* tensor, const uint16_t* scalar, uint16_t* out, uint64_t n, uint32_t op, uint32_t rhs_scalar) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float s = bf16_to_f32(scalar[0]);
+    float t = bf16_to_f32(tensor[i]);
+    out[i] = f32_to_bf16(rhs_scalar ? apply_bin_f32(t, s, op) : apply_bin_f32(s, t, op));
+}
+
+extern "C" __global__ void binary_scalar_vec_f32(const float4* tensor, const float* scalar, float4* out, uint64_t n_vecs, uint32_t op, uint32_t rhs_scalar) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vecs) return;
+    float s = scalar[0];
+    float4 t4 = tensor[i];
+    float tv[4] = {t4.x, t4.y, t4.z, t4.w};
+    apply_bin_scalar_vec_f32<4>(tv, s, op, rhs_scalar);
+    out[i] = make_float4(tv[0], tv[1], tv[2], tv[3]);
+}
+
+extern "C" __global__ void binary_scalar_vec_f16(const uint4* tensor, const uint16_t* scalar, uint4* out, uint64_t n_vecs, uint32_t op, uint32_t rhs_scalar) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vecs) return;
+    float s = f16_to_f32(scalar[0]);
+    float tv[8];
+    unpack_f16x8(tensor[i], tv);
+    apply_bin_scalar_vec_f32<8>(tv, s, op, rhs_scalar);
+    out[i] = pack_f16x8(tv);
+}
+
+extern "C" __global__ void binary_scalar_vec_bf16(const uint4* tensor, const uint16_t* scalar, uint4* out, uint64_t n_vecs, uint32_t op, uint32_t rhs_scalar) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vecs) return;
+    float s = bf16_to_f32(scalar[0]);
+    float tv[8];
+    unpack_bf16x8(tensor[i], tv);
+    apply_bin_scalar_vec_f32<8>(tv, s, op, rhs_scalar);
+    out[i] = pack_bf16x8(tv);
+}
+
 __device__ __forceinline__ uint8_t cmp_c64_fn(float2 a, float2 b, uint32_t op) {
     bool eq = (a.x == b.x) && (a.y == b.y);
     return (op == CMP_EQ || op == CMP_EQ_TOT) ? (eq ? 1 : 0) : (!eq ? 1 : 0);

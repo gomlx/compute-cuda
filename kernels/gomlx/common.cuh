@@ -119,6 +119,47 @@ __device__ __forceinline__ uint16_t f32_to_f16(float f) {
     return *reinterpret_cast<const uint16_t*>(&hh);
 }
 
+// 128-bit vectorized pack/unpack helpers for 8xBF16 and 8xF16 (uint4).
+__device__ __forceinline__ void unpack_bf16x8(uint4 v, float out[8]) {
+    out[0] = bf16_to_f32(static_cast<uint16_t>(v.x & 0xFFFFU));
+    out[1] = bf16_to_f32(static_cast<uint16_t>(v.x >> 16));
+    out[2] = bf16_to_f32(static_cast<uint16_t>(v.y & 0xFFFFU));
+    out[3] = bf16_to_f32(static_cast<uint16_t>(v.y >> 16));
+    out[4] = bf16_to_f32(static_cast<uint16_t>(v.z & 0xFFFFU));
+    out[5] = bf16_to_f32(static_cast<uint16_t>(v.z >> 16));
+    out[6] = bf16_to_f32(static_cast<uint16_t>(v.w & 0xFFFFU));
+    out[7] = bf16_to_f32(static_cast<uint16_t>(v.w >> 16));
+}
+
+__device__ __forceinline__ uint4 pack_bf16x8(const float in[8]) {
+    uint4 v;
+    v.x = static_cast<uint32_t>(f32_to_bf16(in[0])) | (static_cast<uint32_t>(f32_to_bf16(in[1])) << 16);
+    v.y = static_cast<uint32_t>(f32_to_bf16(in[2])) | (static_cast<uint32_t>(f32_to_bf16(in[3])) << 16);
+    v.z = static_cast<uint32_t>(f32_to_bf16(in[4])) | (static_cast<uint32_t>(f32_to_bf16(in[5])) << 16);
+    v.w = static_cast<uint32_t>(f32_to_bf16(in[6])) | (static_cast<uint32_t>(f32_to_bf16(in[7])) << 16);
+    return v;
+}
+
+__device__ __forceinline__ void unpack_f16x8(uint4 v, float out[8]) {
+    out[0] = f16_to_f32(static_cast<uint16_t>(v.x & 0xFFFFU));
+    out[1] = f16_to_f32(static_cast<uint16_t>(v.x >> 16));
+    out[2] = f16_to_f32(static_cast<uint16_t>(v.y & 0xFFFFU));
+    out[3] = f16_to_f32(static_cast<uint16_t>(v.y >> 16));
+    out[4] = f16_to_f32(static_cast<uint16_t>(v.z & 0xFFFFU));
+    out[5] = f16_to_f32(static_cast<uint16_t>(v.z >> 16));
+    out[6] = f16_to_f32(static_cast<uint16_t>(v.w & 0xFFFFU));
+    out[7] = f16_to_f32(static_cast<uint16_t>(v.w >> 16));
+}
+
+__device__ __forceinline__ uint4 pack_f16x8(const float in[8]) {
+    uint4 v;
+    v.x = static_cast<uint32_t>(f32_to_f16(in[0])) | (static_cast<uint32_t>(f32_to_f16(in[1])) << 16);
+    v.y = static_cast<uint32_t>(f32_to_f16(in[2])) | (static_cast<uint32_t>(f32_to_f16(in[3])) << 16);
+    v.z = static_cast<uint32_t>(f32_to_f16(in[4])) | (static_cast<uint32_t>(f32_to_f16(in[5])) << 16);
+    v.w = static_cast<uint32_t>(f32_to_f16(in[6])) | (static_cast<uint32_t>(f32_to_f16(in[7])) << 16);
+    return v;
+}
+
 // IEEE 754 totalOrder bit keys: -NaN < -Inf < ... < -0.0 < +0.0 < ... < +Inf < +NaN.
 __device__ __forceinline__ int32_t total_order_f32(float x) {
     int32_t s = static_cast<int32_t>(__float_as_uint(x));

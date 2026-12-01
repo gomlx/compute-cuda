@@ -272,7 +272,8 @@ func (e *Executable) execFuncInContextWithProf(
 		}
 
 		var evStart driver.Event
-		if profSteps != nil && node.opType != compute.OpTypeParameter && node.opType != compute.OpTypeConstant {
+		isConst := node.opType == compute.OpTypeConstant || (len(cf.constHoisted) > node.id && cf.constHoisted[node.id])
+		if profSteps != nil && node.opType != compute.OpTypeParameter && !isConst {
 			if ev, evErr := b.api.EventCreate(driver.EventDefault); evErr == nil {
 				if b.api.EventRecord(ev, stream) == nil {
 					evStart = ev
@@ -288,7 +289,7 @@ func (e *Executable) execFuncInContextWithProf(
 			nodeBufs[node.id] = paramBufs[node.paramIdx]
 			owned[node.id] = false
 
-		case node.opType == compute.OpTypeConstant:
+		case isConst:
 			nodeBufs[node.id] = cf.constBufs[node.id]
 			owned[node.id] = false
 
@@ -353,7 +354,12 @@ func (e *Executable) execFuncInContextWithProf(
 			if rhsBuf == nil {
 				rhsBuf = outBuf
 			}
-			if err = e.execBinaryInContext(node.opType, lhsBuf, rhsBuf, outBuf, stream); err != nil {
+			if actType, isFusedActMul := cf.fusedActMul[node.id]; isFusedActMul && lhsBuf.shape.EqualDimensions(rhsBuf.shape) {
+				err = e.execFusedActMulInContext(actType, lhsBuf, rhsBuf, outBuf, stream)
+			} else {
+				err = e.execBinaryInContext(node.opType, lhsBuf, rhsBuf, outBuf, stream)
+			}
+			if err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
@@ -1195,10 +1201,17 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
-			if err != nil {
-				cleanupOnErr()
-				return nil, err
+			outBuf := tryReuseInputLocked(step, outShape, node.inputs[0])
+			inBufs[0] = nodeBufs[node.inputs[0].id]
+			if outBuf == nil {
+				outBuf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				if err != nil {
+					cleanupOnErr()
+					return nil, err
+				}
+			}
+			if inBufs[0] == nil {
+				inBufs[0] = outBuf
 			}
 			if err = e.execFusedLayerNormInContext(node, inBufs, outBuf, deviceNum, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
