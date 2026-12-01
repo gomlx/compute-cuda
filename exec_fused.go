@@ -399,7 +399,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	}
 	p := node.data.(fusedLayerNormParams)
 	xBuf := inBufs[0]
-	var gammaBuf, betaBuf *Buffer
+	var gammaBuf, betaBuf, resBuf *Buffer
 	idx := 1
 	if p.hasGamma {
 		gammaBuf = inBufs[idx]
@@ -407,6 +407,10 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	}
 	if p.hasBeta {
 		betaBuf = inBufs[idx]
+		idx++
+	}
+	if p.residualMode != layerNormResidualNone {
+		resBuf = inBufs[idx]
 	}
 
 	var temps []*Buffer
@@ -414,6 +418,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 
 	isTrailing, perm, invPerm := layerNormAxisPlan(xBuf.shape.Rank(), p.axes)
 	workIn := xBuf
+	workRes := resBuf
 	workOut := out
 	if !isTrailing {
 		var err error
@@ -422,6 +427,13 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			return err
 		}
 		temps = append(temps, workIn)
+		if resBuf != nil {
+			workRes, err = e.transposeTempInContext(resBuf, perm, deviceNum, stream)
+			if err != nil {
+				return err
+			}
+			temps = append(temps, workRes)
+		}
 		workOut, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, workIn.shape, stream)
 		if err != nil {
 			return err
@@ -443,7 +455,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	if err != nil {
 		return err
 	}
-	var gammaPtr, betaPtr driver.DevicePtr
+	var gammaPtr, betaPtr, resPtr driver.DevicePtr
 	var hasGamma, hasBeta uint32
 	if gammaBuf != nil {
 		gammaPtr, err = gammaBuf.devicePtrLocked()
@@ -458,6 +470,12 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			return err
 		}
 		hasBeta = 1
+	}
+	if workRes != nil {
+		resPtr, err = workRes.devicePtrLocked()
+		if err != nil {
+			return err
+		}
 	}
 
 	suffix, ok := ptx.DTypeSuffix(out.shape.DType)
@@ -480,7 +498,8 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	}
 	aligned := uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 &&
 		(hasGamma == 0 || uint64(gammaPtr)%16 == 0) &&
-		(hasBeta == 0 || uint64(betaPtr)%16 == 0)
+		(hasBeta == 0 || uint64(betaPtr)%16 == 0) &&
+		(p.residualMode == layerNormResidualNone || uint64(resPtr)%16 == 0)
 	if vecElems > 0 && aligned && normSize > 0 && normSize%vecElems == 0 {
 		nVecs := normSize / vecElems
 		if nVecs <= 512 {
@@ -509,6 +528,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			ka.PushUint64(uint64(inPtr))
 			ka.PushUint64(uint64(gammaPtr))
 			ka.PushUint64(uint64(betaPtr))
+			ka.PushUint64(uint64(resPtr))
 			ka.PushUint64(uint64(outPtr))
 			ka.PushUint64(outer)
 			ka.PushUint64(nVecs)
@@ -517,6 +537,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			ka.PushUint32(hasGamma)
 			ka.PushUint32(hasBeta)
 			ka.PushUint32(isRMS)
+			ka.PushUint32(p.residualMode)
 			err = e.backend.api.LaunchKernel(fn, grid, 1, 1, block, 1, 1, 0, stream, ka.ParamsPtr())
 			runtime.KeepAlive(ka)
 			if err != nil {
@@ -546,6 +567,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	ka.PushUint64(uint64(inPtr))
 	ka.PushUint64(uint64(gammaPtr))
 	ka.PushUint64(uint64(betaPtr))
+	ka.PushUint64(uint64(resPtr))
 	ka.PushUint64(uint64(outPtr))
 	ka.PushUint64(outer)
 	ka.PushUint64(normSize)
@@ -554,6 +576,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	ka.PushUint32(hasGamma)
 	ka.PushUint32(hasBeta)
 	ka.PushUint32(isRMS)
+	ka.PushUint32(p.residualMode)
 
 	grid := cappedGrid(outer)
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0, stream, ka.ParamsPtr())

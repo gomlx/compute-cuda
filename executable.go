@@ -1201,17 +1201,34 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			outBuf := tryReuseInputLocked(step, outShape, node.inputs[0])
-			inBufs[0] = nodeBufs[node.inputs[0].id]
+			lnParams := node.data.(fusedLayerNormParams)
+			var outBuf *Buffer
+			if lnParams.residualMode != layerNormResidualNone {
+				resIdx := len(node.inputs) - 1
+				outBuf = tryReuseInputLocked(step, outShape, node.inputs[0], node.inputs[resIdx])
+				inBufs[0] = nodeBufs[node.inputs[0].id]
+				inBufs[resIdx] = nodeBufs[node.inputs[resIdx].id]
+				if outBuf != nil {
+					if inBufs[0] == nil {
+						inBufs[0] = outBuf
+					}
+					if inBufs[resIdx] == nil {
+						inBufs[resIdx] = outBuf
+					}
+				}
+			} else {
+				outBuf = tryReuseInputLocked(step, outShape, node.inputs[0])
+				inBufs[0] = nodeBufs[node.inputs[0].id]
+				if outBuf != nil && inBufs[0] == nil {
+					inBufs[0] = outBuf
+				}
+			}
 			if outBuf == nil {
 				outBuf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 				if err != nil {
 					cleanupOnErr()
 					return nil, err
 				}
-			}
-			if inBufs[0] == nil {
-				inBufs[0] = outBuf
 			}
 			if err = e.execFusedLayerNormInContext(node, inBufs, outBuf, deviceNum, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)

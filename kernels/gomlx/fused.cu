@@ -850,9 +850,9 @@ extern "C" __global__ void fused_softmax_bf16(const uint16_t* x, uint16_t* out, 
 
 template <typename T, typename Acc, bool IsF16, bool IsBF16>
 __device__ void layernorm_fwd_impl(
-    const T* x, const T* gamma, const T* beta, T* out,
+    const T* x, const T* gamma, const T* beta, const T* residual, T* out,
     uint64_t outer, uint64_t norm_size, double eps,
-    double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+    double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms, uint32_t residual_mode
 ) {
     __shared__ Acc sdata[256];
     int tid = threadIdx.x;
@@ -867,7 +867,9 @@ __device__ void layernorm_fwd_impl(
         if (!is_rms) {
             Acc sum = static_cast<Acc>(0);
             for (uint64_t c = tid; c < norm_size; c += 256) {
-                sum += load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c);
+                Acc xv = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c);
+                if (residual_mode == 1U) xv += load_norm_val<T, Acc, IsF16, IsBF16>(residual, base + c);
+                sum += xv;
             }
             sdata[tid] = sum;
             block_sum_256(sdata, tid);
@@ -876,7 +878,9 @@ __device__ void layernorm_fwd_impl(
 
         Acc var_sum = static_cast<Acc>(0);
         for (uint64_t c = tid; c < norm_size; c += 256) {
-            Acc d = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c) - mean;
+            Acc xv = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c);
+            if (residual_mode == 1U) xv += load_norm_val<T, Acc, IsF16, IsBF16>(residual, base + c);
+            Acc d = xv - mean;
             var_sum += d * d;
         }
         sdata[tid] = var_sum;
@@ -884,40 +888,43 @@ __device__ void layernorm_fwd_impl(
         Acc inv_std = rsqrt(sdata[0] * inv_n + eps_acc);
 
         for (uint64_t c = tid; c < norm_size; c += 256) {
-            Acc v = (load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c) - mean) * inv_std;
+            Acc xv = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c);
+            if (residual_mode == 1U) xv += load_norm_val<T, Acc, IsF16, IsBF16>(residual, base + c);
+            Acc v = (xv - mean) * inv_std;
             if (has_gamma) v *= (load_norm_val<T, Acc, IsF16, IsBF16>(gamma, c) + g_off);
             if (has_beta) v += load_norm_val<T, Acc, IsF16, IsBF16>(beta, c);
+            if (residual_mode == 2U) v += load_norm_val<T, Acc, IsF16, IsBF16>(residual, base + c);
             store_norm_val<T, Acc, IsF16, IsBF16>(out, base + c, v);
         }
     }
 }
 
 extern "C" __global__ void fused_layernorm_f32(
-    const float* x, const float* gamma, const float* beta, float* out,
-    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+    const float* x, const float* gamma, const float* beta, const float* residual, float* out,
+    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms, uint32_t residual_mode
 ) {
-    layernorm_fwd_impl<float, float, false, false>(x, gamma, beta, out, outer, norm_size, eps, gamma_offset, has_gamma, has_beta, is_rms);
+    layernorm_fwd_impl<float, float, false, false>(x, gamma, beta, residual, out, outer, norm_size, eps, gamma_offset, has_gamma, has_beta, is_rms, residual_mode);
 }
 
 extern "C" __global__ void fused_layernorm_f64(
-    const double* x, const double* gamma, const double* beta, double* out,
-    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+    const double* x, const double* gamma, const double* beta, const double* residual, double* out,
+    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms, uint32_t residual_mode
 ) {
-    layernorm_fwd_impl<double, double, false, false>(x, gamma, beta, out, outer, norm_size, eps, gamma_offset, has_gamma, has_beta, is_rms);
+    layernorm_fwd_impl<double, double, false, false>(x, gamma, beta, residual, out, outer, norm_size, eps, gamma_offset, has_gamma, has_beta, is_rms, residual_mode);
 }
 
 extern "C" __global__ void fused_layernorm_f16(
-    const uint16_t* x, const uint16_t* gamma, const uint16_t* beta, uint16_t* out,
-    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+    const uint16_t* x, const uint16_t* gamma, const uint16_t* beta, const uint16_t* residual, uint16_t* out,
+    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms, uint32_t residual_mode
 ) {
-    layernorm_fwd_impl<uint16_t, float, true, false>(x, gamma, beta, out, outer, norm_size, eps, gamma_offset, has_gamma, has_beta, is_rms);
+    layernorm_fwd_impl<uint16_t, float, true, false>(x, gamma, beta, residual, out, outer, norm_size, eps, gamma_offset, has_gamma, has_beta, is_rms, residual_mode);
 }
 
 extern "C" __global__ void fused_layernorm_bf16(
-    const uint16_t* x, const uint16_t* gamma, const uint16_t* beta, uint16_t* out,
-    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+    const uint16_t* x, const uint16_t* gamma, const uint16_t* beta, const uint16_t* residual, uint16_t* out,
+    uint64_t outer, uint64_t norm_size, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms, uint32_t residual_mode
 ) {
-    layernorm_fwd_impl<uint16_t, float, false, true>(x, gamma, beta, out, outer, norm_size, eps, gamma_offset, has_gamma, has_beta, is_rms);
+    layernorm_fwd_impl<uint16_t, float, false, true>(x, gamma, beta, residual, out, outer, norm_size, eps, gamma_offset, has_gamma, has_beta, is_rms, residual_mode);
 }
 
 // Fast 128-bit vectorized register-cached LayerNorm / RMSNorm kernels.
@@ -958,9 +965,9 @@ __device__ __forceinline__ float warp_reduce_sum_f32(float v) {
 // 1 global read of x (cached in registers). Requires n_vecs <= 64 (<= 2 vecs per lane).
 template <int Mode>
 __device__ void layernorm_fwd_warp_vec_impl(
-    const uint4* x, const uint4* gamma, const uint4* beta, uint4* out,
+    const uint4* x, const uint4* gamma, const uint4* beta, const uint4* residual, uint4* out,
     uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset,
-    uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+    uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms, uint32_t residual_mode
 ) {
     constexpr int VEC = (Mode == 0) ? 4 : 8;
     uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
@@ -979,6 +986,12 @@ __device__ void layernorm_fwd_warp_vec_impl(
 
         for (uint64_t c = lane; c < n_vecs; c += 32ULL) {
             ln_load_vec<Mode>(x, base + c, reg[n_reg]);
+            if (residual_mode == 1U) {
+                float rv[8];
+                ln_load_vec<Mode>(residual, base + c, rv);
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) reg[n_reg][k] += rv[k];
+            }
             #pragma unroll
             for (int k = 0; k < VEC; ++k) {
                 float v = reg[n_reg][k];
@@ -1005,15 +1018,17 @@ __device__ void layernorm_fwd_warp_vec_impl(
 
         int r_idx = 0;
         for (uint64_t c = lane; c < n_vecs; c += 32ULL) {
-            float gv[8], bv[8];
+            float gv[8], bv[8], rv[8];
             if (has_gamma) ln_load_vec<Mode>(gamma, c, gv);
             if (has_beta) ln_load_vec<Mode>(beta, c, bv);
+            if (residual_mode == 2U) ln_load_vec<Mode>(residual, base + c, rv);
             float ov[8];
             #pragma unroll
             for (int k = 0; k < VEC; ++k) {
                 float v = reg[r_idx][k] * inv_std;
                 if (has_gamma) v *= (gv[k] + g_off);
                 if (has_beta) v += bv[k];
+                if (residual_mode == 2U) v += rv[k];
                 ov[k] = v;
             }
             ln_store_vec<Mode>(out, base + c, ov);
@@ -1026,9 +1041,9 @@ __device__ void layernorm_fwd_warp_vec_impl(
 // warp-shuffle + small shared-memory reduction, 1 global read of x. Requires n_vecs <= 2 * blockDim.x (<= 512).
 template <int Mode>
 __device__ void layernorm_fwd_block_vec_impl(
-    const uint4* x, const uint4* gamma, const uint4* beta, uint4* out,
+    const uint4* x, const uint4* gamma, const uint4* beta, const uint4* residual, uint4* out,
     uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset,
-    uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+    uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms, uint32_t residual_mode
 ) {
     constexpr int VEC = (Mode == 0) ? 4 : 8;
     __shared__ float s_warp[8];
@@ -1049,6 +1064,12 @@ __device__ void layernorm_fwd_block_vec_impl(
 
         for (uint64_t c = tid; c < n_vecs; c += blockDim.x) {
             ln_load_vec<Mode>(x, base + c, reg[n_reg]);
+            if (residual_mode == 1U) {
+                float rv[8];
+                ln_load_vec<Mode>(residual, base + c, rv);
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) reg[n_reg][k] += rv[k];
+            }
             #pragma unroll
             for (int k = 0; k < VEC; ++k) {
                 float v = reg[n_reg][k];
@@ -1096,15 +1117,17 @@ __device__ void layernorm_fwd_block_vec_impl(
 
         int r_idx = 0;
         for (uint64_t c = tid; c < n_vecs; c += blockDim.x) {
-            float gv[8], bv[8];
+            float gv[8], bv[8], rv[8];
             if (has_gamma) ln_load_vec<Mode>(gamma, c, gv);
             if (has_beta) ln_load_vec<Mode>(beta, c, bv);
+            if (residual_mode == 2U) ln_load_vec<Mode>(residual, base + c, rv);
             float ov[8];
             #pragma unroll
             for (int k = 0; k < VEC; ++k) {
                 float v = reg[r_idx][k] * inv_std;
                 if (has_gamma) v *= (gv[k] + g_off);
                 if (has_beta) v += bv[k];
+                if (residual_mode == 2U) v += rv[k];
                 ov[k] = v;
             }
             ln_store_vec<Mode>(out, base + c, ov);
@@ -1114,40 +1137,40 @@ __device__ void layernorm_fwd_block_vec_impl(
 }
 
 extern "C" __global__ void fused_layernorm_warp_f32(
-    const uint4* x, const uint4* gamma, const uint4* beta, uint4* out,
-    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+    const uint4* x, const uint4* gamma, const uint4* beta, const uint4* residual, uint4* out,
+    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms, uint32_t residual_mode
 ) {
-    layernorm_fwd_warp_vec_impl<0>(x, gamma, beta, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms);
+    layernorm_fwd_warp_vec_impl<0>(x, gamma, beta, residual, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms, residual_mode);
 }
 extern "C" __global__ void fused_layernorm_warp_f16(
-    const uint4* x, const uint4* gamma, const uint4* beta, uint4* out,
-    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+    const uint4* x, const uint4* gamma, const uint4* beta, const uint4* residual, uint4* out,
+    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms, uint32_t residual_mode
 ) {
-    layernorm_fwd_warp_vec_impl<1>(x, gamma, beta, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms);
+    layernorm_fwd_warp_vec_impl<1>(x, gamma, beta, residual, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms, residual_mode);
 }
 extern "C" __global__ void fused_layernorm_warp_bf16(
-    const uint4* x, const uint4* gamma, const uint4* beta, uint4* out,
-    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+    const uint4* x, const uint4* gamma, const uint4* beta, const uint4* residual, uint4* out,
+    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms, uint32_t residual_mode
 ) {
-    layernorm_fwd_warp_vec_impl<2>(x, gamma, beta, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms);
+    layernorm_fwd_warp_vec_impl<2>(x, gamma, beta, residual, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms, residual_mode);
 }
 extern "C" __global__ void fused_layernorm_block_f32(
-    const uint4* x, const uint4* gamma, const uint4* beta, uint4* out,
-    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+    const uint4* x, const uint4* gamma, const uint4* beta, const uint4* residual, uint4* out,
+    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms, uint32_t residual_mode
 ) {
-    layernorm_fwd_block_vec_impl<0>(x, gamma, beta, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms);
+    layernorm_fwd_block_vec_impl<0>(x, gamma, beta, residual, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms, residual_mode);
 }
 extern "C" __global__ void fused_layernorm_block_f16(
-    const uint4* x, const uint4* gamma, const uint4* beta, uint4* out,
-    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+    const uint4* x, const uint4* gamma, const uint4* beta, const uint4* residual, uint4* out,
+    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms, uint32_t residual_mode
 ) {
-    layernorm_fwd_block_vec_impl<1>(x, gamma, beta, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms);
+    layernorm_fwd_block_vec_impl<1>(x, gamma, beta, residual, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms, residual_mode);
 }
 extern "C" __global__ void fused_layernorm_block_bf16(
-    const uint4* x, const uint4* gamma, const uint4* beta, uint4* out,
-    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms
+    const uint4* x, const uint4* gamma, const uint4* beta, const uint4* residual, uint4* out,
+    uint64_t outer, uint64_t n_vecs, double eps, double gamma_offset, uint32_t has_gamma, uint32_t has_beta, uint32_t is_rms, uint32_t residual_mode
 ) {
-    layernorm_fwd_block_vec_impl<2>(x, gamma, beta, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms);
+    layernorm_fwd_block_vec_impl<2>(x, gamma, beta, residual, out, outer, n_vecs, eps, gamma_offset, has_gamma, has_beta, is_rms, residual_mode);
 }
 
 // LayerNorm/RMSNorm VJP Stage 1: computes dx and saves per-row (mean, inv_std) for Stage 2 (dGamma/dBeta).

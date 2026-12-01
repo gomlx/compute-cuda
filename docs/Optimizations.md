@@ -229,3 +229,14 @@ GOEXPERIMENT=simd GOMLX_BACKEND=cuda go run github.com/gomlx/go-huggingface/exam
 | Everything else | — | `~24.6` | — | **1.5%** |
 
 *Note: `FusedActivation`, `Iota`, `Cos`, `Sin`, `Pow`, `Div`, `GreaterOrEqual`, and `Pad` dropped to **0 calls** per batch.*
+
+### Follow-Up: Priority-Ordered `graphPass` Registry & Residual-Add + LayerNorm/RMSNorm Fusion
+
+Introduced a priority-ordered compile-time IR pass registry (`registerGraphPass` / `runGraphPasses` in `compile_opt.go`, modeled after `gobackend/optimization.go`):
+
+1. **`ScalarBroadcastFold` (priority 100):** Bypasses size-1 `BroadcastInDim` nodes feeding standard float binary ops so `binary_scalar_vec_*` executes directly without materializing the broadcasted tensor.
+2. **`FuseActMul` (priority 90):** Fuses single-consumer `Mul(FusedActivation(gate, act), up)` into `fused_act_mul_vec_*`.
+3. **`FuseLayerNormResidual` (priority 80):**
+   - **Pre-norm (`residualMode=1`):** Fuses single-consumer equal-shaped `Add(a, b)` → `FusedLayerNorm` (BERT/BGE, both LayerNorm and RMSNorm).
+   - **Post-norm (`residualMode=2`):** Fuses single-consumer `FusedLayerNorm(x)` → `Add(residual, ln)` (Gemma-2/3/4 post-attention, post-FFN, and PLE blocks).
+   - Eliminates all **105 residual `Add` launches/batch** on `google/gemma-4-E2B-it` (`Add`: `2652 → 850` calls / 17 runs, `25.44 → 5.12 ms`; combined `Add + FusedLayerNorm` `91.33 → 77.13 ms`, **`-0.84 ms/run`**).

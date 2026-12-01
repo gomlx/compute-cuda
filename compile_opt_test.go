@@ -468,3 +468,144 @@ func TestVectorizedLayerNormAndScalarMul(t *testing.T) {
 		}
 	}
 }
+
+func TestFuseLayerNormResidualPreAndPost(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "")
+	defer b.Finalize()
+
+	for _, tc := range []struct {
+		name     string
+		postNorm bool
+		isRMS    bool
+		normSize int
+	}{
+		{"PreNorm_LayerNorm_256", false, false, 256},
+		{"PreNorm_RMSNorm_1536", false, true, 1536},
+		{"PostNorm_RMSNorm_256", true, true, 256},
+		{"PostNorm_RMSNorm_1536", true, true, 1536},
+		{"PostNorm_LayerNorm_1536", true, false, 1536},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shape := shapes.Make(dtypes.BFloat16, 4, tc.normSize)
+			gShape := shapes.Make(dtypes.BFloat16, tc.normSize)
+			builder := b.Builder(tc.name)
+			fn := builder.Main()
+
+			x, _ := fn.Parameter("x", shape, nil)
+			res, _ := fn.Parameter("res", shape, nil)
+			g, _ := fn.Parameter("g", gShape, nil)
+			cfg := compute.FusedLayerNormConfig{
+				Axes:        []int{-1},
+				Epsilon:     1e-6,
+				RMSNorm:     tc.isRMS,
+				GammaOffset: 1.0,
+			}
+
+			var out, deadNode compute.Value
+			var err error
+			if !tc.postNorm {
+				sum, e := fn.Add(x, res)
+				if e != nil {
+					t.Fatalf("Add: %+v", e)
+				}
+				deadNode = sum
+				out, err = fn.FusedLayerNorm(sum, g, nil, cfg)
+			} else {
+				ln, e := fn.FusedLayerNorm(x, g, nil, cfg)
+				if e != nil {
+					t.Fatalf("FusedLayerNorm: %+v", e)
+				}
+				deadNode = ln
+				out, err = fn.Add(res, ln)
+			}
+			if err != nil {
+				t.Fatalf("build op: %+v", err)
+			}
+			if err := fn.Return([]compute.Value{out}, nil); err != nil {
+				t.Fatalf("Return: %+v", err)
+			}
+			execRaw, err := builder.Compile()
+			if err != nil {
+				t.Fatalf("Compile: %+v", err)
+			}
+			exec := execRaw.(*Executable)
+			defer exec.Finalize()
+
+			cf := exec.mainFn
+			if cf.live[deadNode.(*irNode).id] {
+				t.Errorf("expected absorbed node %d to be dead after residual fusion", deadNode.(*irNode).id)
+			}
+			outNode := cf.nodes[out.(*irNode).id]
+			if outNode.opType != compute.OpTypeFusedLayerNorm {
+				t.Fatalf("expected fused output op to be FusedLayerNorm, got %s", outNode.opType)
+			}
+			wantMode := layerNormResidualPre
+			if tc.postNorm {
+				wantMode = layerNormResidualPost
+			}
+			if gotMode := outNode.data.(fusedLayerNormParams).residualMode; gotMode != wantMode {
+				t.Fatalf("residualMode = %d, want %d", gotMode, wantMode)
+			}
+
+			xData := make([]bfloat16.BFloat16, 4*tc.normSize)
+			rData := make([]bfloat16.BFloat16, 4*tc.normSize)
+			gData := make([]bfloat16.BFloat16, tc.normSize)
+			for i := range xData {
+				xData[i] = bfloat16.FromFloat32(float32((i%19)-9) * 0.125)
+				rData[i] = bfloat16.FromFloat32(float32((i%13)-6) * 0.25)
+			}
+			for i := range gData {
+				gData[i] = bfloat16.FromFloat32(float32(i%7) * 0.05)
+			}
+			bx, _ := b.BufferFromFlatData(0, xData, shape)
+			br, _ := b.BufferFromFlatData(0, rData, shape)
+			bg, _ := b.BufferFromFlatData(0, gData, gShape)
+			defer func() { _ = bx.Finalize(); _ = br.Finalize(); _ = bg.Finalize() }()
+
+			outs, err := exec.Execute([]compute.Buffer{bx, br, bg}, []bool{true, false, false}, 0)
+			if err != nil {
+				t.Fatalf("Execute: %+v", err)
+			}
+			defer func() { _ = outs[0].Finalize() }()
+
+			got := make([]bfloat16.BFloat16, 4*tc.normSize)
+			if err := outs[0].ToFlatData(got); err != nil {
+				t.Fatalf("ToFlatData: %+v", err)
+			}
+			for r := range 4 {
+				row := make([]float64, tc.normSize)
+				var mean float64
+				for c := range tc.normSize {
+					v := float64(xData[r*tc.normSize+c].Float32())
+					if !tc.postNorm {
+						v += float64(rData[r*tc.normSize+c].Float32())
+					}
+					row[c] = v
+					mean += v
+				}
+				if tc.isRMS {
+					mean = 0
+				} else {
+					mean /= float64(tc.normSize)
+				}
+				var sq float64
+				for c := range tc.normSize {
+					d := row[c] - mean
+					sq += d * d
+				}
+				invStd := 1.0 / math.Sqrt(sq/float64(tc.normSize)+1e-6)
+				for c := range tc.normSize {
+					want := (row[c] - mean) * invStd * (float64(gData[c].Float32()) + 1.0)
+					if tc.postNorm {
+						want += float64(rData[r*tc.normSize+c].Float32())
+					}
+					diff := math.Abs(float64(got[r*tc.normSize+c].Float32()) - want)
+					tol := math.Max(3e-2, math.Abs(want)*3e-2)
+					if diff > tol {
+						t.Fatalf("(%d,%d): got=%v want=%v diff=%v", r, c, got[r*tc.normSize+c].Float32(), want, diff)
+					}
+				}
+			}
+		})
+	}
+}

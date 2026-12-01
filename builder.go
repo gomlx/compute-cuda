@@ -189,8 +189,14 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		isOutput[outID] = true
 	}
 
-	// Peephole fusion: merge Mul(FusedActivation(gate, act), up) into a single fused_act_mul op.
-	fusedActMul := fuseActMulPass(fn, live, isOutput)
+	// Run registered compile-time IR pattern-matching / fusion passes in priority order.
+	optState := &compileOptState{
+		live:     live,
+		isOutput: isOutput,
+	}
+	runGraphPasses(fn, optState)
+	live = optState.live
+	fusedActMul := optState.fusedActMul
 
 	// Compute last-use index for each live node (including closure captures) so intermediate VRAM
 	// can be freed eagerly during execution.

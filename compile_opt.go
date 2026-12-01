@@ -3,8 +3,11 @@
 package cudabackend
 
 import (
+	"slices"
+
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/shapes"
 )
 
 const (
@@ -12,18 +15,18 @@ const (
 	maxHoistTotalBytes        = 32 << 20 // 32 MiB max total hoisted VRAM per compiled executable
 )
 
-// fuseActMulPass performs compile-time peephole fusion of gated activations:
-//
-//	Mul(FusedActivation(gate, act), up)  or  Mul(up, FusedActivation(gate, act))
-//
-// (e.g., GeGLU / SiGLU in Gemma / Llama / Qwen) when the FusedActivation node has a single
-// live consumer, is not a function output, is a single-input float activation (!= SwiGLU),
-// and gate and up have identical shapes. The Mul node's inputs are rewritten to [gate, up],
-// the FusedActivation node is marked dead (live=false), and fusedActMul[mul.id] records act.
-func fuseActMulPass(fn *Function, live, isOutput []bool) map[int]compute.ActivationType {
+// compileOptState holds mutable compilation state shared across registered graphPasses.
+type compileOptState struct {
+	live        []bool
+	isOutput    []bool
+	fusedActMul map[int]compute.ActivationType
+}
+
+// countUses counts live consumers of each node (including closure captures and function outputs).
+func (s *compileOptState) countUses(fn *Function) []int {
 	useCount := make([]int, len(fn.nodes))
 	for step, node := range fn.nodes {
-		if !live[step] {
+		if !s.live[step] {
 			continue
 		}
 		for _, in := range node.inputs {
@@ -35,18 +38,168 @@ func fuseActMulPass(fn *Function, live, isOutput []bool) map[int]compute.Activat
 			}
 		}
 	}
-	for id, out := range isOutput {
+	for id, out := range s.isOutput {
 		if out {
 			useCount[id]++
 		}
 	}
+	return useCount
+}
 
-	var fused map[int]compute.ActivationType
+// pruneDead recalculates reachability from outputs and parameters so any nodes orphaned
+// by an optimization pass are marked dead before subsequent passes run.
+func (s *compileOptState) pruneDead(fn *Function) {
+	newLive := make([]bool, len(fn.nodes))
+	queue := make([]int, 0, len(fn.outputs)+len(fn.params))
+	mark := func(id int) {
+		if id >= 0 && id < len(newLive) && !newLive[id] {
+			newLive[id] = true
+			queue = append(queue, id)
+		}
+	}
+	for _, out := range fn.outputs {
+		mark(out.id)
+	}
+	for _, p := range fn.params {
+		mark(p.id)
+	}
+	for len(queue) > 0 {
+		id := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		node := fn.nodes[id]
+		if node.parentNode != nil {
+			mark(node.parentNode.id)
+		}
+		for _, in := range node.inputs {
+			mark(in.id)
+		}
+		for _, capList := range node.closureCaptures {
+			for _, capNode := range capList {
+				mark(capNode.id)
+			}
+		}
+	}
+	s.live = newLive
+}
+
+// graphPass is a compile-time IR pattern-matching / optimization pass registered via
+// registerGraphPass and executed in descending priority order during Builder.Compile().
+type graphPass interface {
+	Name() string
+	Apply(fn *Function, state *compileOptState) (modified bool)
+}
+
+type priorityGraphPass struct {
+	priority int
+	pass     graphPass
+}
+
+var registeredGraphPasses []priorityGraphPass
+
+// registerGraphPass registers a compile-time IR optimization pass. Higher priority runs first.
+// Must only be called from init().
+func registerGraphPass(priority int, pass graphPass) {
+	registeredGraphPasses = append(registeredGraphPasses, priorityGraphPass{priority: priority, pass: pass})
+	slices.SortFunc(registeredGraphPasses, func(a, b priorityGraphPass) int {
+		if a.priority > b.priority {
+			return -1
+		}
+		if a.priority < b.priority {
+			return 1
+		}
+		return 0
+	})
+}
+
+func runGraphPasses(fn *Function, state *compileOptState) {
+	for _, entry := range registeredGraphPasses {
+		if entry.pass.Apply(fn, state) {
+			state.pruneDead(fn)
+		}
+	}
+}
+
+func init() {
+	registerGraphPass(100, &scalarBroadcastFoldPass{})
+	registerGraphPass(90, &fuseActMulPass{})
+	registerGraphPass(80, &fuseLayerNormResidualPass{})
+}
+
+func shapesGuaranteedEqual(a, b shapes.Shape) bool {
+	if !a.Equal(b) {
+		return false
+	}
+	if a.IsDynamic() {
+		for _, ax := range a.AxisNames {
+			if ax == "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// scalarBroadcastFoldPass bypasses BroadcastInDim nodes whose source is a size-1 scalar
+// when feeding a standard float binary op, allowing binary_scalar[_vec] to execute directly
+// without materializing the broadcasted tensor.
+type scalarBroadcastFoldPass struct{}
+
+func (*scalarBroadcastFoldPass) Name() string { return "ScalarBroadcastFold" }
+
+func (*scalarBroadcastFoldPass) Apply(fn *Function, state *compileOptState) bool {
+	modified := false
+	for step, node := range fn.nodes {
+		if !state.live[step] || len(node.inputs) != 2 {
+			continue
+		}
+		switch node.opType {
+		case compute.OpTypeAdd, compute.OpTypeSub, compute.OpTypeMul, compute.OpTypeDiv,
+			compute.OpTypeMax, compute.OpTypeMin:
+		default:
+			continue
+		}
+		dt := node.shape.DType
+		if dt != dtypes.Float32 && dt != dtypes.Float16 && dt != dtypes.BFloat16 {
+			continue
+		}
+		for i, in := range node.inputs {
+			if in.opType != compute.OpTypeBroadcastInDim || len(in.inputs) != 1 {
+				continue
+			}
+			src := in.inputs[0]
+			if !src.shape.IsDynamic() && src.shape.Size() == 1 && src.shape.DType == dt {
+				// Avoid folding both inputs to scalars (would shrink output shape).
+				other := node.inputs[1-i]
+				if other.shape.Equal(node.shape) {
+					node.inputs[i] = src
+					modified = true
+				}
+			}
+		}
+	}
+	return modified
+}
+
+// fuseActMulPass performs compile-time peephole fusion of gated activations:
+//
+//	Mul(FusedActivation(gate, act), up)  or  Mul(up, FusedActivation(gate, act))
+//
+// (e.g., GeGLU / SiGLU in Gemma / Llama / Qwen) when the FusedActivation node has a single
+// live consumer, is not a function output, is a single-input float activation (!= SwiGLU),
+// and gate and up have identical shapes.
+type fuseActMulPass struct{}
+
+func (*fuseActMulPass) Name() string { return "FuseActMul" }
+
+func (*fuseActMulPass) Apply(fn *Function, state *compileOptState) bool {
+	useCount := state.countUses(fn)
+	modified := false
+
 	canFuseAct := func(cand, other *irNode) (compute.ActivationType, bool) {
-		if !live[cand.id] || cand.opType != compute.OpTypeFusedActivation {
+		if !state.live[cand.id] || cand.opType != compute.OpTypeFusedActivation {
 			return compute.ActivationNone, false
 		}
-		if useCount[cand.id] != 1 || isOutput[cand.id] {
+		if useCount[cand.id] != 1 || state.isOutput[cand.id] {
 			return compute.ActivationNone, false
 		}
 		p := cand.data.(fusedActivationParams)
@@ -54,48 +207,139 @@ func fuseActMulPass(fn *Function, live, isOutput []bool) map[int]compute.Activat
 			return compute.ActivationNone, false
 		}
 		gate := cand.inputs[0]
-		if !gate.shape.Equal(other.shape) {
+		if !shapesGuaranteedEqual(gate.shape, other.shape) {
 			return compute.ActivationNone, false
-		}
-		// Require concrete matching dimensions (or identically named dynamic dims without anonymous axes).
-		if gate.shape.IsDynamic() {
-			for _, ax := range gate.shape.AxisNames {
-				if ax == "" {
-					return compute.ActivationNone, false
-				}
-			}
 		}
 		return p.cfg.Type, true
 	}
 
 	for step, node := range fn.nodes {
-		if !live[step] || node.opType != compute.OpTypeMul || len(node.inputs) != 2 {
+		if !state.live[step] || node.opType != compute.OpTypeMul || len(node.inputs) != 2 {
 			continue
 		}
-		dt := node.shape.DType
-		if dt != dtypes.Float32 && dt != dtypes.Float64 && dt != dtypes.Float16 && dt != dtypes.BFloat16 {
+		if !isFusedFloatDType(node.shape.DType) {
 			continue
 		}
 		a, b := node.inputs[0], node.inputs[1]
 		if actType, ok := canFuseAct(a, b); ok {
-			if fused == nil {
-				fused = make(map[int]compute.ActivationType)
+			if state.fusedActMul == nil {
+				state.fusedActMul = make(map[int]compute.ActivationType)
 			}
-			fused[node.id] = actType
-			live[a.id] = false
+			state.fusedActMul[node.id] = actType
+			state.live[a.id] = false
 			node.inputs = []*irNode{a.inputs[0], b}
+			modified = true
 			continue
 		}
 		if actType, ok := canFuseAct(b, a); ok {
-			if fused == nil {
-				fused = make(map[int]compute.ActivationType)
+			if state.fusedActMul == nil {
+				state.fusedActMul = make(map[int]compute.ActivationType)
 			}
-			fused[node.id] = actType
-			live[b.id] = false
+			state.fusedActMul[node.id] = actType
+			state.live[b.id] = false
 			node.inputs = []*irNode{b.inputs[0], a}
+			modified = true
 		}
 	}
-	return fused
+	return modified
+}
+
+// fuseLayerNormResidualPass performs compile-time residual-add fusion with FusedLayerNorm / RMSNorm:
+//  1. Pre-norm residual fusion: FusedLayerNorm(Add(a, b), gamma?, beta?) -> FusedLayerNorm(a, gamma?, beta?, b)
+//     with residualMode = layerNormResidualPre (common in BERT/BGE and post-add transformers).
+//  2. Post-norm residual fusion: Add(residual, FusedLayerNorm(x, gamma?, beta?)) -> FusedLayerNorm(x, gamma?, beta?, residual)
+//     with residualMode = layerNormResidualPost (common in Gemma-2/3/4 post-attention/post-FFN/PLE blocks).
+type fuseLayerNormResidualPass struct{}
+
+func (*fuseLayerNormResidualPass) Name() string { return "FuseLayerNormResidual" }
+
+func (*fuseLayerNormResidualPass) Apply(fn *Function, state *compileOptState) bool {
+	useCount := state.countUses(fn)
+	modified := false
+
+	// 1. Pre-norm: single-consumer equal-shaped Add(a, b) feeding FusedLayerNorm.
+	for step, node := range fn.nodes {
+		if !state.live[step] || node.opType != compute.OpTypeFusedLayerNorm || len(node.inputs) < 1 {
+			continue
+		}
+		p := node.data.(fusedLayerNormParams)
+		if p.residualMode != layerNormResidualNone {
+			continue
+		}
+		addNode := node.inputs[0]
+		if !state.live[addNode.id] || addNode.opType != compute.OpTypeAdd || len(addNode.inputs) != 2 {
+			continue
+		}
+		if useCount[addNode.id] != 1 || state.isOutput[addNode.id] {
+			continue
+		}
+		in0, in1 := addNode.inputs[0], addNode.inputs[1]
+		if in0 == in1 || !shapesGuaranteedEqual(in0.shape, in1.shape) || in0.shape.DType != node.shape.DType {
+			continue
+		}
+		newInputs := make([]*irNode, len(node.inputs)+1)
+		newInputs[0] = in0
+		copy(newInputs[1:len(node.inputs)], node.inputs[1:])
+		newInputs[len(node.inputs)] = in1
+		node.inputs = newInputs
+		p.residualMode = layerNormResidualPre
+		node.data = p
+		state.live[addNode.id] = false
+		modified = true
+	}
+
+	if modified {
+		// Refresh use counts before post-norm pass so nodes pruned above aren't reconsidered.
+		useCount = state.countUses(fn)
+	}
+
+	// 2. Post-norm: single-consumer FusedLayerNorm feeding equal-shaped Add(ln, res) or Add(res, ln).
+	canFusePostLN := func(cand, res *irNode) bool {
+		if !state.live[cand.id] || cand.opType != compute.OpTypeFusedLayerNorm {
+			return false
+		}
+		if useCount[cand.id] != 1 || state.isOutput[cand.id] {
+			return false
+		}
+		p := cand.data.(fusedLayerNormParams)
+		if p.residualMode != layerNormResidualNone {
+			return false
+		}
+		if !shapesGuaranteedEqual(cand.shape, res.shape) {
+			return false
+		}
+		return true
+	}
+
+	for step, node := range fn.nodes {
+		if !state.live[step] || node.opType != compute.OpTypeAdd || len(node.inputs) != 2 {
+			continue
+		}
+		if !isFusedFloatDType(node.shape.DType) {
+			continue
+		}
+		a, b := node.inputs[0], node.inputs[1]
+		var lnNode, resNode *irNode
+		if canFusePostLN(a, b) {
+			lnNode, resNode = a, b
+		} else if canFusePostLN(b, a) {
+			lnNode, resNode = b, a
+		} else {
+			continue
+		}
+		p := lnNode.data.(fusedLayerNormParams)
+		p.residualMode = layerNormResidualPost
+		newInputs := make([]*irNode, len(lnNode.inputs)+1)
+		copy(newInputs, lnNode.inputs)
+		newInputs[len(lnNode.inputs)] = resNode
+		node.opType = compute.OpTypeFusedLayerNorm
+		node.inputs = newInputs
+		node.data = p
+		state.live[lnNode.id] = false
+		modified = true
+	}
+
+	return modified
 }
 
 // isPureConstExprOp reports whether opType is a deterministic, side-effect-free,

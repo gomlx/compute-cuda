@@ -36,13 +36,20 @@ type fusedSoftmaxParams struct {
 	axis int
 }
 
+const (
+	layerNormResidualNone uint32 = 0
+	layerNormResidualPre  uint32 = 1 // FusedLayerNorm(x + residual)
+	layerNormResidualPost uint32 = 2 // FusedLayerNorm(x) + residual
+)
+
 type fusedLayerNormParams struct {
-	axes        []int
-	epsilon     float64
-	hasGamma    bool
-	hasBeta     bool
-	isRMSNorm   bool
-	gammaOffset float64
+	axes         []int
+	epsilon      float64
+	hasGamma     bool
+	hasBeta      bool
+	isRMSNorm    bool
+	gammaOffset  float64
+	residualMode uint32 // 0=none, 1=pre-norm, 2=post-norm; residual is last input when != 0
 }
 
 type fusedLayerNormVJPParams struct {
