@@ -161,6 +161,127 @@ DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_b2,       uint16_t, 0,                     
 DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_b4,       uint32_t, 0,                             0)
 DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_vec4_f32, uint4,    make_uint4(0U, 0U, 0U, 0U),    2)
 
+// Direct shared-memory 3x3 stride-1 pad-1 NHWC Float32 forward convolution for small C_in <= 4
+// and C_out <= 64, with optional fused bias and activation (0=None, 1=ReLU, 2=GELUApprox).
+// Eliminates im2col global memory traffic completely and produces 100% coalesced NHWC stores.
+// Launch with blockDim = (32, 8, 1), gridDim = ((W+7)/8, (H+7)/8, B).
+__device__ __forceinline__ float conv_apply_act_f32(float x, uint32_t act) {
+    if (act == 1U) {
+        return x > 0.0f ? x : 0.0f;
+    }
+    if (act == 2U) {
+        float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+        float t;
+        asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(inner));
+        return 0.5f * x * (1.0f + t);
+    }
+    return x;
+}
+
+extern "C" __global__ void conv2d_3x3_s1_p1_small_cin_f32(
+    const float* __restrict__ in,
+    const float* __restrict__ kernel,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    uint32_t in_h,
+    uint32_t in_w,
+    uint32_t c_in,
+    uint32_t c_out,
+    uint32_t has_bias,
+    uint32_t act) {
+    __shared__ float s_in[10 * 10 * 4];
+    __shared__ float s_k[9 * 4 * 64];
+    __shared__ float s_b[64];
+
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t tid = ty * 32U + tx;
+    uint32_t b = blockIdx.z;
+    int32_t tile_h0 = static_cast<int32_t>(blockIdx.y * 8U) - 1;
+    int32_t tile_w0 = static_cast<int32_t>(blockIdx.x * 8U) - 1;
+
+    uint32_t in_tile_elems = 100U * c_in;
+    uint64_t b_in_off = static_cast<uint64_t>(b) * in_h * in_w * c_in;
+    for (uint32_t i = tid; i < in_tile_elems; i += 256U) {
+        uint32_t ci = i % c_in;
+        uint32_t pix = i / c_in;
+        uint32_t ly = pix / 10U;
+        uint32_t lx = pix - ly * 10U;
+        int32_t ih = tile_h0 + static_cast<int32_t>(ly);
+        int32_t iw = tile_w0 + static_cast<int32_t>(lx);
+        float v = 0.0f;
+        if (ih >= 0 && ih < static_cast<int32_t>(in_h) &&
+            iw >= 0 && iw < static_cast<int32_t>(in_w)) {
+            v = in[b_in_off + (static_cast<uint64_t>(ih) * in_w + static_cast<uint32_t>(iw)) * c_in + ci];
+        }
+        s_in[i] = v;
+    }
+
+    uint32_t k_elems = 9U * c_in * c_out;
+    for (uint32_t i = tid; i < k_elems; i += 256U) {
+        s_k[i] = kernel[i];
+    }
+    if (has_bias && tid < c_out) {
+        s_b[tid] = bias[tid];
+    }
+    __syncthreads();
+
+    uint32_t oh = blockIdx.y * 8U + ty;
+    if (oh >= in_h) return;
+
+    uint32_t ow_base = blockIdx.x * 8U;
+    uint64_t out_row_base = (static_cast<uint64_t>(b) * in_h + oh) * in_w;
+
+    for (uint32_t co_base = 0U; co_base < c_out; co_base += 32U) {
+        uint32_t co = co_base + tx;
+        if (co >= c_out) continue;
+        float bv = has_bias ? s_b[co] : 0.0f;
+
+        if (c_in == 1U) {
+            float w00 = s_k[0U * c_out + co], w01 = s_k[1U * c_out + co], w02 = s_k[2U * c_out + co];
+            float w10 = s_k[3U * c_out + co], w11 = s_k[4U * c_out + co], w12 = s_k[5U * c_out + co];
+            float w20 = s_k[6U * c_out + co], w21 = s_k[7U * c_out + co], w22 = s_k[8U * c_out + co];
+            const float* r0 = &s_in[(ty + 0U) * 10U];
+            const float* r1 = &s_in[(ty + 1U) * 10U];
+            const float* r2 = &s_in[(ty + 2U) * 10U];
+            #pragma unroll
+            for (uint32_t lx = 0U; lx < 8U; ++lx) {
+                uint32_t ow = ow_base + lx;
+                if (ow >= in_w) break;
+                float acc = bv;
+                acc = fmaf(r0[lx + 0U], w00, acc);
+                acc = fmaf(r0[lx + 1U], w01, acc);
+                acc = fmaf(r0[lx + 2U], w02, acc);
+                acc = fmaf(r1[lx + 0U], w10, acc);
+                acc = fmaf(r1[lx + 1U], w11, acc);
+                acc = fmaf(r1[lx + 2U], w12, acc);
+                acc = fmaf(r2[lx + 0U], w20, acc);
+                acc = fmaf(r2[lx + 1U], w21, acc);
+                acc = fmaf(r2[lx + 2U], w22, acc);
+                out[(out_row_base + ow) * c_out + co] = conv_apply_act_f32(acc, act);
+            }
+        } else {
+            for (uint32_t lx = 0U; lx < 8U; ++lx) {
+                uint32_t ow = ow_base + lx;
+                if (ow >= in_w) break;
+                float acc = bv;
+                #pragma unroll
+                for (uint32_t kh = 0U; kh < 3U; ++kh) {
+                    #pragma unroll
+                    for (uint32_t kw = 0U; kw < 3U; ++kw) {
+                        uint32_t in_off = ((ty + kh) * 10U + (lx + kw)) * c_in;
+                        uint32_t k_off = (kh * 3U + kw) * c_in * c_out + co;
+                        for (uint32_t ci = 0U; ci < c_in; ++ci) {
+                            acc = fmaf(s_in[in_off + ci], s_k[k_off + ci * c_out], acc);
+                        }
+                    }
+                }
+                out[(out_row_base + ow) * c_out + co] = conv_apply_act_f32(acc, act);
+            }
+        }
+    }
+}
+
 // ============================================================================
 // 2. General Direct Convolution (handles batchGroupCount > 1 and integer/complex dtypes)
 // ============================================================================
@@ -411,6 +532,44 @@ DEFINE_REDUCE_WINDOW(u16, uint16_t, uint16_t, ID_CAST, ID_CAST, rwi_u16, rw_comb
 DEFINE_REDUCE_WINDOW(u32, uint32_t, uint32_t, ID_CAST, ID_CAST, rwi_u32, rw_comb_int<uint32_t>)
 DEFINE_REDUCE_WINDOW(u64, uint64_t, uint64_t, ID_CAST, ID_CAST, rwi_u64, rw_comb_int<uint64_t>)
 
+// Fast 128-bit vectorized 2x2 stride-2 NHWC MaxPool forward for Float32 (C % 4 == 0, pad == 0).
+__device__ __forceinline__ float fmax_nan_f32(float a, float b) {
+    return (isnan(a) || isnan(b)) ? NAN : (a > b ? a : b);
+}
+
+extern "C" __global__ void reduce_window_max_2x2_s2_nhwc_vec4_f32(
+    const float4* __restrict__ in,
+    float4* __restrict__ out,
+    uint32_t total_vec4,
+    uint32_t in_h,
+    uint32_t in_w,
+    uint32_t out_h,
+    uint32_t out_w,
+    uint32_t c_vec4) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_vec4) return;
+    uint32_t tmp = idx / c_vec4;
+    uint32_t c4 = idx - tmp * c_vec4;
+    uint32_t tmp2 = tmp / out_w;
+    uint32_t ow = tmp - tmp2 * out_w;
+    uint32_t b = tmp2 / out_h;
+    uint32_t oh = tmp2 - b * out_h;
+
+    uint64_t row0 = (static_cast<uint64_t>(b) * in_h + (oh << 1)) * in_w + (ow << 1);
+    uint64_t row1 = row0 + in_w;
+    float4 v00 = in[row0 * c_vec4 + c4];
+    float4 v01 = in[(row0 + 1U) * c_vec4 + c4];
+    float4 v10 = in[row1 * c_vec4 + c4];
+    float4 v11 = in[(row1 + 1U) * c_vec4 + c4];
+
+    float4 res;
+    res.x = fmax_nan_f32(fmax_nan_f32(v00.x, v01.x), fmax_nan_f32(v10.x, v11.x));
+    res.y = fmax_nan_f32(fmax_nan_f32(v00.y, v01.y), fmax_nan_f32(v10.y, v11.y));
+    res.z = fmax_nan_f32(fmax_nan_f32(v00.z, v01.z), fmax_nan_f32(v10.z, v11.z));
+    res.w = fmax_nan_f32(fmax_nan_f32(v00.w, v01.w), fmax_nan_f32(v10.w, v11.w));
+    out[idx] = res;
+}
+
 // ============================================================================
 // 4. SelectAndScatter (Max / Min; ties break to first index; overlapping windows sum)
 // ============================================================================
@@ -538,6 +697,67 @@ DEFINE_SELECT_AND_SCATTER(i32,  int32_t,  int32_t,  ID_CAST,     sas_atomic_add_
 DEFINE_SELECT_AND_SCATTER(u32,  uint32_t, uint32_t, ID_CAST,     sas_atomic_add_u32(&out[best_off], sv))
 DEFINE_SELECT_AND_SCATTER(i64,  int64_t,  int64_t,  ID_CAST,     sas_atomic_add_i64(&out[best_off], sv))
 DEFINE_SELECT_AND_SCATTER(u64,  uint64_t, uint64_t, ID_CAST,     sas_atomic_add_u64(&out[best_off], sv))
+
+// Fast 128-bit vectorized non-overlapping 2x2 stride-2 NHWC SelectAndScatterMax for Float32.
+// Requires exact tiling (op_h == src_h * 2, op_w == src_w * 2, pad == 0, C % 4 == 0).
+// Writes all 4 slots directly per thread — eliminates both MemsetD8Async and atomicAdd.
+__device__ __forceinline__ void sas_2x2_lane(
+    float v00, float v01, float v10, float v11, float sv,
+    float& o00, float& o01, float& o10, float& o11) {
+    int win = 0;
+    float best = v00;
+    if (v01 > best) { best = v01; win = 1; }
+    if (v10 > best) { best = v10; win = 2; }
+    if (v11 > best) { win = 3; }
+    o00 = (win == 0) ? sv : 0.0f;
+    o01 = (win == 1) ? sv : 0.0f;
+    o10 = (win == 2) ? sv : 0.0f;
+    o11 = (win == 3) ? sv : 0.0f;
+}
+
+extern "C" __global__ void select_and_scatter_max_2x2_s2_nhwc_vec4_f32(
+    const float4* __restrict__ operand,
+    const float4* __restrict__ source,
+    float4* __restrict__ out,
+    uint32_t src_total_vec4,
+    uint32_t op_h,
+    uint32_t op_w,
+    uint32_t src_h,
+    uint32_t src_w,
+    uint32_t c_vec4) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= src_total_vec4) return;
+    uint32_t tmp = idx / c_vec4;
+    uint32_t c4 = idx - tmp * c_vec4;
+    uint32_t tmp2 = tmp / src_w;
+    uint32_t ow = tmp - tmp2 * src_w;
+    uint32_t b = tmp2 / src_h;
+    uint32_t oh = tmp2 - b * src_h;
+
+    uint64_t row0 = (static_cast<uint64_t>(b) * op_h + (oh << 1)) * op_w + (ow << 1);
+    uint64_t row1 = row0 + op_w;
+    uint64_t i00 = row0 * c_vec4 + c4;
+    uint64_t i01 = (row0 + 1U) * c_vec4 + c4;
+    uint64_t i10 = row1 * c_vec4 + c4;
+    uint64_t i11 = (row1 + 1U) * c_vec4 + c4;
+
+    float4 v00 = operand[i00];
+    float4 v01 = operand[i01];
+    float4 v10 = operand[i10];
+    float4 v11 = operand[i11];
+    float4 sv = source[idx];
+
+    float4 o00, o01, o10, o11;
+    sas_2x2_lane(v00.x, v01.x, v10.x, v11.x, sv.x, o00.x, o01.x, o10.x, o11.x);
+    sas_2x2_lane(v00.y, v01.y, v10.y, v11.y, sv.y, o00.y, o01.y, o10.y, o11.y);
+    sas_2x2_lane(v00.z, v01.z, v10.z, v11.z, sv.z, o00.z, o01.z, o10.z, o11.z);
+    sas_2x2_lane(v00.w, v01.w, v10.w, v11.w, sv.w, o00.w, o01.w, o10.w, o11.w);
+
+    out[i00] = o00;
+    out[i01] = o01;
+    out[i10] = o10;
+    out[i11] = o11;
+}
 
 // ============================================================================
 // 5. BatchNorm (Inference, Training, Gradient)

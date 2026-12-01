@@ -575,6 +575,31 @@ extern "C" __global__ void fused_bias_act_f32(float* out, const float* bias, uin
     out[idx] = apply_act_f32(v, act);
 }
 
+extern "C" __global__ void fused_bias_act_vec4_f32(float4* __restrict__ out, const float4* __restrict__ bias, uint32_t total_vec4, uint32_t n_vec4, uint32_t has_bias, uint32_t act) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_vec4) return;
+    float4 v = out[idx];
+    if (has_bias) {
+        float4 b = bias[idx % n_vec4];
+        v.x += b.x;
+        v.y += b.y;
+        v.z += b.z;
+        v.w += b.w;
+    }
+    if (act == 1U) { // ReLU fast path
+        v.x = v.x > 0.0f ? v.x : 0.0f;
+        v.y = v.y > 0.0f ? v.y : 0.0f;
+        v.z = v.z > 0.0f ? v.z : 0.0f;
+        v.w = v.w > 0.0f ? v.w : 0.0f;
+    } else if (act != 0U) {
+        v.x = apply_act_f32(v.x, act);
+        v.y = apply_act_f32(v.y, act);
+        v.z = apply_act_f32(v.z, act);
+        v.w = apply_act_f32(v.w, act);
+    }
+    out[idx] = v;
+}
+
 extern "C" __global__ void fused_bias_act_f64(double* out, const double* bias, uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act) {
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     uint64_t total = M * N;

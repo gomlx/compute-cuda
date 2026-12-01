@@ -128,6 +128,7 @@ func runGraphPasses(fn *Function, state *compileOptState) {
 func init() {
 	registerGraphPass(100, &scalarBroadcastFoldPass{})
 	registerGraphPass(90, &fuseActMulPass{})
+	registerGraphPass(88, &fuseConvBiasActPass{})
 	registerGraphPass(85, &fuseSiblingDensePass{})
 	registerGraphPass(80, &fuseLayerNormResidualPass{})
 }
@@ -252,6 +253,235 @@ func (*fuseActMulPass) Apply(fn *Function, state *compileOptState) bool {
 			modified = true
 		}
 	}
+	return modified
+}
+
+// is2DNHWCForwardConvNode reports whether node is a 2D NHWC/HWIO float ConvGeneral
+// with static output channel count eligible for bias/activation epilogue fusion.
+func is2DNHWCForwardConvNode(node *irNode) bool {
+	if node.opType != compute.OpTypeConvGeneral || node.shape.Rank() != 4 || !isFusedFloatDType(node.shape.DType) {
+		return false
+	}
+	if node.shape.Dimensions[3] <= 0 {
+		return false
+	}
+	p := node.data.(convGeneralParams)
+	if p.channelGroupCount != 1 || p.batchGroupCount != 1 {
+		return false
+	}
+	a := p.axes
+	return a.InputBatch == 0 && len(a.InputSpatial) == 2 && a.InputSpatial[0] == 1 && a.InputSpatial[1] == 2 && a.InputChannels == 3 &&
+		a.OutputBatch == 0 && len(a.OutputSpatial) == 2 && a.OutputSpatial[0] == 1 && a.OutputSpatial[1] == 2 && a.OutputChannels == 3 &&
+		len(a.KernelSpatial) == 2 && a.KernelSpatial[0] == 0 && a.KernelSpatial[1] == 1 && a.KernelInputChannels == 2 && a.KernelOutputChannels == 3
+}
+
+// extractNHWCChannelBias recognizes a channel bias feeding Add(conv, biasOperand)
+// for a 4D NHWC tensor of shape [B, H, W, C_out] — either via implicit NumPy broadcasting
+// (e.g. [C_out] or [1, 1, 1, C_out]) or via explicit BroadcastInDim — and returns the
+// underlying contiguous size-C_out bias tensor node (unwrapping zero-copy Reshapes).
+func extractNHWCChannelBias(cand *irNode, convShape shapes.Shape) (*irNode, bool) {
+	cOut := convShape.Dimensions[3]
+	if cOut <= 0 || cand.shape.DType != convShape.DType {
+		return nil, false
+	}
+
+	var src *irNode
+	if cand.opType == compute.OpTypeBroadcastInDim && len(cand.inputs) == 1 {
+		if cand.shape.Rank() != 4 || cand.shape.Dimensions[3] != cOut {
+			return nil, false
+		}
+		bp := cand.data.(broadcastInDimParams)
+		bSrc := cand.inputs[0]
+		if bSrc.shape.DType != convShape.DType || bSrc.shape.IsDynamic() || bSrc.shape.Size() != cOut {
+			return nil, false
+		}
+		mappedToChan := false
+		for srcAxis, dim := range bSrc.shape.Dimensions {
+			if dim == 1 {
+				continue
+			}
+			if dim != cOut || srcAxis >= len(bp.broadcastAxes) || bp.broadcastAxes[srcAxis] != 3 {
+				return nil, false
+			}
+			mappedToChan = true
+		}
+		if !mappedToChan && cOut != 1 {
+			return nil, false
+		}
+		src = bSrc
+	} else {
+		// Implicit NumPy broadcast in Add: rank 1..4 with last dim == cOut and all leading dims == 1.
+		if cand.shape.IsDynamic() || cand.shape.Rank() < 1 || cand.shape.Rank() > 4 || cand.shape.Size() != cOut {
+			return nil, false
+		}
+		if cand.shape.Dimensions[cand.shape.Rank()-1] != cOut {
+			return nil, false
+		}
+		src = cand
+	}
+
+	// Unwrap zero-copy Reshapes (e.g. [C_out] -> [1, 1, 1, C_out]) so bias is a direct 1D buffer.
+	for src.opType == compute.OpTypeReshape && len(src.inputs) == 1 {
+		prev := src.inputs[0]
+		if prev.shape.DType != convShape.DType || prev.shape.IsDynamic() || prev.shape.Size() != cOut {
+			break
+		}
+		src = prev
+	}
+	return src, true
+}
+
+// fuseConvBiasActPass performs compile-time fusion of 2D NHWC/HWIO ConvGeneral with:
+//  1. Channel-broadcast bias Add (Conv + Broadcast(bias)), executed via cuBLASLt Bias epilogue
+//     or fused direct 3x3 kernel.
+//  2. Trailing FusedActivation (ReLU or GELUApprox), including ReLU training graphs where
+//     FusedActivationVJP(x, dy, Relu) is safely rewired to read post-ReLU y = relu(x).
+type fuseConvBiasActPass struct{}
+
+func (*fuseConvBiasActPass) Name() string { return "FuseConvBiasAct" }
+
+func (*fuseConvBiasActPass) Apply(fn *Function, state *compileOptState) bool {
+	useCount := state.countUses(fn)
+	modified := false
+
+	// 1. Fuse ConvGeneral + Add(channel-broadcast bias).
+	for step, node := range fn.nodes {
+		if !state.live[step] || node.opType != compute.OpTypeAdd || len(node.inputs) != 2 {
+			continue
+		}
+		if !isFusedFloatDType(node.shape.DType) || node.shape.Rank() != 4 {
+			continue
+		}
+		a, b := node.inputs[0], node.inputs[1]
+		var convNode, biasNode *irNode
+		if state.live[a.id] && useCount[a.id] == 1 && !state.isOutput[a.id] && is2DNHWCForwardConvNode(a) {
+			p := a.data.(convGeneralParams)
+			if !p.hasBias && p.activation == compute.ActivationNone {
+				if src, ok := extractNHWCChannelBias(b, a.shape); ok {
+					convNode, biasNode = a, src
+				}
+			}
+		}
+		if convNode == nil && state.live[b.id] && useCount[b.id] == 1 && !state.isOutput[b.id] && is2DNHWCForwardConvNode(b) {
+			p := b.data.(convGeneralParams)
+			if !p.hasBias && p.activation == compute.ActivationNone {
+				if src, ok := extractNHWCChannelBias(a, b.shape); ok {
+					convNode, biasNode = b, src
+				}
+			}
+		}
+		if convNode == nil {
+			continue
+		}
+		p := convNode.data.(convGeneralParams)
+		p.hasBias = true
+		node.opType = compute.OpTypeConvGeneral
+		node.inputs = []*irNode{convNode.inputs[0], convNode.inputs[1], biasNode}
+		node.data = p
+		state.live[convNode.id] = false
+		modified = true
+	}
+
+	if modified {
+		state.pruneDead(fn)
+		useCount = state.countUses(fn)
+	}
+
+	// 2. Fuse ConvGeneral[+Bias] + FusedActivation(ReLU | GELUApprox).
+	for step, node := range fn.nodes {
+		if !state.live[step] || node.opType != compute.OpTypeFusedActivation || len(node.inputs) != 1 {
+			continue
+		}
+		act := node.data.(fusedActivationParams).cfg.Type
+		if act != compute.ActivationRelu && act != compute.ActivationGeluApproximate {
+			continue
+		}
+		convNode := node.inputs[0]
+		if !state.live[convNode.id] || state.isOutput[convNode.id] || !is2DNHWCForwardConvNode(convNode) {
+			continue
+		}
+		p := convNode.data.(convGeneralParams)
+		if p.activation != compute.ActivationNone {
+			continue
+		}
+
+		var reluVJPRewires []*irNode
+		if useCount[convNode.id] != 1 {
+			// For ReLU, relu(x) > 0 iff x > 0 (including -0.0 and NaN), so FusedActivationVJP
+			// reading pre-ReLU x can be safely rewired to read post-ReLU y = node.
+			if act != compute.ActivationRelu {
+				continue
+			}
+			canRewireAll := true
+			for cid, consumer := range fn.nodes {
+				if !state.live[cid] || cid == step {
+					continue
+				}
+				for _, capList := range consumer.closureCaptures {
+					for _, capNode := range capList {
+						if capNode == convNode {
+							canRewireAll = false
+						}
+					}
+				}
+				if !canRewireAll {
+					break
+				}
+				usesConv := false
+				for _, in := range consumer.inputs {
+					if in == convNode {
+						usesConv = true
+						break
+					}
+				}
+				if !usesConv {
+					continue
+				}
+				if consumer.opType != compute.OpTypeFusedActivationVJP {
+					canRewireAll = false
+					break
+				}
+				vp := consumer.data.(fusedActivationVJPParams)
+				if vp.cfg.Type != compute.ActivationRelu || !vp.hasX {
+					canRewireAll = false
+					break
+				}
+				xIdx := 0
+				if vp.hasY {
+					xIdx = 1
+				}
+				dOutIdx := len(consumer.inputs) - 1
+				if consumer.inputs[xIdx] != convNode || consumer.inputs[dOutIdx] == convNode {
+					canRewireAll = false
+					break
+				}
+				if vp.hasY && consumer.inputs[0] == convNode {
+					canRewireAll = false
+					break
+				}
+				reluVJPRewires = append(reluVJPRewires, consumer)
+			}
+			if !canRewireAll {
+				continue
+			}
+		}
+
+		for _, vjp := range reluVJPRewires {
+			vp := vjp.data.(fusedActivationVJPParams)
+			xIdx := 0
+			if vp.hasY {
+				xIdx = 1
+			}
+			vjp.inputs[xIdx] = node
+		}
+		p.activation = act
+		node.opType = compute.OpTypeConvGeneral
+		node.inputs = convNode.inputs
+		node.data = p
+		state.live[convNode.id] = false
+		modified = true
+	}
+
 	return modified
 }
 

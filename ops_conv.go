@@ -19,6 +19,8 @@ type convGeneralParams struct {
 	kernelDilations   []int
 	channelGroupCount int
 	batchGroupCount   int
+	hasBias           bool
+	activation        compute.ActivationType
 }
 
 type reduceWindowParams struct {

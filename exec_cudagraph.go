@@ -110,6 +110,7 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 	}
 	cf.graphCapturable = false
 	cf.usesCuBLAS = false
+	cf.usesCuDNN = false
 	cf.neededPTXModules = nil
 
 	modSet := make(map[string]struct{}, 8)
@@ -164,8 +165,11 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			addMod(ptx.ModuleConvert)
 		case compute.OpTypeConvGeneral:
 			cf.usesCuBLAS = true
+			cf.usesCuDNN = true
 			addMod(ptx.ModuleConvPoolBN)
+			addMod(ptx.ModuleShape)
 			addMod(ptx.ModuleConvert)
+			addMod(ptx.ModuleFused)
 		case compute.OpTypeFusedDense, compute.OpTypeFusedDenseVJP,
 			compute.OpTypeFusedAttentionQKVProjection, compute.OpTypeFusedScaledDotProductAttention:
 			cf.usesCuBLAS = true
@@ -389,6 +393,9 @@ func (e *Executable) execWithCUDAGraphInContext(
 		if err := lane.warmupCuBLASForCaptureInContext(); err != nil {
 			return nil, false, nil
 		}
+	}
+	if e.mainFn.usesCuDNN && b.cfg.useCuDNN {
+		_, _, _, _ = lane.initCuDNNInContext()
 	}
 
 	// 3. Ensure lane's shared VRAM arena is large enough using upfront shape/liveness estimation.

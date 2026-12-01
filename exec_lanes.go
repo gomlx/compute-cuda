@@ -7,6 +7,7 @@ import (
 	"unsafe"
 
 	"github.com/gomlx/compute-cuda/internal/cublas"
+	"github.com/gomlx/compute-cuda/internal/cudnn"
 	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/pkg/errors"
 )
@@ -32,6 +33,10 @@ type execLane struct {
 	cublasLtHandle      cublas.LtHandle
 	cublasLtPlans       map[cublas.LtPlanKey]*cublas.LtPlan
 	cublasLtUnavailable bool
+	cudnnAPI            *cudnn.API
+	cudnnHandle         cudnn.Handle
+	cudnnPlans          map[cudnn.Conv2DPlanKey]*cudnn.Conv2DPlan
+	cudnnUnavailable    bool
 
 	// Per-lane grow-only VRAM arena shared across CUDA Graphs captured on this lane.
 	// Only one graph executes on a lane at a time, so all executables on this lane reuse
@@ -181,7 +186,43 @@ func (l *execLane) initCuBLASLtInContext() (*cublas.LtAPI, cublas.LtHandle, driv
 	return l.cublasLtAPI, l.cublasLtHandle, l.cublasWorkspace, wsSize
 }
 
-// destroyInContext destroys all per-lane cuBLAS/cuBLASLt handles, workspaces, and owned streams.
+func (l *execLane) initCuDNNInContext() (*cudnn.API, cudnn.Handle, driver.DevicePtr, uintptr) {
+	if l.cudnnUnavailable {
+		return nil, 0, 0, 0
+	}
+	if l.cudnnAPI == nil {
+		api, err := cudnn.Load()
+		if err != nil {
+			l.cudnnUnavailable = true
+			return nil, 0, 0, 0
+		}
+		h, err := api.Create()
+		if err != nil {
+			l.cudnnUnavailable = true
+			return nil, 0, 0, 0
+		}
+		if err := api.SetStream(h, l.stream); err != nil {
+			_ = api.Destroy(h)
+			l.cudnnUnavailable = true
+			return nil, 0, 0, 0
+		}
+		if l.cublasWorkspace == 0 {
+			if ws, wsErr := l.backend.api.MemAlloc(cublasWorkspaceBytes); wsErr == nil && ws != 0 {
+				l.cublasWorkspace = ws
+			}
+		}
+		l.cudnnAPI = api
+		l.cudnnHandle = h
+		l.cudnnPlans = make(map[cudnn.Conv2DPlanKey]*cudnn.Conv2DPlan)
+	}
+	var wsSize uintptr
+	if l.cublasWorkspace != 0 {
+		wsSize = cublasWorkspaceBytes
+	}
+	return l.cudnnAPI, l.cudnnHandle, l.cublasWorkspace, wsSize
+}
+
+// destroyInContext destroys all per-lane cuBLAS/cuBLASLt/cuDNN handles, workspaces, and owned streams.
 // Called exclusively from Backend.Finalize() after all in-flight operations have completed.
 func (l *execLane) destroyInContext(api *driver.API) {
 	if l == nil {
@@ -189,6 +230,20 @@ func (l *execLane) destroyInContext(api *driver.API) {
 	}
 	if l.stream != 0 {
 		_ = api.StreamSynchronize(l.stream)
+	}
+	if l.cudnnAPI != nil {
+		for k, plan := range l.cudnnPlans {
+			if plan != nil {
+				l.cudnnAPI.DestroyConv2DPlan(plan)
+			}
+			delete(l.cudnnPlans, k)
+		}
+		l.cudnnPlans = nil
+		if l.cudnnHandle != 0 {
+			_ = l.cudnnAPI.Destroy(l.cudnnHandle)
+			l.cudnnHandle = 0
+		}
+		l.cudnnAPI = nil
 	}
 	if l.cublasLtAPI != nil {
 		for k, plan := range l.cublasLtPlans {

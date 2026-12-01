@@ -13,6 +13,7 @@
 //   - tf32 / tf32=true|false / notf32: enable TF32 / BF16 Tensor Core fast-math on Ampere+ (default: true).
 //   - streams=<1..8>: number of bounded concurrent execution lanes / CUDA streams (default: 2).
 //   - graph / graph=true|false / nograph: enable CUDA Graph capture/replay with per-lane VRAM arena (default: true).
+//   - cudnn / cudnn=true|false / nocudnn: enable optional cuDNN acceleration for large 2D NHWC convolutions when libcudnn is installed (default: true).
 package cudabackend
 
 import (
@@ -45,6 +46,7 @@ type backendConfig struct {
 	tf32          bool
 	numStreams    int
 	useCUDAGraph  bool
+	useCuDNN      bool
 }
 
 func parseConfig(raw string) (backendConfig, error) {
@@ -53,6 +55,7 @@ func parseConfig(raw string) (backendConfig, error) {
 		tf32:          true,
 		numStreams:    defaultNumExecStreams,
 		useCUDAGraph:  true,
+		useCuDNN:      true,
 	}
 	trimmed := strings.TrimSpace(raw)
 	trimmed = strings.TrimPrefix(trimmed, BackendName+":")
@@ -115,8 +118,20 @@ func parseConfig(raw string) (backendConfig, error) {
 			}
 		case "nograph":
 			cfg.useCUDAGraph = false
+		case "cudnn":
+			if !hasVal || val == "" {
+				cfg.useCuDNN = true
+			} else {
+				b, err := strconv.ParseBool(val)
+				if err != nil {
+					return cfg, errors.Errorf("cuda backend: invalid cudnn value %q (expected true/false)", val)
+				}
+				cfg.useCuDNN = b
+			}
+		case "nocudnn":
+			cfg.useCuDNN = false
 		default:
-			return cfg, errors.Errorf("cuda backend: unknown config option %q (supported: device=<N>, tf32[=<bool>], notf32, streams=<1..%d>, graph[=<bool>], nograph)", opt, maxNumExecStreams)
+			return cfg, errors.Errorf("cuda backend: unknown config option %q (supported: device=<N>, tf32[=<bool>], notf32, streams=<1..%d>, graph[=<bool>], nograph, cudnn[=<bool>], nocudnn)", opt, maxNumExecStreams)
 		}
 	}
 	return cfg, nil

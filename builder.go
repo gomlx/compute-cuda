@@ -67,6 +67,7 @@ type compiledFunc struct {
 	// Compile-time CUDA Graph capture metadata.
 	graphCapturable  bool
 	usesCuBLAS       bool
+	usesCuDNN        bool
 	neededPTXModules []string
 }
 

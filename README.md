@@ -41,6 +41,7 @@ Comma- or semicolon-separated options can be passed via `GOMLX_BACKEND` or `comp
 | `tf32`, `tf32=<bool>`, `notf32` | `true` | Enable TF32 Tensor Core math for FP32 GEMMs and BF16 Tensor Core prefill for low-bit (`<= 6-bit`) GGML weights on Ampere+ GPUs (`cc >= 80`). Use `notf32` / `tf32=false` for strict IEEE FP32 GEMMs. |
 | `streams=<1..8>` | `2` | Number of concurrent execution lanes (dedicated CUDA streams + cuBLAS/cuBLASLt handles + 32 MiB workspaces). Single-threaded callers reuse lane `0` for CUDA Graph locality while concurrent callers overlap across lanes. |
 | `graph`, `graph=<bool>`, `nograph` | `true` | Enable automatic CUDA Graph capture/replay using a per-lane shared VRAM arena. Use `nograph` / `graph=false` to force eager kernel dispatch (automatically bypassed when `GOMLX_OP_PROFILE` is set or a graph contains host-sync ops). |
+| `cudnn`, `cudnn=<bool>`, `nocudnn` | `true` | Use optional NVIDIA cuDNN (`libcudnn.so.9`/`.8` or `cudnn64_9.dll`, if installed) for large 2D NHWC convolutions (`im2col` >= 20 MiB); smaller convolutions use built-in direct/im2col + `cuBLASLt` kernels. Silently falls back to built-in kernels when cuDNN is absent; use `nocudnn` / `cudnn=false` to disable. |
 
 Examples:
 
@@ -58,9 +59,9 @@ export GOMLX_BACKEND="cuda:device=0,streams=4,notf32"
 
 ### Environment Variables
 
-- **`GOMLX_CUDA_LIB_DIR`**: Explicit directory override list searched first for `libcuda`, `libcublas`, and `libcublasLt` (before OS dynamic linker paths).
+- **`GOMLX_CUDA_LIB_DIR`**: Explicit directory override list searched first for `libcuda`, `libcublas`, `libcublasLt`, and optional `libcudnn` (before OS dynamic linker paths).
 - **`CUDA_VISIBLE_DEVICES`**: Standard NVIDIA GPU visibility filter (respected by the CUDA driver and reported in device-not-found diagnostics).
-- **`CUDA_PATH`**, **`CUDA_HOME`**, **`CUDA_ROOT`** *(and **`CONDA_PREFIX`**, **`VIRTUAL_ENV`** for cuBLAS/cuBLASLt)*: Fallback library discovery roots.
+- **`CUDA_PATH`**, **`CUDA_HOME`**, **`CUDA_ROOT`** *(and **`CUDNN_PATH`**, **`CONDA_PREFIX`**, **`VIRTUAL_ENV`** for cuBLAS/cuBLASLt/cuDNN)*: Fallback library discovery roots.
 - **`GOMLX_OP_PROFILE`**: Opt-in per-op CUDA event profiler (`"1"`, `"true"`, or `<N>` to print a per-op GPU timing table every `N` executions; disables CUDA Graph capture while enabled).
 - **`GOMLX_CUDA_GRAPH_DEBUG`**: When set to any non-empty value (e.g., `1`), logs CUDA Graph capture/update/eligibility diagnostics to stderr.
 
@@ -80,6 +81,7 @@ import (
 At runtime, the host needs:
 1. An NVIDIA GPU (`sm_75` / Turing or newer) with a compatible NVIDIA driver (`libcuda.so.1` on Linux, `nvcuda.dll` on Windows).
 2. NVIDIA cuBLAS (`libcublas.so.13`, `libcublas.so.12`, `libcublas.so.11`, or `libcublas.so` on Linux; `cublas64_13.dll` / `12` / `11` on Windows) for dense matrix multiplication (`DotGeneral`, `FusedDense`, `ConvGeneral`, GGML prefill).
+3. *(Optional)* NVIDIA cuDNN (`libcudnn.so.9`/`.8` on Linux, `cudnn64_9.dll`/`8.dll` on Windows) for accelerating large 2D NHWC convolutions (`im2col` >= 20 MiB); if absent, built-in `im2col` + `cuBLASLt` / PTX convolution kernels are used transparently.
 
 Libraries are searched in order:
 1. `GOMLX_CUDA_LIB_DIR` (explicit directory override list, searched first).

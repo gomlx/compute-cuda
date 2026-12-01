@@ -967,7 +967,11 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, err
 			}
-			if err = e.execConvGeneralInContext(node, inBufs[0], inBufs[1], outBuf, deviceNum, stream); err != nil {
+			var biasBuf *Buffer
+			if len(inBufs) >= 3 {
+				biasBuf = inBufs[2]
+			}
+			if err = e.execConvGeneralInContext(node, inBufs[0], inBufs[1], biasBuf, outBuf, deviceNum, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err

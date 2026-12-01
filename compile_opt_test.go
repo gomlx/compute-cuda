@@ -1171,3 +1171,244 @@ func TestGGMLDP4AMMVQ(t *testing.T) {
 		})
 	}
 }
+
+func TestFuseConvBiasActAndVecMaxPool(t *testing.T) {
+	// Verify cudnn / nocudnn config parsing.
+	if cfg, err := parseConfig("cuda:nocudnn"); err != nil || cfg.useCuDNN {
+		t.Fatalf("parseConfig(cuda:nocudnn) = (%+v, %v), want useCuDNN=false", cfg, err)
+	}
+	if cfg, err := parseConfig("cuda:cudnn=false"); err != nil || cfg.useCuDNN {
+		t.Fatalf("parseConfig(cuda:cudnn=false) = (%+v, %v), want useCuDNN=false", cfg, err)
+	}
+	if cfg, err := parseConfig("cuda:cudnn"); err != nil || !cfg.useCuDNN {
+		t.Fatalf("parseConfig(cuda:cudnn) = (%+v, %v), want useCuDNN=true", cfg, err)
+	}
+
+	b := newInternalBackendOrSkip(t, "notf32")
+	defer b.Finalize()
+
+	// 1. Test FuseConvBiasAct on both small C_in=1 (direct smem 3x3 kernel) and C_in=8 (im2col + cuBLASLt)
+	//    with ReLU VJP rewiring.
+	for _, cIn := range []int{1, 8} {
+		t.Run(fmt.Sprintf("conv_bias_relu_vjp_cin%d", cIn), func(t *testing.T) {
+			const B, H, W, cOut = 2, 10, 10, 16
+			xShape := shapes.Make(dtypes.Float32, B, H, W, cIn)
+			kShape := shapes.Make(dtypes.Float32, 3, 3, cIn, cOut)
+			bShape := shapes.Make(dtypes.Float32, cOut)
+			yShape := shapes.Make(dtypes.Float32, B, H, W, cOut)
+
+			axes := compute.ConvolveAxesConfig{
+				InputBatch: 0, InputSpatial: []int{1, 2}, InputChannels: 3,
+				KernelSpatial: []int{0, 1}, KernelInputChannels: 2, KernelOutputChannels: 3,
+				OutputBatch: 0, OutputSpatial: []int{1, 2}, OutputChannels: 3,
+			}
+
+			bld := b.Builder(fmt.Sprintf("fuse_conv_bias_relu_cin%d", cIn))
+			f := bld.Main()
+			px, _ := f.Parameter("x", xShape, nil)
+			pk, _ := f.Parameter("k", kShape, nil)
+			pb, _ := f.Parameter("b", bShape, nil)
+			pdy, _ := f.Parameter("dy", yShape, nil)
+
+			conv, err := f.ConvGeneral(px, pk, axes, []int{1, 1}, [][2]int{{1, 1}, {1, 1}}, nil, nil, 1, 1)
+			if err != nil {
+				t.Fatalf("ConvGeneral: %+v", err)
+			}
+			pb4, _ := f.Reshape(pb, 1, 1, 1, cOut)
+			preAct, err := f.Add(conv, pb4)
+			if err != nil {
+				t.Fatalf("Add: %+v", err)
+			}
+			y, err := f.FusedActivation(preAct, compute.ActivationConfig{Type: compute.ActivationRelu})
+			if err != nil {
+				t.Fatalf("FusedActivation: %+v", err)
+			}
+			// Simulate training graph where FusedActivationVJP reads preAct as x.
+			dx, err := f.FusedActivationVJP(nil, preAct, pdy, compute.ActivationConfig{Type: compute.ActivationRelu})
+			if err != nil {
+				t.Fatalf("FusedActivationVJP: %+v", err)
+			}
+			if err := f.Return([]compute.Value{y, dx}, nil); err != nil {
+				t.Fatalf("Return: %+v", err)
+			}
+			exec, err := bld.Compile()
+			if err != nil {
+				t.Fatalf("Compile: %+v", err)
+			}
+			defer exec.Finalize()
+
+			// Verify fusion occurred: output y is now OpTypeConvGeneral with hasBias=true, activation=Relu,
+			// and original Add + ConvGeneral are dead.
+			ce := exec.(*Executable)
+			yNode := ce.mainFn.nodes[y.(*irNode).id]
+			if yNode.opType != compute.OpTypeConvGeneral {
+				t.Fatalf("expected fused y node to be ConvGeneral, got %s", yNode.opType)
+			}
+			cp := yNode.data.(convGeneralParams)
+			if !cp.hasBias || cp.activation != compute.ActivationRelu {
+				t.Fatalf("expected hasBias=true, activation=Relu; got %+v", cp)
+			}
+			if ce.mainFn.live[conv.(*irNode).id] || ce.mainFn.live[preAct.(*irNode).id] {
+				t.Fatalf("expected intermediate conv and add nodes to be pruned")
+			}
+
+			xData := make([]float32, xShape.Size())
+			for i := range xData {
+				xData[i] = float32((i%11)-5) * 0.25
+			}
+			kData := make([]float32, kShape.Size())
+			for i := range kData {
+				kData[i] = float32((i%7)-3) * 0.15
+			}
+			bData := make([]float32, bShape.Size())
+			for i := range bData {
+				bData[i] = float32((i%5)-2) * 0.1
+			}
+			dyData := make([]float32, yShape.Size())
+			for i := range dyData {
+				dyData[i] = float32((i%9)-4) * 0.2
+			}
+			bx, _ := b.BufferFromFlatData(0, xData, xShape)
+			bk, _ := b.BufferFromFlatData(0, kData, kShape)
+			bb, _ := b.BufferFromFlatData(0, bData, bShape)
+			bdy, _ := b.BufferFromFlatData(0, dyData, yShape)
+			defer func() { _ = bx.Finalize(); _ = bk.Finalize(); _ = bb.Finalize(); _ = bdy.Finalize() }()
+
+			outs, err := exec.Execute([]compute.Buffer{bx, bk, bb, bdy}, nil, 0)
+			if err != nil {
+				t.Fatalf("Execute: %+v", err)
+			}
+			defer func() { _ = outs[0].Finalize(); _ = outs[1].Finalize() }()
+
+			gotY := make([]float32, yShape.Size())
+			gotDX := make([]float32, yShape.Size())
+			_ = outs[0].ToFlatData(gotY)
+			_ = outs[1].ToFlatData(gotDX)
+
+			// Compute CPU reference for 3x3 pad-1 conv + bias + ReLU + ReLU VJP.
+			for bi := range B {
+				for oh := range H {
+					for ow := range W {
+						for co := range cOut {
+							acc := float64(bData[co])
+							for kh := range 3 {
+								for kw := range 3 {
+									ih := oh + kh - 1
+									iw := ow + kw - 1
+									if ih < 0 || ih >= H || iw < 0 || iw >= W {
+										continue
+									}
+									for ci := range cIn {
+										xv := xData[((bi*H+ih)*W+iw)*cIn+ci]
+										kv := kData[((kh*3+kw)*cIn+ci)*cOut+co]
+										acc += float64(xv) * float64(kv)
+									}
+								}
+							}
+							idx := ((bi*H+oh)*W+ow)*cOut + co
+							wantY := float32(0)
+							wantDX := float32(0)
+							if acc > 0 {
+								wantY = float32(acc)
+								wantDX = dyData[idx]
+							}
+							if math.Abs(float64(gotY[idx]-wantY)) > 1e-4 {
+								t.Fatalf("y[%d] = %v, want %v", idx, gotY[idx], wantY)
+							}
+							if math.Abs(float64(gotDX[idx]-wantDX)) > 1e-4 {
+								t.Fatalf("dx[%d] = %v, want %v", idx, gotDX[idx], wantDX)
+							}
+						}
+					}
+				}
+			}
+		})
+	}
+
+	// 2. Test 128-bit vectorized 2x2 stride-2 NHWC MaxPool forward + non-overlapping SelectAndScatterMax
+	//    including tie-breaking to first index.
+	t.Run("vec4_2x2_maxpool_fwd_bwd", func(t *testing.T) {
+		const B, H, W, C = 2, 4, 4, 8
+		inShape := shapes.Make(dtypes.Float32, B, H, W, C)
+		srcShape := shapes.Make(dtypes.Float32, B, H/2, W/2, C)
+
+		bld := b.Builder("vec4_maxpool")
+		f := bld.Main()
+		px, _ := f.Parameter("x", inShape, nil)
+		ps, _ := f.Parameter("s", srcShape, nil)
+		pooled, err := f.ReduceWindow(px, compute.ReduceOpMax, []int{1, 2, 2, 1}, []int{1, 2, 2, 1}, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("ReduceWindow: %+v", err)
+		}
+		grad, err := f.SelectAndScatterMax(px, ps, []int{1, 2, 2, 1}, []int{1, 2, 2, 1}, nil)
+		if err != nil {
+			t.Fatalf("SelectAndScatterMax: %+v", err)
+		}
+		_ = f.Return([]compute.Value{pooled, grad}, nil)
+		exec, err := bld.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		defer exec.Finalize()
+
+		inData := make([]float32, inShape.Size())
+		for i := range inData {
+			// Include ties (period 3) to exercise first-index tie-breaking.
+			inData[i] = float32((i*7)%3) - 1.0
+		}
+		srcData := make([]float32, srcShape.Size())
+		for i := range srcData {
+			srcData[i] = float32(i+1) * 0.5
+		}
+		bx, _ := b.BufferFromFlatData(0, inData, inShape)
+		bs, _ := b.BufferFromFlatData(0, srcData, srcShape)
+		defer func() { _ = bx.Finalize(); _ = bs.Finalize() }()
+
+		outs, err := exec.Execute([]compute.Buffer{bx, bs}, nil, 0)
+		if err != nil {
+			t.Fatalf("Execute: %+v", err)
+		}
+		defer func() { _ = outs[0].Finalize(); _ = outs[1].Finalize() }()
+
+		gotP := make([]float32, srcShape.Size())
+		gotG := make([]float32, inShape.Size())
+		_ = outs[0].ToFlatData(gotP)
+		_ = outs[1].ToFlatData(gotG)
+
+		for bi := range B {
+			for oh := range H / 2 {
+				for ow := range W / 2 {
+					for c := range C {
+						offs := [4]int{
+							((bi*H+(2*oh))*W+(2*ow))*C + c,
+							((bi*H+(2*oh))*W+(2*ow+1))*C + c,
+							((bi*H+(2*oh+1))*W+(2*ow))*C + c,
+							((bi*H+(2*oh+1))*W+(2*ow+1))*C + c,
+						}
+						bestIdx := 0
+						bestVal := inData[offs[0]]
+						for k := 1; k < 4; k++ {
+							if inData[offs[k]] > bestVal {
+								bestVal = inData[offs[k]]
+								bestIdx = k
+							}
+						}
+						sIdx := ((bi*(H/2)+oh)*(W/2)+ow)*C + c
+						if gotP[sIdx] != bestVal {
+							t.Fatalf("pooled[%d] = %v, want %v", sIdx, gotP[sIdx], bestVal)
+						}
+						for k := range 4 {
+							wantG := float32(0)
+							if k == bestIdx {
+								wantG = srcData[sIdx]
+							}
+							if gotG[offs[k]] != wantG {
+								t.Fatalf("grad[%d] = %v, want %v", offs[k], gotG[offs[k]], wantG)
+							}
+						}
+					}
+				}
+			}
+		}
+	})
+}

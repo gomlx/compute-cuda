@@ -329,3 +329,31 @@ Steady-state `GOMLX_OP_PROFILE=20` on `batch_size=64` (CUDA Graph already captur
 - At `batch_size=32`, `cuda` improves by **29% (`1.41×`)** and **beats `xla:cuda` by 13.4%** (`355 µs` vs `410 µs`) thanks to low-overhead CUDA Graph replay.
 - At `batch_size=64`, `cuda` improves by **40% (`1.67×`)**, closing the gap to within **4.3% (`18 µs`)** of `xla:cuda`.
 - Marginal per-sample cost is `~2.6 µs/sample` on `cuda` vs `~1.66 µs/sample` on `xla:cuda`; the remaining `~1 µs/sample` gap at `batch_size=128` (`+80 µs`) is primarily cuDNN implicit-GEMM/Winograd convolution (avoiding global-memory `im2col` materialization) and XLA elementwise fusion (`Conv+Bias+ReLU+LayerNorm` and `MaxPool+Dropout`).
+
+### Follow-Up 6: Closing the Large-Batch CNN Gap — `FuseConvBiasAct`, Direct 3×3 Small-`C_in`, Vectorized 2×2 MaxPool Fwd/Bwd & Hybrid Optional cuDNN
+
+To close the remaining `batch_size=128` / `256` gap vs `xla:cuda`, we implemented and compared **Method 1 (100% Pure PTX + `cuBLASLt`)** and **Method 2 (optional Pure-Go `libcudnn.so.9` binding in `internal/cudnn`)**, discovering an exact hardware crossover point that lets a hybrid dispatch beat `xla:cuda` at **every** batch size (`32`, `64`, `128`, `256`):
+
+1. **128-Bit Vectorized 2×2 Stride-2 NHWC MaxPool Forward & Zero-Memset/Zero-Atomic Backward (`kernels/gomlx/conv_pool_bn.cu`, `exec_conv.go`):**
+   - `reduce_window_max_2x2_s2_nhwc_vec4_f32`: 128-bit `float4` coalesced loads/stores with exact NaN propagation (`ReduceWindow` `33 → 9 µs/step`, **3.6× faster** at `BS=128`).
+   - `select_and_scatter_max_2x2_s2_nhwc_vec4_f32`: for exact non-overlapping 2×2 stride-2 tiling (`pad == 0`, `opH == 2*srcH`, `opW == 2*srcW`, `C % 4 == 0`), writes all 4 output slots per thread directly with `float4` and exact first-index tie-breaking — eliminating both `MemsetD8Async` and `atomicAdd` (`SelectAndScatterMax` `44 → 18 µs/step`, **2.4× faster** at `BS=128`).
+2. **Compile-Time `FuseConvBiasAct` Pass (`compile_opt.go`, `ops_conv.go`, `exec_conv.go`, `kernels/gomlx/fused.cu`):**
+   - Priority 88 pass fusing 2D NHWC/HWIO `ConvGeneral + Add(bias)` (both implicit NumPy broadcast `[1,1,1,C]`/`[C]` and explicit `BroadcastInDim`) and trailing `FusedActivation(ReLU | GELUApprox)` — including ReLU training graphs by safely rewiring `FusedActivationVJP(x, dy, Relu)` to read post-ReLU `y` (`relu(x) > 0 ⇔ x > 0` for all IEEE floats including `-0.0` and `NaN`).
+   - Dispatches via `cuBLASLt` fused epilogues (`EpilogueBias`/`ReluBias`/`GeluBias`) on the `im2col` path, or `fused_bias_act_vec4_f32` (new 128-bit `float4` epilogue kernel) after cuDNN.
+3. **Direct Shared-Memory 3×3 NHWC Kernel for Small `C_in <= 4` (`conv2d_3x3_s1_p1_small_cin_f32`):**
+   - `blockDim=(32, 8)` over an `8×8` spatial output tile (`10×10` halo in smem + hoisted weights in registers for `C_in == 1`), fusing optional bias + ReLU/GELU directly with 100% coalesced NHWC stores and zero `im2col`.
+4. **Optional Pure-Go cuDNN Binding (`internal/cudnn`, `exec_cudnn.go`, `backend.go`, `exec_lanes.go`; opt-out `cuda:nocudnn`):**
+   - Dynamically loads `libcudnn.so.9`/`.8` via `internal/dynlib`, caches per-lane `Conv2DPlan`s reusing the lane's 32 MiB workspace, and accelerates 2D NHWC forward, `dInput` (`HWOI`), and `dKernel` (`cudnnConvolutionBackwardFilter`).
+   - **Key Profiling Discovery on RTX 5090:** cuDNN 9's deprecated `cudnnConvolutionBiasActivationForward` falls back to a slow non-Tensor-Core kernel (`59.8 µs` on `conv2 fwd` at `BS=128`), whereas plain `cudnnConvolutionForward` runs on full Tensor Cores (`23.3 µs`) + our `fused_bias_act_vec4_f32` (`~4 µs`), saving **`~32 µs` at `BS=128`** and **`~63 µs` at `BS=256`**.
+   - **Hybrid 20 MiB `im2col` Crossover (`cudnnMinIm2ColBytes = 20 << 20`):** Below 20 MiB of `im2col` scratch, `im2col_2d_nhwc + cuBLASLt` fits inside L2 cache with zero filter-transpose launches (`25–33 µs` faster than cuDNN at `BS=32/64`). At `>= 20 MiB`, cuDNN eliminates 29–116 MiB of global-memory `im2col` traffic per conv (`39–115 µs` faster than `im2col` at `BS=128/256`).
+
+#### Full Method Comparison on MNIST CNN Training (`train_steps=2_000`, RTX 5090)
+
+| `batch_size` | `cuda` (Original) | `cuda:nocudnn` *(Method 1: Pure PTX + `cuBLASLt`)* | `cuda` *(Always cuDNN)* | **`cuda` (Hybrid 20 MiB + cuDNN)** | `xla:cuda` | **Hybrid `cuda` vs `xla:cuda`** |
+|---|---:|---:|---:|---:|---:|---|
+| **32** | `499.8 µs` | `337.5 µs` | `362.2 µs` | **`336.0 µs`** | `395.5 µs` | **15.0% faster** (**1.18×**) |
+| **64** | `~726 µs` | `392.0 µs` | `425.2 µs` | **`386.3 µs`** | `421.2 µs` | **8.3% faster** (**1.09×**) |
+| **128** | — | `531.1 µs` | `492.6 µs` | **`491.6 µs`** | `510.9 µs` | **3.8% faster** (**1.04×**) |
+| **256** | — | `819.6 µs` | `704.6 µs` | **`704.4 µs`** | `728.3 µs` | **3.3% faster** (**1.03×**) |
+
+Moving-average accuracy matches `xla:cuda` across all 4 batch sizes (`92.3–96.4%`), and even with `cuda:nocudnn` (zero cuDNN dependency), `cuda` beats `xla:cuda` at `BS=32` and `BS=64` and stays within 4% at `BS=128`.
