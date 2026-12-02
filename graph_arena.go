@@ -298,6 +298,25 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 				}
 			}
 			live += sumOut - nodeBytes[step]
+		} else if rspec, ok := cf.fusedElemVMReduce[step]; ok {
+			origStepBytes := nodeBytes[step]
+			var sumOut uintptr
+			stepKept := false
+			for _, id := range rspec.SideOutIDs {
+				b := resolveBytes(cf.nodes[id].shape)
+				nodeBytes[id] = b
+				sumOut += b
+				if id == step {
+					stepKept = true
+				}
+			}
+			rb := resolveBytes(rspec.ReduceOutShape)
+			nodeBytes[rspec.ReduceOutID] = rb
+			sumOut += rb
+			if !stepKept {
+				nodeBytes[step] = 0
+			}
+			live += sumOut - origStepBytes
 		} else if msSpec, ok := cf.fusedMultiSlice[step]; ok {
 			var sumOut uintptr
 			for _, id := range msSpec.OutIDs {

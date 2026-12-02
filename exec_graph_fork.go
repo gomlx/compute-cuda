@@ -71,6 +71,9 @@ func isForkPurePTXOp(cf *compiledFunc, node *irNode) bool {
 	if _, ok := cf.fusedMultiSlice[node.id]; ok {
 		return false
 	}
+	if spec, ok := cf.fusedElemVMReduce[node.id]; ok {
+		return !spec.InShape.IsDynamic() && spec.InShape.Size() > 1
+	}
 	if _, ok := cf.fusedElemVM[node.id]; ok {
 		return !node.shape.IsDynamic() && node.shape.Size() > 1
 	}
@@ -137,6 +140,52 @@ func newGraphForkScheduler(b *Backend, lane *execLane, cf *compiledFunc, baseStr
 		isConst := node.opType == compute.OpTypeConstant || (len(cf.constHoisted) > step && cf.constHoisted[step])
 		if node.opType == compute.OpTypeParameter || isConst || node.isCaptured {
 			continue
+		}
+		// Propagate feedsHeavy from any additional outputs of multi-output fused ops back to lead step.
+		if spec, ok := cf.fusedElemVM[step]; ok {
+			for _, outID := range spec.OutIDs {
+				if feedsHeavy[outID] {
+					feedsHeavy[step] = true
+					break
+				}
+			}
+		} else if mspec, ok := cf.fusedMultiElemVM[step]; ok {
+			for _, item := range mspec.Items {
+				for _, outID := range item.OutIDs {
+					if feedsHeavy[outID] {
+						feedsHeavy[step] = true
+						break
+					}
+				}
+				if feedsHeavy[step] {
+					break
+				}
+			}
+		} else if rspec, ok := cf.fusedElemVMReduce[step]; ok {
+			if feedsHeavy[rspec.ReduceOutID] {
+				feedsHeavy[step] = true
+			} else {
+				for _, outID := range rspec.SideOutIDs {
+					if feedsHeavy[outID] {
+						feedsHeavy[step] = true
+						break
+					}
+				}
+			}
+		} else if mdSpec, ok := cf.fusedMultiDense[step]; ok {
+			for _, memID := range mdSpec.MemberIDs {
+				if feedsHeavy[memID] {
+					feedsHeavy[step] = true
+					break
+				}
+			}
+		} else if msSpec, ok := cf.fusedMultiSlice[step]; ok {
+			for _, outID := range msSpec.OutIDs {
+				if feedsHeavy[outID] {
+					feedsHeavy[step] = true
+					break
+				}
+			}
 		}
 		pure := isForkPurePTXOp(cf, node)
 		view := isZeroCopyViewOp(node.opType)
@@ -347,6 +396,13 @@ func (s *graphForkScheduler) finishStep(cf *compiledFunc, node *irNode, dstIdx i
 				s.nodeStep[outID] = cur
 			}
 		}
+	} else if rspec, ok := cf.fusedElemVMReduce[node.id]; ok {
+		for _, outID := range rspec.SideOutIDs {
+			s.nodeStream[outID] = dstIdx
+			s.nodeStep[outID] = cur
+		}
+		s.nodeStream[rspec.ReduceOutID] = dstIdx
+		s.nodeStep[rspec.ReduceOutID] = cur
 	} else if mdSpec, ok := cf.fusedMultiDense[node.id]; ok {
 		for _, memID := range mdSpec.MemberIDs {
 			s.nodeStream[memID] = dstIdx

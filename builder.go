@@ -64,6 +64,7 @@ type compiledFunc struct {
 	multiDenseSkipped map[int]int
 	fusedElemVM       map[int]fusedElemVMSpec
 	fusedMultiElemVM  map[int]fusedMultiElemVMSpec
+	fusedElemVMReduce map[int]fusedElemVMReduceSpec
 	elemVMSkipped     map[int]int
 	fusedMultiSlice   map[int]fusedMultiSliceSpec
 	multiSliceSkipped map[int]int
@@ -383,6 +384,7 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		multiDenseSkipped: optState.MultiDenseSkipped,
 		fusedElemVM:       optState.FusedElemVM,
 		fusedMultiElemVM:  optState.FusedMultiElemVM,
+		fusedElemVMReduce: optState.FusedElemVMReduce,
 		elemVMSkipped:     optState.ElemVMSkipped,
 		fusedMultiSlice:   optState.FusedMultiSlice,
 		multiSliceSkipped: optState.MultiSliceSkipped,

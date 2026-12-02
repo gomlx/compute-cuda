@@ -42,62 +42,50 @@ const (
 	ElemVMDomainAny uint8 = 0xFF
 )
 
+// ElemVMDomainSuffix returns the CUDA kernel suffix ("f32", "f64", "i8".."u64") for domain.
+func ElemVMDomainSuffix(domain uint8) string {
+	switch domain {
+	case ElemVMDomainF32:
+		return "f32"
+	case ElemVMDomainF64:
+		return "f64"
+	case ElemVMDomainI8:
+		return "i8"
+	case ElemVMDomainI16:
+		return "i16"
+	case ElemVMDomainI32:
+		return "i32"
+	case ElemVMDomainI64:
+		return "i64"
+	case ElemVMDomainU8:
+		return "u8"
+	case ElemVMDomainU16:
+		return "u16"
+	case ElemVMDomainU32:
+		return "u32"
+	case ElemVMDomainU64:
+		return "u64"
+	default:
+		return "f32"
+	}
+}
+
 // ElemVMSingleKernelName returns the CUDA kernel entry point in ModuleElemVM
 // for a single-tensor fusedElemVM in the given compute domain.
 func ElemVMSingleKernelName(domain uint8) string {
-	switch domain {
-	case ElemVMDomainF32:
-		return "fused_elem_vm_f32"
-	case ElemVMDomainF64:
-		return "fused_elem_vm_f64"
-	case ElemVMDomainI8:
-		return "fused_elem_vm_i8"
-	case ElemVMDomainI16:
-		return "fused_elem_vm_i16"
-	case ElemVMDomainI32:
-		return "fused_elem_vm_i32"
-	case ElemVMDomainI64:
-		return "fused_elem_vm_i64"
-	case ElemVMDomainU8:
-		return "fused_elem_vm_u8"
-	case ElemVMDomainU16:
-		return "fused_elem_vm_u16"
-	case ElemVMDomainU32:
-		return "fused_elem_vm_u32"
-	case ElemVMDomainU64:
-		return "fused_elem_vm_u64"
-	default:
-		return "fused_elem_vm_f32"
-	}
+	return "fused_elem_vm_" + ElemVMDomainSuffix(domain)
 }
 
 // ElemVMMultiKernelName returns the CUDA kernel entry point in ModuleElemVM
 // for a horizontally batched fusedMultiElemVM in the given compute domain.
 func ElemVMMultiKernelName(domain uint8) string {
-	switch domain {
-	case ElemVMDomainF32:
-		return "fused_multi_tensor_vm_f32"
-	case ElemVMDomainF64:
-		return "fused_multi_tensor_vm_f64"
-	case ElemVMDomainI8:
-		return "fused_multi_tensor_vm_i8"
-	case ElemVMDomainI16:
-		return "fused_multi_tensor_vm_i16"
-	case ElemVMDomainI32:
-		return "fused_multi_tensor_vm_i32"
-	case ElemVMDomainI64:
-		return "fused_multi_tensor_vm_i64"
-	case ElemVMDomainU8:
-		return "fused_multi_tensor_vm_u8"
-	case ElemVMDomainU16:
-		return "fused_multi_tensor_vm_u16"
-	case ElemVMDomainU32:
-		return "fused_multi_tensor_vm_u32"
-	case ElemVMDomainU64:
-		return "fused_multi_tensor_vm_u64"
-	default:
-		return "fused_multi_tensor_vm_f32"
-	}
+	return "fused_multi_tensor_vm_" + ElemVMDomainSuffix(domain)
+}
+
+// ElemVMReduceKernelName returns the CUDA kernel entry point in ModuleElemVMReduce
+// for variant ("small", "warp", or "block") and the given compute domain.
+func ElemVMReduceKernelName(variant string, domain uint8) string {
+	return "fused_elem_vm_reduce_" + variant + "_" + ElemVMDomainSuffix(domain)
 }
 
 // Storage dtype codes for ElemVM inputs and outputs (must match enum ElemVMDType in elem_vm.cu).

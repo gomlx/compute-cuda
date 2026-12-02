@@ -12,10 +12,6 @@ import (
 	"github.com/pkg/errors"
 )
 
-type reduceParams struct {
-	axes []int
-}
-
 type argMinMaxParams struct {
 	axis  int
 	isMin bool
@@ -96,7 +92,7 @@ func (f *Function) addReduceOp(op compute.OpType, x compute.Value, axes ...int) 
 		opType: op,
 		shape:  outShape,
 		inputs: []*irNode{xNode},
-		data:   reduceParams{axes: normAxes},
+		data:   reduceParams{Axes: normAxes},
 	}), nil
 }
 

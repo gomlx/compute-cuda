@@ -27,8 +27,9 @@ const (
 	ModuleDot        = "dot"
 	ModuleConvPoolBN = "conv_pool_bn"
 	ModuleFused      = "fused"
-	ModuleQuant      = "quant"
-	ModuleElemVM     = "elem_vm"
+	ModuleQuant        = "quant"
+	ModuleElemVM       = "elem_vm"
+	ModuleElemVMReduce = "elem_vm_reduce"
 )
 
 //go:embed gen_bootstrap.ptx
@@ -64,18 +65,22 @@ var quantPTX []byte
 //go:embed gen_elem_vm.ptx
 var elemVMPTX []byte
 
+//go:embed gen_elem_vm_reduce.ptx
+var elemVMReducePTX []byte
+
 var embeddedModules = map[string][]byte{
-	ModuleBootstrap:  bootstrapPTX,
-	ModuleUnary:      unaryPTX,
-	ModuleBinary:     binaryPTX,
-	ModuleConvert:    convertPTX,
-	ModuleShape:      shapePTX,
-	ModuleReduce:     reducePTX,
-	ModuleDot:        dotPTX,
-	ModuleConvPoolBN: convPoolBNPTX,
-	ModuleFused:      fusedPTX,
-	ModuleQuant:      quantPTX,
-	ModuleElemVM:     elemVMPTX,
+	ModuleBootstrap:    bootstrapPTX,
+	ModuleUnary:        unaryPTX,
+	ModuleBinary:       binaryPTX,
+	ModuleConvert:      convertPTX,
+	ModuleShape:        shapePTX,
+	ModuleReduce:       reducePTX,
+	ModuleDot:          dotPTX,
+	ModuleConvPoolBN:   convPoolBNPTX,
+	ModuleFused:        fusedPTX,
+	ModuleQuant:        quantPTX,
+	ModuleElemVM:       elemVMPTX,
+	ModuleElemVMReduce: elemVMReducePTX,
 }
 
 // MaxBroadcastRank is the maximum tensor rank supported by inline value-passed BroadcastSpec.

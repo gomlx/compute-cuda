@@ -213,7 +213,7 @@ func resolveConcreteShape(node *irNode, inBufs []*Buffer) (shapes.Shape, error) 
 		if inBufs[0].shape.IsScalar() {
 			return inBufs[0].shape.Clone(), nil
 		}
-		return shapeinference.Reduce(inBufs[0].shape, node.data.(reduceParams).axes)
+		return shapeinference.Reduce(inBufs[0].shape, node.data.(reduceParams).Axes)
 
 	case node.opType == compute.OpTypeArgMinMax:
 		return shapeinference.ArgMinMax(inBufs[0].shape, node.data.(argMinMaxParams).axis, node.shape.DType)

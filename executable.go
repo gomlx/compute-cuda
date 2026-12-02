@@ -480,6 +480,63 @@ func (e *Executable) execFuncInContextWithProf(
 				}
 			}
 
+		case cf.fusedElemVMReduce != nil && cf.fusedElemVMReduce[node.id].Prog.NumInsts > 0:
+			rspec := cf.fusedElemVMReduce[node.id]
+			inPtrs := make([]uint64, len(node.inputs))
+			for i, in := range node.inputs {
+				p, pErr := nodeBufs[in.id].devicePtrLocked()
+				if pErr != nil {
+					cleanupOnErr()
+					return nil, pErr
+				}
+				inPtrs[i] = uint64(p)
+			}
+			var sideOutBufs []*Buffer
+			if len(rspec.SideOutIDs) > 0 {
+				sideOutBufs = make([]*Buffer, len(rspec.SideOutIDs))
+				for outSlot := range rspec.SideOutIDs {
+					prefs := rspec.SideReusePrefs[outSlot]
+					var prefNodes []*irNode
+					if len(prefs) > 0 {
+						prefNodes = make([]*irNode, len(prefs))
+						for k, inSlot := range prefs {
+							prefNodes[k] = node.inputs[inSlot]
+						}
+					}
+					ob, aErr := e.allocElemVMOutputLocked(step, rspec.SideOutShapes[outSlot], prefNodes, tryReuseInputLocked, deviceNum, stream)
+					if aErr != nil {
+						for j := range outSlot {
+							_ = sideOutBufs[j].finalizeOnStreamInContextLocked(stream)
+						}
+						cleanupOnErr()
+						return nil, aErr
+					}
+					sideOutBufs[outSlot] = ob
+				}
+			}
+			reduceOutBuf, aErr := b.newExecBufferOnStreamInContextLocked(deviceNum, rspec.ReduceOutShape, stream)
+			if aErr != nil {
+				for _, ob := range sideOutBufs {
+					_ = ob.finalizeOnStreamInContextLocked(stream)
+				}
+				cleanupOnErr()
+				return nil, aErr
+			}
+			if err = e.execFusedElemVMReduceInContext(rspec, inPtrs, sideOutBufs, reduceOutBuf, stream); err != nil {
+				_ = reduceOutBuf.finalizeOnStreamInContextLocked(stream)
+				for _, ob := range sideOutBufs {
+					_ = ob.finalizeOnStreamInContextLocked(stream)
+				}
+				cleanupOnErr()
+				return nil, err
+			}
+			for outSlot, outID := range rspec.SideOutIDs {
+				nodeBufs[outID] = sideOutBufs[outSlot]
+				owned[outID] = true
+			}
+			nodeBufs[rspec.ReduceOutID] = reduceOutBuf
+			owned[rspec.ReduceOutID] = true
+
 		case isUnaryElementwiseOp(node.opType):
 			inBufs := gatherInputs(node)
 			outShape, sErr := nodeOutShape(step, node, inBufs)

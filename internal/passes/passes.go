@@ -21,6 +21,7 @@
 //   -  85: FuseSiblingDense
 //   -  80: FuseLayerNormResidual
 //   -  60: FuseElementwiseSubgraphs (vertical/diamond/multi-output ElemVM + horizontal batching)
+//   -  58: FuseElemVMReduce (fuses ElemVM or standalone elementwise ops into downstream Reduce*)
 //   -  55: FuseSiblingSlices
 package passes
 
@@ -59,6 +60,11 @@ type SliceParams struct {
 	Starts  []int
 	Limits  []int
 	Strides []int
+}
+
+// ReduceParams holds immutable parameters for OpTypeReduce*.
+type ReduceParams struct {
+	Axes []int
 }
 
 // ConvGeneralParams holds immutable parameters (and pass-fused epilogue flags) for OpTypeConvGeneral.
@@ -137,7 +143,8 @@ type State struct {
 	MultiDenseSkipped map[int]int // skipped member node ID -> lead node ID
 	FusedElemVM       map[int]FusedElemVMSpec
 	FusedMultiElemVM  map[int]FusedMultiElemVMSpec
-	ElemVMSkipped     map[int]int // skipped member node ID -> lead node ID
+	FusedElemVMReduce map[int]FusedElemVMReduceSpec
+	ElemVMSkipped     map[int]int // skipped member/reduce node ID -> lead node ID
 	FusedMultiSlice   map[int]FusedMultiSliceSpec
 	MultiSliceSkipped map[int]int // skipped member node ID -> lead node ID
 }
@@ -283,6 +290,53 @@ func IsBinaryElementwiseOp(op compute.OpType) bool {
 	return op == compute.OpTypeComplex
 }
 
+// IsReduceOp reports whether op is one of the 10 standard Reduce* operations.
+func IsReduceOp(op compute.OpType) bool {
+	switch op {
+	case compute.OpTypeReduceSum,
+		compute.OpTypeReduceProduct,
+		compute.OpTypeReduceMax,
+		compute.OpTypeReduceMin,
+		compute.OpTypeReduceBitwiseAnd,
+		compute.OpTypeReduceBitwiseOr,
+		compute.OpTypeReduceBitwiseXor,
+		compute.OpTypeReduceLogicalAnd,
+		compute.OpTypeReduceLogicalOr,
+		compute.OpTypeReduceLogicalXor:
+		return true
+	default:
+		return false
+	}
+}
+
+// ReduceOpCode maps a standard Reduce* OpType to its ptx.ReduceOp* code.
+func ReduceOpCode(op compute.OpType) (uint32, bool) {
+	switch op {
+	case compute.OpTypeReduceSum:
+		return ptx.ReduceOpSum, true
+	case compute.OpTypeReduceProduct:
+		return ptx.ReduceOpProd, true
+	case compute.OpTypeReduceMax:
+		return ptx.ReduceOpMax, true
+	case compute.OpTypeReduceMin:
+		return ptx.ReduceOpMin, true
+	case compute.OpTypeReduceBitwiseAnd:
+		return ptx.ReduceOpBitAnd, true
+	case compute.OpTypeReduceBitwiseOr:
+		return ptx.ReduceOpBitOr, true
+	case compute.OpTypeReduceBitwiseXor:
+		return ptx.ReduceOpBitXor, true
+	case compute.OpTypeReduceLogicalAnd:
+		return ptx.ReduceOpLogAnd, true
+	case compute.OpTypeReduceLogicalOr:
+		return ptx.ReduceOpLogOr, true
+	case compute.OpTypeReduceLogicalXor:
+		return ptx.ReduceOpLogXor, true
+	default:
+		return 0, false
+	}
+}
+
 // IsPureConstExprOp reports whether op is a deterministic, side-effect-free,
 // single-output operation eligible for compile-time constant-expression hoisting.
 func IsPureConstExprOp(op compute.OpType) bool {
@@ -410,6 +464,9 @@ func ComputeConstExprMask(g *Graph, state *State) []bool {
 			continue
 		}
 		if _, ok := state.FusedMultiElemVM[step]; ok {
+			continue
+		}
+		if _, ok := state.FusedElemVMReduce[step]; ok {
 			continue
 		}
 		if _, ok := state.ElemVMSkipped[step]; ok {

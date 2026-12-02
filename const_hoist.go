@@ -12,18 +12,20 @@ import (
 type (
 	broadcastInDimParams     = passes.BroadcastInDimParams
 	sliceParams              = passes.SliceParams
+	reduceParams             = passes.ReduceParams
 	convGeneralParams        = passes.ConvGeneralParams
 	fusedActivationParams    = passes.FusedActivationParams
 	fusedActivationVJPParams = passes.FusedActivationVJPParams
 	fusedDenseParams         = passes.FusedDenseParams
 	fusedLayerNormParams     = passes.FusedLayerNormParams
 
-	fusedGatedDenseSpec  = passes.FusedGatedDenseSpec
-	fusedMultiDenseSpec  = passes.FusedMultiDenseSpec
-	fusedElemVMSpec      = passes.FusedElemVMSpec
-	fusedMultiElemVMItem = passes.FusedMultiElemVMItem
-	fusedMultiElemVMSpec = passes.FusedMultiElemVMSpec
-	fusedMultiSliceSpec  = passes.FusedMultiSliceSpec
+	fusedGatedDenseSpec   = passes.FusedGatedDenseSpec
+	fusedMultiDenseSpec   = passes.FusedMultiDenseSpec
+	fusedElemVMSpec       = passes.FusedElemVMSpec
+	fusedMultiElemVMItem  = passes.FusedMultiElemVMItem
+	fusedMultiElemVMSpec  = passes.FusedMultiElemVMSpec
+	fusedElemVMReduceSpec = passes.FusedElemVMReduceSpec
+	fusedMultiSliceSpec   = passes.FusedMultiSliceSpec
 )
 
 const (
@@ -153,6 +155,9 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 			continue
 		}
 		if _, isMVM := cf.fusedMultiElemVM[step]; isMVM {
+			continue
+		}
+		if _, isVMR := cf.fusedElemVMReduce[step]; isVMR {
 			continue
 		}
 		if _, isSkipped := cf.elemVMSkipped[step]; isSkipped {

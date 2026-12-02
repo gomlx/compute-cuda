@@ -9,6 +9,7 @@ import (
 	"github.com/gomlx/compute-cuda/internal/arena"
 	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/gomlx/compute-cuda/internal/ptx"
+	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
 )
 
@@ -116,6 +117,117 @@ func (e *Executable) execFusedMultiElemVMInContext(
 	arena.PushValue(ka, batch)
 
 	err = e.backend.api.LaunchKernel(fn, totalBlocks, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
+// execFusedElemVMReduceInContext launches `fused_elem_vm_reduce_{small,warp,block}_<domain>`
+// (kernels/gomlx/elem_vm_reduce.cu), evaluating spec.Prog on the fly across spec.Axes and
+// storing any side outputs while writing the reduced result directly to reduceOutBuf.
+func (e *Executable) execFusedElemVMReduceInContext(
+	spec fusedElemVMReduceSpec,
+	inPtrs []uint64,
+	sideOutBufs []*Buffer,
+	reduceOutBuf *Buffer,
+	stream driver.Stream,
+) error {
+	outSize := uint64(spec.ReduceOutShape.Size())
+	if outSize == 0 {
+		return nil
+	}
+
+	var ptrs ptx.ElemVMPtrs
+	for i := range spec.NumInputs {
+		ptrs.InPtrs[i] = inPtrs[i]
+	}
+	for i, ob := range sideOutBufs {
+		p, err := ob.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+		ptrs.OutPtrs[i] = uint64(p)
+	}
+	reduceOutPtr, err := reduceOutBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+
+	redMeta := uint32(spec.ReduceReg) | (uint32(spec.ReduceOutDType) << 8)
+
+	// Fast path: multi-block full RED_SUM via atomicAdd for large scalar reductions
+	// (saturating all SMs instead of serializing on a single block).
+	inSize := uint64(spec.InShape.Size())
+	if outSize == 1 && inSize > 512 && spec.ReduceOp == ptx.ReduceOpSum {
+		var atomicBytes uintptr
+		switch spec.ReduceOutShape.DType {
+		case dtypes.Float32, dtypes.Int32, dtypes.Uint32:
+			atomicBytes = 4
+		case dtypes.Float64, dtypes.Int64, dtypes.Uint64:
+			atomicBytes = 8
+		}
+		if atomicBytes > 0 {
+			if err := e.backend.api.MemsetD8Async(reduceOutPtr, 0, atomicBytes, stream); err != nil {
+				return err
+			}
+			kname := ptx.ElemVMReduceKernelName("all", spec.Prog.Domain)
+			fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleElemVMReduce, kname)
+			if err != nil {
+				return err
+			}
+			gridX := uint32(min(uint64(256), (inSize+255)/256))
+			ka := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka)
+			arena.PushValue(ka, spec.Prog)
+			arena.PushValue(ka, ptrs)
+			ka.PushUint64(uint64(reduceOutPtr))
+			ka.PushUint64(inSize)
+			ka.PushUint32(redMeta)
+			err = e.backend.api.LaunchKernel(fn, gridX, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return err
+		}
+	}
+
+	redSpec := buildCollapsedReduceSpec(spec.InShape, spec.Axes)
+
+	var variant string
+	var gridX, blockX uint32 = 1, ptx.DefaultBlockSize
+	if redSpec.RedSize <= 4 && outSize >= 32 && spec.Prog.NumInsts <= 6 {
+		variant = "small"
+		gridX = ptx.Grid1D(outSize, ptx.DefaultBlockSize)
+	} else if redSpec.RedSize <= 32 && outSize >= 8 {
+		variant = "warp"
+		gridX = ptx.Grid1D(outSize, 8)
+	} else {
+		variant = "block"
+		gridX = uint32(min(outSize, uint64(65535)))
+		switch {
+		case redSpec.RedSize <= 64:
+			blockX = 64
+		case redSpec.RedSize <= 128:
+			blockX = 128
+		default:
+			blockX = ptx.DefaultBlockSize
+		}
+	}
+
+	kname := ptx.ElemVMReduceKernelName(variant, spec.Prog.Domain)
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleElemVMReduce, kname)
+	if err != nil {
+		return err
+	}
+
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	arena.PushValue(ka, spec.Prog)
+	arena.PushValue(ka, ptrs)
+	ka.PushUint64(uint64(reduceOutPtr))
+	ka.PushUint64(outSize)
+	ka.PushUint32(spec.ReduceOp)
+	ka.PushUint32(redMeta)
+	arena.PushValue(ka, redSpec)
+
+	err = e.backend.api.LaunchKernel(fn, gridX, 1, 1, blockX, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err
 }

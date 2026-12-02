@@ -9,54 +9,63 @@ import (
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute-cuda/internal/arena"
 	"github.com/gomlx/compute-cuda/internal/driver"
+	"github.com/gomlx/compute-cuda/internal/passes"
 	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/shapes"
 	"github.com/pkg/errors"
 )
 
 func isReduceOp(op compute.OpType) bool {
-	switch op {
-	case compute.OpTypeReduceSum,
-		compute.OpTypeReduceProduct,
-		compute.OpTypeReduceMax,
-		compute.OpTypeReduceMin,
-		compute.OpTypeReduceBitwiseAnd,
-		compute.OpTypeReduceBitwiseOr,
-		compute.OpTypeReduceBitwiseXor,
-		compute.OpTypeReduceLogicalAnd,
-		compute.OpTypeReduceLogicalOr,
-		compute.OpTypeReduceLogicalXor:
-		return true
-	default:
-		return false
-	}
+	return passes.IsReduceOp(op)
 }
 
 func reduceOpCode(op compute.OpType) (uint32, bool) {
-	switch op {
-	case compute.OpTypeReduceSum:
-		return ptx.ReduceOpSum, true
-	case compute.OpTypeReduceProduct:
-		return ptx.ReduceOpProd, true
-	case compute.OpTypeReduceMax:
-		return ptx.ReduceOpMax, true
-	case compute.OpTypeReduceMin:
-		return ptx.ReduceOpMin, true
-	case compute.OpTypeReduceBitwiseAnd:
-		return ptx.ReduceOpBitAnd, true
-	case compute.OpTypeReduceBitwiseOr:
-		return ptx.ReduceOpBitOr, true
-	case compute.OpTypeReduceBitwiseXor:
-		return ptx.ReduceOpBitXor, true
-	case compute.OpTypeReduceLogicalAnd:
-		return ptx.ReduceOpLogAnd, true
-	case compute.OpTypeReduceLogicalOr:
-		return ptx.ReduceOpLogOr, true
-	case compute.OpTypeReduceLogicalXor:
-		return ptx.ReduceOpLogXor, true
-	default:
-		return 0, false
+	return passes.ReduceOpCode(op)
+}
+
+// buildCollapsedReduceSpec builds a collapsed ptx.ReduceSpec (skipping size-1 axes and merging
+// adjacent contiguous kept/reduced axes so OutRank/RedRank collapse to 1 whenever possible).
+func buildCollapsedReduceSpec(inShape shapes.Shape, axes []int) ptx.ReduceSpec {
+	inStrides := ptx.RowMajorStrides(inShape.Dimensions)
+	var spec ptx.ReduceSpec
+	spec.RedSize = 1
+	outPos := 0
+	redPos := 0
+	for d := range inShape.Rank() {
+		dim := uint64(inShape.Dimensions[d])
+		if slices.Contains(axes, d) {
+			spec.RedSize *= dim
+			if dim == 1 {
+				continue
+			}
+			st := inStrides[d]
+			if redPos > 0 && spec.RedInStrides[redPos-1] == dim*st {
+				spec.RedDims[redPos-1] *= dim
+				spec.RedInStrides[redPos-1] = st
+			} else {
+				spec.RedDims[redPos] = dim
+				spec.RedInStrides[redPos] = st
+				redPos++
+			}
+		} else {
+			if dim == 1 {
+				continue
+			}
+			st := inStrides[d]
+			if outPos > 0 && spec.OutInStrides[outPos-1] == dim*st {
+				spec.OutDims[outPos-1] *= dim
+				spec.OutInStrides[outPos-1] = st
+			} else {
+				spec.OutDims[outPos] = dim
+				spec.OutInStrides[outPos] = st
+				outPos++
+			}
+		}
 	}
+	spec.OutRank = uint32(outPos)
+	spec.RedRank = uint32(redPos)
+	return spec
 }
 
 func (e *Executable) execReduceInContext(node *irNode, in, out *Buffer, stream driver.Stream) error {
@@ -88,7 +97,7 @@ func (e *Executable) execReduceInContext(node *irNode, in, out *Buffer, stream d
 		return err
 	}
 
-	axes := node.data.(reduceParams).axes
+	axes := node.data.(reduceParams).Axes
 
 	// Fast paths for Float32 ReduceSum:
 	//  1. Full reduction (outSize == 1, redSize >= 1024): multi-block float4 + atomicAdd.
@@ -163,47 +172,7 @@ func (e *Executable) execReduceInContext(node *irNode, in, out *Buffer, stream d
 		}
 	}
 
-	inStrides := ptx.RowMajorStrides(in.shape.Dimensions)
-
-	// Build collapsed ReduceSpec (skip size-1 axes and merge contiguous adjacent kept/reduced axes
-	// so OutRank/RedRank collapse to 1 whenever possible, eliminating decode_base_off div/mod).
-	var spec ptx.ReduceSpec
-	spec.RedSize = 1
-	outPos := 0
-	redPos := 0
-	for d := range in.shape.Rank() {
-		dim := uint64(in.shape.Dimensions[d])
-		if slices.Contains(axes, d) {
-			spec.RedSize *= dim
-			if dim == 1 {
-				continue
-			}
-			st := inStrides[d]
-			if redPos > 0 && spec.RedInStrides[redPos-1] == dim*st {
-				spec.RedDims[redPos-1] *= dim
-				spec.RedInStrides[redPos-1] = st
-			} else {
-				spec.RedDims[redPos] = dim
-				spec.RedInStrides[redPos] = st
-				redPos++
-			}
-		} else {
-			if dim == 1 {
-				continue
-			}
-			st := inStrides[d]
-			if outPos > 0 && spec.OutInStrides[outPos-1] == dim*st {
-				spec.OutDims[outPos-1] *= dim
-				spec.OutInStrides[outPos-1] = st
-			} else {
-				spec.OutDims[outPos] = dim
-				spec.OutInStrides[outPos] = st
-				outPos++
-			}
-		}
-	}
-	spec.OutRank = uint32(outPos)
-	spec.RedRank = uint32(redPos)
+	spec := buildCollapsedReduceSpec(in.shape, axes)
 
 	isTrailingContig := spec.RedRank == 1 && spec.RedInStrides[0] == 1
 	dt := out.shape.DType

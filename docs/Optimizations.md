@@ -591,3 +591,36 @@ Because `Concatenate` and `Slice` are pure byte-copying operations, **all 15 GoM
 | Adult FNN `BS=128` (`model.Exec` donated) | `267.0 µs` | **`234.0 µs`** | **1.14×** (`-33.0 µs`) |
 
 Unit tests in `shape_multi_test.go` and `internal/ptx/ptx_test.go` verify all 15 GoMLX dtypes, unaligned vs. 16-byte vectorized paths, multi-chunking (`> 24`), empty operands, dynamic shapes, partitioned/gapped/overlapping/interleaved slices, zero-copy guard, and CUDA Graph capture/replay (passing under both `CGO_ENABLED=0` and `-race`).
+
+---
+
+### Follow-Up 12: Generic Fused `ElemVM → Reduce` Across All 13 Non-Complex DTypes & All 10 Reduction Ops
+
+After Follow-Up 11 (`concat_multi` + `FuseSiblingSlices`), UCI Adult KAN still executed **39 separate `ReduceSum` kernels per step**, 37 of which were directly fed by an `ElemVM` cluster or standalone elementwise op (e.g., B-spline backward `[8832, 23] → [8832]`, gradient reductions `[B, 4, 69] → [4, 69]` and `[B, 52] → [52]`, and L1/L2 regularizers `Abs(w)` / `Mul(w, w) → ()`). Each pair materialized its intermediate tensor to VRAM only to immediately reduce it in the next kernel launch.
+
+#### Architecture & Implemented Changes
+
+1. **Shared Register-VM Core Header (`kernels/gomlx/elem_vm_core.cuh`, `kernels/gomlx/elem_vm.cu`):**
+   - Extracted the complete 10-domain register-VM interpreter (`ElemVMProgram`, `ElemVMPtrs`, `elem_vm_exec_{f32,f64,int}`) into `elem_vm_core.cuh` parameterized by `template <typename Resolver, bool RET_REG = false>` so `elem_vm.cu` and `elem_vm_reduce.cu` share one single interpreter with zero duplication. When `RET_REG == true`, `elem_vm_exec_*` executes the DAG, writes any escaping side outputs via `VM_OP_STORE_OUTPUT`, and returns `r[ret_reg]` directly into the reduction accumulator without materializing the reduced tensor to VRAM.
+2. **Four Specialized Fused `ElemVM → Reduce` Geometries (`kernels/gomlx/elem_vm_reduce.cu`, lazy-loaded `ptx.ModuleElemVMReduce`):**
+   - Covers **all 10 ElemVM domains (all 13 non-complex GoMLX dtypes: `Float32`, `Float16`, `BFloat16`, `Float64`, `Int8/16/32/64`, `Uint8/16/32/64`, `Bool`)** and **all 10 `Reduce*` ops** (`Sum`, `Product`, `Max`, `Min`, `BitwiseAnd/Or/Xor`, `LogicalAnd/Or/Xor`) with exact NaN propagation on float `Max`/`Min` and zero register spills (`30–46` registers across all `f32` kernels):
+     - **`fused_elem_vm_reduce_small_<dom>`**: thread-per-output (`256` threads/block, zero smem / `__syncthreads()`) for tiny low-instruction reductions (`redSize <= 4`, `outSize >= 32`, `NumInsts <= 6`), 100% coalesced across `out_idx`.
+     - **`fused_elem_vm_reduce_warp_<dom>`**: loop-free warp-per-output (`8` warps/block, `32` registers = 100% occupancy, zero smem / `__syncthreads()`, fast-path `RED_SUM` warp butterfly shuffle) for `redSize <= 32` and `outSize >= 8` — executes 1 single VM evaluation per lane with zero loop overhead.
+     - **`fused_elem_vm_reduce_block_<dom>`**: block-per-output with dynamic `blockDim.x ∈ {64, 128, 256}` (matched to `redSize` so `redSize <= 64` uses 2 warps, `<= 128` uses 4 warps, `> 128` uses 8 warps — 1 VM eval per thread up to `redSize = 256` with a single `__syncthreads()`).
+     - **`fused_elem_vm_reduce_all_<dom>`** (`f32`, `f64`, `i32`, `u32`, `i64`, `u64`): multi-block full `RED_SUM` via `MemsetD8Async(0)` + `atomicAdd` (`gridX = min(256, ceil(N / 256))`, `30` registers), saturating all SMs on large scalar reductions (e.g., L1/L2 weight norms `[69, 4, 20] → ()` and full batch losses) instead of serializing on a single SM.
+3. **Compile-Time `FuseElemVMReduce` Pass (`internal/passes/fuse_elem_vm_reduce.go`, priority 58):**
+   - Runs immediately after `FuseElementwiseSubgraphs` (priority 60), handling both **Case A** (fusing an existing multi-op `FusedElemVM` cluster into its consuming `Reduce*`, stripping the reduced intermediate's `VM_OP_STORE_OUTPUT` while keeping any other escaping side outputs) and **Case B** (compiling a standalone single elementwise op such as `Abs(w)` or `Mul(w, w)` directly into a `FusedElemVMReduce` node).
+   - Multi-block atomic `RED_SUM` full reductions are uncapped; non-atomic `outSize < 8` reductions are capped at `redSize <= 512` to prevent single-SM serialization.
+4. **Multi-Stream CUDA Graph Fork Support (`exec_graph_fork.go`, `graph_arena.go`, `exec_cudagraph.go`, `executable.go`):**
+   - Enabled `fusedElemVMReduce` in `isForkPurePTXOp` and added `feedsHeavy` propagation across all outputs of multi-output fused ops (`fusedElemVM`, `fusedMultiElemVM`, `fusedElemVMReduce`, `fusedMultiDense`, `fusedMultiSlice`), so independent backward weight-gradient reductions and optimizer tails continue forking concurrently across auxiliary CUDA Graph streams.
+
+#### RTX 5090 Benchmark Results (UCI Adult KAN & FNN)
+
+| Benchmark | Before (`5022888`) | After (`FuseElemVMReduce`) | Speedup | Notes |
+|---|---:|---:|---:|---|
+| **Adult KAN `BS=128`** (`model.Exec`, donated) | `447.8 µs` | **`424.1 µs`** | **-23.7 µs (-5.3%)** | `37/39` `ReduceSum`s fused (`396 → 359` ops/step) |
+| **Adult KAN `BS=128`** (pure `Execute`, noDonate) | `491.9 µs` | **`467.2 µs`** | **-24.7 µs (-5.0%)** | `adult/demo` 5k steps: **`1,466 steps/s`** (`86.23%` test acc) |
+| **Adult KAN `BS=1024`** (`model.Exec`, donated) | `773.3 µs` | **`767.7 µs`** | **-5.6 µs (-0.7%)** | `34/39` `ReduceSum`s fused; pure `Execute` `820.9 → 814.0 µs` |
+| **Adult FNN `BS=128`** (`model.Exec`, donated) | `234.0 µs` | **`219.9 µs`** | **-14.1 µs (-6.0%)** | `16` `ElemVMReduce` nodes; **within 1.8% of `xla:cuda` (`215.9 µs`)**; `adult/demo` 5k steps: **`2,266 steps/s`** (`87.18%` test acc) |
+
+Unit tests in `elem_vm_reduce_test.go` (~300 subtests) verify all 13 non-complex GoMLX dtypes, all 10 reduction ops, all 4 kernel geometries (`small`, `warp`, dynamic `64/128/256` `block`, and multi-block atomic `all`), middle-axis & multi-axis reductions, NaN propagation, standalone single-op fusion, escaping side outputs (`keepSrcAsSideOut` false & true), and CUDA Graph capture/replay (passing under both `CGO_ENABLED=0` and `-race`).

@@ -170,6 +170,10 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			addMod(ptx.ModuleElemVM)
 			continue
 		}
+		if _, isVMR := cf.fusedElemVMReduce[step]; isVMR {
+			addMod(ptx.ModuleElemVMReduce)
+			continue
+		}
 		if _, isMS := cf.fusedMultiSlice[step]; isMS {
 			addMod(ptx.ModuleShape)
 			continue
