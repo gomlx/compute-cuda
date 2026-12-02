@@ -395,3 +395,85 @@ Baseline before these optimizations on RTX 5090 was **`20.1 ms`** median train s
 | **MNIST CNN `BS=32` (`train_steps=2_000`)** | `336.0 µs` *(orig `499.8 µs`)* | **`254 µs`** (**1.97×** vs orig) | `395.5 µs` | **35.8% faster** (**1.56×**) | Matching accuracy (`92.77%`) |
 | **MNIST CNN `BS=64` (`train_steps=2_000`)** | `386.3 µs` *(orig `~726 µs`)* | **`305 µs`** (**2.38×** vs orig) | `421.2 µs` | **27.6% faster** (**1.38×**) | Matching accuracy (`94.13%`) |
 | **MNIST CNN `BS=128` (`train_steps=2_000`)** | `491.6 µs` | **`421 µs`** | `510.9 µs` | **17.6% faster** (**1.21×**) | Matching accuracy (`95.41%`) |
+
+---
+
+### Follow-Up 8: Minimal-Graph Execution Latency, CUDA vs. `xla:cuda` Dispatch/Transfer Overhead & Broadcast In-Place Donation
+
+To quantify the exact floor of going from Go to CUDA (and how `"cuda"` compares against `"xla:cuda"` and Pure-Go `"go"` CPU across minimal graphs), we benchmarked both raw `compute.Backend` (`BufferFromFlatData` + `Executable.Execute` + `Buffer.ToFlatData`) and high-level GoMLX (`graph.NewExec` + `tensors.Tensor`) on RTX 5090 (`sm_120`, `CGO_ENABLED=0`).
+
+#### 1. Minimal Scalar Overhead Breakdown (`f32[]` Scalar, Median Latency)
+
+| Operation (`f32[]` scalar) | `cuda` (Graphs) | `cuda:nograph` | `xla:cuda` (PJRT) | `cuda` vs `xla:cuda` | What It Measures |
+|---|---:|---:|---:|---:|---|
+| **H2D scalar** (`BufferFromFlatData` + `Finalize`) | **`5.43 µs`** | `5.46 µs` | `8.46 µs` | **1.56× faster** | `cuMemAllocAsync` + `cuMemcpyHtoDAsync` + `StreamSynchronize(copyStream)` + `cuMemFreeAsync` |
+| **D2H scalar** (`Buffer.ToFlatData`) | **`4.77 µs`** | `4.79 µs` | `41.5 µs` | **8.7× faster** | `cuMemcpyDtoHAsync` + `StreamSynchronize(copyStream)` (vs PJRT async `PJRT_Event` thread-pool/CGO callback) |
+| **Exec 0-op `Identity`** (device-resident, no donate) | **`0.77 µs`** | `0.79 µs` | `58.2 µs` | **75× faster** | Pure Go + `WithContext` + zero-copy view + `StreamSynchronize` on an idle stream |
+| **Exec 1-op `Add(x, 0)`** (device-resident, **donated**) | **`5.75 µs`** | `5.62 µs` | `13.4 µs` | **2.3× faster** | 1 kernel launch + PCIe doorbell + SM execution + `StreamSynchronize` (`~4.9 µs` GPU launch/sync above `0.77 µs` floor) |
+| **Exec 1-op `Add(x, 0)`** (device-resident, **no donate**) | **`6.96 µs`** | `6.95 µs` | `58.5 µs` | **8.4× faster** | Adds `cuMemAllocAsync` + `cuMemFreeAsync` (`~1.2 µs` on `cuda` vs `~45 µs` PJRT BFC buffer lifecycle on `xla:cuda`) |
+| **Exec 2-op `Mul+Add`** (device-resident, **donated**) | **`5.93 µs`** | `6.57 µs` | `17.9 µs` | **3.0× faster** | Single `cuGraphLaunch` replay (`+0.2 µs` for 2nd op vs `+0.95 µs` eager) |
+| **Full 1-op Roundtrip** (`H2D + Exec(donated) + D2H`) | **`16.1 µs`** | `16.1 µs` | `84.6 µs` | **5.3× faster** | 3 synchronous stream barriers (`~5.4 µs` H2D + `~5.8 µs` Exec + `~4.8 µs` D2H) |
+
+**Key Overhead Takeaways:**
+- **Pure Go / Driver Dispatch Floor:** Entering `Executable.Execute`, locking the OS thread/CUDA primary context (`WithContext`), aliasing a view, and calling `cuStreamSynchronize` on an idle stream takes **`0.77 µs` (`770 ns`)** under Pure-Go `purego` FFI.
+- **Single-Kernel Launch + Sync Latency:** Launching 1 GPU kernel and waiting for completion (`StreamSynchronize`) takes **`~5.2–5.8 µs`** (`~4.5–5.0 µs` hardware PCIe doorbell + GPU command processor + completion interrupt). A 2-op CUDA Graph replays in **`5.93 µs`** (**3.0× faster** than `xla:cuda`'s `17.9 µs`).
+- **Why Full H2D + Exec + D2H Roundtrip Floor Is `~16–19 µs` on `cuda` vs `~85–95 µs` on `xla:cuda`:**
+  - Because `BufferFromFlatData`, `Executable.Execute`, and `Buffer.ToFlatData` are independent synchronous `compute.Backend` calls operating on caller-owned pageable Go slices, a full host→GPU→host step executes **three** `cuStreamSynchronize` barriers (`copyStream` H2D `~5.5 µs` + `lane.stream` Exec `~5.8–8.5 µs` + `copyStream` D2H `~4.8 µs` = **`16–20 µs`**).
+  - On `xla:cuda`, `PJRT_Buffer_ToHostBuffer` (`41.5 µs` even for 4 bytes) routes completion through XLA's C++ `StreamExecutor` async event thread pool + C-to-Go callback channel wakeup, and non-donated output buffer allocation/destruction adds another `~45 µs`, resulting in **`85–96 µs`** per small roundtrip (**4.5×–5.3× slower** than `cuda`).
+
+#### 2. Two Bottlenecks Found & Fixed While Benchmarking Functions B, C1, and C2
+
+1. **In-Place Donated/Dead Buffer Reuse on Broadcasted `Binary`, `Where`, and `Clamp` Ops (`executable.go`):**
+   - **Bug Found:** `isBinaryElementwiseOp` (and `Where`/`Clamp`) gated `tryReuseInputLocked(step, outShape, ...)` behind `inBufs[0].shape.EqualDimensions(inBufs[1].shape)`. In **C** (`Sub(x, ReduceMean(x))`, where `ScalarBroadcastFold` folds `BroadcastInDim(mean)` so `Sub` receives `x: f32[N]` and `mean: f32[]`), `[N] != []` prevented `Sub` from reusing donated `x` in-place! During CUDA Graph capture at `N = 16M` (`64 MiB`), `Sub` allocated a `64 MiB` output buffer in `capArena` (`outSourceArena`) and `replayCUDAGraphInContext` ran an extra `64 MiB` `MemcpyDtoDAsync` back into `x` on every step (`109 µs` on `cuda` vs `62.0 µs` on `cuda:nograph` and `80.5 µs` on `xla:cuda`).
+   - **Fix:** Removed the redundant `EqualDimensions` pre-check on `Binary`, `Where`, and `Clamp` (`tryReuseInputLocked` already enforces `inBuf.shape.Equal(outShape)` and `inBuf.isUniquelyOwnedLocked()`, guaranteeing 1-to-1 contiguous element mapping and disjoint storage from any broadcasted operand).
+   - **Impact on C2 (`f:[N] -> [N]` donated, device-resident):** Arena `highWater` at `N = 16M (64 MiB)` dropped from `64 MiB → 512 B` (`outSourceDonatedInput`), cutting `cuda` C2 latency from **`109 µs → 42.8 µs`** (**2.55× faster**, and **1.88× faster than `xla:cuda`'s `80.5 µs`**) because `x` stays in-place inside RTX 5090's 96 MiB L2 cache across iterations. Small-`N` C2 also dropped from `9.2–10.2 µs → 7.20–7.73 µs` (**2.2×–3.0× faster than `xla:cuda`**).
+2. **128-Bit Vectorized Scalar-Broadcast Fill Kernels (`kernels/gomlx/shape.cu`, `exec_shape.go`):**
+   - **Bottleneck Found:** When broadcasting a scalar `[]` (or size-1 `[1, 1, ...]`) to `[N]`, `collapseAndVectorizeStridedSpec` collapsed all axes to `Rank=1, Strides[0]=0`, which bypassed `Strides[last] == 1` vectorization and fell back to `strided_copy_b4` (4 bytes/thread + 32-bit `%`/`/` per element: `38.3 µs` at `64 MiB`).
+   - **Fix:** Added `broadcast_scalar_vec16_b<1|2|4|8>` (`uint4` 16-byte coalesced stores, zero coordinate division) for `Rank == 1 && Strides[0] == 0`.
+   - **Impact on B (`f:[] -> [N]` device-only):** `N = 16M (64 MiB)` dropped **`38.3 → 25.5 µs`** (**1.50× faster**, **1.96× faster than `xla:cuda`'s `50.0 µs`**), and `N = 4M (16 MiB)` dropped **`14.9 → 11.6 µs`** (**2.37× faster than `xla:cuda`'s `27.5 µs`**).
+
+#### 3. Full Comparison Across `N`: Functions A, B, C1, and C2 (`Float32`, Median Latency)
+
+Functions benchmarked:
+- **A (`f:[N] -> []`):** `ReduceMean(x)` (`ReduceSum` + `MulScalar`), **including H2D and D2H every step** *(plus device-only `[A Dev]` reference)*.
+- **B (`f:[] -> [N]`):** `BroadcastInDim(x, [N])`, **including H2D and D2H every step** *(plus device-only `[B Dev]` reference; note at `N=1`, `[] -> [1]` is a `0.88 µs` zero-copy view!)*.
+- **C1 (`f:[N] -> [N]`, donated, H2D + D2H):** `x - ReduceMean(x)` with `x` donated, **including H2D and D2H every step**.
+- **C2 (`f:[N] -> [N]`, donated, on-device):** `x - ReduceMean(x)` chaining donated `buf = exec(buf)` on GPU **without ever bringing to host**.
+
+##### Raw `compute.Backend` (`cuda` vs `cuda:nograph` vs `xla:cuda` vs `"go"` CPU)
+
+| `N` (`Float32` Bytes) | **A** `cuda` / `xla` / `go` *(H2D+Exec+D2H)* | **A** *(Dev-Only)* `cuda` / `xla` | **B** `cuda` / `xla` / `go` *(H2D+Exec+D2H)* | **B** *(Dev-Only)* `cuda` / `xla` | **C1** `cuda` / `xla` / `go` *(H2D+Exec+D2H)* | **C2** `cuda` / `nograph` / `xla` / `go` *(On-Device Donated)* |
+|---|---:|---:|---:|---:|---:|---:|
+| **`1` (`4 B`)** | **`19.4`** / `89.7` / `1.06 µs` | **`9.17`** / `61.6 µs` | **`11.4`** / `91.1` / `0.62 µs` | **`0.88`** / `13.8 µs` | **`17.6`** / `93.6` / `1.25 µs` | **`7.73`** / `9.62` / `15.7` / `1.13 µs` |
+| **`64` (`256 B`)** | **`19.6`** / `88.0` / `1.17 µs` | **`9.17`** / `65.3 µs` | **`17.6`** / `97.7` / `0.64 µs` | **`6.97`** / `13.3 µs` | **`17.9`** / `89.8` / `1.28 µs` | **`7.73`** / `9.56` / `15.6` / `1.15 µs` |
+| **`1,024` (`4 KiB`)** | **`20.2`** / `90.6` / `1.33 µs` | **`8.43`** / `54.5 µs` | **`17.8`** / `87.2` / `0.85 µs` | **`6.98`** / `13.2 µs` | **`18.5`** / `96.3` / `1.47 µs` | **`7.20`** / `10.8` / `15.8` / `1.17 µs` |
+| **`16,384` (`64 KiB`)** | **`28.0`** / `103` / `3.06 µs` | **`9.29`** / `56.9 µs` | **`21.2`** / `94.9` / `2.43 µs` | **`7.06`** / `13.7 µs` | **`30.7`** / `102` / `3.88 µs` | **`7.29`** / `10.6` / `18.4` / `1.74 µs` |
+| **`65,536` (`256 KiB`)** | **`33.7`** / `103` / `7.00 µs` | **`9.43`** / `53.0 µs` | **`32.1`** / `107` / `8.18 µs` | **`7.06`** / `26.7 µs` | **`46.9`** / `119` / `15.0 µs` | **`7.36`** / `10.7` / `16.1` / `3.31 µs` |
+| **`262,144` (`1 MiB`)** | **`73.6`** / `157` / `66.4 µs` | **`9.84`** / `34.8 µs` | **`75.0`** / `125` / `57.2 µs` | **`7.20`** / `14.5 µs` | **`137`** / `235` / `110 µs` | **`7.73`** / `10.4` / `21.9` / `14.9 µs` |
+| **`1,048,576` (`4 MiB`)** | **`181`** / `368` / `269 µs` | **`9.83`** / `18.8 µs` | **`241`** / `270` / `221 µs` | **`8.18`** / `27.6 µs` | **`418`** / `542` / `478 µs` | **`9.25`** / `11.9` / `28.3` / `63.1 µs` |
+| **`4,194,304` (`16 MiB`)** | **`611`** / `1142` / `1353 µs` | **`12.2`** / `28.7 µs` | `893` / **`749`** / `1479 µs` | **`11.6`** / `27.5 µs` | **`1560`** / `1897` / `2494 µs` | **`15.6`** / `16.7` / `39.6` / `210 µs` |
+| **`16,777,216` (`64 MiB`)** | **`2543`** / `3604` / `6108 µs` | **`20.5`** / `37.6 µs` | **`3485`** / `4450` / `7440 µs` | **`25.5`** / `50.0 µs` | **`6048`** / `8606` / `11223 µs` | **`42.8`** / `43.4` / `80.5` / `2725 µs` |
+
+##### High-Level GoMLX (`graph.Exec` + `tensors.Tensor` — `cuda` vs `xla:cuda`)
+
+| `N` (`Float32` Bytes) | **A** (`cuda` / `xla:cuda`) | **B** (`cuda` / `xla:cuda`) | **C1** (`cuda` / `xla:cuda`) | **C2** (`cuda` / `xla:cuda`) |
+|---|---:|---:|---:|---:|
+| **`1` (`4 B`)** | **`20.3 µs`** / `92.2 µs` (**4.5×**) | **`11.7 µs`** / `86.1 µs` (**7.4×**) | **`18.1 µs`** / `81.0 µs` (**4.5×**) | **`7.38 µs`** / `19.7 µs` (**2.7×**) |
+| **`1,024` (`4 KiB`)** | **`20.3 µs`** / `88.9 µs` (**4.4×**) | **`18.6 µs`** / `86.7 µs` (**4.7×**) | **`19.1 µs`** / `88.5 µs` (**4.6×**) | **`7.63 µs`** / `18.9 µs` (**2.5×**) |
+| **`65,536` (`256 KiB`)** | **`33.9 µs`** / `107 µs` (**3.2×**) | **`39.8 µs`** / `105 µs` (**2.6×**) | **`53.0 µs`** / `134 µs` (**2.5×**) | **`7.73 µs`** / `19.3 µs` (**2.5×**) |
+| **`262,144` (`1 MiB`)** | **`74.5 µs`** / `162 µs` (**2.2×**) | **`104 µs`** / `154 µs` (**1.5×**) | **`167 µs`** / `260 µs` (**1.6×**) | **`7.92 µs`** / `17.5 µs` (**2.2×**) |
+| **`1,048,576` (`4 MiB`)** | **`181 µs`** / `360 µs` (**2.0×**) | **`323 µs`** / `342 µs` (**1.06×**) | **`500 µs`** / `727 µs` (**1.45×**) | **`9.50 µs`** / `34.3 µs` (**3.6×**) |
+| **`4,194,304` (`16 MiB`)** | **`612 µs`** / `1155 µs` (**1.9×**) | **`1209 µs`** / `1587 µs` (**1.31×**) | **`1799 µs`** / `2653 µs` (**1.47×**) | **`15.8 µs`** / `42.3 µs` (**2.7×**) |
+| **`16,777,216` (`64 MiB`)** | **`2526 µs`** / `3568 µs` (**1.41×**) | **`4740 µs`** / `6515 µs` (**1.37×**) | **`8100 µs`** / `10242 µs` (**1.26×**) | **`42.6 µs`** / `82.3 µs` (**1.93×**) |
+
+#### 4. Architectural Insights from the Minimal-Graph Study
+
+1. **PCIe Transfer Dominates Roundtrip Tasks (`A`, `B`, `C1`) Above `64 KiB`:**
+   - At `N = 16M` (`64 MiB`), pure GPU compute takes only **`20.5 µs` (`A`)**, **`25.5 µs` (`B`)**, and **`42.8 µs` (`C2`)**, whereas pageable host↔GPU transfers take **`~2.5 ms` (`H2D`, `~26.8 GB/s`)** and **`~3.45 ms` (`D2H`, `~19.4 GB/s`)** — **98–99% of total wall time** (`C1 = 6.05 ms` vs `C2 = 42.8 µs`, a **141× speedup** from keeping donated state on device!).
+   - Both `"cuda"` and `"xla:cuda"` hit the same `~19–27 GB/s` pageable-memory ceiling because standard Go slices live on the pageable heap, requiring the CUDA driver to stage through internal pinned bounce buffers during DMA.
+2. **CPU (`"go"`) vs. GPU (`"cuda"`) Crossover Points:**
+   - **When tensors stay on device (`C2`):** `"cuda"` beats `"go"` CPU starting around **`N ≈ 128K–256K` (`512 KiB – 1 MiB`)** (`7.73 µs` vs `14.9 µs` at `1 MiB`), reaching **6.8× faster at `4 MiB`** and **64× faster at `64 MiB`** (`42.8 µs` vs `2,725 µs`).
+   - **When paying H2D + D2H every step (`A`, `B`, `C1`):** Because a trivial 1-pass op does almost zero arithmetic per byte transferred over PCIe, `"cuda"` only crosses `"go"` CPU around **`N ≈ 1M` (`4 MiB`)** (`A`: `181` vs `269 µs`; `C1`: `418` vs `478 µs`), reaching **1.9×–2.4× faster at `64 MiB`**. For tiny single-op arrays (`N <= 64K`) that start and end on CPU, staying on `"go"` (`1–15 µs`) avoids the `~16 µs` PCIe roundtrip floor.
+3. **GoMLX `graph.Exec` + `tensors.Tensor` Wrapper Overhead:**
+   - For device-resident execution (`C2`) and scalar-output graphs (`A`), `graph.Exec` + `tensors.Tensor` adds only **`~0.2–0.9 µs`** over raw `compute.Executable.Execute` (`7.38–7.63 µs` vs `7.20–7.73 µs`).
+   - For large tensor D2H (`B` and `C1` at `16–64 MiB`), calling `outTensor.ConstFlatData(...)` on a newly returned output `Tensor` allocates and zero-fills a fresh `[]float32` on the Go heap (`~1.2–2.0 ms` at `64 MiB` on both `cuda` and `xla:cuda`) before `Buffer.ToFlatData` DMA-overwrites it; callers transferring large outputs repeatedly in a tight loop can avoid this heap allocation at the `compute.Buffer.ToFlatData(reusedSlice)` layer.

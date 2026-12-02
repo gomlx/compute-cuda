@@ -1,3 +1,11 @@
+## Next
+
+- 2026-12-02:
+  - **Broadcasted Binary/Ternary In-Place Buffer Reuse & 128-Bit Scalar-Broadcast Fill (`executable.go`, `exec_shape.go`, `kernels/gomlx/shape.cu`, `cudagraph_test.go`, `docs/Optimizations.md`):**
+    - Enabled zero-alloc in-place input reuse (`tryReuseInputLocked`) on `Binary`, `Where`, and `Clamp` operations whenever a candidate operand's shape matches `outShape` even if sibling operands are broadcasted (e.g., `Sub(x, ReduceMean(x))`), eliminating redundant CUDA Graph arena output buffers and `MemcpyDtoDAsync` copies on donated inputs (`C2` device-resident `x - mean(x)` at `64 MiB` **`109 → 42.8 µs`**, **2.55× faster**, `highWater` `64 MiB → 512 B`; small-`N` **`10.2 → 7.2 µs`**).
+    - Added 128-bit `uint4` scalar-broadcast fill kernels (`broadcast_scalar_vec16_b<1|2|4|8>`) when strided copies collapse to `Rank=1, Stride=0`, cutting `64 MiB` `BroadcastInDim` kernel time **`38.3 → 25.5 µs`** (**1.50× faster**).
+    - Documented minimal-graph execution & H2D/D2H latency analysis (`cuda` vs `cuda:nograph` vs `xla:cuda` vs `go`) in `docs/Optimizations.md` (Follow-Up 8) and added unit tests (`TestCUDAGraphDonatedBroadcastBinaryInPlace`, `TestVectorizedScalarBroadcastAllWidths`).
+
 ## v0.1.1 - 2026-12-01
 
 ## v0.1.0 - 2026-12-01

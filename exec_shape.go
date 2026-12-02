@@ -202,6 +202,21 @@ func collapseAndVectorizeStridedSpec(
 	return out, n, elemBytes
 }
 
+func broadcastScalarVecKernelName(elemBytes int) (string, bool) {
+	switch elemBytes {
+	case 1:
+		return "broadcast_scalar_vec16_b1", true
+	case 2:
+		return "broadcast_scalar_vec16_b2", true
+	case 4:
+		return "broadcast_scalar_vec16_b4", true
+	case 8:
+		return "broadcast_scalar_vec16_b8", true
+	default:
+		return "", false
+	}
+}
+
 func (e *Executable) launchStridedKernelInContext(kernelPrefix string, in, out *Buffer, n uint64, spec ptx.StridedCopySpec, stream driver.Stream) error {
 	if n == 0 {
 		return nil
@@ -215,6 +230,28 @@ func (e *Executable) launchStridedKernelInContext(kernelPrefix string, in, out *
 		return err
 	}
 	spec, n, elemBytes := collapseAndVectorizeStridedSpec(spec, n, out.shape.DType.Size(), inPtr, outPtr)
+	if kernelPrefix == "strided_copy" && spec.Rank == 1 && spec.Strides[0] == 0 && uint64(outPtr)%16 == 0 {
+		totalBytes := n * uint64(elemBytes)
+		if totalBytes >= 16 && totalBytes%16 == 0 {
+			if vecKName, ok := broadcastScalarVecKernelName(elemBytes); ok {
+				fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, vecKName)
+				if err != nil {
+					return err
+				}
+				nVecs := totalBytes / 16
+				ka := arena.GetKernelArgs()
+				defer arena.PutKernelArgs(ka)
+				ka.PushUint64(uint64(inPtr))
+				ka.PushInt64(spec.BaseOffset)
+				ka.PushUint64(uint64(outPtr))
+				ka.PushUint64(nVecs)
+				grid := ptx.Grid1D(nVecs, ptx.DefaultBlockSize)
+				err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				return err
+			}
+		}
+	}
 	var kname string
 	if kernelPrefix == "strided_copy" {
 		kname = stridedCopyKernelName(elemBytes)

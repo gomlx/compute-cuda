@@ -83,6 +83,37 @@ DEFINE_STRIDED_KERNELS(4, uint32_t)
 DEFINE_STRIDED_KERNELS(8, uint64_t)
 DEFINE_STRIDED_KERNELS(16, double2)
 
+// 128-bit vectorized scalar-broadcast fill kernels (used when all output axes collapse to stride 0).
+extern "C" __global__ void broadcast_scalar_vec16_b1(const uint8_t* in, int64_t base_off, uint4* out, uint64_t n_vecs) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vecs) return;
+    uint32_t v = static_cast<uint32_t>(in[base_off]);
+    uint32_t p = v | (v << 8) | (v << 16) | (v << 24);
+    out[i] = make_uint4(p, p, p, p);
+}
+
+extern "C" __global__ void broadcast_scalar_vec16_b2(const uint16_t* in, int64_t base_off, uint4* out, uint64_t n_vecs) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vecs) return;
+    uint32_t v = static_cast<uint32_t>(in[base_off]);
+    uint32_t p = v | (v << 16);
+    out[i] = make_uint4(p, p, p, p);
+}
+
+extern "C" __global__ void broadcast_scalar_vec16_b4(const uint32_t* in, int64_t base_off, uint4* out, uint64_t n_vecs) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vecs) return;
+    uint32_t p = in[base_off];
+    out[i] = make_uint4(p, p, p, p);
+}
+
+extern "C" __global__ void broadcast_scalar_vec16_b8(const uint2* in, int64_t base_off, uint4* out, uint64_t n_vecs) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vecs) return;
+    uint2 p = in[base_off];
+    out[i] = make_uint4(p.x, p.y, p.x, p.y);
+}
+
 // ============================================================================
 // 2. Pad (edge, interior, and negative cropping)
 // ============================================================================

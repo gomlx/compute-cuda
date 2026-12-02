@@ -439,10 +439,7 @@ func (e *Executable) execFuncInContextWithProf(
 			if outShape.IsScalar() && outShape.DType.IsInt() && inBufs[0].hasHostScalarInt && inBufs[1].hasHostScalarInt {
 				hostScalarVal, hasHostScalar = evalHostScalarIntBinary(node.opType, outShape.DType, inBufs[0].hostScalarInt, inBufs[1].hostScalarInt)
 			}
-			var outBuf *Buffer
-			if inBufs[0].shape.EqualDimensions(inBufs[1].shape) && inBufs[0].shape.DType == outShape.DType {
-				outBuf = tryReuseInputLocked(step, outShape, node.inputs[0], node.inputs[1])
-			}
+			outBuf := tryReuseInputLocked(step, outShape, node.inputs[0], node.inputs[1])
 			lhsBuf := nodeBufs[node.inputs[0].id]
 			rhsBuf := nodeBufs[node.inputs[1].id]
 			if outBuf == nil {
@@ -482,10 +479,7 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			var outBuf *Buffer
-			if inBufs[0].shape.EqualDimensions(outShape) && inBufs[1].shape.EqualDimensions(outShape) && inBufs[2].shape.EqualDimensions(outShape) {
-				outBuf = tryReuseInputLocked(step, outShape, node.inputs[1], node.inputs[2])
-			}
+			outBuf := tryReuseInputLocked(step, outShape, node.inputs[1], node.inputs[2])
 			cBuf := nodeBufs[node.inputs[0].id]
 			tBuf := nodeBufs[node.inputs[1].id]
 			fBuf := nodeBufs[node.inputs[2].id]
@@ -517,10 +511,7 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			var outBuf *Buffer
-			if inBufs[0].shape.EqualDimensions(outShape) && inBufs[1].shape.EqualDimensions(outShape) && inBufs[2].shape.EqualDimensions(outShape) {
-				outBuf = tryReuseInputLocked(step, outShape, node.inputs[1], node.inputs[0], node.inputs[2])
-			}
+			outBuf := tryReuseInputLocked(step, outShape, node.inputs[1], node.inputs[0], node.inputs[2])
 			minBuf := nodeBufs[node.inputs[0].id]
 			xBuf := nodeBufs[node.inputs[1].id]
 			maxBuf := nodeBufs[node.inputs[2].id]

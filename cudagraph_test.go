@@ -598,3 +598,206 @@ func TestCUDAGraphMultiStreamForkJoin(t *testing.T) {
 		t.Errorf("expected multi-stream CUDA Graph to be captured and cached, got %d", n)
 	}
 }
+
+func TestCUDAGraphDonatedBroadcastBinaryInPlace(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1")
+	defer b.Finalize()
+	if !b.api.HasGraphAPI() {
+		t.Skip("CUDA Graph API unavailable")
+	}
+
+	const N = 4096
+	vecShape := shapes.Make(dtypes.Float32, N)
+	builder := b.Builder("center_donated")
+	f := builder.Main()
+	x, _ := f.Parameter("x", vecShape, nil)
+	sum, _ := f.ReduceSum(x, 0)
+	invN, _ := f.Constant([]float32{1.0 / float32(N)})
+	mean, _ := f.Mul(sum, invN)
+	bcast, _ := f.BroadcastInDim(mean, vecShape, nil)
+	out, _ := f.Sub(x, bcast)
+	_ = f.Return([]compute.Value{out}, nil)
+
+	execRaw, err := builder.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %+v", err)
+	}
+	exec := execRaw.(*Executable)
+	defer exec.Finalize()
+
+	inData := make([]float32, N)
+	var sumWant float64
+	for i := range inData {
+		inData[i] = float32((i%19)-9)*0.25 + 3.5
+		sumWant += float64(inData[i])
+	}
+	meanWant := float32(sumWant / N)
+
+	curBuf, err := b.BufferFromFlatData(0, inData, vecShape)
+	if err != nil {
+		t.Fatalf("BufferFromFlatData: %+v", err)
+	}
+	defer func() {
+		if curBuf != nil {
+			_ = curBuf.Finalize()
+		}
+	}()
+
+	origPtr, err := curBuf.(*Buffer).devicePtrLocked()
+	if err != nil {
+		t.Fatalf("devicePtrLocked: %+v", err)
+	}
+
+	for step := range 4 {
+		outs, err := exec.Execute([]compute.Buffer{curBuf}, []bool{true}, 0)
+		if err != nil {
+			t.Fatalf("step %d Execute: %+v", step, err)
+		}
+		curBuf = outs[0]
+		gotPtr, err := curBuf.(*Buffer).devicePtrLocked()
+		if err != nil {
+			t.Fatalf("step %d devicePtrLocked: %+v", step, err)
+		}
+		if gotPtr != origPtr {
+			t.Errorf("step %d: expected donated buffer pointer %x to be reused in-place, got %x", step, origPtr, gotPtr)
+		}
+	}
+
+	entry := firstCachedGraphEntry(exec)
+	if entry == nil {
+		t.Fatalf("expected captured CUDA Graph entry")
+	}
+	if len(entry.outputSources) != 1 || entry.outputSources[0].kind != outSourceDonatedInput {
+		t.Errorf("expected outSourceDonatedInput, got %+v", entry.outputSources)
+	}
+	if entry.neededArenaBytes > 4096 {
+		t.Errorf("expected tiny arena highWater (<= 4 KiB for scalar intermediates), got %d bytes", entry.neededArenaBytes)
+	}
+
+	got := make([]float32, N)
+	if err := curBuf.ToFlatData(got); err != nil {
+		t.Fatalf("ToFlatData: %+v", err)
+	}
+	for i := range got {
+		want := inData[i] - meanWant
+		if math.Abs(float64(got[i]-want)) > 1e-4 {
+			t.Fatalf("mismatch at %d: got=%v want=%v", i, got[i], want)
+		}
+	}
+}
+
+func TestVectorizedScalarBroadcastAllWidths(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "nograph,streams=1")
+	defer b.Finalize()
+
+	for _, n := range []int{128, 131} {
+		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
+			// b1: Uint8
+			{
+				builder := b.Builder("bcast_u8")
+				f := builder.Main()
+				x, _ := f.Parameter("x", shapes.Make(dtypes.Uint8), nil)
+				y, _ := f.BroadcastInDim(x, shapes.Make(dtypes.Uint8, n), nil)
+				_ = f.Return([]compute.Value{y}, nil)
+				exec, err := builder.Compile()
+				if err != nil {
+					t.Fatalf("Compile u8: %+v", err)
+				}
+				inBuf, _ := b.BufferFromFlatData(0, []uint8{0xAB}, shapes.Make(dtypes.Uint8))
+				outs, err := exec.Execute([]compute.Buffer{inBuf}, []bool{true}, 0)
+				if err != nil {
+					t.Fatalf("Execute u8: %+v", err)
+				}
+				got := make([]uint8, n)
+				_ = outs[0].ToFlatData(got)
+				_ = outs[0].Finalize()
+				exec.Finalize()
+				for i, v := range got {
+					if v != 0xAB {
+						t.Fatalf("u8[%d] = 0x%x, want 0xAB", i, v)
+					}
+				}
+			}
+			// b2: Int16 (via Slice with BaseOffset > 0 + BroadcastInDim)
+			{
+				builder := b.Builder("bcast_i16")
+				f := builder.Main()
+				x, _ := f.Parameter("x", shapes.Make(dtypes.Int16, 3), nil)
+				sl, _ := f.Slice(x, []int{2}, []int{3}, []int{1})
+				y, _ := f.BroadcastInDim(sl, shapes.Make(dtypes.Int16, 2, n), []int{0})
+				_ = f.Return([]compute.Value{y}, nil)
+				exec, err := builder.Compile()
+				if err != nil {
+					t.Fatalf("Compile i16: %+v", err)
+				}
+				inBuf, _ := b.BufferFromFlatData(0, []int16{11, 22, -12345}, shapes.Make(dtypes.Int16, 3))
+				outs, err := exec.Execute([]compute.Buffer{inBuf}, []bool{true}, 0)
+				if err != nil {
+					t.Fatalf("Execute i16: %+v", err)
+				}
+				got := make([]int16, 2*n)
+				_ = outs[0].ToFlatData(got)
+				_ = outs[0].Finalize()
+				exec.Finalize()
+				for i, v := range got {
+					if v != -12345 {
+						t.Fatalf("i16[%d] = %d, want -12345", i, v)
+					}
+				}
+			}
+			// b4: Float32
+			{
+				builder := b.Builder("bcast_f32")
+				f := builder.Main()
+				x, _ := f.Parameter("x", shapes.Make(dtypes.Float32), nil)
+				y, _ := f.BroadcastInDim(x, shapes.Make(dtypes.Float32, n), nil)
+				_ = f.Return([]compute.Value{y}, nil)
+				exec, err := builder.Compile()
+				if err != nil {
+					t.Fatalf("Compile f32: %+v", err)
+				}
+				inBuf, _ := b.BufferFromFlatData(0, []float32{-3.75}, shapes.Make(dtypes.Float32))
+				outs, err := exec.Execute([]compute.Buffer{inBuf}, []bool{true}, 0)
+				if err != nil {
+					t.Fatalf("Execute f32: %+v", err)
+				}
+				got := make([]float32, n)
+				_ = outs[0].ToFlatData(got)
+				_ = outs[0].Finalize()
+				exec.Finalize()
+				for i, v := range got {
+					if v != -3.75 {
+						t.Fatalf("f32[%d] = %v, want -3.75", i, v)
+					}
+				}
+			}
+			// b8: Int64
+			{
+				builder := b.Builder("bcast_i64")
+				f := builder.Main()
+				x, _ := f.Parameter("x", shapes.Make(dtypes.Int64), nil)
+				y, _ := f.BroadcastInDim(x, shapes.Make(dtypes.Int64, n), nil)
+				_ = f.Return([]compute.Value{y}, nil)
+				exec, err := builder.Compile()
+				if err != nil {
+					t.Fatalf("Compile i64: %+v", err)
+				}
+				const want int64 = 0x123456789ABCDEF0
+				inBuf, _ := b.BufferFromFlatData(0, []int64{want}, shapes.Make(dtypes.Int64))
+				outs, err := exec.Execute([]compute.Buffer{inBuf}, []bool{true}, 0)
+				if err != nil {
+					t.Fatalf("Execute i64: %+v", err)
+				}
+				got := make([]int64, n)
+				_ = outs[0].ToFlatData(got)
+				_ = outs[0].Finalize()
+				exec.Finalize()
+				for i, v := range got {
+					if v != want {
+						t.Fatalf("i64[%d] = 0x%x, want 0x%x", i, v, want)
+					}
+				}
+			}
+		})
+	}
+}
