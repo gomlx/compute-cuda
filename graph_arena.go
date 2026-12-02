@@ -238,6 +238,9 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		if _, skipped := cf.elemVMSkipped[step]; skipped {
 			continue
 		}
+		if _, skipped := cf.multiSliceSkipped[step]; skipped {
+			continue
+		}
 		switch node.opType {
 		case compute.OpTypeParameter, compute.OpTypeConstant, compute.OpTypeBitcast,
 			compute.OpTypeIdentity, compute.OpTypeReshape, compute.OpTypeDynamicReshape,
@@ -293,6 +296,14 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 					nodeBytes[id] = b
 					sumOut += b
 				}
+			}
+			live += sumOut - nodeBytes[step]
+		} else if msSpec, ok := cf.fusedMultiSlice[step]; ok {
+			var sumOut uintptr
+			for _, id := range msSpec.outIDs {
+				b := resolveBytes(cf.nodes[id].shape)
+				nodeBytes[id] = b
+				sumOut += b
 			}
 			live += sumOut - nodeBytes[step]
 		} else if node.opType == compute.OpTypeFusedQuantizedDense && len(node.inputs) >= 2 {

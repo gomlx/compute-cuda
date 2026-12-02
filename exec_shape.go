@@ -380,24 +380,116 @@ func (e *Executable) execConcatenateInContext(node *irNode, inBufs []*Buffer, ou
 		return nil
 	}
 	axis := node.data.(concatParams).axis
-	outStrides := ptx.RowMajorStrides(out.shape.Dimensions)
+	dims := out.shape.Dimensions
+	outer := uint64(1)
+	for d := range axis {
+		outer *= uint64(dims[d])
+	}
+	inner := uint64(1)
+	for d := axis + 1; d < rank; d++ {
+		inner *= uint64(dims[d])
+	}
+	outRowElems := uint64(dims[axis]) * inner
 
-	axisOffset := int64(0)
-	for _, inBuf := range inBufs {
-		n := uint64(inBuf.shape.Size())
-		if n > 0 {
-			var spec ptx.StridedCopySpec
-			spec.Rank = uint32(rank)
-			spec.BaseOffset = axisOffset * int64(outStrides[axis])
-			for i := range rank {
-				spec.Dims[i] = uint64(inBuf.shape.Dimensions[i])
-				spec.Strides[i] = int64(outStrides[i])
+	// Collect non-empty operands.
+	nonEmpty := make([]*Buffer, 0, len(inBufs))
+	for _, ib := range inBufs {
+		if ib.shape.Size() > 0 {
+			nonEmpty = append(nonEmpty, ib)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return nil
+	}
+	if len(nonEmpty) == 1 {
+		return e.execCopyBytesInContext(nonEmpty[0], out, stream)
+	}
+
+	outPtr, err := out.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	elemBytes := out.shape.DType.Size()
+
+	// Dispatch in chunks of up to ptx.ConcatMultiMaxInputs (24) inputs per kernel launch,
+	// with automatic alignment-safe 16/8/4-byte vectorization across all 15 GoMLX dtypes.
+	var chunkBaseCol uint64
+	for startIdx := 0; startIdx < len(nonEmpty); startIdx += ptx.ConcatMultiMaxInputs {
+		endIdx := min(startIdx+ptx.ConcatMultiMaxInputs, len(nonEmpty))
+		chunkLen := endIdx - startIdx
+
+		var ptrs [ptx.ConcatMultiMaxInputs]driver.DevicePtr
+		var colWidths [ptx.ConcatMultiMaxInputs]uint64
+		var chunkRowElems uint64
+		for k := range chunkLen {
+			ib := nonEmpty[startIdx+k]
+			p, pErr := ib.devicePtrLocked()
+			if pErr != nil {
+				return pErr
 			}
-			if err := e.launchStridedKernelInContext("strided_write", inBuf, out, n, spec, stream); err != nil {
-				return err
+			ptrs[k] = p
+			w := uint64(ib.shape.Dimensions[axis]) * inner
+			colWidths[k] = w
+			chunkRowElems += w
+		}
+
+		vecBytes := elemBytes
+		for _, targetBytes := range [4]int{16, 8, 4, 2} {
+			if targetBytes <= elemBytes || targetBytes%elemBytes != 0 {
+				continue
+			}
+			vec := uint64(targetBytes / elemBytes)
+			if uint64(outPtr)%uint64(targetBytes) != 0 || outRowElems%vec != 0 || chunkBaseCol%vec != 0 {
+				continue
+			}
+			ok := true
+			for k := range chunkLen {
+				if uint64(ptrs[k])%uint64(targetBytes) != 0 || colWidths[k]%vec != 0 {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				vecBytes = targetBytes
+				break
 			}
 		}
-		axisOffset += int64(inBuf.shape.Dimensions[axis])
+		vec := uint64(vecBytes / elemBytes)
+
+		var kSpec ptx.ConcatMultiSpec
+		kSpec.ChunkBaseCol = chunkBaseCol / vec
+		kSpec.OutRowElems = outRowElems / vec
+		kSpec.ChunkRowElems = chunkRowElems / vec
+		kSpec.NumInputs = uint32(chunkLen)
+		var acc uint64
+		for k := range chunkLen {
+			kSpec.InPtrs[k] = uint64(ptrs[k])
+			acc += colWidths[k] / vec
+			kSpec.ColEnds[k] = acc
+		}
+		totalElems := outer * kSpec.ChunkRowElems
+
+		kname, kErr := concatMultiKernelName(vecBytes)
+		if kErr != nil {
+			return kErr
+		}
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, kname)
+		if err != nil {
+			return err
+		}
+		ka := arena.GetKernelArgs()
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(totalElems)
+		ka.PushUint64(outer)
+		arena.PushValue(ka, kSpec)
+		grid := ptx.Grid1D(totalElems, ptx.DefaultBlockSize)
+		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		arena.PutKernelArgs(ka)
+		if err != nil {
+			return err
+		}
+		chunkBaseCol += chunkRowElems
 	}
 	return nil
 }

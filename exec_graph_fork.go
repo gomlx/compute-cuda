@@ -68,6 +68,9 @@ func isForkPurePTXOp(cf *compiledFunc, node *irNode) bool {
 	if _, ok := cf.fusedMultiDense[node.id]; ok {
 		return false
 	}
+	if _, ok := cf.fusedMultiSlice[node.id]; ok {
+		return false
+	}
 	if _, ok := cf.fusedElemVM[node.id]; ok {
 		return !node.shape.IsDynamic() && node.shape.Size() > 1
 	}
@@ -126,6 +129,9 @@ func newGraphForkScheduler(b *Backend, lane *execLane, cf *compiledFunc, baseStr
 			continue
 		}
 		if _, skipped := cf.elemVMSkipped[step]; skipped {
+			continue
+		}
+		if _, skipped := cf.multiSliceSkipped[step]; skipped {
 			continue
 		}
 		isConst := node.opType == compute.OpTypeConstant || (len(cf.constHoisted) > step && cf.constHoisted[step])
@@ -345,6 +351,11 @@ func (s *graphForkScheduler) finishStep(cf *compiledFunc, node *irNode, dstIdx i
 		for _, memID := range mdSpec.memberIDs {
 			s.nodeStream[memID] = dstIdx
 			s.nodeStep[memID] = cur
+		}
+	} else if msSpec, ok := cf.fusedMultiSlice[node.id]; ok {
+		for _, outID := range msSpec.outIDs {
+			s.nodeStream[outID] = dstIdx
+			s.nodeStep[outID] = cur
 		}
 	}
 }

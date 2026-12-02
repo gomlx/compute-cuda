@@ -26,6 +26,8 @@ type compileOptState struct {
 	fusedElemVM       map[int]fusedElemVMSpec
 	fusedMultiElemVM  map[int]fusedMultiElemVMSpec
 	elemVMSkipped     map[int]int // skipped member node ID -> lead node ID
+	fusedMultiSlice   map[int]fusedMultiSliceSpec
+	multiSliceSkipped map[int]int // skipped member node ID -> lead node ID
 }
 
 // countUses counts live consumers of each node (including closure captures and function outputs).
@@ -80,6 +82,9 @@ func (s *compileOptState) pruneDead(fn *Function) {
 			mark(leadID)
 		}
 		if leadID, ok := s.elemVMSkipped[id]; ok {
+			mark(leadID)
+		}
+		if leadID, ok := s.multiSliceSkipped[id]; ok {
 			mark(leadID)
 		}
 		for _, in := range node.inputs {
@@ -716,6 +721,12 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 		if _, isSkipped := cf.elemVMSkipped[step]; isSkipped {
 			continue
 		}
+		if _, isMS := cf.fusedMultiSlice[step]; isMS {
+			continue
+		}
+		if _, isSkipped := cf.multiSliceSkipped[step]; isSkipped {
+			continue
+		}
 		if node.shape.ByteSize() > maxHoistSingleTensorBytes {
 			continue
 		}
@@ -889,6 +900,9 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 			mark(leadID)
 		}
 		if leadID, ok := cf.elemVMSkipped[id]; ok {
+			mark(leadID)
+		}
+		if leadID, ok := cf.multiSliceSkipped[id]; ok {
 			mark(leadID)
 		}
 		for _, in := range node.inputs {

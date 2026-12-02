@@ -115,6 +115,110 @@ extern "C" __global__ void broadcast_scalar_vec16_b8(const uint2* in, int64_t ba
 }
 
 // ============================================================================
+// 1b. Multi-Input Concatenate & Multi-Output Sibling Slice (All 1..16 B dtypes)
+// ============================================================================
+
+static constexpr uint32_t CONCAT_MULTI_MAX_INPUTS = 24;
+static constexpr uint32_t SLICE_MULTI_MAX_OUTPUTS = 24;
+
+// Passed by value (416 bytes, 8-byte aligned).
+struct ConcatMultiSpec {
+    uint64_t in_ptrs[CONCAT_MULTI_MAX_INPUTS];   // 192 B
+    uint64_t col_ends[CONCAT_MULTI_MAX_INPUTS];  // 192 B (exclusive prefix sum of input row widths)
+    uint64_t chunk_base_col;                     //   8 B
+    uint64_t out_row_elems;                      //   8 B
+    uint64_t chunk_row_elems;                    //   8 B
+    uint32_t num_inputs;                         //   4 B
+    uint32_t _pad;                               //   4 B
+};
+static_assert(sizeof(ConcatMultiSpec) == 416, "ConcatMultiSpec size must match Go ptx.ConcatMultiSpec");
+
+// Passed by value (608 bytes, 8-byte aligned).
+struct SliceMultiSpec {
+    uint64_t out_ptrs[SLICE_MULTI_MAX_OUTPUTS];       // 192 B
+    uint64_t src_col_starts[SLICE_MULTI_MAX_OUTPUTS]; // 192 B (starting col in src row)
+    uint64_t out_col_ends[SLICE_MULTI_MAX_OUTPUTS];   // 192 B (exclusive prefix sum of output row widths)
+    uint64_t src_row_elems;                           //   8 B
+    uint64_t total_out_row_elems;                     //   8 B
+    uint64_t outer;                                   //   8 B
+    uint32_t num_outputs;                             //   4 B
+    uint32_t _pad;                                    //   4 B
+};
+static_assert(sizeof(SliceMultiSpec) == 608, "SliceMultiSpec size must match Go ptx.SliceMultiSpec");
+
+#define DEFINE_MULTI_CONCAT_SPLIT_KERNELS(BYTES, T)                                                              \
+    extern "C" __global__ void concat_multi_b##BYTES(                                                            \
+        T* __restrict__ out, uint64_t total_elems, uint64_t outer, ConcatMultiSpec spec) {                       \
+        uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                               \
+        if (i >= total_elems) return;                                                                            \
+        uint64_t row, col;                                                                                       \
+        if (outer == 1ULL) {                                                                                     \
+            row = 0ULL;                                                                                          \
+            col = i;                                                                                             \
+        } else if (i <= 0xFFFFFFFFULL && spec.chunk_row_elems <= 0xFFFFFFFFULL) {                                \
+            uint32_t w = static_cast<uint32_t>(spec.chunk_row_elems);                                            \
+            uint32_t u = static_cast<uint32_t>(i);                                                               \
+            row = static_cast<uint64_t>(u / w);                                                                  \
+            col = static_cast<uint64_t>(u % w);                                                                  \
+        } else {                                                                                                 \
+            row = i / spec.chunk_row_elems;                                                                      \
+            col = i % spec.chunk_row_elems;                                                                      \
+        }                                                                                                        \
+        uint32_t lo = 0U, hi = spec.num_inputs;                                                                  \
+        while (lo < hi) {                                                                                        \
+            uint32_t mid = (lo + hi) >> 1;                                                                       \
+            if (col < spec.col_ends[mid]) {                                                                      \
+                hi = mid;                                                                                        \
+            } else {                                                                                             \
+                lo = mid + 1U;                                                                                   \
+            }                                                                                                    \
+        }                                                                                                        \
+        uint64_t prev_end = (lo == 0U) ? 0ULL : spec.col_ends[lo - 1U];                                          \
+        uint64_t in_w = spec.col_ends[lo] - prev_end;                                                            \
+        uint64_t local_col = col - prev_end;                                                                     \
+        const T* src = reinterpret_cast<const T*>(spec.in_ptrs[lo]);                                             \
+        out[row * spec.out_row_elems + spec.chunk_base_col + col] = src[row * in_w + local_col];                 \
+    }                                                                                                            \
+    extern "C" __global__ void split_multi_b##BYTES(                                                             \
+        const T* __restrict__ src, uint64_t total_elems, SliceMultiSpec spec) {                                  \
+        uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                               \
+        if (i >= total_elems) return;                                                                            \
+        uint64_t row, col;                                                                                       \
+        if (spec.outer == 1ULL) {                                                                                \
+            row = 0ULL;                                                                                          \
+            col = i;                                                                                             \
+        } else if (i <= 0xFFFFFFFFULL && spec.total_out_row_elems <= 0xFFFFFFFFULL) {                            \
+            uint32_t w = static_cast<uint32_t>(spec.total_out_row_elems);                                        \
+            uint32_t u = static_cast<uint32_t>(i);                                                               \
+            row = static_cast<uint64_t>(u / w);                                                                  \
+            col = static_cast<uint64_t>(u % w);                                                                  \
+        } else {                                                                                                 \
+            row = i / spec.total_out_row_elems;                                                                  \
+            col = i % spec.total_out_row_elems;                                                                  \
+        }                                                                                                        \
+        uint32_t lo = 0U, hi = spec.num_outputs;                                                                 \
+        while (lo < hi) {                                                                                        \
+            uint32_t mid = (lo + hi) >> 1;                                                                       \
+            if (col < spec.out_col_ends[mid]) {                                                                  \
+                hi = mid;                                                                                        \
+            } else {                                                                                             \
+                lo = mid + 1U;                                                                                   \
+            }                                                                                                    \
+        }                                                                                                        \
+        uint64_t prev_end = (lo == 0U) ? 0ULL : spec.out_col_ends[lo - 1U];                                      \
+        uint64_t out_w = spec.out_col_ends[lo] - prev_end;                                                       \
+        uint64_t local_col = col - prev_end;                                                                     \
+        T* dst = reinterpret_cast<T*>(spec.out_ptrs[lo]);                                                        \
+        dst[row * out_w + local_col] = src[row * spec.src_row_elems + spec.src_col_starts[lo] + local_col];      \
+    }
+
+DEFINE_MULTI_CONCAT_SPLIT_KERNELS(1, uint8_t)
+DEFINE_MULTI_CONCAT_SPLIT_KERNELS(2, uint16_t)
+DEFINE_MULTI_CONCAT_SPLIT_KERNELS(4, uint32_t)
+DEFINE_MULTI_CONCAT_SPLIT_KERNELS(8, uint64_t)
+DEFINE_MULTI_CONCAT_SPLIT_KERNELS(16, double2)
+
+// ============================================================================
 // 2. Pad (edge, interior, and negative cropping)
 // ============================================================================
 

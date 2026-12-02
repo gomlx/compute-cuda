@@ -562,3 +562,32 @@ Investigating why `adult/demo -set=kan=true` scaled poorly with batch size (`540
 | **`adult/demo` FNN `BS=128` (`model.Exec` donated)** | `286 µs` | **`267.0 µs`** (**-19 µs**) | `~318 µs` | Full `adult/demo` `287.7 µs` |
 
 *(Remaining KAN gap vs `xla:cuda`: `46` `Slice`s + `17` `Concatenate`s (`45` `strided_write` launches) + `10` `Pad`s + `16` `Transpose`s, plus `[B*69, 23]` Cox-de Boor B-spline intermediate round-trips across 7 `ElemVM`s and 8 `ElemVM → ReduceSum` pairs — next natural wins are `concat_multi` + `FuseSiblingSlices` and/or fused `ElemVM → trailing ReduceSum`.)*
+
+---
+
+### Follow-Up 11: Multi-Input `Concatenate` (`concat_multi`) & Compile-Time `FuseSiblingSlices` (`split_multi`) Across All 15 GoMLX DTypes (2026-12-02)
+
+#### Problem
+Every `Concatenate` previously issued `K` separate `strided_write` kernels (one per operand), and sibling `Slice` operations reading the same source tensor along the same axis (e.g., splitting a batch of categorical/numerical features, splitting concatenated gradients in `ConcatenateVJP`, or overlapping KAN B-spline windows `0:22` / `1:23`) each launched a separate `strided_copy` kernel. On UCI Adult KAN (`BS=128`), `Slice` + `Concatenate` alone accounted for **46 + 45 = 91** kernel launches per training step (and **26 + 33 = 59** on FNN).
+
+#### Implementation
+Because `Concatenate` and `Slice` are pure byte-copying operations, **all 15 GoMLX dtypes** map to just **5 element byte widths** (`1, 2, 4, 8, 16` bytes: `Bool/Int8/Uint8`, `Float16/BFloat16/Int16/Uint16`, `Float32/Int32/Uint32`, `Float64/Int64/Uint64/Complex64`, `Complex128`):
+1. **`concat_multi_b<1|2|4|8|16>` (`kernels/gomlx/shape.cu`, `internal/ptx/shape_specs.go`, `exec_shape.go`):**
+   - Single-kernel multi-input `Concatenate` handling up to `ptx.ConcatMultiMaxInputs = 24` inputs per launch via by-value `ptx.ConcatMultiSpec` (416 B), with automatic chunking for `> 24` inputs, single-non-empty-operand D2D copy fast path, `outer == 1` division-free fast path, 32-bit `u / w` fast path, and automatic alignment-safe 16/8/4/2-byte vectorization (upgrading e.g. aligned `Float32`/`Float16`/`Uint8` rows to 16-byte `double2` loads/stores). Works for both static and dynamic shapes.
+2. **`FuseSiblingSlices` compile-time IR pass & `split_multi_b<1|2|4|8|16>` (`compile_shape_opt.go`, `compile_opt.go`, `builder.go`, `graph_arena.go`, `exec_cudagraph.go`, `exec_graph_fork.go`, `executable.go`):**
+   - Priority `55` pass grouping 2+ live, non-constant, non-contiguous single-axis unit-stride sibling `Slice` nodes sharing `(srcID, sliceAxis)`.
+   - Zero-copy contiguous slices (`contiguousSliceByteOffset`) are never fused (preserving 0-kernel views).
+   - Anchored at the **earliest** sibling `leadID = outIDs[0]`: because `src.id < leadID <= outIDs[k] < consumerID`, anchoring at `outIDs[0]` is unconditionally cycle-free even when consumers (like `Gather` or `Mul`) are interleaved between sibling `Slice` nodes, and handles partitioned, gapped, and overlapping slices generically in chunks of up to `ptx.SliceMultiMaxOutputs = 24` via by-value `ptx.SliceMultiSpec` (608 B) with automatic 16/8/4/2-byte vectorization.
+
+#### Results (RTX 5090, `adult/demo`, `train_steps=2_000`)
+- On Adult KAN (`BS=128`), `Slice` kernel launches dropped from **46 → 15/step** (`-31`) and `Concatenate` launches from **45 → 17/step** (`-28`), cutting **59 kernel launches/step** and halving `Slice + Concatenate` GPU time.
+
+| Workload | Before (`27600bc`) | After (`concat_multi` + `split_multi`) | Speedup |
+| :--- | :---: | :---: | :---: |
+| Adult KAN `BS=128` (`adult/demo` median step) | `517.7 µs` (`831 steps/s`) | **`474.7 µs` (`997 steps/s`)** | **1.09×** (`-43.0 µs`) |
+| Adult KAN `BS=128` (`model.Exec` donated) | `491.0 µs` | **`447.7 µs`** | **1.10×** (`-43.3 µs`) |
+| Adult KAN `BS=1024` (`model.Exec` donated) | `822.6 µs` | **`772.8 µs`** | **1.06×** (`-49.8 µs`) |
+| Adult FNN `BS=128` (`adult/demo` median step) | `287.7–293.9 µs` | **`259.8 µs`** (`xla:cuda`: `317.7 µs`) | **1.12×** (**22% faster than `xla:cuda`**) |
+| Adult FNN `BS=128` (`model.Exec` donated) | `267.0 µs` | **`234.0 µs`** | **1.14×** (`-33.0 µs`) |
+
+Unit tests in `shape_multi_test.go` and `internal/ptx/ptx_test.go` verify all 15 GoMLX dtypes, unaligned vs. 16-byte vectorized paths, multi-chunking (`> 24`), empty operands, dynamic shapes, partitioned/gapped/overlapping/interleaved slices, zero-copy guard, and CUDA Graph capture/replay (passing under both `CGO_ENABLED=0` and `-race`).

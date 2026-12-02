@@ -64,6 +64,8 @@ type compiledFunc struct {
 	fusedElemVM       map[int]fusedElemVMSpec
 	fusedMultiElemVM  map[int]fusedMultiElemVMSpec
 	elemVMSkipped     map[int]int
+	fusedMultiSlice   map[int]fusedMultiSliceSpec
+	multiSliceSkipped map[int]int
 	mergedWeights     map[int]*Buffer
 	constHoisted      []bool
 
@@ -381,6 +383,8 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		fusedElemVM:       optState.fusedElemVM,
 		fusedMultiElemVM:  optState.fusedMultiElemVM,
 		elemVMSkipped:     optState.elemVMSkipped,
+		fusedMultiSlice:   optState.fusedMultiSlice,
+		multiSliceSkipped: optState.multiSliceSkipped,
 		constHoisted:      make([]bool, len(fn.nodes)),
 	}
 	if err := b.backend.prepareMergedWeightsLocked(cf, deviceNum); err != nil {

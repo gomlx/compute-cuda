@@ -191,6 +191,15 @@ func TestElemVMSpecSizes(t *testing.T) {
 	}
 }
 
+func TestShapeMultiSpecSizes(t *testing.T) {
+	if sz := unsafe.Sizeof(ptx.ConcatMultiSpec{}); sz != 416 {
+		t.Fatalf("sizeof(ConcatMultiSpec) = %d, want 416", sz)
+	}
+	if sz := unsafe.Sizeof(ptx.SliceMultiSpec{}); sz != 608 {
+		t.Fatalf("sizeof(SliceMultiSpec) = %d, want 608", sz)
+	}
+}
+
 func TestMagicDivU32(t *testing.T) {
 	fastDiv := func(n, mul uint32, shift uint8) uint32 {
 		if shift == 0 {

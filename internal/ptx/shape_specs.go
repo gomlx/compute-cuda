@@ -9,6 +9,37 @@ const (
 	ScatterOpMin uint32 = 2
 )
 
+// ConcatMultiMaxInputs is the maximum number of inputs handled in a single concat_multi launch.
+// Larger Concatenates are dispatched in chunks of ConcatMultiMaxInputs.
+const ConcatMultiMaxInputs = 24
+
+// SliceMultiMaxOutputs is the maximum number of sibling Slice outputs handled in a single split_multi launch.
+// Larger sibling slice groups are dispatched in chunks of SliceMultiMaxOutputs.
+const SliceMultiMaxOutputs = 24
+
+// ConcatMultiSpec matches struct ConcatMultiSpec in kernels/gomlx/shape.cu (416 bytes).
+type ConcatMultiSpec struct {
+	InPtrs        [ConcatMultiMaxInputs]uint64
+	ColEnds       [ConcatMultiMaxInputs]uint64
+	ChunkBaseCol  uint64
+	OutRowElems   uint64
+	ChunkRowElems uint64
+	NumInputs     uint32
+	_             uint32
+}
+
+// SliceMultiSpec matches struct SliceMultiSpec in kernels/gomlx/shape.cu (608 bytes).
+type SliceMultiSpec struct {
+	OutPtrs          [SliceMultiMaxOutputs]uint64
+	SrcColStarts     [SliceMultiMaxOutputs]uint64
+	OutColEnds       [SliceMultiMaxOutputs]uint64
+	SrcRowElems      uint64
+	TotalOutRowElems uint64
+	Outer            uint64
+	NumOutputs       uint32
+	_                uint32
+}
+
 // StridedCopySpec matches struct StridedCopySpec in kernels/gomlx/shape.cu.
 type StridedCopySpec struct {
 	Dims       [MaxBroadcastRank]uint64

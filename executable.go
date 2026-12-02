@@ -346,6 +346,9 @@ func (e *Executable) execFuncInContextWithProf(
 		if _, skipped := cf.elemVMSkipped[node.id]; skipped {
 			continue
 		}
+		if _, skipped := cf.multiSliceSkipped[node.id]; skipped {
+			continue
+		}
 		if node.isCaptured {
 			nodeBufs[node.id] = capturedBufs[node.captureIdx]
 			owned[node.id] = false
@@ -735,6 +738,33 @@ func (e *Executable) execFuncInContextWithProf(
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
+
+		case cf.fusedMultiSlice != nil && len(cf.fusedMultiSlice[node.id].outIDs) > 0:
+			msSpec := cf.fusedMultiSlice[node.id]
+			srcBuf := nodeBufs[node.inputs[0].id]
+			outBufs := make([]*Buffer, len(msSpec.outIDs))
+			for i, outShape := range msSpec.outShapes {
+				ob, aErr := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				if aErr != nil {
+					for j := range i {
+						_ = outBufs[j].finalizeOnStreamInContextLocked(stream)
+					}
+					cleanupOnErr()
+					return nil, aErr
+				}
+				outBufs[i] = ob
+			}
+			if err = e.execFusedMultiSliceInContext(msSpec, srcBuf, outBufs, stream); err != nil {
+				for _, ob := range outBufs {
+					_ = ob.finalizeOnStreamInContextLocked(stream)
+				}
+				cleanupOnErr()
+				return nil, err
+			}
+			for i, outID := range msSpec.outIDs {
+				nodeBufs[outID] = outBufs[i]
+				owned[outID] = true
+			}
 
 		case node.opType == compute.OpTypeSlice:
 			inBufs := gatherInputs(node)
