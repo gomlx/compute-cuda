@@ -17,8 +17,9 @@ import (
 const (
 	// MaxKernelArgs is the maximum number of arguments supported in a single KernelArgs container.
 	MaxKernelArgs = 24
-	// kernelArgSlabBytes holds aligned inline storage for all scalar and small-struct arguments.
-	kernelArgSlabBytes = 1024
+	// kernelArgSlabBytes holds aligned inline storage for all scalar and by-value struct arguments
+	// (matches CUDA's 4096-byte kernel parameter space limit).
+	kernelArgSlabBytes = 4096
 	argAlignBytes      = 8
 )
 

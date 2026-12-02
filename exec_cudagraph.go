@@ -124,6 +124,9 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 		if _, skipped := cf.multiDenseSkipped[step]; skipped {
 			continue
 		}
+		if _, skipped := cf.elemVMSkipped[step]; skipped {
+			continue
+		}
 		if cf.hostOnly != nil && cf.hostOnly[step] {
 			continue
 		}
@@ -154,6 +157,14 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 		}
 		if _, isActMul := cf.fusedActMul[step]; isActMul {
 			addMod(ptx.ModuleFused)
+			continue
+		}
+		if _, isVM := cf.fusedElemVM[step]; isVM {
+			addMod(ptx.ModuleElemVM)
+			continue
+		}
+		if _, isMVM := cf.fusedMultiElemVM[step]; isMVM {
+			addMod(ptx.ModuleElemVM)
 			continue
 		}
 

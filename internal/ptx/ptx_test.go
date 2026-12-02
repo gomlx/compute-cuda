@@ -175,3 +175,18 @@ func TestBootstrapAddBFloat16AndBroadcast(t *testing.T) {
 		}
 	}
 }
+
+func TestElemVMSpecSizes(t *testing.T) {
+	if sz := unsafe.Sizeof(ptx.ElemVMProgram{}); sz != 416 {
+		t.Fatalf("sizeof(ElemVMProgram) = %d, want 416", sz)
+	}
+	if sz := unsafe.Sizeof(ptx.ElemVMPtrs{}); sz != 144 {
+		t.Fatalf("sizeof(ElemVMPtrs) = %d, want 144", sz)
+	}
+	if sz := unsafe.Sizeof(ptx.ElemVMMultiItem{}); sz != 88 {
+		t.Fatalf("sizeof(ElemVMMultiItem) = %d, want 88", sz)
+	}
+	if sz := unsafe.Sizeof(ptx.ElemVMMultiBatch{}); sz != 2224 {
+		t.Fatalf("sizeof(ElemVMMultiBatch) = %d, want 2224", sz)
+	}
+}

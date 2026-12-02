@@ -343,6 +343,9 @@ func (e *Executable) execFuncInContextWithProf(
 		if _, skipped := cf.multiDenseSkipped[node.id]; skipped {
 			continue
 		}
+		if _, skipped := cf.elemVMSkipped[node.id]; skipped {
+			continue
+		}
 		if node.isCaptured {
 			nodeBufs[node.id] = capturedBufs[node.captureIdx]
 			owned[node.id] = false
@@ -379,6 +382,100 @@ func (e *Executable) execFuncInContextWithProf(
 		case isConst:
 			nodeBufs[node.id] = cf.constBufs[node.id]
 			owned[node.id] = false
+
+		case cf.fusedElemVM != nil && cf.fusedElemVM[node.id].prog.NumInsts > 0:
+			spec := cf.fusedElemVM[node.id]
+			inPtrs := make([]uint64, len(node.inputs))
+			for i, in := range node.inputs {
+				p, pErr := nodeBufs[in.id].devicePtrLocked()
+				if pErr != nil {
+					cleanupOnErr()
+					return nil, pErr
+				}
+				inPtrs[i] = uint64(p)
+			}
+			outBufs := make([]*Buffer, len(spec.outIDs))
+			for outSlot := range spec.outIDs {
+				prefs := spec.reusePrefs[outSlot]
+				var prefNodes []*irNode
+				if len(prefs) > 0 {
+					prefNodes = make([]*irNode, len(prefs))
+					for k, inSlot := range prefs {
+						prefNodes[k] = node.inputs[inSlot]
+					}
+				}
+				ob, aErr := e.allocElemVMOutputLocked(step, spec.outShapes[outSlot], prefNodes, tryReuseInputLocked, deviceNum, stream)
+				if aErr != nil {
+					for j := range outSlot {
+						_ = outBufs[j].finalizeOnStreamInContextLocked(stream)
+					}
+					cleanupOnErr()
+					return nil, aErr
+				}
+				outBufs[outSlot] = ob
+			}
+			if err = e.execFusedElemVMInContext(spec, inPtrs, outBufs, stream); err != nil {
+				for _, ob := range outBufs {
+					_ = ob.finalizeOnStreamInContextLocked(stream)
+				}
+				cleanupOnErr()
+				return nil, err
+			}
+			for outSlot, outID := range spec.outIDs {
+				nodeBufs[outID] = outBufs[outSlot]
+				owned[outID] = true
+			}
+
+		case cf.fusedMultiElemVM != nil && len(cf.fusedMultiElemVM[node.id].items) > 0:
+			mspec := cf.fusedMultiElemVM[node.id]
+			inPtrs := make([]uint64, len(node.inputs))
+			for i, in := range node.inputs {
+				p, pErr := nodeBufs[in.id].devicePtrLocked()
+				if pErr != nil {
+					cleanupOnErr()
+					return nil, pErr
+				}
+				inPtrs[i] = uint64(p)
+			}
+			itemOutBufs := make([][]*Buffer, len(mspec.items))
+			var allocCleanup []*Buffer
+			for itemI, item := range mspec.items {
+				obs := make([]*Buffer, len(item.outIDs))
+				for outSlot := range item.outIDs {
+					prefIDs := item.reusePrefs[outSlot]
+					var prefNodes []*irNode
+					if len(prefIDs) > 0 {
+						prefNodes = make([]*irNode, len(prefIDs))
+						for k, id := range prefIDs {
+							prefNodes[k] = cf.nodes[id]
+						}
+					}
+					ob, aErr := e.allocElemVMOutputLocked(step, item.outShapes[outSlot], prefNodes, tryReuseInputLocked, deviceNum, stream)
+					if aErr != nil {
+						for _, prev := range allocCleanup {
+							_ = prev.finalizeOnStreamInContextLocked(stream)
+						}
+						cleanupOnErr()
+						return nil, aErr
+					}
+					obs[outSlot] = ob
+					allocCleanup = append(allocCleanup, ob)
+				}
+				itemOutBufs[itemI] = obs
+			}
+			if err = e.execFusedMultiElemVMInContext(mspec, inPtrs, itemOutBufs, stream); err != nil {
+				for _, prev := range allocCleanup {
+					_ = prev.finalizeOnStreamInContextLocked(stream)
+				}
+				cleanupOnErr()
+				return nil, err
+			}
+			for itemI, item := range mspec.items {
+				for outSlot, outID := range item.outIDs {
+					nodeBufs[outID] = itemOutBufs[itemI][outSlot]
+					owned[outID] = true
+				}
+			}
 
 		case isUnaryElementwiseOp(node.opType):
 			inBufs := gatherInputs(node)
@@ -1563,7 +1660,7 @@ func (e *Executable) execFuncInContextWithProf(
 		}
 
 		if forkSched != nil {
-			forkSched.finishStep(node, curStreamIdx)
+			forkSched.finishStep(cf, node, curStreamIdx)
 		}
 
 		// Eagerly release intermediate buffers whose last consumer was this step.

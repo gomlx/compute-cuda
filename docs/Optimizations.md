@@ -477,3 +477,51 @@ Functions benchmarked:
 3. **GoMLX `graph.Exec` + `tensors.Tensor` Wrapper Overhead:**
    - For device-resident execution (`C2`) and scalar-output graphs (`A`), `graph.Exec` + `tensors.Tensor` adds only **`~0.2–0.9 µs`** over raw `compute.Executable.Execute` (`7.38–7.63 µs` vs `7.20–7.73 µs`).
    - For large tensor D2H (`B` and `C1` at `16–64 MiB`), calling `outTensor.ConstFlatData(...)` on a newly returned output `Tensor` allocates and zero-fills a fresh `[]float32` on the Go heap (`~1.2–2.0 ms` at `64 MiB` on both `cuda` and `xla:cuda`) before `Buffer.ToFlatData` DMA-overwrites it; callers transferring large outputs repeatedly in a tight loop can avoid this heap allocation at the `compute.Buffer.ToFlatData(reusedSlice)` layer.
+
+---
+
+### Follow-Up 9: Generic Fused Point-Wise Multi-Input / Multi-Output Register-VM (`ElemVM`) & Horizontal Multi-Tensor Batching (`MultiElemVM`)
+
+Benchmark workload on RTX 5090 (`sm_120`):
+```bash
+GOMLX_BACKEND=cuda go run github.com/gomlx/gomlx/examples/adult/demo -set=train_steps=2_000
+```
+
+#### 1. Root Cause on Small-Tensor Tabular Graphs (`adult/demo`)
+Before this change, `adult/demo` (`batch_size=128`, 1-hidden-layer 4-node FNN + 8 categorical embeddings + 5 piecewise-linear calibrated continuous features + Adam + L1/L2) ran at **`399.1 µs`** median train step on `cuda` (`1,420 µs` on `cuda:nograph`) vs **`317.7 µs`** on `xla:cuda` (and **`665.1 µs` vs `285.7 µs`** with `-set=kan=true`).
+
+Profiling `Trainer#1` (`68` inputs, `66` outputs) pinpointed the exact cause:
+- **Zero large tensors:** Out of `625` live non-param/const ops (`708` live IR nodes), `134` output `<= 16 B`, `311` output `<= 1 KiB`, `180` output `<= 64 KiB`, and **`0` output `> 64 KiB`**.
+- **94% launch/barrier overhead:** Scaling `batch_size` 8× (`128 → 1024`) added only `+24.7 µs` (`382.2 → 406.9 µs` on `Trainer.TrainStep`), proving **`~357 µs`** was pure GPU hardware dispatch/barrier latency across **`~605` unfused tiny kernel nodes** (`~266` Adam+L1/L2 ops across 19 variables, `~180` PWL/BCE/Sigmoid/metric ops, `33` `Concatenate` writes, `26` `Slice`s).
+
+#### 2. Generic Fused Point-Wise Register-VM Architecture (`kernels/gomlx/elem_vm.cu`, `internal/ptx/elem_vm_specs.go`, `compile_elem_vm.go`, `exec_elem_vm.go`)
+To fuse arbitrary point-wise multi-input / multi-output DAGs with **zero runtime JIT latency** and **zero `libnvrtc` dependency** (`CGO_ENABLED=0` precompiled `compute_75` PTX, `663 KiB`), we added a multi-domain family of precompiled register-VM kernel pairs sharing one unified Go compiler & bytecode format:
+
+1. **Multi-Domain Warp-Uniform Bytecode Switch Execution (`fused_elem_vm_<domain>`):**
+   - A compact `ptx.ElemVMProgram` (`416 bytes`, with `uint64` bit-encoded inline constants and a `Domain` tag) + `ptx.ElemVMPtrs` (`144 bytes`) is passed **by value** in CUDA kernel parameter memory (cached in GPU constant cache `c[0x0]` for 1-cycle warp-wide broadcast).
+   - **Covers all 13 non-complex GoMLX data types across 10 exact-width compute domains:**
+     - `f32`: `float32` register file — fuses `Float32`, `Float16`, `BFloat16`, and `Bool` (including mixed-precision `F32 ↔ F16 ↔ BF16 ↔ Bool` clusters with exact `VMOpRoundF16`/`VMOpRoundBF16` on explicit casts and comparison/predicate consumers).
+     - `f64`: `float64` register file — fuses `Float64` and `Bool` at full IEEE 53-bit double precision.
+     - `i8`, `i16`, `i32`, `i64` and `u8`, `u16`, `u32`, `u64`: exact-width signed/unsigned integer register files (+ `Bool`), preserving exact 2's-complement / unsigned wraparound, width-clamped shifts, `BitCount`, `Clz`, bitwise ops, integer `Pow`/`Div`/`Rem`, signed vs. unsigned comparisons, `Where`, and `Clamp`.
+     - Pure-`Bool` clusters use a compile-time `ElemVMDomainAny` wildcard so they merge freely into any typed neighbor domain (or execute standalone on `f32`).
+   - Supports up to **12 external inputs**, **6 external outputs**, **12 inline 64-bit bit-encoded scalar constants** (including compile-time folded scalar const-exprs like `1 - beta1`, `1 - beta2`, `2 * l2`), **48 32-bit bytecode instructions**, and a **16-register thread-local register file** (`T r[16]`).
+   - Each thread `i` executes `for (pc = 0; pc < prog.num_insts; ++pc)` with a `switch (op)` over unary (`Neg`, `Abs`, `Sign`, `Sqrt`, `Rsqrt`, `Exp`, `Expm1`, `Log`, `Log1p`, `Sin`, `Cos`, `Tanh`, `Sigmoid`, `Relu`, `Silu`, `Floor`, `Ceil`, `Round`, `Erf`, `LogicalNot`, `ToBool`, `IsFinite`, `IsNaN`, `BitwiseNot`, `BitCount`, `Clz`), binary (`Add`, `Sub`, `Mul`, `Div`, `Max`, `Min`, `Pow`, `Rem`, `Atan2`, `BitwiseAnd/Or/Xor`, `ShiftLeft`, `ShiftRightArithmetic`, `ShiftRightLogical`), comparison/logical (`Eq`, `Ne`, `Gt`, `Ge`, `Lt`, `Le`, `LogAnd`, `LogOr`, `LogXor`), ternary (`Where`, `Clamp`), and within-domain `ConvertDType` ops. Because `pc` and `op` depend only on `prog`, all 32 warp lanes take identical branches (**zero warp divergence**).
+   - **5 Compact Input Broadcast Modes (`0=Full`, `1=Scalar`, `2=i/p1`, `3=i%p1`, `4=(i/p1)%p2`):** `BroadcastInDim` nodes feeding a cluster (e.g., PWL `[B, 1]` + `[1, K] -> [B, K]` and KAN `[1, M, 1] -> [B, M, K]`) are folded directly into `VM_OP_LOAD_INPUT` indexing with zero intermediate broadcast kernels or buffers.
+   - **Race-Free Multi-Output In-Place Donation:** The bytecode compiler emits **all `VM_OP_STORE_OUTPUT` instructions strictly after all `VM_OP_LOAD_INPUT` and arithmetic instructions**, restricts in-place reuse to uniquely-owned `mode=0` (`Full`) inputs that never appear in a non-Full broadcast slot, and prefers each output's own ancestor `Parameter` so donated variables (`w`, `m1`, `m2`) keep identical `CUdeviceptr`s across steps (**100% CUDA Graph cache hit**).
+
+2. **Compile-Time Cycle-Free DAG Clustering & Horizontal Multi-Tensor Batching (`compile_elem_vm.go`, priority 60):**
+   - **Vertical + Sibling DAG Clustering:** Anchors each cluster at `execStep = max(memberIDs)` and merges same-shape, domain-compatible eligible nodes (both producer→consumer chains/diamonds and shared-input siblings like Adam's `m1'/m2'/w'` or PWL's `leftWeights/rightWeights`) whenever every external consumer/capture occurs strictly after `execStep` and linear-scan register allocation fits within the 16-register / 48-instruction budget. Pure `isConstExpr` nodes are skipped so `hoistConstExprsLocked` still evaluates them once at `Compile()` time.
+   - **Horizontal Multi-Tensor Batching (`fused_multi_tensor_vm_<domain>`, up to 24 items/launch):** Groups independent small clusters (`N <= 65536`, modes `0/1`) sharing an identical `ElemVMProgram` into a single `ptx.ElemVMMultiBatch` (`2,224 bytes`, passed by value — zero H2D upload, 100% CUDA Graph capturable, binary-searched prefix-sum block ranges over heterogeneous tensor lengths) across all 10 domains. On `adult/demo`, **17 Adam variable updates (`238` IR ops) collapse into ONE single 21-block GPU launch** (`458` IR ops eliminated overall; `586` eliminated on `kan=true`).
+   - **Multi-Stream Fork Integration (`exec_graph_fork.go`):** Marks non-scalar `fusedElemVM` and `fusedMultiElemVM` nodes as `isForkPurePTXOp` so fused AdamW/EMA tails overlap across fork streams `2..8` concurrently with backward convolutions on stream 0/1.
+
+#### 3. Cross-Model Impact (RTX 5090, `CGO_ENABLED=0`)
+
+| Benchmark | `cuda` (Before `ElemVM`) | **`cuda` (After `ElemVM`)** | `xla:cuda` | **`cuda` vs `xla:cuda`** | Notes |
+|---|---:|---:|---:|---|---|
+| **UCI Adult FNN (`train_steps=2_000`, `Loop` median)** | `399.1 µs` | **`286.8 µs`** (**1.39×**) | `317.7 µs` | **9.7% faster** (**1.11×**) | `cuda:nograph` `1,420 → 485 µs` (**2.93×**); `458` ops fused (`17` Adam vars in `1` launch); matching `86.89%` test acc |
+| **UCI Adult FNN (`full step wall`: `ds.Iter + TrainStep + 50% D2H`)** | `423.8 µs` | **`313.5 µs`** (**1.35×**) | `374.7 µs` | **16.3% faster** (**1.20×**) | Warmup `108 ms` vs `1.4 s` (**13× faster**) |
+| **UCI Adult KAN (`-set=kan=true`, `TrainStep`)** | `665.1 µs` | **`534.6 µs`** (**1.24×**) | `285.7 µs` | `1.87×` slower | `586` ops fused (`3` `MultiElemVM` + `64` `ElemVM`); remaining gap is `45` `Concat` writes + `46` `Slice`s + `16` `Transpose`s |
+| **MNIST CNN `BS=32` (`train_steps=2_000`)** | `254.0 µs` *(orig `499.8 µs`)* | **`180.9 µs`** (**1.40×** / **2.76×** vs orig) | `395.5 µs` | **54.3% faster** (**2.19×**) | Matching accuracy (`92.72%`) |
+| **FlowMatching U-Net (`train_steps=200 -eval=false`)** | `12.0 ms` *(orig `20.1 ms`)* | **`10.4 ms`** (**1.15×** / **1.93×** vs orig) | `11.7 ms` | **11.1% faster** (**1.13×**) | **Now beats `xla:cuda`!** Matching loss (`0.862` vs `0.879`), `1.0 GiB` vs `3.0 GiB` MaxRSS (**3× less RAM**) |
+
+*(Remaining `adult/demo` opportunity for a future Step 2: `11` `Concatenate` nodes still emit `33` serial `strided_write` kernels (`45` on KAN) and `26` `Slice` nodes emit `26` serial `strided_copy` kernels (`46` on KAN) — adding `concat_multi` + `FuseSiblingSlices` would remove another ~45–65 kernel launches per step.)*

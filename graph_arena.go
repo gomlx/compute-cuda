@@ -235,6 +235,9 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		if _, skipped := cf.multiDenseSkipped[step]; skipped {
 			continue
 		}
+		if _, skipped := cf.elemVMSkipped[step]; skipped {
+			continue
+		}
 		switch node.opType {
 		case compute.OpTypeParameter, compute.OpTypeConstant, compute.OpTypeBitcast,
 			compute.OpTypeIdentity, compute.OpTypeReshape, compute.OpTypeDynamicReshape,
@@ -274,6 +277,24 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 			}
 			live += sumOut - nodeBytes[step]
 			scratch = sumOut
+		} else if spec, ok := cf.fusedElemVM[step]; ok {
+			var sumOut uintptr
+			for _, id := range spec.outIDs {
+				b := resolveBytes(cf.nodes[id].shape)
+				nodeBytes[id] = b
+				sumOut += b
+			}
+			live += sumOut - nodeBytes[step]
+		} else if mspec, ok := cf.fusedMultiElemVM[step]; ok {
+			var sumOut uintptr
+			for _, item := range mspec.items {
+				for _, id := range item.outIDs {
+					b := resolveBytes(cf.nodes[id].shape)
+					nodeBytes[id] = b
+					sumOut += b
+				}
+			}
+			live += sumOut - nodeBytes[step]
 		} else if node.opType == compute.OpTypeFusedQuantizedDense && len(node.inputs) >= 2 {
 			// BF16/FP32 dequantized weight scratch [N, K] + optional BF16 x cast.
 			wShape := node.inputs[1].shape

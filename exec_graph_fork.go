@@ -68,6 +68,12 @@ func isForkPurePTXOp(cf *compiledFunc, node *irNode) bool {
 	if _, ok := cf.fusedMultiDense[node.id]; ok {
 		return false
 	}
+	if _, ok := cf.fusedElemVM[node.id]; ok {
+		return !node.shape.IsDynamic() && node.shape.Size() > 1
+	}
+	if _, ok := cf.fusedMultiElemVM[node.id]; ok {
+		return true
+	}
 	// Keep tiny shared scalar computations (e.g., Adam lr_t, bias-correction 1-beta^t,
 	// global step counters) on stream 0 so independent per-parameter chains don't
 	// collapse onto one fork stream by inheriting a shared scalar's stream.
@@ -117,6 +123,9 @@ func newGraphForkScheduler(b *Backend, lane *execLane, cf *compiledFunc, baseStr
 			continue
 		}
 		if _, skipped := cf.multiDenseSkipped[step]; skipped {
+			continue
+		}
+		if _, skipped := cf.elemVMSkipped[step]; skipped {
 			continue
 		}
 		isConst := node.opType == compute.OpTypeConstant || (len(cf.constHoisted) > step && cf.constHoisted[step])
@@ -304,7 +313,7 @@ func (s *graphForkScheduler) markProjectionOnStream(projID, streamIdx int) {
 }
 
 // finishStep advances the execution step counter on dstIdx and records node's completion step.
-func (s *graphForkScheduler) finishStep(node *irNode, dstIdx int) {
+func (s *graphForkScheduler) finishStep(cf *compiledFunc, node *irNode, dstIdx int) {
 	if isZeroCopyViewOp(node.opType) && len(node.inputs) == 1 {
 		s.nodeStep[node.id] = s.nodeStep[node.inputs[0].id]
 		return
@@ -319,6 +328,24 @@ func (s *graphForkScheduler) finishStep(node *irNode, dstIdx int) {
 		}
 		s.nodeStream[proj.id] = dstIdx
 		s.nodeStep[proj.id] = cur
+	}
+	if spec, ok := cf.fusedElemVM[node.id]; ok {
+		for _, outID := range spec.outIDs {
+			s.nodeStream[outID] = dstIdx
+			s.nodeStep[outID] = cur
+		}
+	} else if mspec, ok := cf.fusedMultiElemVM[node.id]; ok {
+		for _, item := range mspec.items {
+			for _, outID := range item.outIDs {
+				s.nodeStream[outID] = dstIdx
+				s.nodeStep[outID] = cur
+			}
+		}
+	} else if mdSpec, ok := cf.fusedMultiDense[node.id]; ok {
+		for _, memID := range mdSpec.memberIDs {
+			s.nodeStream[memID] = dstIdx
+			s.nodeStep[memID] = cur
+		}
 	}
 }
 
