@@ -343,11 +343,20 @@ func (e *Executable) execWithCUDAGraphInContext(
 		}
 	}
 	if entry != nil && entry.graphExec != 0 {
+		donatedOutParams := make(map[int]bool, len(entry.outputSources))
+		for _, os := range entry.outputSources {
+			if os.kind == outSourceDonatedInput {
+				donatedOutParams[os.paramIdx] = true
+			}
+		}
 		for _, di := range entry.directInputs {
-			if di.paramIdx < len(donate) && donate[di.paramIdx] {
-				// Never promote donated buffers (e.g. KV caches / recurrent states) to staged
-				// copies: keep them direct so DynamicUpdateSlice updates them in-place with
-				// zero D2D copy, and let cuGraphExecUpdate handle per-prompt pointer changes.
+			if donatedOutParams[di.paramIdx] {
+				// Never promote donated buffers that are returned in-place as graph outputs
+				// (e.g. model weights, optimizer state, KV caches): keep them direct so
+				// in-place updates avoid D2D copies, and let cuGraphExecUpdate handle pointer changes.
+				// Conversely, read-only batch inputs marked donate=true (not returned in-place)
+				// whose pointers vary every step ARE promoted to stagedParams so replay never
+				// re-captures on every batch!
 				continue
 			}
 			ptr, pErr := paramBufs[di.paramIdx].devicePtrLocked()

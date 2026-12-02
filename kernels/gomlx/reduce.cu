@@ -34,6 +34,8 @@ struct ReduceSpec {
 };
 
 __device__ __forceinline__ uint64_t decode_base_off(uint64_t idx, const uint64_t* dims, const uint64_t* strides, uint32_t rank) {
+    if (rank == 0U) return 0ULL;
+    if (rank == 1U) return idx * strides[0];
     uint64_t off = 0;
     if (idx <= 0xFFFFFFFFULL) {
         uint32_t rem = static_cast<uint32_t>(idx);
@@ -270,12 +272,69 @@ extern "C" __global__ void reduce_sum_all_f32(
         }                                                                                                        \
     }
 
+// Warp-per-output-element contiguous trailing reduction (8 warps per 256-thread block,
+// ZERO shared memory, ZERO __syncthreads()). Ideal for red_size in [9..512] across many rows
+// (e.g., KAN B-spline [N, 23] -> [N], PWL [B, 52] -> [B], small-channel reductions).
+#define DEFINE_REDUCE_WARP_F32(SUFFIX, IN_T, LOAD_EXPR, STORE_EXPR)                                              \
+    extern "C" __global__ void reduce_warp_##SUFFIX(                                                             \
+        const IN_T* __restrict__ in, IN_T* __restrict__ out, uint64_t out_size, uint32_t op, ReduceSpec spec) {  \
+        uint32_t lane = threadIdx.x & 31U;                                                                       \
+        uint64_t out_idx = static_cast<uint64_t>(blockIdx.x) * 8ULL + static_cast<uint64_t>(threadIdx.x >> 5);   \
+        if (out_idx >= out_size) return;                                                                         \
+        uint64_t out_base = decode_base_off(out_idx, spec.out_dims, spec.out_in_strides, spec.out_rank);         \
+        const IN_T* row = in + out_base;                                                                         \
+        float acc = red_init_f32(op);                                                                            \
+        for (uint64_t r = lane; r < spec.red_size; r += 32ULL) {                                                 \
+            acc = red_combine_f32(acc, LOAD_EXPR(row[r]), op);                                                   \
+        }                                                                                                        \
+        for (int offset = 16; offset > 0; offset >>= 1) {                                                        \
+            acc = red_combine_f32(acc, __shfl_down_sync(0xFFFFFFFFU, acc, offset), op);                          \
+        }                                                                                                        \
+        if (lane == 0U) {                                                                                        \
+            out[out_idx] = STORE_EXPR(acc);                                                                      \
+        }                                                                                                        \
+    }
+
+// Thread-per-output-element small reduction (256 threads/block, ZERO shared memory, ZERO __syncthreads()).
+// Ideal for tiny contiguous reductions (red_size <= 8) and small non-contiguous / middle-axis reductions
+// (e.g., [B, 4, 69] -> [B, 69], where adjacent threads coalesce across the inner kept axis).
+#define DEFINE_REDUCE_SMALL(SUFFIX, IN_T, ACC_T, LOAD_EXPR, STORE_EXPR, INIT_FN, COMBINE_FN)                     \
+    extern "C" __global__ void reduce_small_##SUFFIX(                                                            \
+        const IN_T* __restrict__ in, IN_T* __restrict__ out, uint64_t out_size, uint32_t op, ReduceSpec spec) {  \
+        uint64_t out_idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                         \
+        if (out_idx >= out_size) return;                                                                         \
+        uint64_t out_base = decode_base_off(out_idx, spec.out_dims, spec.out_in_strides, spec.out_rank);         \
+        ACC_T acc = INIT_FN(op);                                                                                 \
+        if (spec.red_rank == 1U) {                                                                               \
+            uint64_t rstride = spec.red_in_strides[0];                                                           \
+            const IN_T* base = in + out_base;                                                                    \
+            for (uint64_t r = 0; r < spec.red_size; ++r) {                                                       \
+                acc = COMBINE_FN(acc, LOAD_EXPR(base[r * rstride]), op);                                         \
+            }                                                                                                    \
+        } else {                                                                                                 \
+            for (uint64_t r = 0; r < spec.red_size; ++r) {                                                       \
+                uint64_t red_off = decode_base_off(r, spec.red_dims, spec.red_in_strides, spec.red_rank);        \
+                acc = COMBINE_FN(acc, LOAD_EXPR(in[out_base + red_off]), op);                                    \
+            }                                                                                                    \
+        }                                                                                                        \
+        out[out_idx] = STORE_EXPR(acc);                                                                          \
+    }
+
 #define IDENTITY_CAST(x) (x)
 
 DEFINE_REDUCE_BLOCK_F32(f32,  float,    IDENTITY_CAST, IDENTITY_CAST)
 DEFINE_REDUCE_BLOCK(f64,      double,   double, IDENTITY_CAST, IDENTITY_CAST, red_init_f64, red_combine_f64)
 DEFINE_REDUCE_BLOCK_F32(f16,  uint16_t, f16_to_f32,    f32_to_f16)
 DEFINE_REDUCE_BLOCK_F32(bf16, uint16_t, bf16_to_f32,   f32_to_bf16)
+
+DEFINE_REDUCE_WARP_F32(f32,   float,    IDENTITY_CAST, IDENTITY_CAST)
+DEFINE_REDUCE_WARP_F32(f16,   uint16_t, f16_to_f32,    f32_to_f16)
+DEFINE_REDUCE_WARP_F32(bf16,  uint16_t, bf16_to_f32,   f32_to_bf16)
+
+DEFINE_REDUCE_SMALL(f32,  float,    float,  IDENTITY_CAST, IDENTITY_CAST, red_init_f32, red_combine_f32)
+DEFINE_REDUCE_SMALL(f64,  double,   double, IDENTITY_CAST, IDENTITY_CAST, red_init_f64, red_combine_f64)
+DEFINE_REDUCE_SMALL(f16,  uint16_t, float,  f16_to_f32,    f32_to_f16,    red_init_f32, red_combine_f32)
+DEFINE_REDUCE_SMALL(bf16, uint16_t, float,  bf16_to_f32,   f32_to_bf16,   red_init_f32, red_combine_f32)
 
 __device__ __forceinline__ int8_t   init_i8(uint32_t op)  { return red_init_int<int8_t,   uint8_t,  SCHAR_MIN, SCHAR_MAX>(op); }
 __device__ __forceinline__ int16_t  init_i16(uint32_t op) { return red_init_int<int16_t,  uint16_t, SHRT_MIN,  SHRT_MAX>(op); }

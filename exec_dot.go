@@ -3,6 +3,7 @@
 package cudabackend
 
 import (
+	"math"
 	"runtime"
 	"slices"
 	"unsafe"
@@ -131,11 +132,46 @@ func (e *Executable) execDotGeneralInContext(node *irNode, lhs, rhs, out *Buffer
 		return e.backend.api.MemsetD8Async(outPtr, 0, uintptr(out.shape.ByteSize()), stream)
 	}
 
+	// Determine dtype & whether direct cuBLAS execution is supported before canonicalizing
+	// inputs so non-leading middle-batch layouts ([M, B, K], [K, B, M], [K, B, N], [N, B, K])
+	// can be fed directly to cublasGemmStridedBatchedEx via custom ldA/strideA with zero transpose.
+	inDT := lhs.shape.DType
+	outDT := out.shape.DType
+	accDT := p.config.AccumulatorDType
+	if accDT == dtypes.InvalidDType {
+		if inDT == dtypes.Float16 || inDT == dtypes.BFloat16 {
+			accDT = dtypes.Float32
+		} else {
+			accDT = inDT
+		}
+	}
+
+	nativeBF16 := e.backend.devCtx.Info().SupportsNativeBF16()
+	canDirect := false
+	switch {
+	case inDT == dtypes.Float32 && accDT == dtypes.Float32 && outDT == dtypes.Float32:
+		canDirect = true
+	case inDT == dtypes.Float64 && accDT == dtypes.Float64 && outDT == dtypes.Float64:
+		canDirect = true
+	case inDT == dtypes.Float16 && accDT == dtypes.Float32 && (outDT == dtypes.Float16 || outDT == dtypes.Float32):
+		canDirect = true
+	case inDT == dtypes.Float16 && accDT == dtypes.Float16 && outDT == dtypes.Float16:
+		canDirect = true
+	case inDT == dtypes.BFloat16 && accDT == dtypes.Float32 && (outDT == dtypes.BFloat16 || outDT == dtypes.Float32) && nativeBF16:
+		canDirect = true
+	case inDT == dtypes.Complex64 && accDT == dtypes.Complex64 && outDT == dtypes.Complex64:
+		canDirect = true
+	case inDT == dtypes.Complex128 && accDT == dtypes.Complex128 && outDT == dtypes.Complex128:
+		canDirect = true
+	}
+	allowStridedBatch := canDirect && batchSize > 1
+
 	// Track temporary GPU buffers to free on return (stream-ordered async when mempool is active).
 	var temps []*Buffer
 	defer func() { e.freeTempsInContext(temps, stream) }()
 
-	// Canonicalize lhs into either [B, M, K] (lhsTrans=false) or [B, K, M] (lhsTrans=true).
+	// Canonicalize lhs into either [B, M, K] (lhsTrans=false), [B, K, M] (lhsTrans=true),
+	// or (for direct strided-batched cuBLAS) zero-copy middle-batch [M, B, K] / [K, B, M].
 	lhsPermN := make([]int, 0, lhs.shape.Rank())
 	lhsPermN = append(lhsPermN, p.lhsBatchAxes...)
 	lhsPermN = append(lhsPermN, lhsCross...)
@@ -146,13 +182,39 @@ func (e *Executable) execDotGeneralInContext(node *irNode, lhs, rhs, out *Buffer
 	lhsPermT = append(lhsPermT, p.lhsContractingAxes...)
 	lhsPermT = append(lhsPermT, lhsCross...)
 
+	lhsPermMidN := make([]int, 0, lhs.shape.Rank())
+	lhsPermMidN = append(lhsPermMidN, lhsCross...)
+	lhsPermMidN = append(lhsPermMidN, p.lhsBatchAxes...)
+	lhsPermMidN = append(lhsPermMidN, p.lhsContractingAxes...)
+
+	lhsPermMidT := make([]int, 0, lhs.shape.Rank())
+	lhsPermMidT = append(lhsPermMidT, p.lhsContractingAxes...)
+	lhsPermMidT = append(lhsPermMidT, p.lhsBatchAxes...)
+	lhsPermMidT = append(lhsPermMidT, lhsCross...)
+
 	lhsBuf := lhs
 	lhsTrans := false
+	ldA := int32(K)
+	strideA := int64(M) * int64(K)
 	switch {
 	case isIdentityPermIgnoringOnes(lhs.shape.Dimensions, lhsPermN):
 		lhsTrans = false
 	case isIdentityPermIgnoringOnes(lhs.shape.Dimensions, lhsPermT):
 		lhsTrans = true
+		ldA = int32(M)
+		strideA = int64(K) * int64(M)
+	case allowStridedBatch && int64(batchSize)*int64(K) <= math.MaxInt32 &&
+		isIdentityPermIgnoringOnes(lhs.shape.Dimensions, lhsPermMidN):
+		// Row-major [M, B, K]: addr(b,m,k) = b*K + m*(B*K) + k  =>  col-major A^T[K,M] OpN, ldA=B*K, strideA=K.
+		lhsTrans = false
+		ldA = int32(batchSize * K)
+		strideA = int64(K)
+	case allowStridedBatch && int64(batchSize)*int64(M) <= math.MaxInt32 &&
+		isIdentityPermIgnoringOnes(lhs.shape.Dimensions, lhsPermMidT):
+		// Row-major [K, B, M]: addr(b,m,k) = b*M + k*(B*M) + m  =>  col-major A[M,K] OpT, ldA=B*M, strideA=M.
+		lhsTrans = true
+		ldA = int32(batchSize * M)
+		strideA = int64(M)
 	default:
 		tmp, err := e.transposeTempInContext(lhs, lhsPermN, deviceNum, stream)
 		if err != nil {
@@ -163,7 +225,8 @@ func (e *Executable) execDotGeneralInContext(node *irNode, lhs, rhs, out *Buffer
 		lhsTrans = false
 	}
 
-	// Canonicalize rhs into either [B, K, N] (rhsTrans=false) or [B, N, K] (rhsTrans=true).
+	// Canonicalize rhs into either [B, K, N] (rhsTrans=false), [B, N, K] (rhsTrans=true),
+	// or (for direct strided-batched cuBLAS) zero-copy middle-batch [K, B, N] / [N, B, K].
 	rhsPermN := make([]int, 0, rhs.shape.Rank())
 	rhsPermN = append(rhsPermN, p.rhsBatchAxes...)
 	rhsPermN = append(rhsPermN, p.rhsContractingAxes...)
@@ -174,13 +237,39 @@ func (e *Executable) execDotGeneralInContext(node *irNode, lhs, rhs, out *Buffer
 	rhsPermT = append(rhsPermT, rhsCross...)
 	rhsPermT = append(rhsPermT, p.rhsContractingAxes...)
 
+	rhsPermMidN := make([]int, 0, rhs.shape.Rank())
+	rhsPermMidN = append(rhsPermMidN, p.rhsContractingAxes...)
+	rhsPermMidN = append(rhsPermMidN, p.rhsBatchAxes...)
+	rhsPermMidN = append(rhsPermMidN, rhsCross...)
+
+	rhsPermMidT := make([]int, 0, rhs.shape.Rank())
+	rhsPermMidT = append(rhsPermMidT, rhsCross...)
+	rhsPermMidT = append(rhsPermMidT, p.rhsBatchAxes...)
+	rhsPermMidT = append(rhsPermMidT, p.rhsContractingAxes...)
+
 	rhsBuf := rhs
 	rhsTrans := false
+	ldB := int32(N)
+	strideB := int64(K) * int64(N)
 	switch {
 	case isIdentityPermIgnoringOnes(rhs.shape.Dimensions, rhsPermN):
 		rhsTrans = false
 	case isIdentityPermIgnoringOnes(rhs.shape.Dimensions, rhsPermT):
 		rhsTrans = true
+		ldB = int32(K)
+		strideB = int64(N) * int64(K)
+	case allowStridedBatch && int64(batchSize)*int64(N) <= math.MaxInt32 &&
+		isIdentityPermIgnoringOnes(rhs.shape.Dimensions, rhsPermMidN):
+		// Row-major [K, B, N]: addr(b,k,n) = b*N + k*(B*N) + n  =>  col-major B^T[N,K] OpN, ldB=B*N, strideB=N.
+		rhsTrans = false
+		ldB = int32(batchSize * N)
+		strideB = int64(N)
+	case allowStridedBatch && int64(batchSize)*int64(K) <= math.MaxInt32 &&
+		isIdentityPermIgnoringOnes(rhs.shape.Dimensions, rhsPermMidT):
+		// Row-major [N, B, K]: addr(b,k,n) = b*K + n*(B*K) + k  =>  col-major B[K,N] OpT, ldB=B*K, strideB=K.
+		rhsTrans = true
+		ldB = int32(batchSize * K)
+		strideB = int64(K)
 	default:
 		tmp, err := e.transposeTempInContext(rhs, rhsPermN, deviceNum, stream)
 		if err != nil {
@@ -189,17 +278,6 @@ func (e *Executable) execDotGeneralInContext(node *irNode, lhs, rhs, out *Buffer
 		temps = append(temps, tmp)
 		rhsBuf = tmp
 		rhsTrans = false
-	}
-
-	inDT := lhs.shape.DType
-	outDT := out.shape.DType
-	accDT := p.config.AccumulatorDType
-	if accDT == dtypes.InvalidDType {
-		if inDT == dtypes.Float16 || inDT == dtypes.BFloat16 {
-			accDT = dtypes.Float32
-		} else {
-			accDT = inDT
-		}
 	}
 
 	// Integer DotGeneral: dispatch to GPU integer matmul kernel.
@@ -247,30 +325,9 @@ func (e *Executable) execDotGeneralInContext(node *irNode, lhs, rhs, out *Buffer
 		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: DotGeneral unsupported dtype %s", BackendName, inDT)
 	}
 
-	nativeBF16 := e.backend.devCtx.Info().SupportsNativeBF16()
 	aBuf, bBuf, cBuf := lhsBuf, rhsBuf, out
-
-	// Check if cuBLAS supports this (inDT, accDT, outDT) combination directly without casting.
-	canDirect := false
-	switch {
-	case inDT == dtypes.Float32 && accDT == dtypes.Float32 && outDT == dtypes.Float32:
-		canDirect = true
-	case inDT == dtypes.Float64 && accDT == dtypes.Float64 && outDT == dtypes.Float64:
-		canDirect = true
-	case inDT == dtypes.Float16 && accDT == dtypes.Float32 && (outDT == dtypes.Float16 || outDT == dtypes.Float32):
-		canDirect = true
-	case inDT == dtypes.Float16 && accDT == dtypes.Float16 && outDT == dtypes.Float16:
-		canDirect = true
-	case inDT == dtypes.BFloat16 && accDT == dtypes.Float32 && (outDT == dtypes.BFloat16 || outDT == dtypes.Float32) && nativeBF16:
-		canDirect = true
-	case inDT == dtypes.Complex64 && accDT == dtypes.Complex64 && outDT == dtypes.Complex64:
-		canDirect = true
-	case inDT == dtypes.Complex128 && accDT == dtypes.Complex128 && outDT == dtypes.Complex128:
-		canDirect = true
-	}
-
 	if canDirect {
-		return e.execCuBLASGemmInContext(aBuf, bBuf, cBuf, batchSize, M, N, K, lhsTrans, rhsTrans, accDT, stream)
+		return e.execCuBLASGemmStridedInContext(aBuf, bBuf, cBuf, batchSize, M, N, K, lhsTrans, rhsTrans, ldA, strideA, ldB, strideB, accDT, stream)
 	}
 
 	// Mixed dtype or pre-Ampere BF16 adaptation: cast inputs to effective compute dtype, run GEMM, cast output.
@@ -330,11 +387,41 @@ func dtypeToCuBLAS(dt dtypes.DType) (cublas.DataType, bool) {
 }
 
 // execCuBLASGemmInContext computes row-major C[B, M, N] = A[B, M, K] * B[B, K, N] via cuBLAS
-// using the column-major identity C^T = B^T * A^T.
+// using the column-major identity C^T = B^T * A^T with contiguous batch layout.
 func (e *Executable) execCuBLASGemmInContext(
 	lhs, rhs, out *Buffer,
 	batchSize, M, N, K int,
 	lhsTrans, rhsTrans bool,
+	accDT dtypes.DType,
+	stream driver.Stream,
+) error {
+	ldA := int32(K)
+	if lhsTrans {
+		ldA = int32(M)
+	}
+	ldB := int32(N)
+	if rhsTrans {
+		ldB = int32(K)
+	}
+	return e.execCuBLASGemmStridedInContext(
+		lhs, rhs, out,
+		batchSize, M, N, K,
+		lhsTrans, rhsTrans,
+		ldA, int64(M)*int64(K),
+		ldB, int64(K)*int64(N),
+		accDT, stream,
+	)
+}
+
+// execCuBLASGemmStridedInContext computes row-major C[B, M, N] = A * B via cuBLAS with explicit
+// column-major leading dimensions (ldA, ldB) and batch strides (strideA, strideB), enabling
+// zero-copy execution on non-leading middle-batch layouts like [M, B, K] and [K, B, N].
+func (e *Executable) execCuBLASGemmStridedInContext(
+	lhs, rhs, out *Buffer,
+	batchSize, M, N, K int,
+	lhsTrans, rhsTrans bool,
+	ldA int32, strideA int64,
+	ldB int32, strideB int64,
 	accDT dtypes.DType,
 	stream driver.Stream,
 ) error {
@@ -366,16 +453,12 @@ func (e *Executable) execCuBLASGemmInContext(
 
 	// Row-major C[M, N] = A[M, K] * B[K, N]  <=>  Col-major C^T[N, M] = B^T[N, K] * A^T[K, M].
 	opA := cublas.OpN
-	ldA := int32(K)
 	if lhsTrans {
 		opA = cublas.OpT
-		ldA = int32(M)
 	}
 	opB := cublas.OpN
-	ldB := int32(N)
 	if rhsTrans {
 		opB = cublas.OpT
-		ldB = int32(K)
 	}
 	ldC := int32(N)
 
@@ -434,8 +517,8 @@ func (e *Executable) execCuBLASGemmInContext(
 			h, opB, opA,
 			int32(N), int32(M), int32(K),
 			alphaPtr,
-			bPtr, bType, ldB, int64(K)*int64(N),
-			aPtr, aType, ldA, int64(M)*int64(K),
+			bPtr, bType, ldB, strideB,
+			aPtr, aType, ldA, strideA,
 			betaPtr,
 			cPtr, cType, ldC, int64(M)*int64(N),
 			int32(batchSize),

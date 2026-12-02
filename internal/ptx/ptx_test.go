@@ -177,8 +177,8 @@ func TestBootstrapAddBFloat16AndBroadcast(t *testing.T) {
 }
 
 func TestElemVMSpecSizes(t *testing.T) {
-	if sz := unsafe.Sizeof(ptx.ElemVMProgram{}); sz != 416 {
-		t.Fatalf("sizeof(ElemVMProgram) = %d, want 416", sz)
+	if sz := unsafe.Sizeof(ptx.ElemVMProgram{}); sz != 536 {
+		t.Fatalf("sizeof(ElemVMProgram) = %d, want 536", sz)
 	}
 	if sz := unsafe.Sizeof(ptx.ElemVMPtrs{}); sz != 144 {
 		t.Fatalf("sizeof(ElemVMPtrs) = %d, want 144", sz)
@@ -188,5 +188,38 @@ func TestElemVMSpecSizes(t *testing.T) {
 	}
 	if sz := unsafe.Sizeof(ptx.ElemVMMultiBatch{}); sz != 2224 {
 		t.Fatalf("sizeof(ElemVMMultiBatch) = %d, want 2224", sz)
+	}
+}
+
+func TestMagicDivU32(t *testing.T) {
+	fastDiv := func(n, mul uint32, shift uint8) uint32 {
+		if shift == 0 {
+			return n
+		}
+		hi := uint32((uint64(mul) * uint64(n)) >> 32)
+		return (hi + ((n - hi) >> 1)) >> (shift - 1)
+	}
+	divisors := []uint32{
+		1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 31, 32, 33, 64, 69, 100, 127, 128, 255, 256,
+		1000, 4096, 65535, 65536, 1<<31 - 1, 1 << 31, 1<<31 + 1, 0xFFFFFFFE, 0xFFFFFFFF,
+	}
+	dividends := []uint32{
+		0, 1, 2, 3, 7, 22, 23, 24, 45, 46, 68, 69, 70, 255, 256, 1023, 1024, 70655, 70656,
+		1<<31 - 1, 1 << 31, 1<<31 + 1, 0xFFFFFFFE, 0xFFFFFFFF,
+	}
+	for _, d := range divisors {
+		mul, shift := ptx.MagicDivU32(d)
+		for _, n := range dividends {
+			gotQ := fastDiv(n, mul, shift)
+			wantQ := n / d
+			if gotQ != wantQ {
+				t.Fatalf("MagicDivU32(%d): n=%d got q=%d, want %d (mul=%d shift=%d)", d, n, gotQ, wantQ, mul, shift)
+			}
+			gotR := n - gotQ*d
+			wantR := n % d
+			if gotR != wantR {
+				t.Fatalf("MagicDivU32(%d): n=%d got r=%d, want %d", d, n, gotR, wantR)
+			}
+		}
 	}
 }

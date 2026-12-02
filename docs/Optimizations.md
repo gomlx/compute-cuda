@@ -525,3 +525,40 @@ To fuse arbitrary point-wise multi-input / multi-output DAGs with **zero runtime
 | **FlowMatching U-Net (`train_steps=200 -eval=false`)** | `12.0 ms` *(orig `20.1 ms`)* | **`10.4 ms`** (**1.15×** / **1.93×** vs orig) | `11.7 ms` | **11.1% faster** (**1.13×**) | **Now beats `xla:cuda`!** Matching loss (`0.862` vs `0.879`), `1.0 GiB` vs `3.0 GiB` MaxRSS (**3× less RAM**) |
 
 *(Remaining `adult/demo` opportunity for a future Step 2: `11` `Concatenate` nodes still emit `33` serial `strided_write` kernels (`45` on KAN) and `26` `Slice` nodes emit `26` serial `strided_copy` kernels (`46` on KAN) — adding `concat_multi` + `FuseSiblingSlices` would remove another ~45–65 kernel launches per step.)*
+
+---
+
+### Follow-Up 10: KAN Profiling & General Kernel Fixes (Fast Small/Warp `Reduce`, Zero-Copy Middle-Batch `DotGeneral`, `ElemVM` `MagicDivU32`, and CUDA Graph Donated-Batch Staging)
+
+Investigating why `adult/demo -set=kan=true` scaled poorly with batch size (`540 µs` at `BS=128` → `1,109 µs` at `BS=1024`, vs `265 → 313 µs` on `xla:cuda`) and occasionally spiked to `~950 µs` mid-training revealed four general-purpose bottlenecks affecting all models:
+
+1. **Fast `Reduce` Kernels for Small & Medium `redSize` (`kernels/gomlx/reduce.cu`, `exec_reduce.go`):**
+   - Previously `execReduceInContext` launched one full 256-thread block per output element for every non-leading reduction, causing 91–98% idle threads and millions of wasted threads on `[N, 23] → [N]` (KAN B-spline backward) and middle-axis `[B, 4, 69] → [B, 69]` reductions (`26.2%` of total GPU time at `BS=1024`). Also `reduce_sum_leading_f32` split `gridY > 1` starting at `R = 64`, inserting redundant `MemsetD8Async` + `atomicAdd` nodes on `R = 128` reductions.
+   - Added:
+     - **Axis collapsing** in `execReduceInContext` + `rank == 0/1` fast path in `decode_base_off` (eliminating integer div/mod when kept axes collapse to 1).
+     - **`reduce_warp_<f32|f16|bf16>`** (8 warps per 256-thread block, 1 warp/row, zero shared memory, zero `__syncthreads()`) for contiguous trailing `redSize ∈ [9..512]` (`outSize >= 8`).
+     - **`reduce_small_<f32|f16|bf16|f64>`** (1 thread/output, zero `__syncthreads()`, coalesced across inner kept axes) for tiny trailing (`redSize <= 8`) and non-contiguous small (`redSize <= 64`, `outSize >= 32`) reductions.
+     - Single-pass `gridY = 1` in `reduce_sum_leading_f32` for `R < 512` (eliminating 13 `MemsetD8Async` nodes/step on `BS=128`).
+   - **Impact:** Cut `ReduceSum` GPU time at `BS=1024` **2.42×** (`436.0 → 179.9 ms`, `11.9 → 4.9 µs` avg).
+
+2. **Zero-Copy Non-Leading Middle-Batch `DotGeneral` (`exec_dot.go`):**
+   - Extended `execDotGeneralInContext` + `execCuBLASGemmStridedInContext` to detect middle-batch layouts (`lhs` `[M, B, K]` / `[K, B, M]`, `rhs` `[K, B, N]` / `[N, B, K]`) and pass native `ldA = B*K, strideA = K` (and symmetric `ldB`/`strideB`) directly to `cublasGemmStridedBatchedEx`, eliminating 4 temporary transpose allocations + 4 `strided_copy` launches per KAN step (up to `5.6 MiB` copied at `BS=1024`).
+
+3. **Magic-Multiplier Unsigned 32-Bit Division in `ElemVM` (`internal/ptx/elem_vm_specs.go`, `compile_elem_vm.go`, `kernels/gomlx/elem_vm.cu`):**
+   - Precomputed exact `MagicDivU32(d) -> (mul, shift)` reciprocals into `ElemVMProgram` (`536 bytes`) so `ELEM_VM_MODE_DIV`/`MOD`/`DIV_MOD` execute `fast_div_u32` via `__umulhi` (~4 cycles) instead of ~25-cycle runtime integer division.
+   - *(Microarchitecture note: we also tested replacing `T r[16]` with 16 explicit scalar fields `v0..v15` via switch-muxed `get`/`set` to eliminate `.local` memory; it was 7–9% **slower** (`491 → 526 µs` at `BS=128`, `822 → 895 µs` at `BS=1024`) and 66% larger PTX because `float r[16]` stays 100% resident in L1 cache while 3× 16-way switch muxes per instruction increase register pressure and branch overhead. Reverted to `T r[16]`.)*
+
+4. **CUDA Graph Adaptive Staging Fix for Read-Only Donated Batch Inputs (`exec_cudagraph.go`):**
+   - GoMLX's `train.Trainer` marks freshly yielded dataset batch tensors (`continuous`, `weights`, `labels`) with `donate=true` even though they are read-only inputs (not returned in-place as `outSourceDonatedInput`). Previously, `exec_cudagraph.go` skipped adaptive staging promotion for *all* `donate=true` inputs, causing intermittent `cuGraphExecUpdate_v2` full graph re-captures (`~400 µs` spikes, jumping median `adult/demo` KAN from `~517 µs` to `928–958 µs`) whenever the stream-ordered memory pool returned a new batch pointer.
+   - Restricted the non-staging exemption strictly to `outSourceDonatedInput` parameters (weights, optimizer state, KV caches), allowing read-only donated batch inputs (`<= 4 MiB`) to promote cleanly to staged arena slots.
+
+#### Results (RTX 5090, `CGO_ENABLED=0`)
+
+| Benchmark | Before Follow-Up 10 | **After Follow-Up 10** | `xla:cuda` | Notes |
+|---|---:|---:|---:|---|
+| **`adult/demo` KAN `BS=128` (`Loop` median)** | `565–576 µs` *(spiked to `958 µs`)* | **`517.7 µs`** *(rock-steady)* | `392–397 µs` | **Zero spikes; `831` vs `738` steps/s wall time** (faster total 2K-step time due to `86 ms` vs `1.4 s` warmup) |
+| **`adult/demo` KAN `BS=128` (`model.Exec` donated)** | `540.1 µs` | **`491.0 µs`** (**-49 µs**) | `265.0 µs` | Pure `Execute` `595.4 → 534.6 µs` |
+| **`adult/demo` KAN `BS=1024` (`model.Exec` donated)** | `1,109.2 µs` | **`822.6 µs`** (**1.35×**, **-287 µs**) | `312.7 µs` | Pure `Execute` `1,157.7 → 869.4 µs` (**1.33×**); `ReduceSum` **2.42×** faster |
+| **`adult/demo` FNN `BS=128` (`model.Exec` donated)** | `286 µs` | **`267.0 µs`** (**-19 µs**) | `~318 µs` | Full `adult/demo` `287.7 µs` |
+
+*(Remaining KAN gap vs `xla:cuda`: `46` `Slice`s + `17` `Concatenate`s (`45` `strided_write` launches) + `10` `Pad`s + `16` `Transpose`s, plus `[B*69, 23]` Cox-de Boor B-spline intermediate round-trips across 7 `ElemVM`s and 8 `ElemVM → ReduceSum` pairs — next natural wins are `concat_multi` + `FuseSiblingSlices` and/or fused `ElemVM → trailing ReduceSum`.)*

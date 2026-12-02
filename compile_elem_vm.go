@@ -883,6 +883,12 @@ func compileClusterToElemVM(
 				prog.InModes[slot] = mode
 				prog.InParam1[slot] = p1
 				prog.InParam2[slot] = p2
+				if mode == ptx.ElemVMModeDiv || mode == ptx.ElemVMModeMod || mode == ptx.ElemVMModeDivMod {
+					prog.InMul1[slot], prog.InShift1[slot] = ptx.MagicDivU32(p1)
+				}
+				if mode == ptx.ElemVMModeDivMod {
+					prog.InMul2[slot], prog.InShift2[slot] = ptx.MagicDivU32(p2)
+				}
 			}
 			refs[argI] = operandRef{kind: 1, idx: slot}
 		}

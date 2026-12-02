@@ -196,19 +196,23 @@ enum ElemVMOp : uint8_t {
     VM_OP_SHR_LOG      = 70,
 };
 
-// Fixed-size bytecode program passed by value in kernel parameter space (416 bytes).
+// Fixed-size bytecode program passed by value in kernel parameter space (536 bytes).
 struct ElemVMProgram {
     uint64_t consts[ELEM_VM_MAX_CONSTS];      //  96 B
     uint32_t insts[ELEM_VM_MAX_INSTS];        // 192 B
     uint32_t in_param1[ELEM_VM_MAX_INPUTS];   //  48 B
     uint32_t in_param2[ELEM_VM_MAX_INPUTS];   //  48 B
+    uint32_t in_mul1[ELEM_VM_MAX_INPUTS];     //  48 B (MagicDivU32 multiplier for in_param1)
+    uint32_t in_mul2[ELEM_VM_MAX_INPUTS];     //  48 B (MagicDivU32 multiplier for in_param2)
+    uint8_t  in_shift1[ELEM_VM_MAX_INPUTS];   //  12 B (MagicDivU32 shift for in_param1)
+    uint8_t  in_shift2[ELEM_VM_MAX_INPUTS];   //  12 B (MagicDivU32 shift for in_param2)
     uint8_t  in_dtypes[ELEM_VM_MAX_INPUTS];   //  12 B
     uint8_t  in_modes[ELEM_VM_MAX_INPUTS];    //  12 B
     uint8_t  out_dtypes[ELEM_VM_MAX_OUTPUTS]; //   6 B
     uint8_t  num_insts;                       //   1 B
     uint8_t  domain;                          //   1 B
 };
-static_assert(sizeof(ElemVMProgram) == 416, "ElemVMProgram size must match Go ptx.ElemVMProgram");
+static_assert(sizeof(ElemVMProgram) == 536, "ElemVMProgram size must match Go ptx.ElemVMProgram");
 
 // Single-tensor pointer table passed by value (144 bytes).
 struct ElemVMPtrs {
@@ -235,18 +239,42 @@ struct ElemVMMultiBatch {
 };
 static_assert(sizeof(ElemVMMultiBatch) == 2224, "ElemVMMultiBatch size must match Go ptx.ElemVMMultiBatch");
 
-__device__ __forceinline__ uint64_t elem_vm_input_index(uint64_t i, uint8_t mode, uint32_t p1, uint32_t p2) {
+__device__ __forceinline__ uint32_t fast_div_u32(uint32_t n, uint32_t mul, uint8_t shift) {
+    if (shift == 0U) return n;
+    uint32_t t = __umulhi(mul, n);
+    return (t + ((n - t) >> 1)) >> (shift - 1U);
+}
+
+__device__ __forceinline__ uint64_t elem_vm_input_index(uint64_t i, const ElemVMProgram& prog, uint8_t slot) {
+    const uint8_t mode = prog.in_modes[slot];
     switch (mode) {
         case ELEM_VM_MODE_FULL:    return i;
         case ELEM_VM_MODE_SCALAR:  return 0;
-        case ELEM_VM_MODE_DIV:
-            return (i <= 0xFFFFFFFFULL) ? static_cast<uint64_t>(static_cast<uint32_t>(i) / p1) : (i / p1);
-        case ELEM_VM_MODE_MOD:
-            return (i <= 0xFFFFFFFFULL) ? static_cast<uint64_t>(static_cast<uint32_t>(i) % p1) : (i % p1);
-        case ELEM_VM_MODE_DIV_MOD:
-            return (i <= 0xFFFFFFFFULL)
-                ? static_cast<uint64_t>((static_cast<uint32_t>(i) / p1) % p2)
-                : ((i / p1) % p2);
+        case ELEM_VM_MODE_DIV: {
+            if (i <= 0xFFFFFFFFULL) {
+                return static_cast<uint64_t>(fast_div_u32(static_cast<uint32_t>(i), prog.in_mul1[slot], prog.in_shift1[slot]));
+            }
+            return i / prog.in_param1[slot];
+        }
+        case ELEM_VM_MODE_MOD: {
+            const uint32_t p1 = prog.in_param1[slot];
+            if (i <= 0xFFFFFFFFULL) {
+                uint32_t u = static_cast<uint32_t>(i);
+                uint32_t q = fast_div_u32(u, prog.in_mul1[slot], prog.in_shift1[slot]);
+                return static_cast<uint64_t>(u - q * p1);
+            }
+            return i % p1;
+        }
+        case ELEM_VM_MODE_DIV_MOD: {
+            const uint32_t p1 = prog.in_param1[slot];
+            const uint32_t p2 = prog.in_param2[slot];
+            if (i <= 0xFFFFFFFFULL) {
+                uint32_t q1 = fast_div_u32(static_cast<uint32_t>(i), prog.in_mul1[slot], prog.in_shift1[slot]);
+                uint32_t q2 = fast_div_u32(q1, prog.in_mul2[slot], prog.in_shift2[slot]);
+                return static_cast<uint64_t>(q1 - q2 * p2);
+            }
+            return (i / p1) % p2;
+        }
         default:
             return i;
     }
@@ -318,7 +346,7 @@ __device__ __forceinline__ void elem_vm_exec_f32(
 
         switch (op) {
             case VM_OP_LOAD_INPUT: {
-                uint64_t idx = elem_vm_input_index(i, prog.in_modes[src0], prog.in_param1[src0], prog.in_param2[src0]);
+                uint64_t idx = elem_vm_input_index(i, prog, src0);
                 r[dst] = elem_vm_load_f32(res.in_ptr(src0), idx, prog.in_dtypes[src0]);
                 break;
             }
@@ -455,7 +483,7 @@ __device__ __forceinline__ void elem_vm_exec_f64(
 
         switch (op) {
             case VM_OP_LOAD_INPUT: {
-                uint64_t idx = elem_vm_input_index(i, prog.in_modes[src0], prog.in_param1[src0], prog.in_param2[src0]);
+                uint64_t idx = elem_vm_input_index(i, prog, src0);
                 r[dst] = elem_vm_load_f64(res.in_ptr(src0), idx, prog.in_dtypes[src0]);
                 break;
             }
@@ -592,7 +620,7 @@ __device__ __forceinline__ void elem_vm_exec_int(
 
         switch (op) {
             case VM_OP_LOAD_INPUT: {
-                uint64_t idx = elem_vm_input_index(i, prog.in_modes[src0], prog.in_param1[src0], prog.in_param2[src0]);
+                uint64_t idx = elem_vm_input_index(i, prog, src0);
                 r[dst] = elem_vm_load_int<T>(res.in_ptr(src0), idx, prog.in_dtypes[src0]);
                 break;
             }

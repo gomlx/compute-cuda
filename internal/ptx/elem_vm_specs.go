@@ -2,7 +2,11 @@
 
 package ptx
 
-import "github.com/gomlx/compute/dtypes"
+import (
+	"math/bits"
+
+	"github.com/gomlx/compute/dtypes"
+)
 
 // Limits synchronized with kernels/gomlx/elem_vm.cu.
 const (
@@ -229,17 +233,39 @@ func EncodeElemVMInst(op, dst, src0, src1 uint8) uint32 {
 	return uint32(op) | (uint32(dst) << 8) | (uint32(src0) << 16) | (uint32(src1) << 24)
 }
 
-// ElemVMProgram matches struct ElemVMProgram in kernels/gomlx/elem_vm.cu (416 bytes).
+// MagicDivU32 computes (mul, shift) for exact unsigned 32-bit division by any d >= 1:
+//   - If d <= 1: returns (0, 0); device fast_div_u32 returns n.
+//   - If d >= 2: for all n in [0, 0xFFFFFFFF],
+//     t = umulhi(mul, n); q = (t + ((n - t) >> 1)) >> (shift - 1) == n / d,
+//     r = n - q * d == n % d.
+func MagicDivU32(d uint32) (mul uint32, shift uint8) {
+	if d <= 1 {
+		return 0, 0
+	}
+	p := uint32(bits.Len32(d - 1))
+	rem := (uint64(1) << p) - uint64(d)
+	m := ((rem << 32) / uint64(d)) + 1
+	return uint32(m), uint8(p)
+}
+
+// ElemVMProgram matches struct ElemVMProgram in kernels/gomlx/elem_vm.cu (536 bytes).
 // Consts stores raw bit-encoded inline scalar constants for the program's Domain:
 //   - F32 domain: uint64(math.Float32bits(f))
 //   - F64 domain: math.Float64bits(d)
 //   - Signed int domain: uint64(int64(v)) (sign-extended)
 //   - Unsigned int domain: uint64(v) (zero-extended)
+//
+// InMul1/InShift1 and InMul2/InShift2 hold precomputed MagicDivU32 reciprocals for
+// InParam1 and InParam2 so GPU div/mod indexing executes in ~4 cycles via __umulhi.
 type ElemVMProgram struct {
 	Consts    [ElemVMMaxConsts]uint64
 	Insts     [ElemVMMaxInsts]uint32
 	InParam1  [ElemVMMaxInputs]uint32
 	InParam2  [ElemVMMaxInputs]uint32
+	InMul1    [ElemVMMaxInputs]uint32
+	InMul2    [ElemVMMaxInputs]uint32
+	InShift1  [ElemVMMaxInputs]uint8
+	InShift2  [ElemVMMaxInputs]uint8
 	InDTypes  [ElemVMMaxInputs]uint8
 	InModes   [ElemVMMaxInputs]uint8
 	OutDTypes [ElemVMMaxOutputs]uint8

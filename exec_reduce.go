@@ -135,9 +135,12 @@ func (e *Executable) execReduceInContext(node *irNode, in, out *Buffer, stream d
 		if isLeading {
 			R := inSize / outSize
 			C := outSize
-			if R >= 64 {
+			if R >= 64 || (R >= 16 && C >= 32) {
 				gridX := uint32((C + 31) / 32)
-				gridY := uint32(min(uint64(256), max(uint64(1), (R+63)/64)))
+				gridY := uint32(1)
+				if R >= 512 {
+					gridY = uint32(min(uint64(256), max(uint64(1), (R+127)/128)))
+				}
 				if gridY > 1 {
 					if err := e.backend.api.MemsetD8Async(outPtr, 0, uintptr(C*4), stream); err != nil {
 						return err
@@ -162,26 +165,62 @@ func (e *Executable) execReduceInContext(node *irNode, in, out *Buffer, stream d
 
 	inStrides := ptx.RowMajorStrides(in.shape.Dimensions)
 
+	// Build collapsed ReduceSpec (skip size-1 axes and merge contiguous adjacent kept/reduced axes
+	// so OutRank/RedRank collapse to 1 whenever possible, eliminating decode_base_off div/mod).
 	var spec ptx.ReduceSpec
 	spec.RedSize = 1
 	outPos := 0
 	redPos := 0
 	for d := range in.shape.Rank() {
+		dim := uint64(in.shape.Dimensions[d])
 		if slices.Contains(axes, d) {
-			spec.RedDims[redPos] = uint64(in.shape.Dimensions[d])
-			spec.RedInStrides[redPos] = inStrides[d]
-			spec.RedSize *= uint64(in.shape.Dimensions[d])
-			redPos++
+			spec.RedSize *= dim
+			if dim == 1 {
+				continue
+			}
+			st := inStrides[d]
+			if redPos > 0 && spec.RedInStrides[redPos-1] == dim*st {
+				spec.RedDims[redPos-1] *= dim
+				spec.RedInStrides[redPos-1] = st
+			} else {
+				spec.RedDims[redPos] = dim
+				spec.RedInStrides[redPos] = st
+				redPos++
+			}
 		} else {
-			spec.OutDims[outPos] = uint64(in.shape.Dimensions[d])
-			spec.OutInStrides[outPos] = inStrides[d]
-			outPos++
+			if dim == 1 {
+				continue
+			}
+			st := inStrides[d]
+			if outPos > 0 && spec.OutInStrides[outPos-1] == dim*st {
+				spec.OutDims[outPos-1] *= dim
+				spec.OutInStrides[outPos-1] = st
+			} else {
+				spec.OutDims[outPos] = dim
+				spec.OutInStrides[outPos] = st
+				outPos++
+			}
 		}
 	}
 	spec.OutRank = uint32(outPos)
 	spec.RedRank = uint32(redPos)
 
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleReduce, "reduce_"+suffix)
+	isTrailingContig := spec.RedRank == 1 && spec.RedInStrides[0] == 1
+	dt := out.shape.DType
+	hasSmall := dt == dtypes.Float32 || dt == dtypes.Float64 || dt == dtypes.Float16 || dt == dtypes.BFloat16
+	hasWarp := dt == dtypes.Float32 || dt == dtypes.Float16 || dt == dtypes.BFloat16
+
+	kernelName := "reduce_" + suffix
+	gridX := uint32(outSize)
+	if hasSmall && ((isTrailingContig && spec.RedSize <= 8 && outSize >= 32) || (!isTrailingContig && spec.RedSize <= 64 && outSize >= 32)) {
+		kernelName = "reduce_small_" + suffix
+		gridX = ptx.Grid1D(outSize, ptx.DefaultBlockSize)
+	} else if hasWarp && isTrailingContig && spec.RedSize > 8 && spec.RedSize <= 512 && outSize >= 8 {
+		kernelName = "reduce_warp_" + suffix
+		gridX = ptx.Grid1D(outSize, 8)
+	}
+
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleReduce, kernelName)
 	if err != nil {
 		return err
 	}
@@ -194,8 +233,7 @@ func (e *Executable) execReduceInContext(node *irNode, in, out *Buffer, stream d
 	ka.PushUint32(opCode)
 	arena.PushValue(ka, spec)
 
-	// One 256-thread block per output element.
-	err = e.backend.api.LaunchKernel(fn, uint32(outSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	err = e.backend.api.LaunchKernel(fn, gridX, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err
 }
