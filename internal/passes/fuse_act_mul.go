@@ -1,0 +1,73 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+package passes
+
+import "github.com/gomlx/compute"
+
+func init() {
+	Register(90, &FuseActMul{})
+}
+
+// FuseActMul performs compile-time peephole fusion of gated activations:
+//
+//	Mul(FusedActivation(gate, act), up)  or  Mul(up, FusedActivation(gate, act))
+//
+// (e.g., GeGLU / SiGLU in Gemma / Llama / Qwen) when the FusedActivation node has a single
+// live consumer, is not a function output, is a single-input float activation (!= SwiGLU),
+// and gate and up have identical shapes.
+type FuseActMul struct{}
+
+func (*FuseActMul) Name() string { return "FuseActMul" }
+
+func (*FuseActMul) Apply(g *Graph, state *State) bool {
+	useCount := state.CountUses(g)
+	modified := false
+
+	canFuseAct := func(cand, other *Node) (compute.ActivationType, bool) {
+		if !state.Live[cand.ID] || cand.OpType != compute.OpTypeFusedActivation {
+			return compute.ActivationNone, false
+		}
+		if useCount[cand.ID] != 1 || state.IsOutput[cand.ID] {
+			return compute.ActivationNone, false
+		}
+		p := cand.Data.(FusedActivationParams)
+		if p.Cfg.Type == compute.ActivationSwiGLU {
+			return compute.ActivationNone, false
+		}
+		gate := cand.Inputs[0]
+		if !ShapesMatchForBinaryFusion(gate.Shape, other.Shape) {
+			return compute.ActivationNone, false
+		}
+		return p.Cfg.Type, true
+	}
+
+	for step, node := range g.Nodes {
+		if !state.Live[step] || node.OpType != compute.OpTypeMul || len(node.Inputs) != 2 {
+			continue
+		}
+		if !IsFusedFloatDType(node.Shape.DType) {
+			continue
+		}
+		a, b := node.Inputs[0], node.Inputs[1]
+		if actType, ok := canFuseAct(a, b); ok {
+			if state.FusedActMul == nil {
+				state.FusedActMul = make(map[int]compute.ActivationType)
+			}
+			state.FusedActMul[node.ID] = actType
+			state.Live[a.ID] = false
+			node.Inputs = []*Node{a.Inputs[0], b}
+			modified = true
+			continue
+		}
+		if actType, ok := canFuseAct(b, a); ok {
+			if state.FusedActMul == nil {
+				state.FusedActMul = make(map[int]compute.ActivationType)
+			}
+			state.FusedActMul[node.ID] = actType
+			state.Live[b.ID] = false
+			node.Inputs = []*Node{b.Inputs[0], a}
+			modified = true
+		}
+	}
+	return modified
+}

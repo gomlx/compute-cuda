@@ -1,0 +1,227 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+package passes
+
+import (
+	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/dtypes"
+)
+
+// MaxMergedDenseSiblings is the maximum number of sibling FusedDense projections merged into
+// a single cuBLAS GEMM + fused_split_multi launch (matches ptx.SplitMultiSpec arrays of size 4).
+const MaxMergedDenseSiblings = 4
+
+func init() {
+	Register(85, &FuseSiblingDense{})
+}
+
+// FusedGatedDenseSpec describes a fused gated MLP projection:
+//
+//	merged = x @ [W_gate; W_up]^T   ([M, 2*HalfDim])
+//	out    = act(merged[:, :HalfDim]) * merged[:, HalfDim:]
+type FusedGatedDenseSpec struct {
+	ActType compute.ActivationType
+	Layout  compute.DenseLayout
+	InDim   int
+	HalfDim int
+}
+
+// FusedMultiDenseSpec describes 2..4 sibling FusedDense projections sharing input x
+// with compile-time constant weights (and optional constant biases), merged into a
+// single cuBLAS GEMM + fused column split (+ bias) kernel.
+type FusedMultiDenseSpec struct {
+	MemberIDs  []int
+	MemberDims []int
+	Layout     compute.DenseLayout
+	InDim      int
+	TotalOut   int
+	HasBias    bool
+}
+
+// FuseSiblingDense merges sibling FusedDense projections sharing the same input x and
+// compile-time constant weights into:
+//  1. Fused gated MLP (gate + up -> FusedActMul): 1 double-width GEMM + 1 vectorized GLU kernel.
+//  2. General multi-RHS sibling dense (e.g., Q + K + V): 1 merged GEMM + 1 vectorized split kernel.
+//
+// Runs at priority 85 (after FuseActMul at 90 so gated MLPs are already identified, and
+// before FuseLayerNormResidual at 80).
+type FuseSiblingDense struct{}
+
+func (*FuseSiblingDense) Name() string { return "FuseSiblingDense" }
+
+func (*FuseSiblingDense) Apply(g *Graph, state *State) bool {
+	useCount := state.CountUses(g)
+	modified := false
+
+	type groupKey struct {
+		xID     int
+		dtype   dtypes.DType
+		layout  compute.DenseLayout
+		hasBias bool
+	}
+
+	var groupOrder []groupKey
+	groups := make(map[groupKey][]*Node)
+
+	for step, node := range g.Nodes {
+		if !state.Live[step] || node.OpType != compute.OpTypeFusedDense || len(node.Inputs) < 2 {
+			continue
+		}
+		p := node.Data.(FusedDenseParams)
+		if p.Options.Activation.Type != compute.ActivationNone {
+			continue
+		}
+		if !IsFusedFloatDType(node.Shape.DType) {
+			continue
+		}
+		xNode := node.Inputs[0]
+		wNode := node.Inputs[1]
+		if wNode.OpType != compute.OpTypeConstant || wNode.Shape.Rank() != 2 || wNode.Shape.IsDynamic() {
+			continue
+		}
+		if p.HasBias {
+			if len(node.Inputs) < 3 || node.Inputs[2].OpType != compute.OpTypeConstant {
+				continue
+			}
+		}
+		if xNode.Shape.Rank() < 2 || xNode.Shape.Dimensions[xNode.Shape.Rank()-1] <= 0 {
+			continue
+		}
+		k := groupKey{
+			xID:     xNode.ID,
+			dtype:   node.Shape.DType,
+			layout:  p.Options.WeightLayout,
+			hasBias: p.HasBias,
+		}
+		if _, exists := groups[k]; !exists {
+			groupOrder = append(groupOrder, k)
+		}
+		groups[k] = append(groups[k], node)
+	}
+
+	// Build map from (gateID, upID) -> FusedActMul node for O(1) gated-MLP detection.
+	type pairKey struct{ a, b int }
+	actMulByInputs := make(map[pairKey]*Node, len(state.FusedActMul))
+	for mulID := range state.FusedActMul {
+		if !state.Live[mulID] {
+			continue
+		}
+		m := g.Nodes[mulID]
+		if len(m.Inputs) == 2 {
+			actMulByInputs[pairKey{m.Inputs[0].ID, m.Inputs[1].ID}] = m
+		}
+	}
+
+	for _, key := range groupOrder {
+		sibs := groups[key]
+		if len(sibs) < 2 {
+			continue
+		}
+
+		// 1. Detect gated MLP pairs (gate, up) feeding a single FusedActMul node.
+		used := make([]bool, len(sibs))
+		if !key.hasBias {
+			for i := range sibs {
+				if used[i] || useCount[sibs[i].ID] != 1 || state.IsOutput[sibs[i].ID] {
+					continue
+				}
+				di := sibs[i]
+				ni := di.Shape.Dimensions[di.Shape.Rank()-1]
+				for j := range sibs {
+					if i == j || used[j] || useCount[sibs[j].ID] != 1 || state.IsOutput[sibs[j].ID] {
+						continue
+					}
+					dj := sibs[j]
+					nj := dj.Shape.Dimensions[dj.Shape.Rank()-1]
+					if ni != nj || ni <= 0 {
+						continue
+					}
+					mulNode, ok := actMulByInputs[pairKey{di.ID, dj.ID}]
+					if !ok {
+						continue
+					}
+					actType, stillActMul := state.FusedActMul[mulNode.ID]
+					if !stillActMul {
+						continue
+					}
+					inDim := di.Inputs[0].Shape.Dimensions[di.Inputs[0].Shape.Rank()-1]
+					if state.FusedGatedDense == nil {
+						state.FusedGatedDense = make(map[int]FusedGatedDenseSpec)
+					}
+					state.FusedGatedDense[mulNode.ID] = FusedGatedDenseSpec{
+						ActType: actType,
+						Layout:  key.layout,
+						InDim:   inDim,
+						HalfDim: ni,
+					}
+					delete(state.FusedActMul, mulNode.ID)
+					mulNode.Inputs = []*Node{di.Inputs[0], di.Inputs[1], dj.Inputs[1]}
+					state.Live[di.ID] = false
+					state.Live[dj.ID] = false
+					used[i] = true
+					used[j] = true
+					modified = true
+					break
+				}
+			}
+		}
+
+		// 2. Group remaining siblings (2..4 at a time, e.g. Q + K + V) into FusedMultiDense.
+		remaining := make([]*Node, 0, len(sibs))
+		for i, s := range sibs {
+			if !used[i] {
+				remaining = append(remaining, s)
+			}
+		}
+		for start := 0; start+1 < len(remaining); start += MaxMergedDenseSiblings {
+			end := min(start+MaxMergedDenseSiblings, len(remaining))
+			chunk := remaining[start:end]
+			if len(chunk) < 2 {
+				break
+			}
+			// chunk is already in ascending node.ID order (because we iterated g.Nodes sequentially).
+			lead := chunk[0]
+			xNode := lead.Inputs[0]
+			inDim := xNode.Shape.Dimensions[xNode.Shape.Rank()-1]
+			memberIDs := make([]int, len(chunk))
+			memberDims := make([]int, len(chunk))
+			totalOut := 0
+			newInputs := make([]*Node, 0, 1+len(chunk)*2)
+			newInputs = append(newInputs, xNode)
+			for i, s := range chunk {
+				nOut := s.Shape.Dimensions[s.Shape.Rank()-1]
+				memberIDs[i] = s.ID
+				memberDims[i] = nOut
+				totalOut += nOut
+				newInputs = append(newInputs, s.Inputs[1]) // weight_i
+			}
+			if key.hasBias {
+				for _, s := range chunk {
+					newInputs = append(newInputs, s.Inputs[2]) // bias_i
+				}
+			}
+			lead.Inputs = newInputs
+			for _, s := range chunk[1:] {
+				s.Inputs = nil
+				if state.MultiDenseSkipped == nil {
+					state.MultiDenseSkipped = make(map[int]int)
+				}
+				state.MultiDenseSkipped[s.ID] = lead.ID
+			}
+			if state.FusedMultiDense == nil {
+				state.FusedMultiDense = make(map[int]FusedMultiDenseSpec)
+			}
+			state.FusedMultiDense[lead.ID] = FusedMultiDenseSpec{
+				MemberIDs:  memberIDs,
+				MemberDims: memberDims,
+				Layout:     key.layout,
+				InDim:      inDim,
+				TotalOut:   totalOut,
+				HasBias:    key.hasBias,
+			}
+			modified = true
+		}
+	}
+
+	return modified
+}

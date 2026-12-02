@@ -82,29 +82,29 @@ func resolveConcreteShape(node *irNode, inBufs []*Buffer) (shapes.Shape, error) 
 		return s, nil
 
 	case node.opType == compute.OpTypeFusedActivation:
-		return shapeinference.FusedActivation(inBufs[0].shape, node.data.(fusedActivationParams).cfg)
+		return shapeinference.FusedActivation(inBufs[0].shape, node.data.(fusedActivationParams).Cfg)
 
 	case node.opType == compute.OpTypeFusedActivationVJP:
 		p := node.data.(fusedActivationVJPParams)
 		yShape, xShape := shapes.Invalid(), shapes.Invalid()
 		idx := 0
-		if p.hasY {
+		if p.HasY {
 			yShape = inBufs[idx].shape
 			idx++
 		}
-		if p.hasX {
+		if p.HasX {
 			xShape = inBufs[idx].shape
 			idx++
 		}
-		return shapeinference.FusedActivationVJP(yShape, xShape, inBufs[idx].shape, p.cfg)
+		return shapeinference.FusedActivationVJP(yShape, xShape, inBufs[idx].shape, p.Cfg)
 
 	case node.opType == compute.OpTypeFusedDense:
 		p := node.data.(fusedDenseParams)
 		biasShape := shapes.Invalid()
-		if p.hasBias {
+		if p.HasBias {
 			biasShape = inBufs[2].shape
 		}
-		return shapeinference.FusedDense(inBufs[0].shape, inBufs[1].shape, biasShape, p.options)
+		return shapeinference.FusedDense(inBufs[0].shape, inBufs[1].shape, biasShape, p.Options)
 
 	case node.opType == compute.OpTypeQuantizedGather:
 		p := node.data.(quantGatherParams)
@@ -172,13 +172,13 @@ func resolveConcreteShape(node *irNode, inBufs []*Buffer) (shapes.Shape, error) 
 
 	case node.opType == compute.OpTypeSlice:
 		p := node.data.(sliceParams)
-		limits := slices.Clone(p.limits)
+		limits := slices.Clone(p.Limits)
 		for d, lim := range limits {
 			if lim == shapes.DynamicDim {
 				limits[d] = inBufs[0].shape.Dimensions[d]
 			}
 		}
-		return shapeinference.Slice(inBufs[0].shape, p.starts, limits, p.strides)
+		return shapeinference.Slice(inBufs[0].shape, p.Starts, limits, p.Strides)
 
 	case node.opType == compute.OpTypeConcatenate:
 		inShapes := make([]shapes.Shape, len(inBufs))
@@ -225,8 +225,8 @@ func resolveConcreteShape(node *irNode, inBufs []*Buffer) (shapes.Shape, error) 
 
 	case node.opType == compute.OpTypeConvGeneral:
 		p := node.data.(convGeneralParams)
-		return shapeinference.ConvGeneral(inBufs[0].shape, inBufs[1].shape, p.axes,
-			p.strides, p.paddings, p.inputDilations, p.kernelDilations, p.channelGroupCount, p.batchGroupCount)
+		return shapeinference.ConvGeneral(inBufs[0].shape, inBufs[1].shape, p.Axes,
+			p.Strides, p.Paddings, p.InputDilations, p.KernelDilations, p.ChannelGroupCount, p.BatchGroupCount)
 
 	case node.opType == compute.OpTypeReduceWindow:
 		p := node.data.(reduceWindowParams)

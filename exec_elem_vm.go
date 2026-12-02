@@ -25,13 +25,13 @@ func (e *Executable) execFusedElemVMInContext(
 	outBufs []*Buffer,
 	stream driver.Stream,
 ) error {
-	n := uint64(spec.shape.Size())
+	n := uint64(spec.Shape.Size())
 	if n == 0 {
 		return nil
 	}
 
 	var ptrs ptx.ElemVMPtrs
-	for i := range spec.numInputs {
+	for i := range spec.NumInputs {
 		ptrs.InPtrs[i] = inPtrs[i]
 	}
 	for i := range outBufs {
@@ -42,14 +42,14 @@ func (e *Executable) execFusedElemVMInContext(
 		ptrs.OutPtrs[i] = uint64(p)
 	}
 
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleElemVM, ptx.ElemVMSingleKernelName(spec.prog.Domain))
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleElemVM, ptx.ElemVMSingleKernelName(spec.Prog.Domain))
 	if err != nil {
 		return err
 	}
 
 	ka := arena.GetKernelArgs()
 	defer arena.PutKernelArgs(ka)
-	arena.PushValue(ka, spec.prog)
+	arena.PushValue(ka, spec.Prog)
 	arena.PushValue(ka, ptrs)
 	ka.PushUint64(n)
 
@@ -61,7 +61,7 @@ func (e *Executable) execFusedElemVMInContext(
 
 // execFusedMultiElemVMInContext launches the horizontally batched multi-tensor VM kernel
 // `fused_multi_tensor_vm` (kernels/gomlx/elem_vm.cu), executing up to 24 independent tensors
-// sharing spec.prog in ONE single GPU kernel launch with zero H2D descriptor upload.
+// sharing spec.Prog in ONE single GPU kernel launch with zero H2D descriptor upload.
 func (e *Executable) execFusedMultiElemVMInContext(
 	spec fusedMultiElemVMSpec,
 	inPtrs []uint64,
@@ -69,27 +69,27 @@ func (e *Executable) execFusedMultiElemVMInContext(
 	stream driver.Stream,
 ) error {
 	var batch ptx.ElemVMMultiBatch
-	batch.VarSlotMap = spec.varSlotMap
-	batch.NumItems = uint32(len(spec.items))
+	batch.VarSlotMap = spec.VarSlotMap
+	batch.NumItems = uint32(len(spec.Items))
 
-	for slot := range spec.numProgIn {
-		if spec.varSlotMap[slot] == ptx.ElemVMSharedSlotMark {
-			batch.SharedInPtrs[slot] = inPtrs[spec.sharedInSlot[slot]]
+	for slot := range spec.NumProgIn {
+		if spec.VarSlotMap[slot] == ptx.ElemVMSharedSlotMark {
+			batch.SharedInPtrs[slot] = inPtrs[spec.SharedInSlot[slot]]
 		}
 	}
 
 	var totalBlocks uint32
-	for itemI, item := range spec.items {
+	for itemI, item := range spec.Items {
 		var mi ptx.ElemVMMultiItem
-		mi.N = item.n
-		blocks := uint32((uint64(item.n) + uint64(ptx.DefaultBlockSize) - 1) / uint64(ptx.DefaultBlockSize))
+		mi.N = item.N
+		blocks := uint32((uint64(item.N) + uint64(ptx.DefaultBlockSize) - 1) / uint64(ptx.DefaultBlockSize))
 		if blocks == 0 {
 			blocks = 1
 		}
 		totalBlocks += blocks
 		mi.BlockEnd = totalBlocks
 
-		for vSlot, leadInIdx := range item.varInSlots {
+		for vSlot, leadInIdx := range item.VarInSlots {
 			mi.InPtrs[vSlot] = inPtrs[leadInIdx]
 		}
 		for outSlot, ob := range itemOutBufs[itemI] {
@@ -105,14 +105,14 @@ func (e *Executable) execFusedMultiElemVMInContext(
 		return nil
 	}
 
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleElemVM, ptx.ElemVMMultiKernelName(spec.prog.Domain))
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleElemVM, ptx.ElemVMMultiKernelName(spec.Prog.Domain))
 	if err != nil {
 		return err
 	}
 
 	ka := arena.GetKernelArgs()
 	defer arena.PutKernelArgs(ka)
-	arena.PushValue(ka, spec.prog)
+	arena.PushValue(ka, spec.Prog)
 	arena.PushValue(ka, batch)
 
 	err = e.backend.api.LaunchKernel(fn, totalBlocks, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())

@@ -62,8 +62,8 @@ func TestElemVMHalfPrecisionAndMixedCasts(t *testing.T) {
 			t.Fatalf("expected 1 fusedElemVM for F16 cluster, got %d", len(exec.mainFn.fusedElemVM))
 		}
 		for _, spec := range exec.mainFn.fusedElemVM {
-			if spec.prog.Domain != ptx.ElemVMDomainF32 {
-				t.Fatalf("expected ElemVMDomainF32, got %d", spec.prog.Domain)
+			if spec.Prog.Domain != ptx.ElemVMDomainF32 {
+				t.Fatalf("expected ElemVMDomainF32, got %d", spec.Prog.Domain)
 			}
 		}
 
@@ -256,8 +256,8 @@ func TestElemVMFloat64FullPrecisionAndMultiTensor(t *testing.T) {
 			t.Fatalf("expected 1 fusedElemVM for F64 cluster, got %d", len(exec.mainFn.fusedElemVM))
 		}
 		for _, spec := range exec.mainFn.fusedElemVM {
-			if spec.prog.Domain != ptx.ElemVMDomainF64 {
-				t.Fatalf("expected ElemVMDomainF64, got %d", spec.prog.Domain)
+			if spec.Prog.Domain != ptx.ElemVMDomainF64 {
+				t.Fatalf("expected ElemVMDomainF64, got %d", spec.Prog.Domain)
 			}
 		}
 
@@ -322,8 +322,8 @@ func TestElemVMFloat64FullPrecisionAndMultiTensor(t *testing.T) {
 			t.Fatalf("expected 1 fusedMultiElemVM for F64, got %d", len(exec.mainFn.fusedMultiElemVM))
 		}
 		for _, mspec := range exec.mainFn.fusedMultiElemVM {
-			if mspec.prog.Domain != ptx.ElemVMDomainF64 {
-				t.Fatalf("expected ElemVMDomainF64, got %d", mspec.prog.Domain)
+			if mspec.Prog.Domain != ptx.ElemVMDomainF64 {
+				t.Fatalf("expected ElemVMDomainF64, got %d", mspec.Prog.Domain)
 			}
 		}
 
@@ -422,8 +422,8 @@ func TestElemVMSignedIntegers(t *testing.T) {
 			t.Fatalf("expected 1 fusedElemVM for Int8, got %d", len(exec.mainFn.fusedElemVM))
 		}
 		for _, spec := range exec.mainFn.fusedElemVM {
-			if spec.prog.Domain != ptx.ElemVMDomainI8 {
-				t.Fatalf("expected ElemVMDomainI8, got %d", spec.prog.Domain)
+			if spec.Prog.Domain != ptx.ElemVMDomainI8 {
+				t.Fatalf("expected ElemVMDomainI8, got %d", spec.Prog.Domain)
 			}
 		}
 
@@ -564,8 +564,8 @@ func TestElemVMSignedIntegers(t *testing.T) {
 			t.Fatalf("expected 1 fusedMultiElemVM for Int32, got %d", len(exec.mainFn.fusedMultiElemVM))
 		}
 		for _, mspec := range exec.mainFn.fusedMultiElemVM {
-			if mspec.prog.Domain != ptx.ElemVMDomainI32 {
-				t.Fatalf("expected ElemVMDomainI32, got %d", mspec.prog.Domain)
+			if mspec.Prog.Domain != ptx.ElemVMDomainI32 {
+				t.Fatalf("expected ElemVMDomainI32, got %d", mspec.Prog.Domain)
 			}
 		}
 		in0 := []int32{-10, -9, -1, 0, 1, 6, 7, 100}
@@ -681,8 +681,8 @@ func TestElemVMUnsignedIntegers(t *testing.T) {
 			t.Fatalf("expected 1 fusedElemVM for Uint8, got %d", len(exec.mainFn.fusedElemVM))
 		}
 		for _, spec := range exec.mainFn.fusedElemVM {
-			if spec.prog.Domain != ptx.ElemVMDomainU8 {
-				t.Fatalf("expected ElemVMDomainU8, got %d", spec.prog.Domain)
+			if spec.Prog.Domain != ptx.ElemVMDomainU8 {
+				t.Fatalf("expected ElemVMDomainU8, got %d", spec.Prog.Domain)
 			}
 		}
 
@@ -816,8 +816,8 @@ func TestElemVMUnsignedIntegers(t *testing.T) {
 				t.Fatalf("expected 1 fusedElemVM for Uint64, got %d", len(exec.mainFn.fusedElemVM))
 			}
 			for _, spec := range exec.mainFn.fusedElemVM {
-				if spec.prog.Domain != ptx.ElemVMDomainU64 {
-					t.Fatalf("expected ElemVMDomainU64, got %d", spec.prog.Domain)
+				if spec.Prog.Domain != ptx.ElemVMDomainU64 {
+					t.Fatalf("expected ElemVMDomainU64, got %d", spec.Prog.Domain)
 				}
 			}
 			hi := uint64(1)<<63 + 10

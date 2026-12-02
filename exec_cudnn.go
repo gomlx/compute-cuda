@@ -89,25 +89,25 @@ func (e *Executable) tryExecCuDNNConv2DFwdInContext(
 	}
 	// cuDNN 2D conv requires symmetric padding and unit input dilation.
 	var padH, padW int
-	if len(p.paddings) >= 2 {
-		if p.paddings[0][0] != p.paddings[0][1] || p.paddings[1][0] != p.paddings[1][1] ||
-			p.paddings[0][0] < 0 || p.paddings[1][0] < 0 {
+	if len(p.Paddings) >= 2 {
+		if p.Paddings[0][0] != p.Paddings[0][1] || p.Paddings[1][0] != p.Paddings[1][1] ||
+			p.Paddings[0][0] < 0 || p.Paddings[1][0] < 0 {
 			return false, nil
 		}
-		padH, padW = p.paddings[0][0], p.paddings[1][0]
+		padH, padW = p.Paddings[0][0], p.Paddings[1][0]
 	}
-	for _, d := range p.inputDilations {
+	for _, d := range p.InputDilations {
 		if d != 1 {
 			return false, nil
 		}
 	}
 	sH, sW := 1, 1
-	if len(p.strides) >= 2 {
-		sH, sW = p.strides[0], p.strides[1]
+	if len(p.Strides) >= 2 {
+		sH, sW = p.Strides[0], p.Strides[1]
 	}
 	dH, dW := 1, 1
-	if len(p.kernelDilations) >= 2 {
-		dH, dW = p.kernelDilations[0], p.kernelDilations[1]
+	if len(p.KernelDilations) >= 2 {
+		dH, dW = p.KernelDilations[0], p.KernelDilations[1]
 	}
 
 	B := input.shape.Dimensions[0]
@@ -137,7 +137,7 @@ func (e *Executable) tryExecCuDNNConv2DFwdInContext(
 	// Ampere/Hopper/Blackwell) + vectorized fused_bias_act rather than cuDNN's deprecated
 	// cudnnConvolutionBiasActivationForward (which falls back to slower non-Tensor-Core kernels
 	// on newer GPUs — e.g. 59.8us vs 23.3us + 4us on RTX 5090).
-	postBiasAct := bias != nil || res != nil || p.activation != compute.ActivationNone
+	postBiasAct := bias != nil || res != nil || p.Activation != compute.ActivationNone
 	key := cudnn.Conv2DPlanKey{
 		Kind:        cudnn.Conv2DFwd,
 		DataType:    cudnnDT,
@@ -200,7 +200,7 @@ func (e *Executable) tryExecCuDNNConv2DFwdInContext(
 	}
 	if postBiasAct {
 		M := B * oH * oW
-		return true, e.launchConvBiasActInContext(out, bias, res, M, cOut, p.activation, stream)
+		return true, e.launchConvBiasActInContext(out, bias, res, M, cOut, p.Activation, stream)
 	}
 	return true, nil
 }
@@ -225,26 +225,26 @@ func (e *Executable) tryExecCuDNNConv2DBwdFilterInContext(
 		return false, nil
 	}
 	var padH, padW int
-	if len(p.paddings) >= 2 {
-		if p.paddings[0][0] != p.paddings[0][1] || p.paddings[1][0] != p.paddings[1][1] ||
-			p.paddings[0][0] < 0 || p.paddings[1][0] < 0 {
+	if len(p.Paddings) >= 2 {
+		if p.Paddings[0][0] != p.Paddings[0][1] || p.Paddings[1][0] != p.Paddings[1][1] ||
+			p.Paddings[0][0] < 0 || p.Paddings[1][0] < 0 {
 			return false, nil
 		}
-		padH, padW = p.paddings[0][0], p.paddings[1][0]
+		padH, padW = p.Paddings[0][0], p.Paddings[1][0]
 	}
-	for _, d := range p.inputDilations {
+	for _, d := range p.InputDilations {
 		if d != 1 {
 			return false, nil
 		}
 	}
-	// In GoMLX's convVJPWrtKernel: forward stride == p.kernelDilations, forward dilation == p.strides.
+	// In GoMLX's convVJPWrtKernel: forward stride == p.KernelDilations, forward dilation == p.Strides.
 	fwdStrideH, fwdStrideW := 1, 1
-	if len(p.kernelDilations) >= 2 {
-		fwdStrideH, fwdStrideW = p.kernelDilations[0], p.kernelDilations[1]
+	if len(p.KernelDilations) >= 2 {
+		fwdStrideH, fwdStrideW = p.KernelDilations[0], p.KernelDilations[1]
 	}
 	fwdDilH, fwdDilW := 1, 1
-	if len(p.strides) >= 2 {
-		fwdDilH, fwdDilW = p.strides[0], p.strides[1]
+	if len(p.Strides) >= 2 {
+		fwdDilH, fwdDilW = p.Strides[0], p.Strides[1]
 	}
 
 	B := input.shape.Dimensions[0]

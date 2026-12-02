@@ -386,7 +386,7 @@ func (e *Executable) execFuncInContextWithProf(
 			nodeBufs[node.id] = cf.constBufs[node.id]
 			owned[node.id] = false
 
-		case cf.fusedElemVM != nil && cf.fusedElemVM[node.id].prog.NumInsts > 0:
+		case cf.fusedElemVM != nil && cf.fusedElemVM[node.id].Prog.NumInsts > 0:
 			spec := cf.fusedElemVM[node.id]
 			inPtrs := make([]uint64, len(node.inputs))
 			for i, in := range node.inputs {
@@ -397,9 +397,9 @@ func (e *Executable) execFuncInContextWithProf(
 				}
 				inPtrs[i] = uint64(p)
 			}
-			outBufs := make([]*Buffer, len(spec.outIDs))
-			for outSlot := range spec.outIDs {
-				prefs := spec.reusePrefs[outSlot]
+			outBufs := make([]*Buffer, len(spec.OutIDs))
+			for outSlot := range spec.OutIDs {
+				prefs := spec.ReusePrefs[outSlot]
 				var prefNodes []*irNode
 				if len(prefs) > 0 {
 					prefNodes = make([]*irNode, len(prefs))
@@ -407,7 +407,7 @@ func (e *Executable) execFuncInContextWithProf(
 						prefNodes[k] = node.inputs[inSlot]
 					}
 				}
-				ob, aErr := e.allocElemVMOutputLocked(step, spec.outShapes[outSlot], prefNodes, tryReuseInputLocked, deviceNum, stream)
+				ob, aErr := e.allocElemVMOutputLocked(step, spec.OutShapes[outSlot], prefNodes, tryReuseInputLocked, deviceNum, stream)
 				if aErr != nil {
 					for j := range outSlot {
 						_ = outBufs[j].finalizeOnStreamInContextLocked(stream)
@@ -424,12 +424,12 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, err
 			}
-			for outSlot, outID := range spec.outIDs {
+			for outSlot, outID := range spec.OutIDs {
 				nodeBufs[outID] = outBufs[outSlot]
 				owned[outID] = true
 			}
 
-		case cf.fusedMultiElemVM != nil && len(cf.fusedMultiElemVM[node.id].items) > 0:
+		case cf.fusedMultiElemVM != nil && len(cf.fusedMultiElemVM[node.id].Items) > 0:
 			mspec := cf.fusedMultiElemVM[node.id]
 			inPtrs := make([]uint64, len(node.inputs))
 			for i, in := range node.inputs {
@@ -440,12 +440,12 @@ func (e *Executable) execFuncInContextWithProf(
 				}
 				inPtrs[i] = uint64(p)
 			}
-			itemOutBufs := make([][]*Buffer, len(mspec.items))
+			itemOutBufs := make([][]*Buffer, len(mspec.Items))
 			var allocCleanup []*Buffer
-			for itemI, item := range mspec.items {
-				obs := make([]*Buffer, len(item.outIDs))
-				for outSlot := range item.outIDs {
-					prefIDs := item.reusePrefs[outSlot]
+			for itemI, item := range mspec.Items {
+				obs := make([]*Buffer, len(item.OutIDs))
+				for outSlot := range item.OutIDs {
+					prefIDs := item.ReusePrefs[outSlot]
 					var prefNodes []*irNode
 					if len(prefIDs) > 0 {
 						prefNodes = make([]*irNode, len(prefIDs))
@@ -453,7 +453,7 @@ func (e *Executable) execFuncInContextWithProf(
 							prefNodes[k] = cf.nodes[id]
 						}
 					}
-					ob, aErr := e.allocElemVMOutputLocked(step, item.outShapes[outSlot], prefNodes, tryReuseInputLocked, deviceNum, stream)
+					ob, aErr := e.allocElemVMOutputLocked(step, item.OutShapes[outSlot], prefNodes, tryReuseInputLocked, deviceNum, stream)
 					if aErr != nil {
 						for _, prev := range allocCleanup {
 							_ = prev.finalizeOnStreamInContextLocked(stream)
@@ -473,8 +473,8 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, err
 			}
-			for itemI, item := range mspec.items {
-				for outSlot, outID := range item.outIDs {
+			for itemI, item := range mspec.Items {
+				for outSlot, outID := range item.OutIDs {
 					nodeBufs[outID] = itemOutBufs[itemI][outSlot]
 					owned[outID] = true
 				}
@@ -513,7 +513,7 @@ func (e *Executable) execFuncInContextWithProf(
 		case isBinaryElementwiseOp(node.opType):
 			if gdSpec, isGD := cf.fusedGatedDense[node.id]; isGD {
 				xBuf := nodeBufs[node.inputs[0].id]
-				outShape := makeDenseOutShape(xBuf.shape, gdSpec.halfDim)
+				outShape := makeDenseOutShape(xBuf.shape, gdSpec.HalfDim)
 				outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 				if err != nil {
 					cleanupOnErr()
@@ -715,7 +715,7 @@ func (e *Executable) execFuncInContextWithProf(
 
 		case node.opType == compute.OpTypeBroadcastInDim:
 			inBuf := nodeBufs[node.inputs[0].id]
-			axes := node.data.(broadcastInDimParams).broadcastAxes
+			axes := node.data.(broadcastInDimParams).BroadcastAxes
 			if isZeroCopyBroadcast(inBuf.shape, node.shape, axes) {
 				outBuf, err := inBuf.aliasWithShapeOffsetLocked(node.shape, 0, false)
 				if err != nil {
@@ -739,11 +739,11 @@ func (e *Executable) execFuncInContextWithProf(
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
 
-		case cf.fusedMultiSlice != nil && len(cf.fusedMultiSlice[node.id].outIDs) > 0:
+		case cf.fusedMultiSlice != nil && len(cf.fusedMultiSlice[node.id].OutIDs) > 0:
 			msSpec := cf.fusedMultiSlice[node.id]
 			srcBuf := nodeBufs[node.inputs[0].id]
-			outBufs := make([]*Buffer, len(msSpec.outIDs))
-			for i, outShape := range msSpec.outShapes {
+			outBufs := make([]*Buffer, len(msSpec.OutIDs))
+			for i, outShape := range msSpec.OutShapes {
 				ob, aErr := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 				if aErr != nil {
 					for j := range i {
@@ -761,7 +761,7 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, err
 			}
-			for i, outID := range msSpec.outIDs {
+			for i, outID := range msSpec.OutIDs {
 				nodeBufs[outID] = outBufs[i]
 				owned[outID] = true
 			}
@@ -774,7 +774,7 @@ func (e *Executable) execFuncInContextWithProf(
 				return nil, sErr
 			}
 			sp := node.data.(sliceParams)
-			if byteOff, ok := contiguousSliceByteOffset(inBufs[0].shape, outShape, sp.starts, sp.limits, sp.strides); ok {
+			if byteOff, ok := contiguousSliceByteOffset(inBufs[0].shape, outShape, sp.Starts, sp.Limits, sp.Strides); ok {
 				outBuf, err := inBufs[0].aliasWithShapeOffsetLocked(outShape, byteOff, false)
 				if err != nil {
 					cleanupOnErr()
@@ -1111,11 +1111,11 @@ func (e *Executable) execFuncInContextWithProf(
 			var biasBuf, resBuf *Buffer
 			cp := node.data.(convGeneralParams)
 			inIdx := 2
-			if cp.hasBias && inIdx < len(inBufs) {
+			if cp.HasBias && inIdx < len(inBufs) {
 				biasBuf = inBufs[inIdx]
 				inIdx++
 			}
-			if cp.hasResidual && inIdx < len(inBufs) {
+			if cp.HasResidual && inIdx < len(inBufs) {
 				resBuf = inBufs[inIdx]
 			}
 			if err = e.execConvGeneralInContext(node, inBufs[0], inBufs[1], biasBuf, resBuf, outBuf, deviceNum, stream); err != nil {
@@ -1357,7 +1357,7 @@ func (e *Executable) execFuncInContextWithProf(
 				return nil, sErr
 			}
 			var outBuf *Buffer
-			if node.data.(fusedActivationParams).cfg.Type != compute.ActivationSwiGLU {
+			if node.data.(fusedActivationParams).Cfg.Type != compute.ActivationSwiGLU {
 				outBuf = tryReuseInputLocked(step, outShape, node.inputs[0])
 			}
 			inBuf := nodeBufs[node.inputs[0].id]
@@ -1435,7 +1435,7 @@ func (e *Executable) execFuncInContextWithProf(
 			}
 			lnParams := node.data.(fusedLayerNormParams)
 			var outBuf *Buffer
-			if lnParams.residualMode != layerNormResidualNone {
+			if lnParams.ResidualMode != layerNormResidualNone {
 				resIdx := len(node.inputs) - 1
 				outBuf = tryReuseInputLocked(step, outShape, node.inputs[0], node.inputs[resIdx])
 				inBufs[0] = nodeBufs[node.inputs[0].id]
@@ -1508,16 +1508,16 @@ func (e *Executable) execFuncInContextWithProf(
 		case node.opType == compute.OpTypeFusedDense:
 			if mdSpec, isMD := cf.fusedMultiDense[node.id]; isMD {
 				xBuf := nodeBufs[node.inputs[0].id]
-				count := len(mdSpec.memberIDs)
+				count := len(mdSpec.MemberIDs)
 				var biasBufs []*Buffer
-				if mdSpec.hasBias {
+				if mdSpec.HasBias {
 					biasBufs = make([]*Buffer, count)
 					for i := range count {
 						biasBufs[i] = nodeBufs[node.inputs[1+count+i].id]
 					}
 				}
 				outBufs := make([]*Buffer, count)
-				for i, nOut := range mdSpec.memberDims {
+				for i, nOut := range mdSpec.MemberDims {
 					outShape := makeDenseOutShape(xBuf.shape, nOut)
 					ob, aErr := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 					if aErr != nil {
@@ -1536,7 +1536,7 @@ func (e *Executable) execFuncInContextWithProf(
 					cleanupOnErr()
 					return nil, err
 				}
-				for i, memID := range mdSpec.memberIDs {
+				for i, memID := range mdSpec.MemberIDs {
 					nodeBufs[memID] = outBufs[i]
 					owned[memID] = true
 				}

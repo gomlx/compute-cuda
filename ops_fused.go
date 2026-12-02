@@ -14,43 +14,8 @@ import (
 	"github.com/pkg/errors"
 )
 
-func isFusedFloatDType(dt dtypes.DType) bool {
-	switch dt {
-	case dtypes.Float32, dtypes.Float64, dtypes.Float16, dtypes.BFloat16:
-		return true
-	default:
-		return false
-	}
-}
-
-type fusedActivationParams struct {
-	cfg compute.ActivationConfig
-}
-
-type fusedActivationVJPParams struct {
-	cfg  compute.ActivationConfig
-	hasY bool
-	hasX bool
-}
-
 type fusedSoftmaxParams struct {
 	axis int
-}
-
-const (
-	layerNormResidualNone uint32 = 0
-	layerNormResidualPre  uint32 = 1 // FusedLayerNorm(x + residual)
-	layerNormResidualPost uint32 = 2 // FusedLayerNorm(x) + residual
-)
-
-type fusedLayerNormParams struct {
-	axes         []int
-	epsilon      float64
-	hasGamma     bool
-	hasBeta      bool
-	isRMSNorm    bool
-	gammaOffset  float64
-	residualMode uint32 // 0=none, 1=pre-norm, 2=post-norm; residual is last input when != 0
 }
 
 type fusedLayerNormVJPParams struct {
@@ -62,11 +27,6 @@ type fusedLayerNormVJPParams struct {
 	gammaOffset  float64
 	dGammaOutIdx int
 	dBetaOutIdx  int
-}
-
-type fusedDenseParams struct {
-	options compute.DenseConfig
-	hasBias bool
 }
 
 type fusedDenseVJPParams struct {
@@ -127,7 +87,7 @@ func (f *Function) FusedActivation(x compute.Value, cfg compute.ActivationConfig
 		opType: compute.OpTypeFusedActivation,
 		shape:  outShape,
 		inputs: []*irNode{xn},
-		data:   fusedActivationParams{cfg: cfg},
+		data:   fusedActivationParams{Cfg: cfg},
 	}), nil
 }
 
@@ -177,9 +137,9 @@ func (f *Function) FusedActivationVJP(y, x, dOutput compute.Value, cfg compute.A
 		shape:  outShape,
 		inputs: inputs,
 		data: fusedActivationVJPParams{
-			cfg:  cfg,
-			hasY: yn != nil,
-			hasX: xn != nil,
+			Cfg:  cfg,
+			HasY: yn != nil,
+			HasX: xn != nil,
 		},
 	}), nil
 }
@@ -310,12 +270,12 @@ func (f *Function) FusedLayerNorm(x, gamma, beta compute.Value, config compute.F
 		shape:  xn.shape.Clone(),
 		inputs: inputs,
 		data: fusedLayerNormParams{
-			axes:        normAxes,
-			epsilon:     config.Epsilon,
-			hasGamma:    gamma != nil,
-			hasBeta:     beta != nil,
-			isRMSNorm:   config.RMSNorm,
-			gammaOffset: config.GammaOffset,
+			Axes:        normAxes,
+			Epsilon:     config.Epsilon,
+			HasGamma:    gamma != nil,
+			HasBeta:     beta != nil,
+			IsRMSNorm:   config.RMSNorm,
+			GammaOffset: config.GammaOffset,
 		},
 	}), nil
 }
@@ -438,8 +398,8 @@ func (f *Function) FusedDense(x, weight, bias compute.Value, options compute.Den
 		shape:  outShape,
 		inputs: inputs,
 		data: fusedDenseParams{
-			options: options,
-			hasBias: bias != nil,
+			Options: options,
+			HasBias: bias != nil,
 		},
 	}), nil
 }

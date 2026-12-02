@@ -8,6 +8,7 @@ import (
 	"unsafe"
 
 	"github.com/gomlx/compute"
+	"github.com/gomlx/compute-cuda/internal/passes"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/notimplemented"
 	"github.com/gomlx/compute/shapes"
@@ -213,13 +214,13 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 	}
 
 	// Run registered compile-time IR pattern-matching / fusion passes in priority order.
-	optState := &compileOptState{
-		live:     live,
-		isOutput: isOutput,
+	optState := &passes.State{
+		Live:     live,
+		IsOutput: isOutput,
 	}
 	runGraphPasses(fn, optState)
-	live = optState.live
-	fusedActMul := optState.fusedActMul
+	live = optState.Live
+	fusedActMul := optState.FusedActMul
 
 	// Compute last-use index for each live node (including closure captures) so intermediate VRAM
 	// can be freed eagerly during execution.
@@ -377,14 +378,14 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		live:              live,
 		hostOnly:          hostOnly,
 		fusedActMul:       fusedActMul,
-		fusedGatedDense:   optState.fusedGatedDense,
-		fusedMultiDense:   optState.fusedMultiDense,
-		multiDenseSkipped: optState.multiDenseSkipped,
-		fusedElemVM:       optState.fusedElemVM,
-		fusedMultiElemVM:  optState.fusedMultiElemVM,
-		elemVMSkipped:     optState.elemVMSkipped,
-		fusedMultiSlice:   optState.fusedMultiSlice,
-		multiSliceSkipped: optState.multiSliceSkipped,
+		fusedGatedDense:   optState.FusedGatedDense,
+		fusedMultiDense:   optState.FusedMultiDense,
+		multiDenseSkipped: optState.MultiDenseSkipped,
+		fusedElemVM:       optState.FusedElemVM,
+		fusedMultiElemVM:  optState.FusedMultiElemVM,
+		elemVMSkipped:     optState.ElemVMSkipped,
+		fusedMultiSlice:   optState.FusedMultiSlice,
+		multiSliceSkipped: optState.MultiSliceSkipped,
 		constHoisted:      make([]bool, len(fn.nodes)),
 	}
 	if err := b.backend.prepareMergedWeightsLocked(cf, deviceNum); err != nil {

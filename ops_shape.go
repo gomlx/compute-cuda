@@ -15,16 +15,6 @@ type transposeParams struct {
 	permutation []int
 }
 
-type broadcastInDimParams struct {
-	broadcastAxes []int
-}
-
-type sliceParams struct {
-	starts  []int
-	limits  []int
-	strides []int
-}
-
 type concatParams struct {
 	axis int
 }
@@ -128,7 +118,7 @@ func (f *Function) BroadcastInDim(operand compute.Value, outputShape shapes.Shap
 		opType: compute.OpTypeBroadcastInDim,
 		shape:  outputShape.Clone(),
 		inputs: []*irNode{xNode},
-		data:   broadcastInDimParams{broadcastAxes: slices.Clone(broadcastAxes)},
+		data:   broadcastInDimParams{BroadcastAxes: slices.Clone(broadcastAxes)},
 	}), nil
 }
 
@@ -156,9 +146,9 @@ func (f *Function) Slice(x compute.Value, starts, limits, strides []int) (comput
 		shape:  outShape,
 		inputs: []*irNode{xNode},
 		data: sliceParams{
-			starts:  slices.Clone(starts),
-			limits:  slices.Clone(limits),
-			strides: normStrides,
+			Starts:  slices.Clone(starts),
+			Limits:  slices.Clone(limits),
+			Strides: normStrides,
 		},
 	}), nil
 }

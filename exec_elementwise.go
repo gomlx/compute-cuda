@@ -9,6 +9,7 @@ import (
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute-cuda/internal/arena"
 	"github.com/gomlx/compute-cuda/internal/driver"
+	"github.com/gomlx/compute-cuda/internal/passes"
 	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/pkg/errors"
@@ -463,23 +464,11 @@ func (e *Executable) execCopyBytesInContext(in, out *Buffer, stream driver.Strea
 }
 
 func isUnaryElementwiseOp(op compute.OpType) bool {
-	if _, ok := ptx.UnaryOpCode(op); ok {
-		return true
-	}
-	if _, ok := ptx.PredOpCode(op); ok {
-		return true
-	}
-	return op == compute.OpTypeReal || op == compute.OpTypeImag
+	return passes.IsUnaryElementwiseOp(op)
 }
 
 func isBinaryElementwiseOp(op compute.OpType) bool {
-	if _, ok := ptx.BinaryOpCode(op); ok {
-		return true
-	}
-	if _, ok := ptx.CmpOpCode(op); ok {
-		return true
-	}
-	return op == compute.OpTypeComplex
+	return passes.IsBinaryElementwiseOp(op)
 }
 
 var _ = dtypes.Float32

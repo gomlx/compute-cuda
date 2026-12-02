@@ -1,0 +1,439 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+// Package passes implements compile-time IR pattern-matching and fusion passes for
+// the Pure-Go CUDA backend (`compute-cuda`).
+//
+// # Execution Lifecycle
+//
+// All passes registered in this package run strictly once during graph compilation
+// (`Builder.Compile()`, once per compiled function / closure) and **never** during
+// `Executable.Execute()`. During compilation, `cudabackend` constructs a lightweight,
+// driver-free view of the function's SSA graph (`Graph` / `Node`), invokes `passes.Run`,
+// and applies the mutated graph and emitted fusion metadata (`State`) back before
+// last-use analysis, constant-expression hoisting, and CUDA Graph planning.
+//
+// Passes execute in descending priority order (higher priority runs first), with
+// dead-code elimination (`State.PruneDead`) automatically re-run after each pass
+// that modifies the graph:
+//   - 100: ScalarBroadcastFold
+//   -  90: FuseActMul
+//   -  88: FuseConvBiasAct
+//   -  85: FuseSiblingDense
+//   -  80: FuseLayerNormResidual
+//   -  60: FuseElementwiseSubgraphs (vertical/diamond/multi-output ElemVM + horizontal batching)
+//   -  55: FuseSiblingSlices
+package passes
+
+import (
+	"slices"
+
+	"github.com/gomlx/compute"
+	"github.com/gomlx/compute-cuda/internal/ptx"
+	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/shapes"
+)
+
+const (
+	// MaxHoistSingleTensorBytes is the maximum single constant-expression tensor size
+	// eligible for compile-time constant hoisting (avoids caching giant broadcasts).
+	MaxHoistSingleTensorBytes = 1 << 20 // 1 MiB
+
+	// MaxHoistTotalBytes is the maximum total hoisted VRAM per compiled executable.
+	MaxHoistTotalBytes = 32 << 20 // 32 MiB
+)
+
+// LayerNormResidualMode selects whether FusedLayerNorm folds a pre-norm or post-norm residual Add.
+const (
+	LayerNormResidualNone uint32 = 0
+	LayerNormResidualPre  uint32 = 1 // FusedLayerNorm(x + residual)
+	LayerNormResidualPost uint32 = 2 // FusedLayerNorm(x) + residual
+)
+
+// BroadcastInDimParams holds immutable parameters for OpTypeBroadcastInDim.
+type BroadcastInDimParams struct {
+	BroadcastAxes []int
+}
+
+// SliceParams holds immutable parameters for OpTypeSlice.
+type SliceParams struct {
+	Starts  []int
+	Limits  []int
+	Strides []int
+}
+
+// ConvGeneralParams holds immutable parameters (and pass-fused epilogue flags) for OpTypeConvGeneral.
+type ConvGeneralParams struct {
+	Axes              compute.ConvolveAxesConfig
+	Strides           []int
+	Paddings          [][2]int
+	InputDilations    []int
+	KernelDilations   []int
+	ChannelGroupCount int
+	BatchGroupCount   int
+	HasBias           bool
+	HasResidual       bool
+	Activation        compute.ActivationType
+}
+
+// FusedActivationParams holds immutable parameters for OpTypeFusedActivation.
+type FusedActivationParams struct {
+	Cfg compute.ActivationConfig
+}
+
+// FusedActivationVJPParams holds immutable parameters for OpTypeFusedActivationVJP.
+type FusedActivationVJPParams struct {
+	Cfg  compute.ActivationConfig
+	HasY bool
+	HasX bool
+}
+
+// FusedDenseParams holds immutable parameters for OpTypeFusedDense.
+type FusedDenseParams struct {
+	Options compute.DenseConfig
+	HasBias bool
+}
+
+// FusedLayerNormParams holds immutable parameters (and pass-fused residual mode) for OpTypeFusedLayerNorm.
+type FusedLayerNormParams struct {
+	Axes         []int
+	Epsilon      float64
+	HasGamma     bool
+	HasBeta      bool
+	IsRMSNorm    bool
+	GammaOffset  float64
+	ResidualMode uint32 // LayerNormResidualNone, Pre, or Post; residual is last input when != 0
+}
+
+// Node is the driver-free SSA IR node view operated on by compile-time passes.
+type Node struct {
+	ID              int
+	OpType          compute.OpType
+	Shape           shapes.Shape
+	Inputs          []*Node
+	ClosureCaptures [][]*Node
+	IsCaptured      bool
+	IsMultiOutput   bool
+	ParentNode      *Node
+	// ConstBytes holds the host constant payload only when backed by host bytes
+	// (nil for pre-uploaded GPU constBufs and cross-builder shared constants).
+	ConstBytes []byte
+	Data       any
+}
+
+// Graph is the driver-free SSA function view passed to registered compilation passes.
+type Graph struct {
+	Nodes   []*Node
+	Params  []*Node
+	Outputs []*Node
+}
+
+// State holds mutable compilation state and fusion metadata shared across registered passes.
+type State struct {
+	Live              []bool
+	IsOutput          []bool
+	FusedActMul       map[int]compute.ActivationType
+	FusedGatedDense   map[int]FusedGatedDenseSpec
+	FusedMultiDense   map[int]FusedMultiDenseSpec
+	MultiDenseSkipped map[int]int // skipped member node ID -> lead node ID
+	FusedElemVM       map[int]FusedElemVMSpec
+	FusedMultiElemVM  map[int]FusedMultiElemVMSpec
+	ElemVMSkipped     map[int]int // skipped member node ID -> lead node ID
+	FusedMultiSlice   map[int]FusedMultiSliceSpec
+	MultiSliceSkipped map[int]int // skipped member node ID -> lead node ID
+}
+
+// CountUses counts live consumers of each node (including closure captures and function outputs).
+func (s *State) CountUses(g *Graph) []int {
+	useCount := make([]int, len(g.Nodes))
+	for step, node := range g.Nodes {
+		if !s.Live[step] {
+			continue
+		}
+		for _, in := range node.Inputs {
+			useCount[in.ID]++
+		}
+		for _, capList := range node.ClosureCaptures {
+			for _, capNode := range capList {
+				useCount[capNode.ID]++
+			}
+		}
+	}
+	for id, out := range s.IsOutput {
+		if out {
+			useCount[id]++
+		}
+	}
+	return useCount
+}
+
+// PruneDead recalculates reachability from outputs and parameters so any nodes orphaned
+// by an optimization pass are marked dead before subsequent passes run.
+func (s *State) PruneDead(g *Graph) {
+	newLive := make([]bool, len(g.Nodes))
+	queue := make([]int, 0, len(g.Outputs)+len(g.Params))
+	mark := func(id int) {
+		if id >= 0 && id < len(newLive) && !newLive[id] {
+			newLive[id] = true
+			queue = append(queue, id)
+		}
+	}
+	for _, out := range g.Outputs {
+		mark(out.ID)
+	}
+	for _, p := range g.Params {
+		mark(p.ID)
+	}
+	for len(queue) > 0 {
+		id := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		node := g.Nodes[id]
+		if node.ParentNode != nil {
+			mark(node.ParentNode.ID)
+		}
+		if leadID, ok := s.MultiDenseSkipped[id]; ok {
+			mark(leadID)
+		}
+		if leadID, ok := s.ElemVMSkipped[id]; ok {
+			mark(leadID)
+		}
+		if leadID, ok := s.MultiSliceSkipped[id]; ok {
+			mark(leadID)
+		}
+		for _, in := range node.Inputs {
+			mark(in.ID)
+		}
+		for _, capList := range node.ClosureCaptures {
+			for _, capNode := range capList {
+				mark(capNode.ID)
+			}
+		}
+	}
+	s.Live = newLive
+}
+
+// Pass is a compile-time IR pattern-matching / optimization pass registered via Register
+// and executed in descending priority order during compilation.
+type Pass interface {
+	Name() string
+	Apply(g *Graph, state *State) (modified bool)
+}
+
+type priorityPass struct {
+	priority int
+	pass     Pass
+}
+
+var registeredPasses []priorityPass
+
+// Register registers a compile-time IR optimization pass. Higher priority runs first.
+// Must only be called from init().
+func Register(priority int, pass Pass) {
+	registeredPasses = append(registeredPasses, priorityPass{priority: priority, pass: pass})
+	slices.SortFunc(registeredPasses, func(a, b priorityPass) int {
+		if a.priority > b.priority {
+			return -1
+		}
+		if a.priority < b.priority {
+			return 1
+		}
+		return 0
+	})
+}
+
+// Run executes all registered passes in descending priority order, pruning dead nodes
+// after each modifying pass.
+func Run(g *Graph, state *State) {
+	for _, entry := range registeredPasses {
+		if entry.pass.Apply(g, state) {
+			state.PruneDead(g)
+		}
+	}
+}
+
+// IsFusedFloatDType reports whether dt is a float dtype supported by fused CUDA kernels
+// (Float32, Float64, Float16, BFloat16).
+func IsFusedFloatDType(dt dtypes.DType) bool {
+	switch dt {
+	case dtypes.Float32, dtypes.Float64, dtypes.Float16, dtypes.BFloat16:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsUnaryElementwiseOp reports whether op is a standard unary elementwise/predicate op.
+func IsUnaryElementwiseOp(op compute.OpType) bool {
+	if _, ok := ptx.UnaryOpCode(op); ok {
+		return true
+	}
+	if _, ok := ptx.PredOpCode(op); ok {
+		return true
+	}
+	return op == compute.OpTypeReal || op == compute.OpTypeImag
+}
+
+// IsBinaryElementwiseOp reports whether op is a standard binary elementwise/comparison op.
+func IsBinaryElementwiseOp(op compute.OpType) bool {
+	if _, ok := ptx.BinaryOpCode(op); ok {
+		return true
+	}
+	if _, ok := ptx.CmpOpCode(op); ok {
+		return true
+	}
+	return op == compute.OpTypeComplex
+}
+
+// IsPureConstExprOp reports whether op is a deterministic, side-effect-free,
+// single-output operation eligible for compile-time constant-expression hoisting.
+func IsPureConstExprOp(op compute.OpType) bool {
+	if IsUnaryElementwiseOp(op) || IsBinaryElementwiseOp(op) {
+		return true
+	}
+	switch op {
+	case compute.OpTypeConstant,
+		compute.OpTypeIota,
+		compute.OpTypeConvertDType,
+		compute.OpTypeBitcast,
+		compute.OpTypeReshape,
+		compute.OpTypeIdentity,
+		compute.OpTypeTranspose,
+		compute.OpTypeBroadcastInDim,
+		compute.OpTypeSlice,
+		compute.OpTypeConcatenate,
+		compute.OpTypePad,
+		compute.OpTypeReverse,
+		compute.OpTypeWhere,
+		compute.OpTypeClamp,
+		compute.OpTypeGather,
+		compute.OpTypeReduceSum,
+		compute.OpTypeReduceProduct,
+		compute.OpTypeReduceMax,
+		compute.OpTypeReduceMin,
+		compute.OpTypeReduceBitwiseAnd,
+		compute.OpTypeReduceBitwiseOr,
+		compute.OpTypeReduceBitwiseXor,
+		compute.OpTypeReduceLogicalAnd,
+		compute.OpTypeReduceLogicalOr,
+		compute.OpTypeReduceLogicalXor,
+		compute.OpTypeArgMinMax,
+		compute.OpTypeCumSum,
+		compute.OpTypeCumMax,
+		compute.OpTypeFusedActivation,
+		compute.OpTypeFusedSoftmax,
+		compute.OpTypeFusedLayerNorm,
+		compute.OpTypeFusedRoPE:
+		return true
+	}
+	return false
+}
+
+// ShapesMatchForBinaryFusion reports whether two operands of an already-validated elementwise
+// binary op (Add/Mul) have compatible shapes for fusion (i.e. neither was scalar-folded by
+// ScalarBroadcastFold, and all known dimensions match). Unnamed dynamic dimensions are allowed
+// because compute.StandardOps Add/Mul require identical runtime shapes.
+func ShapesMatchForBinaryFusion(a, b shapes.Shape) bool {
+	if a.DType != b.DType || a.Rank() != b.Rank() {
+		return false
+	}
+	for i, da := range a.Dimensions {
+		db := b.Dimensions[i]
+		if da >= 0 && db >= 0 && da != db {
+			return false
+		}
+	}
+	return true
+}
+
+// ContiguousSliceByteOffset checks whether slicing inShape with (starts, limits, strides) produces
+// a single contiguous sub-block of inShape's row-major memory. If so, returns the starting byte offset.
+func ContiguousSliceByteOffset(inShape, outShape shapes.Shape, starts, limits, strides []int) (uintptr, bool) {
+	if outShape.IsZeroSize() || inShape.Rank() == 0 {
+		return 0, false
+	}
+	rank := inShape.Rank()
+	inDims := inShape.Dimensions
+	outDims := outShape.Dimensions
+	for d := range rank {
+		if outDims[d] > 1 && strides[d] != 1 {
+			return 0, false
+		}
+	}
+	// Walk from innermost to outermost axis:
+	// - Full axes (starts[d]==0 && limits[d]==inDims[d]) stay contiguous.
+	// - At the first non-full axis d, any contiguous sub-range [starts[d]:limits[d]] is contiguous
+	//   as long as every outer axis k < d has outDims[k] == 1.
+	seenNonFull := false
+	for d := rank - 1; d >= 0; d-- {
+		if !seenNonFull {
+			if starts[d] != 0 || limits[d] != inDims[d] {
+				seenNonFull = true
+			}
+		} else {
+			if outDims[d] != 1 {
+				return 0, false
+			}
+		}
+	}
+	inStrides := ptx.RowMajorStrides(inDims)
+	elemOff := uint64(0)
+	for d := range rank {
+		elemOff += uint64(starts[d]) * inStrides[d]
+	}
+	return uintptr(elemOff) * uintptr(inShape.DType.Size()), true
+}
+
+// ComputeConstExprMask marks pure parameter-independent static-shape subgraphs eligible
+// for compile-time constant hoisting so later passes avoid pulling them into runtime kernels.
+func ComputeConstExprMask(g *Graph, state *State) []bool {
+	isConstExpr := make([]bool, len(g.Nodes))
+	for step, node := range g.Nodes {
+		if !state.Live[step] || node.ParentNode != nil || node.IsCaptured || node.IsMultiOutput {
+			continue
+		}
+		if node.OpType == compute.OpTypeConstant {
+			isConstExpr[step] = true
+			continue
+		}
+		if node.Shape.IsDynamic() || !IsPureConstExprOp(node.OpType) {
+			continue
+		}
+		if _, ok := state.FusedGatedDense[step]; ok {
+			continue
+		}
+		if _, ok := state.FusedMultiDense[step]; ok {
+			continue
+		}
+		if _, ok := state.MultiDenseSkipped[step]; ok {
+			continue
+		}
+		if _, ok := state.FusedElemVM[step]; ok {
+			continue
+		}
+		if _, ok := state.FusedMultiElemVM[step]; ok {
+			continue
+		}
+		if _, ok := state.ElemVMSkipped[step]; ok {
+			continue
+		}
+		if _, ok := state.FusedMultiSlice[step]; ok {
+			continue
+		}
+		if _, ok := state.MultiSliceSkipped[step]; ok {
+			continue
+		}
+		if node.Shape.ByteSize() > MaxHoistSingleTensorBytes {
+			continue
+		}
+		allConst := true
+		for _, in := range node.Inputs {
+			if !isConstExpr[in.ID] {
+				allConst = false
+				break
+			}
+		}
+		if allConst {
+			isConstExpr[step] = true
+		}
+	}
+	return isConstExpr
+}

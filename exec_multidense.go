@@ -15,217 +15,6 @@ import (
 	"github.com/pkg/errors"
 )
 
-// fusedGatedDenseSpec describes a fused gated MLP projection:
-//
-//	merged = x @ [W_gate; W_up]^T   ([M, 2*halfDim])
-//	out    = act(merged[:, :halfDim]) * merged[:, halfDim:]
-type fusedGatedDenseSpec struct {
-	actType compute.ActivationType
-	layout  compute.DenseLayout
-	inDim   int
-	halfDim int
-}
-
-// fusedMultiDenseSpec describes 2..4 sibling FusedDense projections sharing input x
-// with compile-time constant weights (and optional constant biases), merged into a
-// single cuBLAS GEMM + fused column split (+ bias) kernel.
-type fusedMultiDenseSpec struct {
-	memberIDs  []int
-	memberDims []int
-	layout     compute.DenseLayout
-	inDim      int
-	totalOut   int
-	hasBias    bool
-}
-
-// fuseSiblingDensePass merges sibling FusedDense projections sharing the same input x and
-// compile-time constant weights into:
-//  1. Fused gated MLP (gate + up -> fusedActMul): 1 double-width GEMM + 1 vectorized GLU kernel.
-//  2. General multi-RHS sibling dense (e.g., Q + K + V): 1 merged GEMM + 1 vectorized split kernel.
-//
-// Runs at priority 85 (after FuseActMul at 90 so gated MLPs are already identified, and
-// before FuseLayerNormResidual at 80).
-type fuseSiblingDensePass struct{}
-
-func (*fuseSiblingDensePass) Name() string { return "FuseSiblingDense" }
-
-func (*fuseSiblingDensePass) Apply(fn *Function, state *compileOptState) bool {
-	useCount := state.countUses(fn)
-	modified := false
-
-	type groupKey struct {
-		xID     int
-		dtype   dtypes.DType
-		layout  compute.DenseLayout
-		hasBias bool
-	}
-
-	var groupOrder []groupKey
-	groups := make(map[groupKey][]*irNode)
-
-	for step, node := range fn.nodes {
-		if !state.live[step] || node.opType != compute.OpTypeFusedDense || len(node.inputs) < 2 {
-			continue
-		}
-		p := node.data.(fusedDenseParams)
-		if p.options.Activation.Type != compute.ActivationNone {
-			continue
-		}
-		if !isFusedFloatDType(node.shape.DType) {
-			continue
-		}
-		xNode := node.inputs[0]
-		wNode := node.inputs[1]
-		if wNode.opType != compute.OpTypeConstant || wNode.shape.Rank() != 2 || wNode.shape.IsDynamic() {
-			continue
-		}
-		if p.hasBias {
-			if len(node.inputs) < 3 || node.inputs[2].opType != compute.OpTypeConstant {
-				continue
-			}
-		}
-		if xNode.shape.Rank() < 2 || xNode.shape.Dimensions[xNode.shape.Rank()-1] <= 0 {
-			continue
-		}
-		k := groupKey{
-			xID:     xNode.id,
-			dtype:   node.shape.DType,
-			layout:  p.options.WeightLayout,
-			hasBias: p.hasBias,
-		}
-		if _, exists := groups[k]; !exists {
-			groupOrder = append(groupOrder, k)
-		}
-		groups[k] = append(groups[k], node)
-	}
-
-	// Build map from (gateID, upID) -> fusedActMul node for O(1) gated-MLP detection.
-	type pairKey struct{ a, b int }
-	actMulByInputs := make(map[pairKey]*irNode, len(state.fusedActMul))
-	for mulID := range state.fusedActMul {
-		if !state.live[mulID] {
-			continue
-		}
-		m := fn.nodes[mulID]
-		if len(m.inputs) == 2 {
-			actMulByInputs[pairKey{m.inputs[0].id, m.inputs[1].id}] = m
-		}
-	}
-
-	for _, key := range groupOrder {
-		sibs := groups[key]
-		if len(sibs) < 2 {
-			continue
-		}
-
-		// 1. Detect gated MLP pairs (gate, up) feeding a single fusedActMul node.
-		used := make([]bool, len(sibs))
-		if !key.hasBias {
-			for i := range sibs {
-				if used[i] || useCount[sibs[i].id] != 1 || state.isOutput[sibs[i].id] {
-					continue
-				}
-				di := sibs[i]
-				ni := di.shape.Dimensions[di.shape.Rank()-1]
-				for j := range sibs {
-					if i == j || used[j] || useCount[sibs[j].id] != 1 || state.isOutput[sibs[j].id] {
-						continue
-					}
-					dj := sibs[j]
-					nj := dj.shape.Dimensions[dj.shape.Rank()-1]
-					if ni != nj || ni <= 0 {
-						continue
-					}
-					mulNode, ok := actMulByInputs[pairKey{di.id, dj.id}]
-					if !ok {
-						continue
-					}
-					actType, stillActMul := state.fusedActMul[mulNode.id]
-					if !stillActMul {
-						continue
-					}
-					inDim := di.inputs[0].shape.Dimensions[di.inputs[0].shape.Rank()-1]
-					if state.fusedGatedDense == nil {
-						state.fusedGatedDense = make(map[int]fusedGatedDenseSpec)
-					}
-					state.fusedGatedDense[mulNode.id] = fusedGatedDenseSpec{
-						actType: actType,
-						layout:  key.layout,
-						inDim:   inDim,
-						halfDim: ni,
-					}
-					delete(state.fusedActMul, mulNode.id)
-					mulNode.inputs = []*irNode{di.inputs[0], di.inputs[1], dj.inputs[1]}
-					state.live[di.id] = false
-					state.live[dj.id] = false
-					used[i] = true
-					used[j] = true
-					modified = true
-					break
-				}
-			}
-		}
-
-		// 2. Group remaining siblings (2..4 at a time, e.g. Q + K + V) into FusedMultiDense.
-		remaining := make([]*irNode, 0, len(sibs))
-		for i, s := range sibs {
-			if !used[i] {
-				remaining = append(remaining, s)
-			}
-		}
-		for start := 0; start+1 < len(remaining); start += maxMergedDenseSiblings {
-			end := min(start+maxMergedDenseSiblings, len(remaining))
-			chunk := remaining[start:end]
-			if len(chunk) < 2 {
-				break
-			}
-			// chunk is already in ascending node.id order (because we iterated fn.nodes sequentially).
-			lead := chunk[0]
-			xNode := lead.inputs[0]
-			inDim := xNode.shape.Dimensions[xNode.shape.Rank()-1]
-			memberIDs := make([]int, len(chunk))
-			memberDims := make([]int, len(chunk))
-			totalOut := 0
-			newInputs := make([]*irNode, 0, 1+len(chunk)*2)
-			newInputs = append(newInputs, xNode)
-			for i, s := range chunk {
-				nOut := s.shape.Dimensions[s.shape.Rank()-1]
-				memberIDs[i] = s.id
-				memberDims[i] = nOut
-				totalOut += nOut
-				newInputs = append(newInputs, s.inputs[1]) // weight_i
-			}
-			if key.hasBias {
-				for _, s := range chunk {
-					newInputs = append(newInputs, s.inputs[2]) // bias_i
-				}
-			}
-			lead.inputs = newInputs
-			for _, s := range chunk[1:] {
-				s.inputs = nil
-				if state.multiDenseSkipped == nil {
-					state.multiDenseSkipped = make(map[int]int)
-				}
-				state.multiDenseSkipped[s.id] = lead.id
-			}
-			if state.fusedMultiDense == nil {
-				state.fusedMultiDense = make(map[int]fusedMultiDenseSpec)
-			}
-			state.fusedMultiDense[lead.id] = fusedMultiDenseSpec{
-				memberIDs:  memberIDs,
-				memberDims: memberDims,
-				layout:     key.layout,
-				inDim:      inDim,
-				totalOut:   totalOut,
-				hasBias:    key.hasBias,
-			}
-			modified = true
-		}
-	}
-
-	return modified
-}
-
 // getOrBuildMergedWeightLocked returns a cached (or newly built) merged weight buffer
 // of shape [totalOut, inDim] (DenseLayoutOutputsInput — cuBLAS's fastest TN layout).
 // Caller must hold backend.lifecycle.Enter().
@@ -389,7 +178,7 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 			cleanup()
 			return errors.Errorf("backend %q: missing constant weight for fusedGatedDense node %d", BackendName, nodeID)
 		}
-		mb, err := b.getOrBuildMergedWeightLocked([]*Buffer{wGate, wUp}, spec.layout, spec.inDim, 2*spec.halfDim, deviceNum)
+		mb, err := b.getOrBuildMergedWeightLocked([]*Buffer{wGate, wUp}, spec.Layout, spec.InDim, 2*spec.HalfDim, deviceNum)
 		if err != nil {
 			cleanup()
 			return err
@@ -402,7 +191,7 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 			continue
 		}
 		node := cf.nodes[nodeID]
-		count := len(spec.memberIDs)
+		count := len(spec.MemberIDs)
 		wBufs := make([]*Buffer, count)
 		for i := range count {
 			wb := cf.constBufs[node.inputs[1+i].id]
@@ -412,7 +201,7 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 			}
 			wBufs[i] = wb
 		}
-		mb, err := b.getOrBuildMergedWeightLocked(wBufs, spec.layout, spec.inDim, spec.totalOut, deviceNum)
+		mb, err := b.getOrBuildMergedWeightLocked(wBufs, spec.Layout, spec.InDim, spec.TotalOut, deviceNum)
 		if err != nil {
 			cleanup()
 			return err
@@ -433,8 +222,8 @@ func (e *Executable) execFusedGatedDenseInContext(
 	if outBuf.shape.IsZeroSize() {
 		return nil
 	}
-	K := spec.inDim
-	halfDim := spec.halfDim
+	K := spec.InDim
+	halfDim := spec.HalfDim
 	M := xBuf.shape.Size() / K
 
 	mergedShape := shapes.Make(outBuf.shape.DType, M, 2*halfDim)
@@ -500,7 +289,7 @@ func (e *Executable) execFusedGatedDenseInContext(
 	ka.PushUint64(uint64(outPtr))
 	ka.PushUint64(uint64(M))
 	ka.PushUint64(uint64(halfDim))
-	ka.PushUint32(uint32(spec.actType))
+	ka.PushUint32(uint32(spec.ActType))
 	grid := ptx.Grid1D(totalWork, ptx.DefaultBlockSize)
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
@@ -515,15 +304,15 @@ func (e *Executable) execFusedMultiDenseInContext(
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) error {
-	count := len(spec.memberIDs)
-	K := spec.inDim
+	count := len(spec.MemberIDs)
+	K := spec.InDim
 	M := xBuf.shape.Size() / K
-	if M == 0 || spec.totalOut == 0 {
+	if M == 0 || spec.TotalOut == 0 {
 		return nil
 	}
 
 	dt := xBuf.shape.DType
-	mergedShape := shapes.Make(dt, M, spec.totalOut)
+	mergedShape := shapes.Make(dt, M, spec.TotalOut)
 	mergedBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, mergedShape, stream)
 	if err != nil {
 		return err
@@ -531,7 +320,7 @@ func (e *Executable) execFusedMultiDenseInContext(
 	defer func() { _ = mergedBuf.finalizeOnStreamInContextLocked(stream) }()
 
 	// mergedW is always DenseLayoutOutputsInput ([totalOut, K]), so rhsTrans=true (cuBLAS TN layout).
-	if err := e.execFloatGemmInContext(xBuf, mergedW, mergedBuf, M, spec.totalOut, K, false, true, deviceNum, stream); err != nil {
+	if err := e.execFloatGemmInContext(xBuf, mergedW, mergedBuf, M, spec.TotalOut, K, false, true, deviceNum, stream); err != nil {
 		return err
 	}
 
@@ -541,11 +330,11 @@ func (e *Executable) execFusedMultiDenseInContext(
 	}
 	var splitSpec ptx.SplitMultiSpec
 	splitSpec.NumRows = uint64(M)
-	splitSpec.TotalOut = uint64(spec.totalOut)
+	splitSpec.TotalOut = uint64(spec.TotalOut)
 	splitSpec.Count = uint32(count)
 
 	elemBytes := dt.Size()
-	canVec16 := !spec.hasBias && uint64(mergedPtr)%16 == 0 && (spec.totalOut*elemBytes)%16 == 0
+	canVec16 := !spec.HasBias && uint64(mergedPtr)%16 == 0 && (spec.TotalOut*elemBytes)%16 == 0
 	offset := 0
 	for i := range count {
 		outPtr, err := outBufs[i].devicePtrLocked()
@@ -554,18 +343,18 @@ func (e *Executable) execFusedMultiDenseInContext(
 		}
 		splitSpec.OutPtrs[i] = uint64(outPtr)
 		splitSpec.Offsets[i] = uint64(offset)
-		splitSpec.Dims[i] = uint64(spec.memberDims[i])
-		if spec.hasBias && biasBufs[i] != nil {
+		splitSpec.Dims[i] = uint64(spec.MemberDims[i])
+		if spec.HasBias && biasBufs[i] != nil {
 			bPtr, err := biasBufs[i].devicePtrLocked()
 			if err != nil {
 				return err
 			}
 			splitSpec.BiasPtrs[i] = uint64(bPtr)
 		}
-		if uint64(outPtr)%16 != 0 || (spec.memberDims[i]*elemBytes)%16 != 0 {
+		if uint64(outPtr)%16 != 0 || (spec.MemberDims[i]*elemBytes)%16 != 0 {
 			canVec16 = false
 		}
-		offset += spec.memberDims[i]
+		offset += spec.MemberDims[i]
 	}
 
 	ka := arena.GetKernelArgs()
@@ -588,7 +377,7 @@ func (e *Executable) execFusedMultiDenseInContext(
 			return errors.Wrapf(compute.ErrNotImplemented, "backend %q: fused_split_multi dtype %s", BackendName, dt)
 		}
 		kname = "fused_split_multi_bias_" + suffix
-		totalWork = uint64(M) * uint64(spec.totalOut)
+		totalWork = uint64(M) * uint64(spec.TotalOut)
 	}
 
 	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)

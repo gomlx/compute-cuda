@@ -11,19 +11,6 @@ import (
 	"github.com/pkg/errors"
 )
 
-type convGeneralParams struct {
-	axes              compute.ConvolveAxesConfig
-	strides           []int
-	paddings          [][2]int
-	inputDilations    []int
-	kernelDilations   []int
-	channelGroupCount int
-	batchGroupCount   int
-	hasBias           bool
-	hasResidual       bool
-	activation        compute.ActivationType
-}
-
 type reduceWindowParams struct {
 	reductionType    compute.ReduceOpType
 	windowDimensions []int
@@ -88,13 +75,13 @@ func (f *Function) ConvGeneral(
 		shape:  outShape,
 		inputs: []*irNode{inNode, kNode},
 		data: convGeneralParams{
-			axes:              axesCopy,
-			strides:           slices.Clone(strides),
-			paddings:          slices.Clone(paddings),
-			inputDilations:    slices.Clone(inputDilations),
-			kernelDilations:   slices.Clone(kernelDilations),
-			channelGroupCount: channelGroupCount,
-			batchGroupCount:   batchGroupCount,
+			Axes:              axesCopy,
+			Strides:           slices.Clone(strides),
+			Paddings:          slices.Clone(paddings),
+			InputDilations:    slices.Clone(inputDilations),
+			KernelDilations:   slices.Clone(kernelDilations),
+			ChannelGroupCount: channelGroupCount,
+			BatchGroupCount:   batchGroupCount,
 		},
 	}), nil
 }

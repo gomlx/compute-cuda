@@ -109,7 +109,7 @@ func (e *Executable) execFusedActivationInContext(node *irNode, in, out *Buffer,
 	ka := arena.GetKernelArgs()
 	defer arena.PutKernelArgs(ka)
 
-	if p.cfg.Type == compute.ActivationSwiGLU {
+	if p.Cfg.Type == compute.ActivationSwiGLU {
 		halfDim := uint64(out.shape.Dimensions[out.shape.Rank()-1])
 		numRows := uint64(out.shape.Size()) / halfDim
 		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_swiglu_"+suffix)
@@ -143,7 +143,7 @@ func (e *Executable) execFusedActivationInContext(node *irNode, in, out *Buffer,
 		ka.PushUint64(uint64(inPtr))
 		ka.PushUint64(uint64(outPtr))
 		ka.PushUint64(nVecs)
-		ka.PushUint32(uint32(p.cfg.Type))
+		ka.PushUint32(uint32(p.Cfg.Type))
 		grid := ptx.Grid1D(nVecs, ptx.DefaultBlockSize)
 		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 		runtime.KeepAlive(ka)
@@ -157,7 +157,7 @@ func (e *Executable) execFusedActivationInContext(node *irNode, in, out *Buffer,
 	ka.PushUint64(uint64(inPtr))
 	ka.PushUint64(uint64(outPtr))
 	ka.PushUint64(n)
-	ka.PushUint32(uint32(p.cfg.Type))
+	ka.PushUint32(uint32(p.Cfg.Type))
 	grid := ptx.Grid1D(n, ptx.DefaultBlockSize)
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
@@ -238,11 +238,11 @@ func (e *Executable) execFusedActivationVJPInContext(node *irNode, inBufs []*Buf
 	p := node.data.(fusedActivationVJPParams)
 	var yBuf, xBuf, dOutBuf *Buffer
 	idx := 0
-	if p.hasY {
+	if p.HasY {
 		yBuf = inBufs[idx]
 		idx++
 	}
-	if p.hasX {
+	if p.HasX {
 		xBuf = inBufs[idx]
 		idx++
 	}
@@ -264,7 +264,7 @@ func (e *Executable) execFusedActivationVJPInContext(node *irNode, inBufs []*Buf
 	ka := arena.GetKernelArgs()
 	defer arena.PutKernelArgs(ka)
 
-	if p.cfg.Type == compute.ActivationSwiGLU {
+	if p.Cfg.Type == compute.ActivationSwiGLU {
 		xPtr, err := xBuf.devicePtrLocked()
 		if err != nil {
 			return err
@@ -288,7 +288,7 @@ func (e *Executable) execFusedActivationVJPInContext(node *irNode, inBufs []*Buf
 
 	var srcBuf *Buffer
 	var useY uint32
-	if !p.cfg.Type.VJPRequiresInput() && yBuf != nil {
+	if !p.Cfg.Type.VJPRequiresInput() && yBuf != nil {
 		srcBuf = yBuf
 		useY = 1
 	} else {
@@ -308,7 +308,7 @@ func (e *Executable) execFusedActivationVJPInContext(node *irNode, inBufs []*Buf
 	ka.PushUint64(uint64(dOutPtr))
 	ka.PushUint64(uint64(dxPtr))
 	ka.PushUint64(n)
-	ka.PushUint32(uint32(p.cfg.Type))
+	ka.PushUint32(uint32(p.Cfg.Type))
 	ka.PushUint32(useY)
 	grid := ptx.Grid1D(n, ptx.DefaultBlockSize)
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
@@ -433,15 +433,15 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	xBuf := inBufs[0]
 	var gammaBuf, betaBuf, resBuf *Buffer
 	idx := 1
-	if p.hasGamma {
+	if p.HasGamma {
 		gammaBuf = inBufs[idx]
 		idx++
 	}
-	if p.hasBeta {
+	if p.HasBeta {
 		betaBuf = inBufs[idx]
 		idx++
 	}
-	if p.residualMode != layerNormResidualNone {
+	if p.ResidualMode != layerNormResidualNone {
 		resBuf = inBufs[idx]
 		if !xBuf.shape.Equal(resBuf.shape) {
 			return errors.Errorf("backend %q: FusedLayerNorm residual shape mismatch: %s vs %s", BackendName, xBuf.shape, resBuf.shape)
@@ -451,10 +451,10 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	var temps []*Buffer
 	defer func() { e.freeTempsInContext(temps, stream) }()
 
-	isTrailing, perm, invPerm := layerNormAxisPlan(xBuf.shape.Rank(), p.axes)
+	isTrailing, perm, invPerm := layerNormAxisPlan(xBuf.shape.Rank(), p.Axes)
 	// Fast zero-transpose direct split-S FP32 kernel for contiguous middle axes (e.g., NHWC spatial axes=[1,2]).
 	if !isTrailing && (out.shape.DType == dtypes.Float32 || out.shape.DType == dtypes.Float16 || out.shape.DType == dtypes.BFloat16) {
-		if midOuter, midNorm, midInner, ok := layerNormMidAxes(xBuf.shape.Dimensions, p.axes); ok {
+		if midOuter, midNorm, midInner, ok := layerNormMidAxes(xBuf.shape.Dimensions, p.Axes); ok {
 			inPtr, err := xBuf.devicePtrLocked()
 			if err != nil {
 				return err
@@ -485,7 +485,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 					return err
 				}
 			}
-			if p.isRMSNorm {
+			if p.IsRMSNorm {
 				isRMS = 1
 			}
 			gridX := uint32((midInner + 31) / 32)
@@ -506,12 +506,12 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 				ka.PushUint64(midOuter)
 				ka.PushUint64(midNorm)
 				ka.PushUint64(midInner)
-				ka.PushFloat32(float32(p.epsilon))
-				ka.PushFloat32(float32(p.gammaOffset))
+				ka.PushFloat32(float32(p.Epsilon))
+				ka.PushFloat32(float32(p.GammaOffset))
 				ka.PushUint32(hasGamma)
 				ka.PushUint32(hasBeta)
 				ka.PushUint32(isRMS)
-				ka.PushUint32(p.residualMode)
+				ka.PushUint32(p.ResidualMode)
 				err = e.backend.api.LaunchKernel(fnReg, gridX, gridY, 1, 32, 16, 1, 0, stream, ka.ParamsPtr())
 				runtime.KeepAlive(ka)
 				return err
@@ -559,7 +559,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			ka.PushUint64(midNorm)
 			ka.PushUint64(midInner)
 			ka.PushUint32(isRMS)
-			ka.PushUint32(p.residualMode)
+			ka.PushUint32(p.ResidualMode)
 			err = e.backend.api.LaunchKernel(fnStats, gridX, gridY, splitS, 32, 8, 1, 0, stream, ka.ParamsPtr())
 			runtime.KeepAlive(ka)
 			arena.PutKernelArgs(ka)
@@ -582,12 +582,12 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			ka2.PushUint64(midOuter)
 			ka2.PushUint64(midNorm)
 			ka2.PushUint64(midInner)
-			ka2.PushFloat32(float32(p.epsilon))
-			ka2.PushFloat32(float32(p.gammaOffset))
+			ka2.PushFloat32(float32(p.Epsilon))
+			ka2.PushFloat32(float32(p.GammaOffset))
 			ka2.PushUint32(hasGamma)
 			ka2.PushUint32(hasBeta)
 			ka2.PushUint32(isRMS)
-			ka2.PushUint32(p.residualMode)
+			ka2.PushUint32(p.ResidualMode)
 			err = e.backend.api.LaunchKernel(fnApply, gridX, gridY, splitS, 32, 8, 1, 0, stream, ka2.ParamsPtr())
 			runtime.KeepAlive(ka2)
 			return err
@@ -619,7 +619,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	}
 
 	normSize := uint64(1)
-	for _, a := range p.axes {
+	for _, a := range p.Axes {
 		normSize *= uint64(xBuf.shape.Dimensions[a])
 	}
 	outer := uint64(xBuf.shape.Size()) / normSize
@@ -661,7 +661,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	}
 
 	var isRMS uint32
-	if p.isRMSNorm {
+	if p.IsRMSNorm {
 		isRMS = 1
 	}
 
@@ -676,7 +676,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	aligned := uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 &&
 		(hasGamma == 0 || uint64(gammaPtr)%16 == 0) &&
 		(hasBeta == 0 || uint64(betaPtr)%16 == 0) &&
-		(p.residualMode == layerNormResidualNone || uint64(resPtr)%16 == 0)
+		(p.ResidualMode == layerNormResidualNone || uint64(resPtr)%16 == 0)
 	if vecElems > 0 && aligned && normSize > 0 && normSize%vecElems == 0 {
 		nVecs := normSize / vecElems
 		if nVecs <= 512 {
@@ -709,12 +709,12 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			ka.PushUint64(uint64(outPtr))
 			ka.PushUint64(outer)
 			ka.PushUint64(nVecs)
-			ka.PushFloat64(p.epsilon)
-			ka.PushFloat64(p.gammaOffset)
+			ka.PushFloat64(p.Epsilon)
+			ka.PushFloat64(p.GammaOffset)
 			ka.PushUint32(hasGamma)
 			ka.PushUint32(hasBeta)
 			ka.PushUint32(isRMS)
-			ka.PushUint32(p.residualMode)
+			ka.PushUint32(p.ResidualMode)
 			err = e.backend.api.LaunchKernel(fn, grid, 1, 1, block, 1, 1, 0, stream, ka.ParamsPtr())
 			runtime.KeepAlive(ka)
 			if err != nil {
@@ -748,12 +748,12 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	ka.PushUint64(uint64(outPtr))
 	ka.PushUint64(outer)
 	ka.PushUint64(normSize)
-	ka.PushFloat64(p.epsilon)
-	ka.PushFloat64(p.gammaOffset)
+	ka.PushFloat64(p.Epsilon)
+	ka.PushFloat64(p.GammaOffset)
 	ka.PushUint32(hasGamma)
 	ka.PushUint32(hasBeta)
 	ka.PushUint32(isRMS)
-	ka.PushUint32(p.residualMode)
+	ka.PushUint32(p.ResidualMode)
 
 	grid := cappedGrid(outer)
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0, stream, ka.ParamsPtr())
@@ -1324,17 +1324,17 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, out
 	xBuf := inBufs[0]
 	wBuf := inBufs[1]
 	var biasBuf *Buffer
-	if p.hasBias {
+	if p.HasBias {
 		biasBuf = inBufs[2]
 	}
 
 	K := xBuf.shape.Dimensions[xBuf.shape.Rank()-1]
 	M := xBuf.shape.Size() / K
 	N := wBuf.shape.Size() / K
-	rhsTrans := p.options.WeightLayout == compute.DenseLayoutOutputsInput
+	rhsTrans := p.Options.WeightLayout == compute.DenseLayoutOutputsInput
 
 	// Fast path: fuse GEMM + bias + ReLU/GELU(approx) in a single cuBLASLt Tensor Core call.
-	if p.hasBias || p.options.Activation.Type != compute.ActivationNone {
+	if p.HasBias || p.Options.Activation.Type != compute.ActivationNone {
 		accDT := xBuf.shape.DType
 		if accDT == dtypes.Float16 || accDT == dtypes.BFloat16 {
 			accDT = dtypes.Float32
@@ -1343,7 +1343,7 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, out
 			xBuf, wBuf, out, biasBuf,
 			M, N, K,
 			false, rhsTrans,
-			accDT, p.options.Activation.Type,
+			accDT, p.Options.Activation.Type,
 			stream,
 		)
 		if err != nil {
@@ -1358,7 +1358,7 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, out
 		return err
 	}
 
-	if !p.hasBias && p.options.Activation.Type == compute.ActivationNone {
+	if !p.HasBias && p.Options.Activation.Type == compute.ActivationNone {
 		return nil
 	}
 
@@ -1390,7 +1390,7 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, out
 	ka.PushUint64(uint64(M))
 	ka.PushUint64(uint64(N))
 	ka.PushUint32(hasBias)
-	ka.PushUint32(uint32(p.options.Activation.Type))
+	ka.PushUint32(uint32(p.Options.Activation.Type))
 	grid := ptx.Grid1D(uint64(M)*uint64(N), ptx.DefaultBlockSize)
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)

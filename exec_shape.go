@@ -10,6 +10,7 @@ import (
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute-cuda/internal/arena"
 	"github.com/gomlx/compute-cuda/internal/driver"
+	"github.com/gomlx/compute-cuda/internal/passes"
 	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/shapes"
 	"github.com/pkg/errors"
@@ -88,42 +89,149 @@ func isZeroCopyBroadcast(inShape, outShape shapes.Shape, axes []int) bool {
 	return true
 }
 
-// contiguousSliceByteOffset checks whether slicing inShape with (starts, limits, strides) produces
-// a single contiguous sub-block of inShape's row-major memory. If so, returns the starting byte offset.
+// contiguousSliceByteOffset delegates to passes.ContiguousSliceByteOffset.
 func contiguousSliceByteOffset(inShape, outShape shapes.Shape, starts, limits, strides []int) (uintptr, bool) {
-	if outShape.IsZeroSize() || inShape.Rank() == 0 {
-		return 0, false
+	return passes.ContiguousSliceByteOffset(inShape, outShape, starts, limits, strides)
+}
+
+func splitMultiKernelName(elemBytes int) (string, error) {
+	switch elemBytes {
+	case 1:
+		return "split_multi_b1", nil
+	case 2:
+		return "split_multi_b2", nil
+	case 4:
+		return "split_multi_b4", nil
+	case 8:
+		return "split_multi_b8", nil
+	case 16:
+		return "split_multi_b16", nil
+	default:
+		return "", errors.Errorf("backend %q: unsupported split_multi element byte width %d", BackendName, elemBytes)
 	}
-	rank := inShape.Rank()
-	inDims := inShape.Dimensions
-	outDims := outShape.Dimensions
-	for d := range rank {
-		if outDims[d] > 1 && strides[d] != 1 {
-			return 0, false
+}
+
+func concatMultiKernelName(elemBytes int) (string, error) {
+	switch elemBytes {
+	case 1:
+		return "concat_multi_b1", nil
+	case 2:
+		return "concat_multi_b2", nil
+	case 4:
+		return "concat_multi_b4", nil
+	case 8:
+		return "concat_multi_b8", nil
+	case 16:
+		return "concat_multi_b16", nil
+	default:
+		return "", errors.Errorf("backend %q: unsupported concat_multi element byte width %d", BackendName, elemBytes)
+	}
+}
+
+// execFusedMultiSliceInContext executes a fusedMultiSliceSpec in chunks of up to
+// ptx.SliceMultiMaxOutputs using `split_multi_b<1|2|4|8|16>` with automatic alignment-safe
+// 16/8/4-byte vectorization.
+func (e *Executable) execFusedMultiSliceInContext(
+	spec fusedMultiSliceSpec,
+	src *Buffer,
+	outBufs []*Buffer,
+	stream driver.Stream,
+) error {
+	srcPtr, err := src.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	dims := src.shape.Dimensions
+	outer := uint64(1)
+	for d := range spec.Axis {
+		outer *= uint64(dims[d])
+	}
+	inner := uint64(1)
+	for d := spec.Axis + 1; d < len(dims); d++ {
+		inner *= uint64(dims[d])
+	}
+	srcRowElems := uint64(dims[spec.Axis]) * inner
+	elemBytes := src.shape.DType.Size()
+
+	for startIdx := 0; startIdx < len(outBufs); startIdx += ptx.SliceMultiMaxOutputs {
+		endIdx := min(startIdx+ptx.SliceMultiMaxOutputs, len(outBufs))
+		chunkLen := endIdx - startIdx
+
+		var ptrs [ptx.SliceMultiMaxOutputs]driver.DevicePtr
+		var colStarts [ptx.SliceMultiMaxOutputs]uint64
+		var colWidths [ptx.SliceMultiMaxOutputs]uint64
+		for k := range chunkLen {
+			idx := startIdx + k
+			p, pErr := outBufs[idx].devicePtrLocked()
+			if pErr != nil {
+				return pErr
+			}
+			ptrs[k] = p
+			colStarts[k] = uint64(spec.Starts[idx]) * inner
+			colWidths[k] = uint64(spec.Limits[idx]-spec.Starts[idx]) * inner
+		}
+
+		vecBytes := elemBytes
+		for _, targetBytes := range [4]int{16, 8, 4, 2} {
+			if targetBytes <= elemBytes || targetBytes%elemBytes != 0 {
+				continue
+			}
+			vec := uint64(targetBytes / elemBytes)
+			if uint64(srcPtr)%uint64(targetBytes) != 0 || srcRowElems%vec != 0 {
+				continue
+			}
+			ok := true
+			for k := range chunkLen {
+				if uint64(ptrs[k])%uint64(targetBytes) != 0 || colStarts[k]%vec != 0 || colWidths[k]%vec != 0 {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				vecBytes = targetBytes
+				break
+			}
+		}
+		vec := uint64(vecBytes / elemBytes)
+
+		var kSpec ptx.SliceMultiSpec
+		kSpec.SrcRowElems = srcRowElems / vec
+		kSpec.Outer = outer
+		kSpec.NumOutputs = uint32(chunkLen)
+		var acc uint64
+		for k := range chunkLen {
+			kSpec.OutPtrs[k] = uint64(ptrs[k])
+			kSpec.SrcColStarts[k] = colStarts[k] / vec
+			acc += colWidths[k] / vec
+			kSpec.OutColEnds[k] = acc
+		}
+		kSpec.TotalOutRowElems = acc
+		totalElems := outer * acc
+		if totalElems == 0 {
+			continue
+		}
+
+		kname, kErr := splitMultiKernelName(vecBytes)
+		if kErr != nil {
+			return kErr
+		}
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, kname)
+		if err != nil {
+			return fmt.Errorf("split_multi lookup %s: %w", kname, err)
+		}
+		ka := arena.GetKernelArgs()
+		ka.PushUint64(uint64(srcPtr))
+		ka.PushUint64(totalElems)
+		arena.PushValue(ka, kSpec)
+		grid := ptx.Grid1D(totalElems, ptx.DefaultBlockSize)
+		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		arena.PutKernelArgs(ka)
+		if err != nil {
+			return err
 		}
 	}
-	// Walk from innermost to outermost axis:
-	// - Full axes (starts[d]==0 && limits[d]==inDims[d]) stay contiguous.
-	// - At the first non-full axis d, any contiguous sub-range [starts[d]:limits[d]] is contiguous
-	//   as long as every outer axis k < d has outDims[k] == 1.
-	seenNonFull := false
-	for d := rank - 1; d >= 0; d-- {
-		if !seenNonFull {
-			if starts[d] != 0 || limits[d] != inDims[d] {
-				seenNonFull = true
-			}
-		} else {
-			if outDims[d] != 1 {
-				return 0, false
-			}
-		}
-	}
-	inStrides := ptx.RowMajorStrides(inDims)
-	elemOff := uint64(0)
-	for d := range rank {
-		elemOff += uint64(starts[d]) * inStrides[d]
-	}
-	return uintptr(elemOff) * uintptr(inShape.DType.Size()), true
+	return nil
 }
 
 // collapseAndVectorizeStridedSpec simplifies spec by removing size-1 axes, merging adjacent
@@ -295,7 +403,7 @@ func (e *Executable) execTransposeInContext(node *irNode, in, out *Buffer, strea
 }
 
 func (e *Executable) execBroadcastInDimInContext(node *irNode, in, out *Buffer, stream driver.Stream) error {
-	return e.execBroadcastWithAxesInContext(in, out, node.data.(broadcastInDimParams).broadcastAxes, stream)
+	return e.execBroadcastWithAxesInContext(in, out, node.data.(broadcastInDimParams).BroadcastAxes, stream)
 }
 
 func (e *Executable) execBroadcastWithAxesInContext(in, out *Buffer, axes []int, stream driver.Stream) error {
@@ -342,8 +450,8 @@ func (e *Executable) execSliceInContext(node *irNode, in, out *Buffer, stream dr
 	spec.Rank = uint32(rank)
 	for i := range rank {
 		spec.Dims[i] = uint64(out.shape.Dimensions[i])
-		spec.Strides[i] = int64(inStrides[i]) * int64(p.strides[i])
-		spec.BaseOffset += int64(p.starts[i]) * int64(inStrides[i])
+		spec.Strides[i] = int64(inStrides[i]) * int64(p.Strides[i])
+		spec.BaseOffset += int64(p.Starts[i]) * int64(inStrides[i])
 	}
 	return e.launchStridedKernelInContext("strided_copy", in, out, uint64(out.shape.Size()), spec, stream)
 }

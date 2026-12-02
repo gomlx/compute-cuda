@@ -87,8 +87,8 @@ func TestElemVMMultiOutputAdamInPlaceAndCUDAGraph(t *testing.T) {
 			len(exec.mainFn.fusedMultiElemVM), len(exec.mainFn.fusedElemVM))
 	}
 	for _, mspec := range exec.mainFn.fusedMultiElemVM {
-		if len(mspec.items) != 4 {
-			t.Fatalf("expected 4 batched items in MultiElemVM, got %d", len(mspec.items))
+		if len(mspec.Items) != 4 {
+			t.Fatalf("expected 4 batched items in MultiElemVM, got %d", len(mspec.Items))
 		}
 	}
 

@@ -545,7 +545,7 @@ func TestFuseLayerNormResidualPreAndPost(t *testing.T) {
 			if tc.postNorm {
 				wantMode = layerNormResidualPost
 			}
-			if gotMode := outNode.data.(fusedLayerNormParams).residualMode; gotMode != wantMode {
+			if gotMode := outNode.data.(fusedLayerNormParams).ResidualMode; gotMode != wantMode {
 				t.Fatalf("residualMode = %d, want %d", gotMode, wantMode)
 			}
 
@@ -1245,7 +1245,7 @@ func TestFuseConvBiasActAndVecMaxPool(t *testing.T) {
 				t.Fatalf("expected fused y node to be ConvGeneral, got %s", yNode.opType)
 			}
 			cp := yNode.data.(convGeneralParams)
-			if !cp.hasBias || cp.activation != compute.ActivationRelu {
+			if !cp.HasBias || cp.Activation != compute.ActivationRelu {
 				t.Fatalf("expected hasBias=true, activation=Relu; got %+v", cp)
 			}
 			if ce.mainFn.live[conv.(*irNode).id] || ce.mainFn.live[preAct.(*irNode).id] {
@@ -1605,8 +1605,8 @@ func TestFuseConvBiasResidualAndSumPool(t *testing.T) {
 			t.Fatalf("expected fused output op to be ConvGeneral, got %s", outNode.opType)
 		}
 		cp := outNode.data.(convGeneralParams)
-		if !cp.hasBias || !cp.hasResidual {
-			t.Fatalf("expected hasBias=true && hasResidual=true, got hasBias=%v hasResidual=%v", cp.hasBias, cp.hasResidual)
+		if !cp.HasBias || !cp.HasResidual {
+			t.Fatalf("expected hasBias=true && hasResidual=true, got hasBias=%v hasResidual=%v", cp.HasBias, cp.HasResidual)
 		}
 
 		xData := make([]float32, xShape.Size())

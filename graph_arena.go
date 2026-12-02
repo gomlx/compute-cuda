@@ -273,7 +273,7 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		} else if spec, ok := cf.fusedMultiDense[step]; ok {
 			// Merged [M, totalOut] GEMM output + split outputs.
 			var sumOut uintptr
-			for _, id := range spec.memberIDs {
+			for _, id := range spec.MemberIDs {
 				b := resolveBytes(cf.nodes[id].shape)
 				nodeBytes[id] = b
 				sumOut += b
@@ -282,7 +282,7 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 			scratch = sumOut
 		} else if spec, ok := cf.fusedElemVM[step]; ok {
 			var sumOut uintptr
-			for _, id := range spec.outIDs {
+			for _, id := range spec.OutIDs {
 				b := resolveBytes(cf.nodes[id].shape)
 				nodeBytes[id] = b
 				sumOut += b
@@ -290,8 +290,8 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 			live += sumOut - nodeBytes[step]
 		} else if mspec, ok := cf.fusedMultiElemVM[step]; ok {
 			var sumOut uintptr
-			for _, item := range mspec.items {
-				for _, id := range item.outIDs {
+			for _, item := range mspec.Items {
+				for _, id := range item.OutIDs {
 					b := resolveBytes(cf.nodes[id].shape)
 					nodeBytes[id] = b
 					sumOut += b
@@ -300,7 +300,7 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 			live += sumOut - nodeBytes[step]
 		} else if msSpec, ok := cf.fusedMultiSlice[step]; ok {
 			var sumOut uintptr
-			for _, id := range msSpec.outIDs {
+			for _, id := range msSpec.OutIDs {
 				b := resolveBytes(cf.nodes[id].shape)
 				nodeBytes[id] = b
 				sumOut += b

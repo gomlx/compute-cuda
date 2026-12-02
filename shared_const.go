@@ -119,8 +119,6 @@ func (n *irNode) Finalize() {
 }
 
 // mergedWeightKey uniquely identifies a merged sibling FusedDense weight matrix in VRAM.
-const maxMergedDenseSiblings = 4
-
 type mergedWeightKey struct {
 	count    int
 	storages [maxMergedDenseSiblings]*bufferStorage

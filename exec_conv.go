@@ -34,19 +34,19 @@ func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel, bias,
 		if err := e.backend.api.MemsetD8Async(outPtr, 0, uintptr(out.shape.ByteSize()), stream); err != nil {
 			return err
 		}
-		if bias != nil || res != nil || p.activation != compute.ActivationNone {
-			N := out.shape.Dimensions[p.axes.OutputChannels]
+		if bias != nil || res != nil || p.Activation != compute.ActivationNone {
+			N := out.shape.Dimensions[p.Axes.OutputChannels]
 			M := out.shape.Size() / N
-			return e.launchConvBiasActInContext(out, bias, res, M, N, p.activation, stream)
+			return e.launchConvBiasActInContext(out, bias, res, M, N, p.Activation, stream)
 		}
 		return nil
 	}
 
 	dt := out.shape.DType
 	nativeBF16 := e.backend.devCtx.Info().SupportsNativeBF16()
-	canUseIm2ColGEMM := p.batchGroupCount == 1 &&
+	canUseIm2ColGEMM := p.BatchGroupCount == 1 &&
 		(dt == dtypes.Float32 || dt == dtypes.Float64 || dt == dtypes.Float16 || (dt == dtypes.BFloat16 && nativeBF16)) &&
-		(p.channelGroupCount == 1 || rank < ptx.MaxBroadcastRank)
+		(p.ChannelGroupCount == 1 || rank < ptx.MaxBroadcastRank)
 
 	if canUseIm2ColGEMM {
 		if handled, err := e.tryExecConv2DNHWCInContext(p, input, kernel, bias, res, out, deviceNum, stream); err != nil || handled {
@@ -60,10 +60,10 @@ func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel, bias,
 			return err
 		}
 	}
-	if bias != nil || res != nil || p.activation != compute.ActivationNone {
-		N := out.shape.Dimensions[p.axes.OutputChannels]
+	if bias != nil || res != nil || p.Activation != compute.ActivationNone {
+		N := out.shape.Dimensions[p.Axes.OutputChannels]
 		M := out.shape.Size() / N
-		return e.launchConvBiasActInContext(out, bias, res, M, N, p.activation, stream)
+		return e.launchConvBiasActInContext(out, bias, res, M, N, p.Activation, stream)
 	}
 	return nil
 }
@@ -288,7 +288,7 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) (bool, error) {
-	if out.shape.Rank() != 4 || p.channelGroupCount != 1 || p.batchGroupCount != 1 {
+	if out.shape.Rank() != 4 || p.ChannelGroupCount != 1 || p.BatchGroupCount != 1 {
 		return false, nil
 	}
 	dt := out.shape.DType
@@ -296,7 +296,7 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 	if elemBytes != 2 && elemBytes != 4 {
 		return false, nil
 	}
-	axes := p.axes
+	axes := p.Axes
 	accDT := dt
 	if accDT == dtypes.Float16 || accDT == dtypes.BFloat16 {
 		accDT = dtypes.Float32
@@ -309,13 +309,13 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 		return def
 	}
 	var padH, padW int32
-	if len(p.paddings) >= 2 {
-		padH = int32(p.paddings[0][0])
-		padW = int32(p.paddings[1][0])
+	if len(p.Paddings) >= 2 {
+		padH = int32(p.Paddings[0][0])
+		padW = int32(p.Paddings[1][0])
 	}
-	sH, sW := getU32(p.strides, 0, 1), getU32(p.strides, 1, 1)
-	inDilH, inDilW := getU32(p.inputDilations, 0, 1), getU32(p.inputDilations, 1, 1)
-	kDilH, kDilW := getU32(p.kernelDilations, 0, 1), getU32(p.kernelDilations, 1, 1)
+	sH, sW := getU32(p.Strides, 0, 1), getU32(p.Strides, 1, 1)
+	inDilH, inDilW := getU32(p.InputDilations, 0, 1), getU32(p.InputDilations, 1, 1)
+	kDilH, kDilW := getU32(p.KernelDilations, 0, 1), getU32(p.KernelDilations, 1, 1)
 
 	// Pattern 1: NHWC input -> NHWC output with spatial-first kernel [kH, kW, C_in/C_out, C_out/C_in].
 	isNHWCIn := axes.InputBatch == 0 && axes.InputSpatial[0] == 1 && axes.InputSpatial[1] == 2 && axes.InputChannels == 3
@@ -336,8 +336,8 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 			K := cIn
 			N := cOut
 			rhsTrans := isHWOI
-			if res == nil && (bias != nil || p.activation != compute.ActivationNone) {
-				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(input, kernel, out, bias, M, N, K, false, rhsTrans, accDT, p.activation, stream); err != nil {
+			if res == nil && (bias != nil || p.Activation != compute.ActivationNone) {
+				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(input, kernel, out, bias, M, N, K, false, rhsTrans, accDT, p.Activation, stream); err != nil {
 					return true, err
 				} else if ok {
 					return true, nil
@@ -346,8 +346,8 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 			if err := e.execCuBLASGemmInContext(input, kernel, out, 1, M, N, K, false, rhsTrans, accDT, stream); err != nil {
 				return true, err
 			}
-			if bias != nil || res != nil || p.activation != compute.ActivationNone {
-				return true, e.launchConvBiasActInContext(out, bias, res, M, N, p.activation, stream)
+			if bias != nil || res != nil || p.Activation != compute.ActivationNone {
+				return true, e.launchConvBiasActInContext(out, bias, res, M, N, p.Activation, stream)
 			}
 			return true, nil
 		}
@@ -356,8 +356,8 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 		if res == nil && isHWIO && kH == 3 && kW == 3 && sH == 1 && sW == 1 &&
 			inDilH == 1 && inDilW == 1 && kDilH == 1 && kDilW == 1 &&
 			iH == oH && iW == oW && padH == 1 && padW == 1 &&
-			len(p.paddings) >= 2 && p.paddings[0][1] == 1 && p.paddings[1][1] == 1 {
-			if handled, err := e.tryExecConv2D3x3SmallCInInContext(input, kernel, bias, out, B, iH, iW, cIn, cOut, p.activation, stream); err != nil || handled {
+			len(p.Paddings) >= 2 && p.Paddings[0][1] == 1 && p.Paddings[1][1] == 1 {
+			if handled, err := e.tryExecConv2D3x3SmallCInInContext(input, kernel, bias, out, B, iH, iW, cIn, cOut, p.Activation, stream); err != nil || handled {
 				return true, err
 			}
 		}
@@ -404,8 +404,8 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 				wBuf = tmp
 			}
 		}
-		if res == nil && (bias != nil || p.activation != compute.ActivationNone) {
-			if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(colBuf, wBuf, out, bias, M, N, K, false, rhsTrans, accDT, p.activation, stream); err != nil {
+		if res == nil && (bias != nil || p.Activation != compute.ActivationNone) {
+			if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(colBuf, wBuf, out, bias, M, N, K, false, rhsTrans, accDT, p.Activation, stream); err != nil {
 				return true, err
 			} else if ok {
 				return true, nil
@@ -414,8 +414,8 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 		if err := e.execCuBLASGemmInContext(colBuf, wBuf, out, 1, M, N, K, false, rhsTrans, accDT, stream); err != nil {
 			return true, err
 		}
-		if bias != nil || res != nil || p.activation != compute.ActivationNone {
-			return true, e.launchConvBiasActInContext(out, bias, res, M, N, p.activation, stream)
+		if bias != nil || res != nil || p.Activation != compute.ActivationNone {
+			return true, e.launchConvBiasActInContext(out, bias, res, M, N, p.Activation, stream)
 		}
 		return true, nil
 	}
@@ -474,10 +474,10 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 func (e *Executable) execConvIm2ColGEMMInContext(p convGeneralParams, input, kernel, out *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) error {
 	rank := out.shape.Rank()
 	spatialRank := rank - 2
-	axes := p.axes
+	axes := p.Axes
 	inStrides := ptx.RowMajorStrides(input.shape.Dimensions)
 
-	gc := p.channelGroupCount
+	gc := p.ChannelGroupCount
 	bOut := out.shape.Dimensions[axes.OutputBatch]
 	cOut := out.shape.Dimensions[axes.OutputChannels]
 	cOutPerGroup := cOut / gc
@@ -503,21 +503,21 @@ func (e *Executable) execConvIm2ColGEMMInContext(p convGeneralParams, input, ker
 		spec.KSpatialDims[s] = uint64(kDim)
 		spec.InSpatialDims[s] = uint64(iDim)
 		spec.InSpatialStrides[s] = inStrides[axes.InputSpatial[s]]
-		if len(p.strides) > 0 {
-			spec.Strides[s] = uint64(p.strides[s])
+		if len(p.Strides) > 0 {
+			spec.Strides[s] = uint64(p.Strides[s])
 		} else {
 			spec.Strides[s] = 1
 		}
-		if len(p.paddings) > 0 {
-			spec.PadLow[s] = int64(p.paddings[s][0])
+		if len(p.Paddings) > 0 {
+			spec.PadLow[s] = int64(p.Paddings[s][0])
 		}
-		if len(p.inputDilations) > 0 {
-			spec.InDilations[s] = uint64(p.inputDilations[s])
+		if len(p.InputDilations) > 0 {
+			spec.InDilations[s] = uint64(p.InputDilations[s])
 		} else {
 			spec.InDilations[s] = 1
 		}
-		if len(p.kernelDilations) > 0 {
-			spec.KDilations[s] = uint64(p.kernelDilations[s])
+		if len(p.KernelDilations) > 0 {
+			spec.KDilations[s] = uint64(p.KernelDilations[s])
 		} else {
 			spec.KDilations[s] = 1
 		}
@@ -658,7 +658,7 @@ func (e *Executable) execConvIm2ColGEMMInContext(p convGeneralParams, input, ker
 func (e *Executable) execConvDirectInContext(p convGeneralParams, input, kernel, out *Buffer, stream driver.Stream) error {
 	rank := out.shape.Rank()
 	spatialRank := rank - 2
-	axes := p.axes
+	axes := p.Axes
 	inStrides := ptx.RowMajorStrides(input.shape.Dimensions)
 	kStrides := ptx.RowMajorStrides(kernel.shape.Dimensions)
 
@@ -689,12 +689,12 @@ func (e *Executable) execConvDirectInContext(p convGeneralParams, input, kernel,
 	spec.KOutChanAxis = uint32(axes.KernelOutputChannels)
 	spec.OutBatchAxis = uint32(axes.OutputBatch)
 	spec.OutChanAxis = uint32(axes.OutputChannels)
-	spec.ChanGroups = uint32(p.channelGroupCount)
-	spec.BatchGroups = uint32(p.batchGroupCount)
+	spec.ChanGroups = uint32(p.ChannelGroupCount)
+	spec.BatchGroups = uint32(p.BatchGroupCount)
 	spec.KInChans = uint64(kernel.shape.Dimensions[axes.KernelInputChannels])
 	spec.OutBatchSize = uint64(out.shape.Dimensions[axes.OutputBatch])
-	spec.OutChansPerCGroup = uint64(cOut / p.channelGroupCount)
-	spec.OutChansPerBGroup = uint64(cOut / p.batchGroupCount)
+	spec.OutChansPerCGroup = uint64(cOut / p.ChannelGroupCount)
+	spec.OutChansPerBGroup = uint64(cOut / p.BatchGroupCount)
 
 	for d := range rank {
 		spec.OutDims[d] = uint64(out.shape.Dimensions[d])
@@ -710,21 +710,21 @@ func (e *Executable) execConvDirectInContext(p convGeneralParams, input, kernel,
 		kDim := uint64(kernel.shape.Dimensions[axes.KernelSpatial[s]])
 		spec.KSpDims[s] = kDim
 		kSpSize *= kDim
-		if len(p.strides) > 0 {
-			spec.Strides[s] = uint64(p.strides[s])
+		if len(p.Strides) > 0 {
+			spec.Strides[s] = uint64(p.Strides[s])
 		} else {
 			spec.Strides[s] = 1
 		}
-		if len(p.paddings) > 0 {
-			spec.PadLow[s] = int64(p.paddings[s][0])
+		if len(p.Paddings) > 0 {
+			spec.PadLow[s] = int64(p.Paddings[s][0])
 		}
-		if len(p.inputDilations) > 0 {
-			spec.InDilations[s] = uint64(p.inputDilations[s])
+		if len(p.InputDilations) > 0 {
+			spec.InDilations[s] = uint64(p.InputDilations[s])
 		} else {
 			spec.InDilations[s] = 1
 		}
-		if len(p.kernelDilations) > 0 {
-			spec.KDilations[s] = uint64(p.kernelDilations[s])
+		if len(p.KernelDilations) > 0 {
+			spec.KDilations[s] = uint64(p.KernelDilations[s])
 		} else {
 			spec.KDilations[s] = 1
 		}

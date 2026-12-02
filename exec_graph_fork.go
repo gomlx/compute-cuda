@@ -49,10 +49,10 @@ func isForkBwdConvDKernel(node *irNode) bool {
 		return false
 	}
 	p := node.data.(convGeneralParams)
-	if p.channelGroupCount != 1 || p.batchGroupCount != 1 {
+	if p.ChannelGroupCount != 1 || p.BatchGroupCount != 1 {
 		return false
 	}
-	a := p.axes
+	a := p.Axes
 	return a.InputChannels == 0 && len(a.InputSpatial) == 2 && a.InputSpatial[0] == 1 && a.InputSpatial[1] == 2 && a.InputBatch == 3 &&
 		a.KernelInputChannels == 0 && len(a.KernelSpatial) == 2 && a.KernelSpatial[0] == 1 && a.KernelSpatial[1] == 2 && a.KernelOutputChannels == 3 &&
 		len(a.OutputSpatial) == 2 && a.OutputSpatial[0] == 0 && a.OutputSpatial[1] == 1 && a.OutputBatch == 2 && a.OutputChannels == 3
@@ -336,24 +336,24 @@ func (s *graphForkScheduler) finishStep(cf *compiledFunc, node *irNode, dstIdx i
 		s.nodeStep[proj.id] = cur
 	}
 	if spec, ok := cf.fusedElemVM[node.id]; ok {
-		for _, outID := range spec.outIDs {
+		for _, outID := range spec.OutIDs {
 			s.nodeStream[outID] = dstIdx
 			s.nodeStep[outID] = cur
 		}
 	} else if mspec, ok := cf.fusedMultiElemVM[node.id]; ok {
-		for _, item := range mspec.items {
-			for _, outID := range item.outIDs {
+		for _, item := range mspec.Items {
+			for _, outID := range item.OutIDs {
 				s.nodeStream[outID] = dstIdx
 				s.nodeStep[outID] = cur
 			}
 		}
 	} else if mdSpec, ok := cf.fusedMultiDense[node.id]; ok {
-		for _, memID := range mdSpec.memberIDs {
+		for _, memID := range mdSpec.MemberIDs {
 			s.nodeStream[memID] = dstIdx
 			s.nodeStep[memID] = cur
 		}
 	} else if msSpec, ok := cf.fusedMultiSlice[node.id]; ok {
-		for _, outID := range msSpec.outIDs {
+		for _, outID := range msSpec.OutIDs {
 			s.nodeStream[outID] = dstIdx
 			s.nodeStep[outID] = cur
 		}
