@@ -19,23 +19,33 @@ func init() {
 //
 //	merged = x @ [W_gate; W_up]^T   ([M, 2*HalfDim])
 //	out    = act(merged[:, :HalfDim]) * merged[:, HalfDim:]
+//
+// Supports both floating-point FusedDense weights and GGML-quantized FusedQuantizedDense weights.
 type FusedGatedDenseSpec struct {
-	ActType compute.ActivationType
-	Layout  compute.DenseLayout
-	InDim   int
-	HalfDim int
+	ActType         compute.ActivationType
+	Layout          compute.DenseLayout
+	InDim           int
+	HalfDim         int
+	IsGGML          bool
+	GGMLType        compute.GGMLQuantType
+	WBytesPerRow    int
+	QuantizedMatmul bool
 }
 
-// FusedMultiDenseSpec describes 2..4 sibling FusedDense projections sharing input x
-// with compile-time constant weights (and optional constant biases), merged into a
-// single cuBLAS GEMM + fused column split (+ bias) kernel.
+// FusedMultiDenseSpec describes 2..4 sibling FusedDense or GGML FusedQuantizedDense projections
+// sharing input x with compile-time constant weights (and optional constant biases for float dense),
+// merged into a single GEMM + fused column split (+ bias) kernel.
 type FusedMultiDenseSpec struct {
-	MemberIDs  []int
-	MemberDims []int
-	Layout     compute.DenseLayout
-	InDim      int
-	TotalOut   int
-	HasBias    bool
+	MemberIDs       []int
+	MemberDims      []int
+	Layout          compute.DenseLayout
+	InDim           int
+	TotalOut        int
+	HasBias         bool
+	IsGGML          bool
+	GGMLType        compute.GGMLQuantType
+	WBytesPerRow    int
+	QuantizedMatmul bool
 }
 
 // FuseSiblingDense merges sibling FusedDense projections sharing the same input x and
@@ -54,44 +64,82 @@ func (*FuseSiblingDense) Apply(g *Graph, state *State) bool {
 	modified := false
 
 	type groupKey struct {
-		xID     int
-		dtype   dtypes.DType
-		layout  compute.DenseLayout
-		hasBias bool
+		xID             int
+		dtype           dtypes.DType
+		layout          compute.DenseLayout
+		hasBias         bool
+		isGGML          bool
+		ggmlType        compute.GGMLQuantType
+		quantizedMatmul bool
 	}
 
 	var groupOrder []groupKey
 	groups := make(map[groupKey][]*Node)
 
 	for step, node := range g.Nodes {
-		if !state.Live[step] || node.OpType != compute.OpTypeFusedDense || len(node.Inputs) < 2 {
+		if !state.Live[step] || len(node.Inputs) < 2 {
 			continue
 		}
-		p := node.Data.(FusedDenseParams)
-		if p.Options.Activation.Type != compute.ActivationNone {
-			continue
-		}
-		if !IsFusedFloatDType(node.Shape.DType) {
-			continue
-		}
-		xNode := node.Inputs[0]
-		wNode := node.Inputs[1]
-		if wNode.OpType != compute.OpTypeConstant || wNode.Shape.Rank() != 2 || wNode.Shape.IsDynamic() {
-			continue
-		}
-		if p.HasBias {
-			if len(node.Inputs) < 3 || node.Inputs[2].OpType != compute.OpTypeConstant {
+		var k groupKey
+		switch node.OpType {
+		case compute.OpTypeFusedDense:
+			p := node.Data.(FusedDenseParams)
+			if p.Options.Activation.Type != compute.ActivationNone {
 				continue
 			}
-		}
-		if xNode.Shape.Rank() < 2 || xNode.Shape.Dimensions[xNode.Shape.Rank()-1] <= 0 {
+			if !IsFusedFloatDType(node.Shape.DType) {
+				continue
+			}
+			xNode := node.Inputs[0]
+			wNode := node.Inputs[1]
+			if wNode.OpType != compute.OpTypeConstant || wNode.Shape.Rank() != 2 || wNode.Shape.IsDynamic() {
+				continue
+			}
+			if p.HasBias {
+				if len(node.Inputs) < 3 || node.Inputs[2].OpType != compute.OpTypeConstant {
+					continue
+				}
+			}
+			if xNode.Shape.Rank() < 2 || xNode.Shape.Dimensions[xNode.Shape.Rank()-1] <= 0 {
+				continue
+			}
+			k = groupKey{
+				xID:     xNode.ID,
+				dtype:   node.Shape.DType,
+				layout:  p.Options.WeightLayout,
+				hasBias: p.HasBias,
+			}
+		case compute.OpTypeFusedQuantizedDense:
+			qInfo, ok := node.Data.(QuantizedDenseGGMLInfo)
+			if !ok {
+				continue
+			}
+			ggmlType, layout, quantMatmul, ok := qInfo.GGMLSiblingMergeInfo()
+			if !ok {
+				continue
+			}
+			dt := node.Shape.DType
+			if dt != dtypes.Float32 && dt != dtypes.Float16 && dt != dtypes.BFloat16 {
+				continue
+			}
+			xNode := node.Inputs[0]
+			wNode := node.Inputs[1]
+			if xNode.Shape.DType != dt || xNode.Shape.Rank() < 2 || xNode.Shape.Dimensions[xNode.Shape.Rank()-1] <= 0 {
+				continue
+			}
+			if wNode.OpType != compute.OpTypeConstant || wNode.Shape.Rank() != 2 || wNode.Shape.IsDynamic() || wNode.Shape.DType != dtypes.Uint8 {
+				continue
+			}
+			k = groupKey{
+				xID:             xNode.ID,
+				dtype:           dt,
+				layout:          layout,
+				isGGML:          true,
+				ggmlType:        ggmlType,
+				quantizedMatmul: quantMatmul,
+			}
+		default:
 			continue
-		}
-		k := groupKey{
-			xID:     xNode.ID,
-			dtype:   node.Shape.DType,
-			layout:  p.Options.WeightLayout,
-			hasBias: p.HasBias,
 		}
 		if _, exists := groups[k]; !exists {
 			groupOrder = append(groupOrder, k)
@@ -145,14 +193,22 @@ func (*FuseSiblingDense) Apply(g *Graph, state *State) bool {
 						continue
 					}
 					inDim := di.Inputs[0].Shape.Dimensions[di.Inputs[0].Shape.Rank()-1]
+					wBytesPerRow := 0
+					if key.isGGML {
+						wBytesPerRow = di.Inputs[1].Shape.Dimensions[1]
+					}
 					if state.FusedGatedDense == nil {
 						state.FusedGatedDense = make(map[int]FusedGatedDenseSpec)
 					}
 					state.FusedGatedDense[mulNode.ID] = FusedGatedDenseSpec{
-						ActType: actType,
-						Layout:  key.layout,
-						InDim:   inDim,
-						HalfDim: ni,
+						ActType:         actType,
+						Layout:          key.layout,
+						InDim:           inDim,
+						HalfDim:         ni,
+						IsGGML:          key.isGGML,
+						GGMLType:        key.ggmlType,
+						WBytesPerRow:    wBytesPerRow,
+						QuantizedMatmul: key.quantizedMatmul,
 					}
 					delete(state.FusedActMul, mulNode.ID)
 					mulNode.Inputs = []*Node{di.Inputs[0], di.Inputs[1], dj.Inputs[1]}
@@ -211,13 +267,21 @@ func (*FuseSiblingDense) Apply(g *Graph, state *State) bool {
 			if state.FusedMultiDense == nil {
 				state.FusedMultiDense = make(map[int]FusedMultiDenseSpec)
 			}
+			wBytesPerRow := 0
+			if key.isGGML {
+				wBytesPerRow = lead.Inputs[1].Shape.Dimensions[1]
+			}
 			state.FusedMultiDense[lead.ID] = FusedMultiDenseSpec{
-				MemberIDs:  memberIDs,
-				MemberDims: memberDims,
-				Layout:     key.layout,
-				InDim:      inDim,
-				TotalOut:   totalOut,
-				HasBias:    key.hasBias,
+				MemberIDs:       memberIDs,
+				MemberDims:      memberDims,
+				Layout:          key.layout,
+				InDim:           inDim,
+				TotalOut:        totalOut,
+				HasBias:         key.hasBias,
+				IsGGML:          key.isGGML,
+				GGMLType:        key.ggmlType,
+				WBytesPerRow:    wBytesPerRow,
+				QuantizedMatmul: key.quantizedMatmul,
 			}
 			modified = true
 		}

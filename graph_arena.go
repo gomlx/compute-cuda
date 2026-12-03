@@ -267,11 +267,16 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		// Estimate op-internal scratch peaks for ops that allocate temporary buffers.
 		var scratch uintptr
 		if spec, ok := cf.fusedGatedDense[step]; ok {
-			// Double-width [M, 2*halfDim] merged GEMM output.
+			// Double-width [M, 2*halfDim] merged GEMM output (+ GGML dequant/BF16-cast scratch).
 			scratch = nodeBytes[step] * 2
-			_ = spec
+			if spec.IsGGML {
+				scratch += alignUp256(uintptr(2*spec.HalfDim*spec.InDim) * 4)
+				if len(node.inputs) > 0 {
+					scratch += alignUp256(resolveBytes(node.inputs[0].shape))
+				}
+			}
 		} else if spec, ok := cf.fusedMultiDense[step]; ok {
-			// Merged [M, totalOut] GEMM output + split outputs.
+			// Merged [M, totalOut] GEMM output + split outputs (+ GGML dequant/BF16-cast scratch).
 			var sumOut uintptr
 			for _, id := range spec.MemberIDs {
 				b := resolveBytes(cf.nodes[id].shape)
@@ -280,6 +285,12 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 			}
 			live += sumOut - nodeBytes[step]
 			scratch = sumOut
+			if spec.IsGGML {
+				scratch += alignUp256(uintptr(spec.TotalOut*spec.InDim) * 4)
+				if len(node.inputs) > 0 {
+					scratch += alignUp256(resolveBytes(node.inputs[0].shape))
+				}
+			}
 		} else if spec, ok := cf.fusedElemVM[step]; ok {
 			var sumOut uintptr
 			for _, id := range spec.OutIDs {

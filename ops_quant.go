@@ -39,6 +39,16 @@ type fusedQuantizedDenseParams struct {
 	outZPIdx      int
 }
 
+// GGMLSiblingMergeInfo reports whether this FusedQuantizedDense node is a plain float-in/float-out
+// GGML projection with no bias or activation, eligible for sibling merging in FuseSiblingDense.
+func (p fusedQuantizedDenseParams) GGMLSiblingMergeInfo() (compute.GGMLQuantType, compute.DenseLayout, bool, bool) {
+	if p.wScheme != compute.QuantGGML || p.xHasQuant || p.outHasQuant || p.biasIdx >= 0 ||
+		p.activation.Type != compute.ActivationNone || p.weightLayout != compute.DenseLayoutOutputsInput {
+		return 0, 0, false, false
+	}
+	return p.wGGMLType, p.weightLayout, p.quantizedMatmul, true
+}
+
 type fusedQuantizedDenseVJPParams struct {
 	info         shapeinference.QuantizedDenseInfo
 	wScheme      compute.QuantizationScheme

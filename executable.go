@@ -1770,6 +1770,35 @@ func (e *Executable) execFuncInContextWithProf(
 			owned[node.id] = true
 
 		case node.opType == compute.OpTypeFusedQuantizedDense:
+			if mdSpec, isMD := cf.fusedMultiDense[node.id]; isMD {
+				xBuf := nodeBufs[node.inputs[0].id]
+				count := len(mdSpec.MemberIDs)
+				outBufs := make([]*Buffer, count)
+				for i, nOut := range mdSpec.MemberDims {
+					outShape := makeDenseOutShape(xBuf.shape, nOut)
+					ob, aErr := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+					if aErr != nil {
+						for j := range i {
+							_ = outBufs[j].finalizeOnStreamInContextLocked(stream)
+						}
+						cleanupOnErr()
+						return nil, aErr
+					}
+					outBufs[i] = ob
+				}
+				if err = e.execFusedMultiDenseInContext(mdSpec, xBuf, cf.mergedWeights[node.id], nil, outBufs, deviceNum, stream); err != nil {
+					for _, ob := range outBufs {
+						_ = ob.finalizeOnStreamInContextLocked(stream)
+					}
+					cleanupOnErr()
+					return nil, err
+				}
+				for i, memID := range mdSpec.MemberIDs {
+					nodeBufs[memID] = outBufs[i]
+					owned[memID] = true
+				}
+				break
+			}
 			inBufs := gatherInputs(node)
 			outShape, sErr := nodeOutShape(step, node, inBufs)
 			if sErr != nil {

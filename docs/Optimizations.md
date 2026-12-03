@@ -790,3 +790,57 @@ Implemented the next three general-purpose optimizations across `compute-cuda` a
 **Numerical Parity (`-limit 10 -test_backend=xla:cuda`, 100 MS MARCO passages):** mean cosine distance `9.20e-05` (`cos = 0.99991`, max `3.41e-04`), matching `xla:cuda` within normal BF16 accumulation precision.
 
 *(Cumulative `cuda` speedup on Qwen3.5-4B: **`17.6 s → 12.1 s` = `1.45×` faster**, with `30×` faster warmup (`2.6 s` vs `1m 19s`) and `38%` lower RAM (`5.3 GiB` vs `8.6 GiB`). Unit tests in `elem_vm_norm_opt_test.go` verify all 10 vectorized `ElemVM` domains, all 4 `FuseDecomposedNorm` float dtypes with explicit & implicit broadcasts, and all 10 `ElemVMReduce` `warp`/`warp_vec` domains under both `CGO_ENABLED=0` and `-race`.)*
+
+---
+
+### Follow-Up 15: GGML Quantized Prefill Optimization (`Qwen3.5-4B-GGUF:Q4_K_M`, All 12 GGML Formats) (`2026-12-03`)
+
+#### 1. Root-Cause Analysis: Why `Q4_K_M` Was Slower Than BF16 (`15.1 s` vs `12.1 s`)
+
+Profiling `benchmark_embed -bucket=4192 -model 'ggml-org/Qwen3.5-4B-GGUF:Q4_K_M' -limit 200 -num_embedders=2 -warmup -dynamic=false` on RTX 5090 (`sm_120`) revealed that baseline `Q4_K_M` took **`15.1 s`** (`132 items/s`, `13.9K tok/s`; `[65, 64]` steady-state **`276.70 ms`** vs BF16's `211.34 ms`, `+65.4 ms/batch`), with `FusedQuantizedDense` accounting for **`284.75 ms` across 248 calls** (75.0% of GPU time):
+
+1. **`Q8_0` & `Q8_K` were excluded from BF16 Tensor Core prefill (`exec_quant.go`):** Inspecting `Qwen3.5-4B-Q4_K_M.gguf` (426 tensors) showed that **all 152 attention & DeltaNet linear projections (`1,304.2M` weights — 37% of non-embedding weights)** are stored as **`Q8_0`** (while the 97 `ffn_gate`/`ffn_up`/`ffn_down`/`token_embd` tensors are `Q4_K`). Because `useBF16TensorCore` explicitly excluded `GGMLQ8_0` and `GGMLQ8_K`, all 152 `Q8_0` projections dequantized to 2× larger `Float32` (`5.2 GB` scratch traffic) and ran on **2× slower TF32 cuBLAS (`121.6 TFLOPs/s` vs `240.3 TFLOPs/s` BF16 Tensor Cores)**.
+2. **Unvectorized scalar GGML dequantization (`kernels/gomlx/quant.cu`):** `quant_dequant_ggml_to_float` wrote 1 element (2 bytes for BF16/F16) per thread with a per-element `switch(out_dt)`, redundant scale/min unpacking on every lane, and no fast case for `Q5_K`.
+3. **Unmerged sibling GGML projections (`internal/passes/fuse_sibling_dense.go`):** `FuseSiblingDense` only matched `OpTypeFusedDense`, leaving all 32 MLP `gate+up` pairs and attention/DeltaNet multi-projections (`Q+K+V`, `attn_qkv+attn_gate+ssm_alpha+ssm_beta`) as **248 separate GEMMs** instead of `96 + 32 FusedGatedDense` (including 48 tiny `N=32` `ssm_alpha`/`ssm_beta` launches and separate `SiLU` + `Mul` passes on 32 MLPs).
+4. **Float32 `mergedBuf` intermediate traffic:** In merged GGML prefill (`F32` model activations), writing `[M, 2*N]` or `[M, sum(N_i)]` from cuBLAS in `Float32` and reading it back in `fused_glu_act` / `fused_split_multi` added `~16.1 GB/batch` of extra intermediate VRAM traffic vs writing `BFloat16` directly and unpacking `8×BF16 → 8×F32` in the epilogue.
+
+#### 2. Implemented Optimizations (All 12 GGML Formats & `F32`/`F16`/`BF16`)
+
+1. **BF16 Tensor Core Prefill for All 12 GGML Types (`exec_quant.go`):**
+   - Removed the `Q8_0`/`Q8_K` exclusion from `useBF16TensorCore` (`M >= 32 && dt == Float32 && tf32 && nativeBF16`) and allowed `BFloat16` output buffers so merged GEMM intermediates avoid a `BF16→F32→BF16` round-trip.
+   - Micro-benchmark (`[4160, 2560] × [18432, 2560]` on RTX 5090): `Q8_0 × F32 → F32` jumped from **`~3.35 ms` (`117 TFLOPs/s`) → `1.778 ms` (`220.8 TFLOPs/s`)** — matching `Q4_K × F32 → F32` (`1.768 ms`, `221.9 TFLOPs/s`) and within 8% of native `BF16 × BF16 → BF16` (`1.633 ms`, `240.3 TFLOPs/s`).
+2. **128-Bit Vectorized GGML Dequantization (`kernels/gomlx/quant.cu`, `exec_quant.go`):**
+   - Added `quant_dequant_ggml_vec_bf16`, `quant_dequant_ggml_vec_f16`, and `quant_dequant_ggml_vec_f32` (8 contiguous elements/thread, coalesced `uint4` 16-byte stores for BF16/F16 and `2×float4` 32-byte stores for F32) across **all 12 GGML types** (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`), with hoisted per-8-element scale unpacking, a dedicated fast `Q5_K` unpacker, and wide aligned loads (`uint2` for `Q4_K`/`Q5_K`, `uint16_t` for `Q8_0`, `uint32_t` for `Q8_K`).
+3. **Compile-Time Sibling GGML `FusedQuantizedDense` Merging (`internal/passes/{passes,fuse_sibling_dense}.go`, `ops_quant.go`, `exec_multidense.go`, `executable.go`, `exec_cudagraph.go`, `graph_arena.go`):**
+   - Extended `FuseSiblingDense` (priority 85) via `QuantizedDenseGGMLInfo` to merge sibling constant-weight GGML `FusedQuantizedDense` nodes sharing `(X, GGMLType, K, BlockSize)` into `FusedGatedDense` (SwiGLU/GeGLU MLPs) and `FusedMultiDense` (`Q+K+V` / DeltaNet projections), concatenating raw GGML rows once and caching the merged weight on `Backend.mergedWeights`. On Qwen3.5-4B `Q4_K_M`, GEMM launches dropped from **`248 → 128` (`96` single/multi + `32` `FusedGatedDense`)**.
+4. **BF16 Merged Intermediate + Vectorized `BF16 → F32` Epilogues (`kernels/gomlx/fused.cu`, `exec_multidense.go`):**
+   - Added `fused_glu_act_bf16_to_f32_vec8` and `fused_split_multi_bf16_to_f32_vec8` (`uint4` 8×BF16 load → `2×float4` F32 store). When `spec.IsGGML && M >= 32 && dt == Float32 && tf32 && nativeBF16`, `execFusedGatedDenseInContext` and `execFusedMultiDenseInContext` write `mergedBuf` directly in `BFloat16` (halving intermediate VRAM traffic) and unpack to `Float32` in the epilogue.
+
+#### 3. Results on RTX 5090 (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`)
+
+**End-to-End `benchmark_embed -bucket=4192 -limit 200 -num_embedders=2 -warmup -dynamic=false`:**
+
+| Model / Backend | Warmup | Wall Time | Throughput | Total Tokens/s | Non-Pad Tokens/s | Max RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| `Q4_K_M` (`cuda` before Follow-Up 15) | `3.6 s` | `15.1 s` | `132 items/s` | `13.9K` | `10.1K` | `2.6 GiB` |
+| **`Q4_K_M` (`cuda` after Follow-Up 15)** | **`2.8 s`** | **`13.1 s`** | **`153 items/s`** *(peak 170)* | **`16.1K`** | **`11.7K`** | **`2.6 GiB`** |
+| `BF16` (`Qwen/Qwen3.5-4B`, `cuda` FU14) | `2.6 s` | `12.1 s` | `164 items/s` | `17.3K` | `12.6K` | `5.3 GiB` |
+
+**Per-Shape Steady-State Latency (`bench_shapes.go`, 1 embedder, 5 timed runs after 2 warmups):**
+
+| Bucket Shape `[B, S]` | `Q4_K_M` Before | **`Q4_K_M` After** | Speedup (`Δ ms`) | `BF16` (FU14) | Remaining `Q4_K_M − BF16` |
+|---|---:|---:|---:|---:|---:|
+| `[524, 8]` | `274.76 ms` | **`225.47 ms`** | **`1.22×` (`-49.3 ms`)** | `209.51 ms` | `+16.0 ms` (`+7.6%`) |
+| `[131, 32]` | `272.11 ms` | **`223.11 ms`** | **`1.22×` (`-49.0 ms`)** | `206.89 ms` | `+16.2 ms` (`+7.8%`) |
+| `[65, 64]` | `276.70 ms` | **`227.58 ms`** | **`1.22×` (`-49.1 ms`)** | `211.34 ms` | `+16.2 ms` (`+7.7%`) |
+| `[43, 96]` | `325.23 ms` | **`278.25 ms`** | **`1.17×` (`-47.0 ms`)** | `262.38 ms` | `+15.9 ms` (`+6.1%`) |
+| `[32, 128]` | `291.85 ms` | **`249.40 ms`** | **`1.17×` (`-42.5 ms`)** | `233.27 ms` | `+16.1 ms` (`+6.9%`) |
+| `[16, 256]` | `296.07 ms` | **`253.60 ms`** | **`1.17×` (`-42.5 ms`)** | `237.19 ms` | `+16.4 ms` (`+6.9%`) |
+
+**Numerical Parity (`-limit 5 -test_backend=xla:cuda`, 50 MS MARCO passages):** mean cosine distance **`1.49e-05`** (`cos = 0.999985`, max `6.87e-05`) — **6× tighter than BF16 safetensors (`9.20e-05`)**.
+
+**Remaining Gap Breakdown (`+16 ms/batch` vs `BF16`, and `153` vs `yzma+llama.cpp`'s `~169 passages/s`):**
+- Across all 6 bucket shapes, `Q4_K_M` is now a nearly constant **`+16.0 ms` (+6–8%)** behind native `BF16` (at **half the RAM**: `2.6 GiB` vs `5.3 GiB`). That constant `+16 ms` comes from (a) `~6.3 ms` dequantizing `3.56B` quantized weights to `BF16` scratch (`9.7 GB` at `~1.55 TB/s`) and (b) `~9.7 ms` from GGUF running activations & non-GEMM ops (`LayerNorm`, `RoPE`, `Conv1D`, DeltaNet, GEMM input/output casts) in `Float32` rather than `BFloat16`.
+- Closing the remaining gap vs `yzma+llama.cpp` (`~169 passages/s`) would require either (1) running GGUF activations in `BFloat16` (in `go-huggingface` / model layer dtype) so non-GEMM ops halve their memory traffic, (2) a fused Tensor-Core MMQ (`Q4_K`/`Q8_0 × Q8_1` or on-the-fly register dequant) avoiding the `7.1 GB` BF16 weight scratch write, or (3) a custom fused Gated DeltaNet CUDA kernel (as in `llama.cpp`'s `ggml_cuda_op_gated_delta_net`).
+
+*(Unit tests in `quant_opt_test.go` verify exact `quant_dequant_ggml_vec_f32` (`notf32`), BF16 Tensor Core prefill, `BFloat16`/`Float16` dequant across all 12 GGML formats, and GGML `FusedGatedDense` + `FusedMultiDense` at both decode `M=4` and prefill `M=48` with BF16 merged intermediates and CUDA Graph capture/replay under both `CGO_ENABLED=0` and `-race`.)*

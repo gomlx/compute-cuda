@@ -831,6 +831,281 @@ extern "C" __global__ void quant_dequant_ggml_to_float(
     }
 }
 
+// ============================================================================
+// Vectorized 128-bit GGML Dequantizer (8 contiguous elements / thread)
+//   OutMode: 0 = BFloat16 (uint4), 1 = Float16 (uint4), 2 = Float32 (2x float4)
+//   Requires K % vpb == 0, vpb in {32, 256}, and 16-byte aligned out pointer.
+// ============================================================================
+
+template <int OutMode>
+__device__ __forceinline__ void store_dequant_vec8(uint8_t* __restrict__ out, uint64_t vec_idx, const float vals[8]) {
+    if constexpr (OutMode == 0) {
+        reinterpret_cast<uint4*>(out)[vec_idx] = pack_bf16x8(vals);
+    } else if constexpr (OutMode == 1) {
+        reinterpret_cast<uint4*>(out)[vec_idx] = pack_f16x8(vals);
+    } else {
+        float4* out4 = reinterpret_cast<float4*>(out);
+        out4[vec_idx * 2ULL]     = make_float4(vals[0], vals[1], vals[2], vals[3]);
+        out4[vec_idx * 2ULL + 1] = make_float4(vals[4], vals[5], vals[6], vals[7]);
+    }
+}
+
+template <int OutMode>
+__device__ void quant_dequant_ggml_vec_impl(
+    const uint8_t* __restrict__ w, uint8_t* __restrict__ out,
+    uint64_t N, uint64_t K, uint64_t w_bytes_per_row,
+    uint32_t ggml_type, uint32_t vpb, uint32_t bpb
+) {
+    const uint64_t total_vecs = (N * K) >> 3;
+    const uint64_t blocks_per_row = K / static_cast<uint64_t>(vpb);
+    const bool is_vpb32 = (vpb == 32U);
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+
+    for (uint64_t v = tid; v < total_vecs; v += stride) {
+        const uint64_t blk_global = is_vpb32 ? (v >> 2) : (v >> 5);
+        const uint32_t sub = is_vpb32 ? (static_cast<uint32_t>(v) & 3U) : (static_cast<uint32_t>(v) & 31U);
+        const uint64_t n = blk_global / blocks_per_row;
+        const uint64_t blk = blk_global % blocks_per_row;
+        const uint8_t* w_blk = w + n * w_bytes_per_row + blk * static_cast<uint64_t>(bpb);
+
+        float vals[8];
+        switch (ggml_type) {
+            case GGML_Q8_0: {
+                const float d = f16_to_f32(read_u16_le(w_blk));
+                const uint8_t* qs = w_blk + 2U + sub * 8U;
+                if ((reinterpret_cast<uintptr_t>(qs) & 1U) == 0U) {
+                    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(qs);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        uint16_t pair = q16[j];
+                        vals[j * 2]     = d * static_cast<float>(static_cast<int8_t>(pair & 0xFFU));
+                        vals[j * 2 + 1] = d * static_cast<float>(static_cast<int8_t>(pair >> 8));
+                    }
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        vals[j] = d * static_cast<float>(static_cast<int8_t>(qs[j]));
+                    }
+                }
+                break;
+            }
+            case GGML_Q4_0: {
+                const float d = f16_to_f32(read_u16_le(w_blk));
+                const uint32_t shift = (sub >= 2U) ? 4U : 0U;
+                const uint8_t* qs = w_blk + 2U + (sub & 1U) * 8U;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    uint32_t nib = (qs[j] >> shift) & 0x0FU;
+                    vals[j] = d * static_cast<float>(static_cast<int32_t>(nib) - 8);
+                }
+                break;
+            }
+            case GGML_Q4_1: {
+                const float d = f16_to_f32(read_u16_le(w_blk));
+                const float m = f16_to_f32(read_u16_le(w_blk + 2U));
+                const uint32_t shift = (sub >= 2U) ? 4U : 0U;
+                const uint8_t* qs = w_blk + 4U + (sub & 1U) * 8U;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    uint32_t nib = (qs[j] >> shift) & 0x0FU;
+                    vals[j] = d * static_cast<float>(nib) + m;
+                }
+                break;
+            }
+            case GGML_Q5_0: {
+                const float d = f16_to_f32(read_u16_le(w_blk));
+                const uint32_t qh = read_u32_le(w_blk + 2U);
+                const uint32_t is_hi = (sub >= 2U) ? 1U : 0U;
+                const uint32_t shift = is_hi * 4U;
+                const uint32_t qh_base = sub * 8U;
+                const uint8_t* qs = w_blk + 6U + (sub & 1U) * 8U;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    uint32_t nib = (qs[j] >> shift) & 0x0FU;
+                    uint32_t hb = ((qh >> (qh_base + j)) & 1U) << 4;
+                    vals[j] = d * static_cast<float>(static_cast<int32_t>(nib | hb) - 16);
+                }
+                break;
+            }
+            case GGML_Q5_1: {
+                const float d = f16_to_f32(read_u16_le(w_blk));
+                const float m = f16_to_f32(read_u16_le(w_blk + 2U));
+                const uint32_t qh = read_u32_le(w_blk + 4U);
+                const uint32_t is_hi = (sub >= 2U) ? 1U : 0U;
+                const uint32_t shift = is_hi * 4U;
+                const uint32_t qh_base = sub * 8U;
+                const uint8_t* qs = w_blk + 8U + (sub & 1U) * 8U;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    uint32_t nib = (qs[j] >> shift) & 0x0FU;
+                    uint32_t hb = ((qh >> (qh_base + j)) & 1U) << 4;
+                    vals[j] = d * static_cast<float>(nib | hb) + m;
+                }
+                break;
+            }
+            case GGML_IQ4_NL: {
+                const float d = f16_to_f32(read_u16_le(w_blk));
+                const uint32_t shift = (sub >= 2U) ? 4U : 0U;
+                const uint8_t* qs = w_blk + 2U + (sub & 1U) * 8U;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    uint32_t nib = (qs[j] >> shift) & 0x0FU;
+                    vals[j] = d * static_cast<float>(kIQ4NLLUT[nib]);
+                }
+                break;
+            }
+            case GGML_Q4_K: {
+                const float d = f16_to_f32(read_u16_le(w_blk));
+                const float dmin = f16_to_f32(read_u16_le(w_blk + 2U));
+                const uint32_t chunk = sub >> 3;
+                const uint32_t is_hi = (sub >> 2) & 1U;
+                const uint32_t sv = sub & 3U;
+                uint8_t sc, mn;
+                get_scale_min_k4(chunk * 2U + is_hi, w_blk + 4U, sc, mn);
+                const float d_sc = d * static_cast<float>(sc);
+                const float m_mn = dmin * static_cast<float>(mn);
+                const uint32_t shift = is_hi * 4U;
+                const uint8_t* qs = w_blk + 16U + chunk * 32U + sv * 8U;
+                if ((reinterpret_cast<uintptr_t>(qs) & 7U) == 0U) {
+                    const uint2 raw = *reinterpret_cast<const uint2*>(qs);
+                    const uint32_t w0 = raw.x >> shift;
+                    const uint32_t w1 = raw.y >> shift;
+                    vals[0] = d_sc * static_cast<float>(w0 & 0x0FU) - m_mn;
+                    vals[1] = d_sc * static_cast<float>((w0 >> 8) & 0x0FU) - m_mn;
+                    vals[2] = d_sc * static_cast<float>((w0 >> 16) & 0x0FU) - m_mn;
+                    vals[3] = d_sc * static_cast<float>((w0 >> 24) & 0x0FU) - m_mn;
+                    vals[4] = d_sc * static_cast<float>(w1 & 0x0FU) - m_mn;
+                    vals[5] = d_sc * static_cast<float>((w1 >> 8) & 0x0FU) - m_mn;
+                    vals[6] = d_sc * static_cast<float>((w1 >> 16) & 0x0FU) - m_mn;
+                    vals[7] = d_sc * static_cast<float>((w1 >> 24) & 0x0FU) - m_mn;
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        uint32_t nib = (qs[j] >> shift) & 0x0FU;
+                        vals[j] = d_sc * static_cast<float>(nib) - m_mn;
+                    }
+                }
+                break;
+            }
+            case GGML_Q5_K: {
+                const float d = f16_to_f32(read_u16_le(w_blk));
+                const float dmin = f16_to_f32(read_u16_le(w_blk + 2U));
+                const uint32_t chunk = sub >> 3;
+                const uint32_t is_hi = (sub >> 2) & 1U;
+                const uint32_t sv = sub & 3U;
+                const uint32_t is = chunk * 2U + is_hi;
+                uint8_t sc, mn;
+                get_scale_min_k4(is, w_blk + 4U, sc, mn);
+                const float d_sc = d * static_cast<float>(sc);
+                const float m_mn = dmin * static_cast<float>(mn);
+                const uint32_t shift = is_hi * 4U;
+                const uint8_t hb_mask = static_cast<uint8_t>(1U << is);
+                const uint8_t* qh = w_blk + 16U + sv * 8U;
+                const uint8_t* qs = w_blk + 48U + chunk * 32U + sv * 8U;
+                if ((reinterpret_cast<uintptr_t>(qs) & 7U) == 0U && (reinterpret_cast<uintptr_t>(qh) & 7U) == 0U) {
+                    const uint2 raw_s = *reinterpret_cast<const uint2*>(qs);
+                    const uint2 raw_h = *reinterpret_cast<const uint2*>(qh);
+                    const uint32_t s0 = raw_s.x >> shift, s1 = raw_s.y >> shift;
+                    const uint32_t h0 = raw_h.x, h1 = raw_h.y;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        uint32_t q0 = (s0 >> (j * 8)) & 0x0FU;
+                        if (((h0 >> (j * 8)) & hb_mask) != 0U) q0 += 16U;
+                        vals[j] = d_sc * static_cast<float>(q0) - m_mn;
+                        uint32_t q1 = (s1 >> (j * 8)) & 0x0FU;
+                        if (((h1 >> (j * 8)) & hb_mask) != 0U) q1 += 16U;
+                        vals[j + 4] = d_sc * static_cast<float>(q1) - m_mn;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        uint32_t q = (qs[j] >> shift) & 0x0FU;
+                        if (qh[j] & hb_mask) q += 16U;
+                        vals[j] = d_sc * static_cast<float>(q) - m_mn;
+                    }
+                }
+                break;
+            }
+            case GGML_Q6_K: {
+                const float d = f16_to_f32(read_u16_le(w_blk + 208U));
+                const uint32_t half = sub >> 4;
+                const uint32_t q_grp = (sub >> 2) & 3U;
+                const uint32_t sv = sub & 3U;
+                const uint32_t is = half * 8U + q_grp * 2U + (sv >> 1);
+                const float sc = d * static_cast<float>(static_cast<int8_t>(w_blk[192U + is]));
+                const uint32_t ql_shift = (q_grp >= 2U) ? 4U : 0U;
+                const uint32_t qh_shift = q_grp * 2U;
+                const uint8_t* ql = w_blk + half * 64U + (q_grp & 1U) * 32U + sv * 8U;
+                const uint8_t* qh = w_blk + 128U + half * 32U + sv * 8U;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    uint32_t lo4 = (ql[j] >> ql_shift) & 0x0FU;
+                    uint32_t hi2 = (qh[j] >> qh_shift) & 3U;
+                    int32_t q = static_cast<int32_t>(lo4 | (hi2 << 4)) - 32;
+                    vals[j] = sc * static_cast<float>(q);
+                }
+                break;
+            }
+            case GGML_Q8_K: {
+                const float d = read_f32_le(w_blk);
+                const uint8_t* qs = w_blk + 4U + sub * 8U;
+                if ((reinterpret_cast<uintptr_t>(qs) & 3U) == 0U) {
+                    const uint32_t* q32 = reinterpret_cast<const uint32_t*>(qs);
+                    const uint32_t w0 = q32[0], w1 = q32[1];
+                    vals[0] = d * static_cast<float>(static_cast<int8_t>(w0 & 0xFFU));
+                    vals[1] = d * static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFU));
+                    vals[2] = d * static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFU));
+                    vals[3] = d * static_cast<float>(static_cast<int8_t>(w0 >> 24));
+                    vals[4] = d * static_cast<float>(static_cast<int8_t>(w1 & 0xFFU));
+                    vals[5] = d * static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFU));
+                    vals[6] = d * static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFU));
+                    vals[7] = d * static_cast<float>(static_cast<int8_t>(w1 >> 24));
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        vals[j] = d * static_cast<float>(static_cast<int8_t>(qs[j]));
+                    }
+                }
+                break;
+            }
+            default: {
+                const uint32_t base_i = sub * 8U;
+                #pragma unroll
+                for (uint32_t j = 0; j < 8U; ++j) {
+                    vals[j] = ggml_dequant_elem(ggml_type, w_blk, base_i + j);
+                }
+                break;
+            }
+        }
+        store_dequant_vec8<OutMode>(out, v, vals);
+    }
+}
+
+extern "C" __global__ void quant_dequant_ggml_vec_bf16(
+    const uint8_t* w, uint8_t* out,
+    uint64_t N, uint64_t K, uint64_t w_bytes_per_row,
+    uint32_t ggml_type, uint32_t vpb, uint32_t bpb
+) {
+    quant_dequant_ggml_vec_impl<0>(w, out, N, K, w_bytes_per_row, ggml_type, vpb, bpb);
+}
+
+extern "C" __global__ void quant_dequant_ggml_vec_f16(
+    const uint8_t* w, uint8_t* out,
+    uint64_t N, uint64_t K, uint64_t w_bytes_per_row,
+    uint32_t ggml_type, uint32_t vpb, uint32_t bpb
+) {
+    quant_dequant_ggml_vec_impl<1>(w, out, N, K, w_bytes_per_row, ggml_type, vpb, bpb);
+}
+
+extern "C" __global__ void quant_dequant_ggml_vec_f32(
+    const uint8_t* w, uint8_t* out,
+    uint64_t N, uint64_t K, uint64_t w_bytes_per_row,
+    uint32_t ggml_type, uint32_t vpb, uint32_t bpb
+) {
+    quant_dequant_ggml_vec_impl<2>(w, out, N, K, w_bytes_per_row, ggml_type, vpb, bpb);
+}
+
 extern "C" __global__ void quant_dense_ggml_float(
     const uint8_t* x, const uint8_t* w,
     const uint8_t* bias,

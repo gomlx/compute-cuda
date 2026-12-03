@@ -148,14 +148,22 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 		}
 
 		liveGPUOps++
-		if _, isGated := cf.fusedGatedDense[step]; isGated {
+		if gdSpec, isGated := cf.fusedGatedDense[step]; isGated {
 			cf.usesCuBLAS = true
 			addMod(ptx.ModuleFused)
+			if gdSpec.IsGGML {
+				addMod(ptx.ModuleQuant)
+				addMod(ptx.ModuleConvert)
+			}
 			continue
 		}
-		if _, isMulti := cf.fusedMultiDense[step]; isMulti {
+		if mdSpec, isMulti := cf.fusedMultiDense[step]; isMulti {
 			cf.usesCuBLAS = true
 			addMod(ptx.ModuleFused)
+			if mdSpec.IsGGML {
+				addMod(ptx.ModuleQuant)
+				addMod(ptx.ModuleConvert)
+			}
 			continue
 		}
 		if _, isActMul := cf.fusedActMul[step]; isActMul {

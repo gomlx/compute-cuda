@@ -336,7 +336,7 @@ func (e *Executable) execFusedQuantizedDenseInContext(
 		if !p.xHasQuant && !p.outHasQuant && M >= 16 && biasMatchesOut &&
 			p.activation.Type != compute.ActivationSwiGLU &&
 			(xDTVal == dtypes.Float32 || xDTVal == dtypes.Float16 || xDTVal == dtypes.BFloat16) &&
-			xDTVal == outDTVal {
+			(xDTVal == outDTVal || (xDTVal == dtypes.Float32 && outDTVal == dtypes.BFloat16 && e.backend.devCtx.Info().SupportsNativeBF16())) {
 			return e.execGGMLDequantGemmInContext(p, xBuf, wBuf, inBufs, out, xBF16Cached, keepXBF16, xBF16Produced, M, K, N, spec.VPB, spec.BPBW, spec.WBytesPerRow, deviceNum, stream)
 		}
 
@@ -505,12 +505,11 @@ func (e *Executable) execGGMLDequantGemmInContext(
 		workDT = dtypes.Float32
 	}
 	// On Ampere+ GPUs (cc >= 80) when tf32 fast math is enabled, run large-batch (M >= 32)
-	// low-bit (<=6-bit) GGML matmuls with Float32 activations via BF16 Tensor Cores accumulating
-	// directly into Float32 output (same exponent range as FP32, 2x less dequant bandwidth,
-	// full 16-bit Tensor Core throughput).
-	useBF16TensorCore := dt == dtypes.Float32 && out.shape.DType == dtypes.Float32 &&
-		M >= 32 && e.backend.cfg.tf32 && nativeBF16 &&
-		p.wGGMLType != compute.GGMLQ8_0 && p.wGGMLType != compute.GGMLQ8_K
+	// GGML matmuls with Float32 activations via BF16 Tensor Cores accumulating directly into
+	// Float32 (or BFloat16 for fused merged intermediates) output.
+	useBF16TensorCore := dt == dtypes.Float32 &&
+		(out.shape.DType == dtypes.Float32 || out.shape.DType == dtypes.BFloat16) &&
+		M >= 32 && e.backend.cfg.tf32 && nativeBF16
 	if useBF16TensorCore {
 		workDT = dtypes.BFloat16
 	}
@@ -533,26 +532,60 @@ func (e *Executable) execGGMLDequantGemmInContext(
 	if err != nil {
 		return err
 	}
-	fnDeq, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, "quant_dequant_ggml_to_float")
-	if err != nil {
-		return err
+	var vecDeqKernel string
+	if K%8 == 0 && K%uint64(vpb) == 0 && (vpb == 32 || vpb == 256) && uint64(wDeqPtr)%16 == 0 {
+		switch workDT {
+		case dtypes.BFloat16:
+			vecDeqKernel = "quant_dequant_ggml_vec_bf16"
+		case dtypes.Float16:
+			vecDeqKernel = "quant_dequant_ggml_vec_f16"
+		case dtypes.Float32:
+			vecDeqKernel = "quant_dequant_ggml_vec_f32"
+		}
 	}
-	totalBlocks := N * (K / uint64(vpb))
-	ka := arena.GetKernelArgs()
-	ka.PushUint64(uint64(wPtr))
-	ka.PushUint64(uint64(wDeqPtr))
-	ka.PushUint64(N)
-	ka.PushUint64(K)
-	ka.PushUint64(wBytesPerRow)
-	ka.PushUint32(uint32(p.wGGMLType))
-	ka.PushUint32(vpb)
-	ka.PushUint32(bpb)
-	ka.PushUint32(workDTCode)
-	err = e.backend.api.LaunchKernel(fnDeq, warpGridForOutputs(totalBlocks), 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
-	runtime.KeepAlive(ka)
-	arena.PutKernelArgs(ka)
-	if err != nil {
-		return err
+	if vecDeqKernel != "" {
+		fnDeq, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, vecDeqKernel)
+		if err != nil {
+			return err
+		}
+		totalVecs := (N * K) / 8
+		ka := arena.GetKernelArgs()
+		ka.PushUint64(uint64(wPtr))
+		ka.PushUint64(uint64(wDeqPtr))
+		ka.PushUint64(N)
+		ka.PushUint64(K)
+		ka.PushUint64(wBytesPerRow)
+		ka.PushUint32(uint32(p.wGGMLType))
+		ka.PushUint32(vpb)
+		ka.PushUint32(bpb)
+		err = e.backend.api.LaunchKernel(fnDeq, ptx.Grid1D(totalVecs, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		arena.PutKernelArgs(ka)
+		if err != nil {
+			return err
+		}
+	} else {
+		fnDeq, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, "quant_dequant_ggml_to_float")
+		if err != nil {
+			return err
+		}
+		totalBlocks := N * (K / uint64(vpb))
+		ka := arena.GetKernelArgs()
+		ka.PushUint64(uint64(wPtr))
+		ka.PushUint64(uint64(wDeqPtr))
+		ka.PushUint64(N)
+		ka.PushUint64(K)
+		ka.PushUint64(wBytesPerRow)
+		ka.PushUint32(uint32(p.wGGMLType))
+		ka.PushUint32(vpb)
+		ka.PushUint32(bpb)
+		ka.PushUint32(workDTCode)
+		err = e.backend.api.LaunchKernel(fnDeq, warpGridForOutputs(totalBlocks), 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		arena.PutKernelArgs(ka)
+		if err != nil {
+			return err
+		}
 	}
 
 	aBuf := xBuf

@@ -64,6 +64,13 @@ type BroadcastAxesProvider interface {
 	GetBroadcastAxes() []int
 }
 
+// QuantizedDenseGGMLInfo is implemented by cudabackend's fusedQuantizedDenseParams so
+// FuseSiblingDense can safely merge sibling constant-weight GGML projections without
+// importing root-package types.
+type QuantizedDenseGGMLInfo interface {
+	GGMLSiblingMergeInfo() (ggmlType compute.GGMLQuantType, layout compute.DenseLayout, quantizedMatmul bool, ok bool)
+}
+
 // SliceParams holds immutable parameters for OpTypeSlice.
 type SliceParams struct {
 	Starts  []int
