@@ -5,7 +5,23 @@ package ptx
 // MaxSpatialRank is the maximum spatial dimensionality supported by ConvGeneral kernels.
 const MaxSpatialRank = 6
 
-// Im2Col2DNHWCSpec matches struct Im2Col2DNHWCSpec in kernels/gomlx/conv_pool_bn.cu (56 bytes, 4-byte aligned).
+// Conv1DDepthwiseSpec matches struct Conv1DDepthwiseSpec in kernels/gomlx/conv_pool_bn.cu (56 bytes, 8-byte aligned).
+type Conv1DDepthwiseSpec struct {
+	KSpStride   uint64
+	KChanStride uint64
+	Batch       uint32
+	InS         uint32
+	OutS        uint32
+	Channels    uint32
+	KSize       uint32
+	Stride      uint32
+	PadLow      int32
+	InDil       uint32
+	KDil        uint32
+	_           uint32
+}
+
+// Im2Col2DNHWCSpec matches struct Im2Col2DNHWCSpec in kernels/gomlx/conv_pool_bn.cu (64 bytes, 4-byte aligned).
 type Im2Col2DNHWCSpec struct {
 	Batch   uint32
 	InH     uint32

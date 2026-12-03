@@ -240,11 +240,13 @@ type Buffer struct {
 	cleanup    runtime.Cleanup
 	hasCleanup bool
 
-	// Optional host-cached scalar int64 value for shape-query intermediates (DynamicDimensionSize,
-	// scalar integer constants/arithmetic) so dynamic shape ops can read dimension sizes without
-	// a mid-graph MemcpyDtoH + StreamSynchronize stall.
-	hasHostScalarInt bool
-	hostScalarInt    int64
+	// Optional host-cached scalar int64/bool values for shape-query intermediates, scalar
+	// constants/arithmetic/comparisons, and While loop counters so dynamic shape ops, While
+	// conditions, and contiguous axis-0 Gather/DynamicUpdateSlice avoid GPU-CPU sync stalls.
+	hasHostScalarInt  bool
+	hostScalarInt     int64
+	hasHostScalarBool bool
+	hostScalarBool    bool
 
 	finMu     sync.Mutex
 	finalized bool
@@ -535,9 +537,13 @@ func (buf *Buffer) aliasWithShapeOffsetLocked(newShape shapes.Shape, addByteOffs
 		byteOffset: byteOffset,
 		storage:    storage,
 	}
-	if buf.hasHostScalarInt && newShape.IsScalar() && newShape.DType == buf.shape.DType {
+	if buf.hasHostScalarInt && addByteOffset == 0 && newShape.Size() == 1 && newShape.DType == buf.shape.DType {
 		alias.hasHostScalarInt = true
 		alias.hostScalarInt = buf.hostScalarInt
+	}
+	if buf.hasHostScalarBool && addByteOffset == 0 && newShape.Size() == 1 && newShape.DType == dtypes.Bool {
+		alias.hasHostScalarBool = true
+		alias.hostScalarBool = buf.hostScalarBool
 	}
 	if trackCleanup && storage.byteSize > 0 {
 		alias.cleanup = runtime.AddCleanup(alias, cleanupBufferStorage, storage)

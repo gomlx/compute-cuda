@@ -1722,3 +1722,151 @@ func TestFuseConvBiasResidualAndSumPool(t *testing.T) {
 		}
 	})
 }
+
+func TestDynamicModeFusionsAndHostOnlyScalarArith(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1,nograph")
+	defer b.Finalize()
+
+	// 1. Verify dynamic L2Norm with ReduceAndKeep-style DynamicDimensionSize on sqNode fuses
+	//    into OpTypeFusedLayerNorm, dynamic elementwise chain with DynamicBroadcastInDim fuses
+	//    into FusedElemVM, and scalar pad arithmetic stays hostOnly (never fused into ElemVM).
+	dynShape := shapes.MakeDynamic(dtypes.Float32, []int{1, shapes.DynamicDim, 4}, []string{"", "seq", ""})
+	bld := b.Builder("dyn_fusions_and_hostonly")
+	f := bld.Main()
+	px, err := f.Parameter("x", dynShape, nil)
+	if err != nil {
+		t.Fatalf("Parameter: %+v", err)
+	}
+	seqDim, err := f.DynamicDimensionSize(px, 1)
+	if err != nil {
+		t.Fatalf("DynamicDimensionSize(x,1): %+v", err)
+	}
+
+	// Decomposed L2Norm with DynamicDimensionSize consumer on sqNode (like graph.ReduceAndKeep):
+	sq, _ := f.Mul(px, px)
+	sqSum, _ := f.ReduceSum(sq, 2)
+	sqDim1, _ := f.DynamicDimensionSize(sq, 1)
+	sqSumKeep, _ := f.DynamicReshape(sqSum,
+		compute.DynamicDimensionSpec{Static: 1},
+		compute.DynamicDimensionSpec{Name: "seq", Value: sqDim1},
+		compute.DynamicDimensionSpec{Static: 1},
+	)
+	epsConst, _ := f.Constant([]float32{1e-6})
+	epsBcast, _ := f.DynamicBroadcastInDim(epsConst, nil,
+		compute.DynamicDimensionSpec{Static: 1},
+		compute.DynamicDimensionSpec{Name: "seq", Value: seqDim},
+		compute.DynamicDimensionSpec{Static: 1},
+	)
+	sqPlusEps, _ := f.Add(sqSumKeep, epsBcast)
+	invNorm, _ := f.Rsqrt(sqPlusEps)
+	invNormBcast, _ := f.DynamicBroadcastInDim(invNorm, []int{0, 1, 2},
+		compute.DynamicDimensionSpec{Static: 1},
+		compute.DynamicDimensionSpec{Name: "seq", Value: seqDim},
+		compute.DynamicDimensionSpec{Static: 4},
+	)
+	normed, _ := f.Mul(px, invNormBcast)
+
+	// Dynamic elementwise chain: (normed * 2.0 + bias[4]) -> should fuse into dynamic FusedElemVM.
+	twoConst, _ := f.Constant([]float32{2.0})
+	twoBcast, _ := f.DynamicBroadcastInDim(twoConst, nil,
+		compute.DynamicDimensionSpec{Static: 1},
+		compute.DynamicDimensionSpec{Name: "seq", Value: seqDim},
+		compute.DynamicDimensionSpec{Static: 4},
+	)
+	scaled, _ := f.Mul(normed, twoBcast)
+	biasConst, _ := f.Constant([]float32{0.1, 0.2, 0.3, 0.4}, 4)
+	biasBcast, _ := f.DynamicBroadcastInDim(biasConst, []int{2},
+		compute.DynamicDimensionSpec{Static: 1},
+		compute.DynamicDimensionSpec{Name: "seq", Value: seqDim},
+		compute.DynamicDimensionSpec{Static: 4},
+	)
+	shifted, _ := f.Add(scaled, biasBcast)
+
+	// Scalar pad size arithmetic: pad = (4 - seq % 4) % 4 -> should stay hostOnly (never fused into ElemVM).
+	c4, _ := f.Constant([]int64{4})
+	rem1, _ := f.Rem(seqDim, c4)
+	sub1, _ := f.Sub(c4, rem1)
+	padSize, _ := f.Rem(sub1, c4)
+	zeroF32, _ := f.Constant([]float32{0})
+	padded, err := f.DynamicPad(shifted, zeroF32,
+		compute.DynamicPadAxis{},
+		compute.DynamicPadAxis{EndValue: padSize},
+		compute.DynamicPadAxis{},
+	)
+	if err != nil {
+		t.Fatalf("DynamicPad: %+v", err)
+	}
+	if err := f.Return([]compute.Value{padded}, nil); err != nil {
+		t.Fatalf("Return: %+v", err)
+	}
+
+	execRaw, err := bld.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %+v", err)
+	}
+	exec := execRaw.(*Executable)
+	defer exec.Finalize()
+
+	cf := exec.mainFn
+	if cf.nodes[normed.(*irNode).id].opType != compute.OpTypeFusedLayerNorm {
+		t.Fatalf("expected dynamic L2Norm to fuse into FusedLayerNorm, got %s", cf.nodes[normed.(*irNode).id].opType)
+	}
+	if !cf.hostOnly[padSize.(*irNode).id] {
+		t.Fatalf("expected scalar padSize Rem(Sub(4, Rem(seq, 4)), 4) to be hostOnly")
+	}
+	if _, fusedScalar := cf.fusedElemVM[padSize.(*irNode).id]; fusedScalar {
+		t.Fatalf("scalar padSize must NOT be fused into FusedElemVM")
+	}
+	if len(cf.fusedElemVM) == 0 {
+		t.Fatalf("expected dynamic elementwise chain (scaled+bias) to fuse into FusedElemVM")
+	}
+
+	// Execute with seq=4 (zero-pad fast path) and seq=3 (pad=1).
+	for _, seqLen := range []int{4, 3} {
+		inData := make([]float32, seqLen*4)
+		for i := range inData {
+			inData[i] = float32(i+1) * 0.5
+		}
+		bx, err := b.BufferFromFlatData(0, inData, shapes.Make(dtypes.Float32, 1, seqLen, 4))
+		if err != nil {
+			t.Fatalf("BufferFromFlatData: %+v", err)
+		}
+		outs, err := exec.Execute([]compute.Buffer{bx}, nil, 0)
+		_ = bx.Finalize()
+		if err != nil {
+			t.Fatalf("Execute(seq=%d): %+v", seqLen, err)
+		}
+		outShape, _ := outs[0].Shape()
+		wantSeq := ((seqLen + 3) / 4) * 4
+		if !outShape.Equal(shapes.Make(dtypes.Float32, 1, wantSeq, 4)) {
+			t.Fatalf("seq=%d: got shape %s, want (Float32)[1 %d 4]", seqLen, outShape, wantSeq)
+		}
+		got := make([]float32, outShape.Size())
+		_ = outs[0].ToFlatData(got)
+		_ = outs[0].Finalize()
+
+		bias := [4]float32{0.1, 0.2, 0.3, 0.4}
+		for s := range wantSeq {
+			if s >= seqLen {
+				for c := range 4 {
+					if got[s*4+c] != 0 {
+						t.Fatalf("seq=%d padded[%d,%d] = %v, want 0", seqLen, s, c, got[s*4+c])
+					}
+				}
+				continue
+			}
+			var sqs float64
+			for c := range 4 {
+				v := float64(inData[s*4+c])
+				sqs += v * v
+			}
+			inv := 1.0 / math.Sqrt(sqs+1e-6)
+			for c := range 4 {
+				want := float32(float64(inData[s*4+c])*inv*2.0) + bias[c]
+				if math.Abs(float64(got[s*4+c]-want)) > 1e-4 {
+					t.Fatalf("seq=%d [%d,%d]: got=%v want=%v", seqLen, s, c, got[s*4+c], want)
+				}
+			}
+		}
+	}
+}

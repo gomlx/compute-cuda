@@ -26,8 +26,10 @@ const (
 	ModuleReduce     = "reduce"
 	ModuleDot        = "dot"
 	ModuleConvPoolBN = "conv_pool_bn"
-	ModuleFused      = "fused"
+	ModuleFused        = "fused"
+	ModuleLinearAttn   = "linear_attn"
 	ModuleQuant        = "quant"
+	ModuleQuantMMQ     = "quant_mmq"
 	ModuleElemVM       = "elem_vm"
 	ModuleElemVMReduce = "elem_vm_reduce"
 )
@@ -59,8 +61,14 @@ var convPoolBNPTX []byte
 //go:embed gen_fused.ptx
 var fusedPTX []byte
 
+//go:embed gen_linear_attn.ptx
+var linearAttnPTX []byte
+
 //go:embed gen_quant.ptx
 var quantPTX []byte
+
+//go:embed gen_quant_mmq.ptx
+var quantMMQPTX []byte
 
 //go:embed gen_elem_vm.ptx
 var elemVMPTX []byte
@@ -78,7 +86,9 @@ var embeddedModules = map[string][]byte{
 	ModuleDot:          dotPTX,
 	ModuleConvPoolBN:   convPoolBNPTX,
 	ModuleFused:        fusedPTX,
+	ModuleLinearAttn:   linearAttnPTX,
 	ModuleQuant:        quantPTX,
+	ModuleQuantMMQ:     quantMMQPTX,
 	ModuleElemVM:       elemVMPTX,
 	ModuleElemVMReduce: elemVMReducePTX,
 }
@@ -259,6 +269,9 @@ func (r *Registry) PreloadModulesInContext(moduleNames []string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, moduleName := range moduleNames {
+		if moduleName == ModuleQuantMMQ && !r.devCtx.Info().SupportsInt8TensorCore() {
+			continue
+		}
 		if _, ok := r.modules[moduleName]; ok {
 			continue
 		}

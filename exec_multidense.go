@@ -11,6 +11,7 @@ import (
 	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/shapeinference"
 	"github.com/gomlx/compute/shapes"
 	"github.com/pkg/errors"
 )
@@ -178,7 +179,11 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 			cleanup()
 			return errors.Errorf("backend %q: missing constant weight for fusedGatedDense node %d", BackendName, nodeID)
 		}
-		mb, err := b.getOrBuildMergedWeightLocked([]*Buffer{wGate, wUp}, spec.Layout, spec.InDim, 2*spec.HalfDim, deviceNum)
+		rowWidth := spec.InDim
+		if spec.IsGGML {
+			rowWidth = spec.WBytesPerRow
+		}
+		mb, err := b.getOrBuildMergedWeightLocked([]*Buffer{wGate, wUp}, spec.Layout, rowWidth, 2*spec.HalfDim, deviceNum)
 		if err != nil {
 			cleanup()
 			return err
@@ -201,7 +206,11 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 			}
 			wBufs[i] = wb
 		}
-		mb, err := b.getOrBuildMergedWeightLocked(wBufs, spec.Layout, spec.InDim, spec.TotalOut, deviceNum)
+		rowWidth := spec.InDim
+		if spec.IsGGML {
+			rowWidth = spec.WBytesPerRow
+		}
+		mb, err := b.getOrBuildMergedWeightLocked(wBufs, spec.Layout, rowWidth, spec.TotalOut, deviceNum)
 		if err != nil {
 			cleanup()
 			return err
@@ -226,34 +235,50 @@ func (e *Executable) execFusedGatedDenseInContext(
 	halfDim := spec.HalfDim
 	M := xBuf.shape.Size() / K
 
-	mergedShape := shapes.Make(outBuf.shape.DType, M, 2*halfDim)
+	outPtr, err := outBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	dt := outBuf.shape.DType
+	useBF16Merged := spec.IsGGML && dt == dtypes.Float32 && xBuf.shape.DType == dtypes.Float32 &&
+		M >= 32 && halfDim%8 == 0 && uint64(outPtr)%16 == 0 &&
+		e.backend.cfg.tf32 && e.backend.devCtx.Info().SupportsNativeBF16()
+	mergedDT := dt
+	if useBF16Merged {
+		mergedDT = dtypes.BFloat16
+	}
+	mergedShape := shapes.Make(mergedDT, M, 2*halfDim)
 	mergedBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, mergedShape, stream)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = mergedBuf.finalizeOnStreamInContextLocked(stream) }()
 
-	// mergedW is always DenseLayoutOutputsInput ([2*halfDim, K]), so rhsTrans=true (cuBLAS TN layout).
-	if err := e.execFloatGemmInContext(xBuf, mergedW, mergedBuf, M, 2*halfDim, K, false, true, deviceNum, stream); err != nil {
-		return err
+	// mergedW is always DenseLayoutOutputsInput ([2*halfDim, K] or GGML [2*halfDim, wBytesPerRow]).
+	if spec.IsGGML {
+		if err := e.execMergedGGMLGemmInContext(spec.GGMLType, spec.QuantizedMatmul, xBuf, mergedW, mergedBuf, K, 2*halfDim, deviceNum, stream); err != nil {
+			return err
+		}
+	} else {
+		if err := e.execFloatGemmInContext(xBuf, mergedW, mergedBuf, M, 2*halfDim, K, false, true, deviceNum, stream); err != nil {
+			return err
+		}
 	}
 
 	inPtr, err := mergedBuf.devicePtrLocked()
 	if err != nil {
 		return err
 	}
-	outPtr, err := outBuf.devicePtrLocked()
-	if err != nil {
-		return err
-	}
-	dt := outBuf.shape.DType
 	ka := arena.GetKernelArgs()
 	defer arena.PutKernelArgs(ka)
 
 	aligned16 := uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0
 	var kname string
 	var totalWork uint64
-	if aligned16 {
+	if useBF16Merged && aligned16 {
+		kname = "fused_glu_act_bf16_to_f32_vec8"
+		totalWork = uint64(M) * uint64(halfDim/8)
+	} else if aligned16 {
 		switch dt {
 		case dtypes.Float32:
 			if halfDim%4 == 0 {
@@ -312,16 +337,48 @@ func (e *Executable) execFusedMultiDenseInContext(
 	}
 
 	dt := xBuf.shape.DType
-	mergedShape := shapes.Make(dt, M, spec.TotalOut)
+	useBF16Merged := spec.IsGGML && !spec.HasBias && dt == dtypes.Float32 && M >= 32 &&
+		spec.TotalOut%8 == 0 && e.backend.cfg.tf32 && e.backend.devCtx.Info().SupportsNativeBF16()
+	if useBF16Merged {
+		for _, d := range spec.MemberDims {
+			if d%8 != 0 {
+				useBF16Merged = false
+				break
+			}
+		}
+	}
+	if useBF16Merged {
+		for i := range count {
+			outPtr, err := outBufs[i].devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			if uint64(outPtr)%16 != 0 {
+				useBF16Merged = false
+				break
+			}
+		}
+	}
+	mergedDT := dt
+	if useBF16Merged {
+		mergedDT = dtypes.BFloat16
+	}
+	mergedShape := shapes.Make(mergedDT, M, spec.TotalOut)
 	mergedBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, mergedShape, stream)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = mergedBuf.finalizeOnStreamInContextLocked(stream) }()
 
-	// mergedW is always DenseLayoutOutputsInput ([totalOut, K]), so rhsTrans=true (cuBLAS TN layout).
-	if err := e.execFloatGemmInContext(xBuf, mergedW, mergedBuf, M, spec.TotalOut, K, false, true, deviceNum, stream); err != nil {
-		return err
+	// mergedW is always DenseLayoutOutputsInput ([totalOut, K] or GGML [totalOut, wBytesPerRow]).
+	if spec.IsGGML {
+		if err := e.execMergedGGMLGemmInContext(spec.GGMLType, spec.QuantizedMatmul, xBuf, mergedW, mergedBuf, K, spec.TotalOut, deviceNum, stream); err != nil {
+			return err
+		}
+	} else {
+		if err := e.execFloatGemmInContext(xBuf, mergedW, mergedBuf, M, spec.TotalOut, K, false, true, deviceNum, stream); err != nil {
+			return err
+		}
 	}
 
 	mergedPtr, err := mergedBuf.devicePtrLocked()
@@ -362,7 +419,15 @@ func (e *Executable) execFusedMultiDenseInContext(
 
 	var kname string
 	var totalWork uint64
-	if canVec16 {
+	if useBF16Merged && uint64(mergedPtr)%16 == 0 {
+		splitSpec.TotalOut /= 8
+		for i := range count {
+			splitSpec.Offsets[i] /= 8
+			splitSpec.Dims[i] /= 8
+		}
+		kname = "fused_split_multi_bf16_to_f32_vec8"
+		totalWork = uint64(M) * splitSpec.TotalOut
+	} else if canVec16 {
 		elemsPerVec := uint64(16 / elemBytes)
 		splitSpec.TotalOut /= elemsPerVec
 		for i := range count {
@@ -390,6 +455,38 @@ func (e *Executable) execFusedMultiDenseInContext(
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err
+}
+
+func (e *Executable) execMergedGGMLGemmInContext(
+	ggmlType compute.GGMLQuantType,
+	quantizedMatmul bool,
+	xBuf, mergedW, mergedOut *Buffer,
+	K, totalOut int,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
+	synthNode := &irNode{
+		opType: compute.OpTypeFusedQuantizedDense,
+		shape:  mergedOut.shape,
+		data: fusedQuantizedDenseParams{
+			info: shapeinference.QuantizedDenseInfo{
+				K: K,
+				N: totalOut,
+			},
+			wScheme:         compute.QuantGGML,
+			wGGMLType:       ggmlType,
+			quantizedMatmul: quantizedMatmul,
+			weightLayout:    compute.DenseLayoutOutputsInput,
+			wScaleIdx:       -1,
+			wZPIdx:          -1,
+			xScaleIdx:       -1,
+			xZPIdx:          -1,
+			biasIdx:         -1,
+			outScaleIdx:     -1,
+			outZPIdx:        -1,
+		},
+	}
+	return e.execFusedQuantizedDenseInContext(synthNode, []*Buffer{xBuf, mergedW}, mergedOut, nil, nil, false, nil, nil, deviceNum, stream)
 }
 
 func makeDenseOutShape(xShape shapes.Shape, outDim int) shapes.Shape {

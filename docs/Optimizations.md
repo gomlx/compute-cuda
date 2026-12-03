@@ -624,3 +624,369 @@ After Follow-Up 11 (`concat_multi` + `FuseSiblingSlices`), UCI Adult KAN still e
 | **Adult FNN `BS=128`** (`model.Exec`, donated) | `234.0 µs` | **`219.9 µs`** | **-14.1 µs (-6.0%)** | `16` `ElemVMReduce` nodes; **within 1.8% of `xla:cuda` (`215.9 µs`)**; `adult/demo` 5k steps: **`2,266 steps/s`** (`87.18%` test acc) |
 
 Unit tests in `elem_vm_reduce_test.go` (~300 subtests) verify all 13 non-complex GoMLX dtypes, all 10 reduction ops, all 4 kernel geometries (`small`, `warp`, dynamic `64/128/256` `block`, and multi-block atomic `all`), middle-axis & multi-axis reductions, NaN propagation, standalone single-op fusion, escaping side outputs (`keepSrcAsSideOut` false & true), and CUDA Graph capture/replay (passing under both `CGO_ENABLED=0` and `-race`).
+
+---
+
+### Follow-Up 13 (Investigation): `Qwen/Qwen3.5-4B` Batch Embedding Gap vs. `xla:cuda` (2026-12-03)
+
+#### 1. Benchmark & Head-to-Head Measurements (RTX 5090 `sm_120`)
+
+Command:
+```bash
+GOEXPERIMENT=simd GOMLX_BACKEND=cuda go run github.com/gomlx/go-huggingface/examples/msmarco/benchmark_embed/ \
+  -bucket=4192 -model 'Qwen/Qwen3.5-4B' -limit 200 -num_embedders=2 -warmup -dynamic=false
+```
+
+| Backend | Warmup (10 shapes) | Benchmark Wall Time | Passages/s | Tokens/s (Non-Pad) | CPU Time (`~Cores`) | Max RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| **`cuda`** (Graphs, `streams=2`) | **`3.3 s`** (**27.6× faster**) | `17.6 s` | `114 items/s` | `12.0K` (`8.7K`) | `35.9 s` (`2.0`) | **`5.3 GiB`** |
+| **`cuda:nograph`** (`streams=2`) | **`3.3 s`** | `17.4 s` | `115 items/s` | `12.1K` (`8.8K`) | `36.2 s` (`2.1`) | **`5.3 GiB`** |
+| **`xla:cuda`** (PJRT `v0.116`) | `1m 31s` | **`10.4 s`** | **`192 items/s`** | **`20.2K`** (`14.7K`) | `2.7 s` (`0.3`) | `8.5 GiB` |
+
+`cuda` is **`1.69×` slower** steady-state than `xla:cuda` (`17.6 s` vs `10.4 s`, `+7.2 s` across ~51 batches), while `cuda:nograph` matches `cuda` (`17.4 s`), confirming the slowdown is GPU kernel/bandwidth overhead rather than CPU launch latency.
+
+#### 2. Per-Shape Steady-State Comparison (Single Embedder, Warmed Up)
+
+| Shape `[B, S]` | Tokens | DeltaNet Chunks | `cuda` Steady | `xla:cuda` Steady | Gap (`cuda - xla`) | Ratio |
+|---|---:|---|---:|---:|---:|---:|
+| `[524, 8]` | 4,192 | 1 (no `While`) | `270.22 ms` | `171.00 ms` | **`+99.22 ms`** | `1.58×` |
+| `[131, 32]` | 4,192 | 1 (no `While`) | `268.02 ms` | `174.79 ms` | **`+93.23 ms`** | `1.53×` |
+| `[65, 64]` | 4,160 | 1 (no `While`) | `273.20 ms` | `174.94 ms` | **`+98.26 ms`** | `1.56×` |
+| `[43, 96]` | 4,128 *(padded 5,504)* | 2 (`While`) | `412.61 ms` | `232.66 ms` | **`+179.95 ms`** | `1.77×` |
+| `[32, 128]` | 4,096 | 2 (`While`) | `350.99 ms` | `210.81 ms` | **`+140.18 ms`** | `1.66×` |
+| `[16, 256]` | 4,096 | 4 (`While`) | `350.49 ms` | `203.70 ms` | **`+146.79 ms`** | `1.72×` |
+
+In the `-limit 200` run (50 timed batches), **66%** of batches (`33/50`) have `seqLen > 64` (multi-chunk `While` shapes) and **38%** (`19/50`) require chunk-alignment padding (`[43, 96]`, `[87, 48]`, `[174, 24]`).
+
+#### 3. Key Finding: BF16 GEMMs Are Already at Hardware Peak — 100% of the Gap Is in the 24 Gated DeltaNet Layers
+
+Qwen3.5-4B has 32 layers: **24 `linear_attention` (Gated DeltaNet)** layers and **8 `full_attention`** layers. Granular CUDA event profiling shows:
+- **Dense BF16 GEMMs (`134.5 ms/batch`, identical across all shapes):** `FusedGatedDense` (`56.4 ms`, 32 calls) + `FusedDense` (`39.1 ms`, 64 calls) + `FusedMultiDense` (`38.9 ms`, 32 calls) deliver **`~222 TFLOPs/s`** effective (`29.9 TFLOPs / 134.5 ms`, including `fused_glu_act_vec8_bf16` and `fused_split_multi_nobias_b16`) — right on par with `xla:cuda`.
+- **Full attention (`8` layers):** Only `0.9–1.7 ms/batch` in `FusedScaledDotProductAttention` and `1.2 ms/batch` in `FusedRoPE`.
+- **Non-GEMM DeltaNet overhead:** Subtracting `~134 ms` of BF16 GEMMs from `xla:cuda`'s `171–233 ms` leaves **`~37–41 ms`** (1-chunk) and **`~70–99 ms`** (multi-chunk) for all non-GEMM ops on `xla:cuda`, vs **`~130–139 ms`** (`3.3×` slower) and **`~217–285 ms`** (`2.9–3.1×` slower) on `cuda`.
+
+#### 4. Root Causes Ranked by Measured Impact
+
+1. **1D Depthwise `ConvGeneral` (`ChannelGroupCount = 8192`) Routed Through Uncoalesced 520 MiB `im2col_b4` + 8,192-Batch cuBLAS GEMM (`45.5–48.9 ms/batch` on 100% of batches; 11.1–18.7% of total GPU time):**
+   - Each of the 24 DeltaNet layers runs `CausalDepthwiseConv1D` (`gomlx/ml/layers/attention/linear/ops.go`) as `ConvGeneral` on `Float32[B, S+3, 8192] * Float32[4, 1, 8192]` (`cg = 8192`).
+   - Because `tryExecConv2DNHWCInContext` only handles rank-4 `cg == 1`, `execConvGeneralInContext` falls into `execConvIm2ColGEMMInContext` (`exec_conv.go:474`), allocating **`520 MiB` `colBuf` (`[8192, 4160, 4]`) + `130 MiB` `gemmOut` (`[8192, 4160, 1]`) = `650 MiB` scratch per layer**:
+     - `im2col_b4`: **`0.815 ms/layer`** (64-bit div/mod + 100% uncoalesced stride-8192 channel reads).
+     - `cublasGemmStridedBatchedEx(batch=8192, M=4160, N=1, K=4)`: **`0.773 ms/layer`**.
+     - `strided_copy` transpose `[8192, 4160] → [B, S, 8192]`: **`0.371 ms/layer`**.
+     - Total: **`1.96 ms/layer` × 24 = `45.5–48.9 ms/batch`**.
+   - **Fix opportunity (`~43–45 ms/batch` saved on every batch):** Add a direct 1D channels-last depthwise conv kernel (`out[b,s,c] = sum_k in[b,s+k,c]*w[k,c]`, 100% coalesced across `c`, 128-bit `float4`/BF16 vectorized, zero scratch → `~0.15 ms/layer` = `~3.6 ms/batch`).
+
+2. **`While::Gather` on Axis-0 Contiguous Slices (`44.2–59.2 ms/batch` on multi-chunk shapes; 66% of batches, 12.4–14.1% of total GPU time):**
+   - For `seqLen > 64`, `coreChunked` (`gomlx/ml/layers/attention/linear/core.go:469`) transposes 6 chunked tensors to `[numChunks, B, H, C, D]` and runs `Gather(tensor, idx)` inside a `While` loop (`192–384` calls/batch on `[B, 32, 64, 128]` + `48–96` calls on `[B, 32, 64, 64]`).
+   - `execGatherInContext` (`exec_shape.go:706`, `gather_b4` in `kernels/gomlx/shape.cu:327`) executes a **scalar 64-bit modulo/division loop per float32 element** (`5` rounds of 64-bit `%`/`/` per element), achieving only `~250 GB/s` (`204–273 µs` per call → **`44.2 ms` on `[32, 128]`, `45.3 ms` on `[16, 256]`, `59.0 ms` on `[43, 96]`**).
+   - Yet `Gather` on axis 0 with a scalar index (`collapsedSliceAxes=[0], startIndexMap=[0]`, full inner slices) is a **contiguous byte slice** (`offset = idx * innerBytes`).
+   - **Fix opportunity (`~44–59 ms/batch` on multi-chunk shapes):** (a) Add a fast path in `execGatherInContext` returning a **zero-copy sub-buffer view** when `startIndices` is a host-cached scalar int (tracking `idx` on host across `While` iterations!) or a vectorized 128-bit / `MemcpyDtoDAsync` slice kernel otherwise; (b) consider unrolling static small `numChunks` (`<= 4–8`) or eliminating `While` host-syncs, which also recovers CUDA Graph capture (`[cudagraph] "main" not capturable: op While`) and removes `10.0–15.1 ms/batch` of axis-0 `Transpose`s.
+
+3. **Unvectorized Scalar `FusedElemVM` & Two-Pass `FusedElemVMReduce` on Large 17M–34M-Element Tensors (`32.0–47.0 ms/batch`; 11–12% of total GPU time):**
+   - `fused_elem_vm_f32` (`kernels/gomlx/elem_vm.cu`) executes **1 scalar element/thread** through a runtime `for (pc) switch (op)` loop over a thread-local `float r[16]` array (built for tiny `<= 64 KiB` launch-bound tabular tensors). On Qwen3.5-4B's huge `8.5M–34M`-element (`34–136 MB`) DeltaNet tensors, it runs at `400–850 GB/s` (`2–4×` below RTX 5090 bandwidth), taking **`22.7 ms`** (`[65, 64]`), **`32.0 ms`** (`[32, 128]`, incl. `7.7 ms` `While::FusedElemVM(6)` on `[B, 32, 128, 128]`), and **`37.8 ms`** (`[43, 96]`, incl. `10.3 ms` `While::FusedElemVM(6)`).
+   - In addition, `L2NormLastAxis` (`q`, `k`) and `RMSNormGated` (`coreOut`) decompose into `Square → ReduceSum/Mean(-1)` (`FusedElemVMReduce`: `72` calls × `127 µs` = **`9.2 ms/batch`**, reading `68 MB` at `530 GB/s`) followed by a second `FusedElemVM(6/8)` pass reading `68 MB` a **second time** (`7.2 ms` + `FusedActMul` `2.1 ms` + `Mul` `1.7 ms` = **`~20.2 ms/batch`** for 72 `D=128` norm passes).
+   - **Fix opportunity (`~15–25 ms/batch`):** (a) Add a vectorized 4-element-per-thread (`float4`/`uint4`) `ElemVM` path for contiguous large tensors (`N >= 65536`, mode-0/scalar/aligned inputs); (b) fuse `L2Norm` and `RMSNormGated` into single-pass warp-per-row `float4` kernels (32 lanes × `float4` = 128 floats in registers, 0 smem, 0 `__syncthreads()`, 1 read of `x` → `~5–6 ms/batch` vs `~20 ms/batch`).
+
+4. **`While::DynamicUpdateSlice` Non-Donated Full Buffer Copy + Scalar 64-Bit Kernel (`6.4–9.7 ms/batch` on multi-chunk shapes):**
+   - `execWhileInContext` (`exec_controlflow.go:103`) passes **`donate = nil`** to `execFuncInContext(bodyCF, state, nil, ...)`, even though `state` is freed immediately on line 104!
+   - As a result, `DynamicUpdateSlice(outBuf, chunkOut, [idx, 0, 0, 0, 0])` can never reuse `outBuf` in-place: every chunk iteration allocates a fresh `[numChunks, B, H, C, Dv]` buffer (`67–90 MB`), runs a full `MemcpyDtoDAsync` copy of `outBuf`, and launches scalar 64-bit div/mod `dynamic_update_slice_b4` (`101–185 µs` → **`6.4 ms` on `[32, 128]`, `8.9 ms` on `[43, 96]`, `9.7 ms` on `[16, 256]`**).
+   - **Fix opportunity (`~6–9 ms/batch`):** Pass `donate = stateOwned` into `bodyCF` (respecting `consumedDonate` in `freeOwnedState`) and add a contiguous axis-0 `MemcpyDtoDAsync` / vectorized fast path in `execDynamicUpdateSliceInContext`.
+
+5. **Scalar `ConvertDType` Routing `BF16 ↔ F32` Through `FP64` (`double`) (`8.0–9.4 ms/batch` on 100% of batches):**
+   - `convert_dtype` (`kernels/gomlx/convert.cu:91-120`) converts all floating-point pairs via `double` (`bf16 → f32 → double → f32 → bf16`) at **1 element/thread** — hitting consumer RTX 5090's **1/64× FP64 throughput** across 96 large BF16↔F32 casts/batch (`[B, S+3, 8192]` before `Conv1D`: `3.3–4.6 ms`; `q, k, v` `[B, S, 32, 128]`: `3.3 ms`; `coreOut` back to BF16: `1.3 ms`).
+   - **Fix opportunity (`~6–7 ms/batch`):** Add dedicated 128-bit vectorized `convert_bf16_to_f32_vec` / `convert_f32_to_bf16_vec` (and `f16 ↔ f32`) kernels with zero `double` instructions (and let the direct 1D depthwise conv kernel read BF16 directly, eliminating the `3.4 ms` pre-conv cast altogether).
+
+6. **Scalar 64-Bit `Pad` Kernel on Chunk-Padded Shapes (`13.4 ms/batch` on `[43, 96]`; 38% of batches):**
+   - `pad_b4` (`kernels/gomlx/shape.cu:236`) runs scalar 4-byte writes with 64-bit `%`/`/` per axis (no axis collapsing, no 32-bit fast path, no 128-bit vectorization), taking `186.7 µs` × 72 calls = **`13.44 ms/batch`** on `[43, 96]` (vs `~3.5 ms` at bandwidth).
+   - **Fix opportunity (`~10 ms/batch` on padded shapes):** Collapse contiguous non-padded trailing axes in `execPadWithConfigInContext` + 32-bit div/mod + 128-bit `double2` vectorization (matching `collapseAndVectorizeStridedSpec`).
+
+7. **Secondary Contributors & CPU Spin-Wait Accounting:**
+   - **Axis-0 `Transpose`s for `While` (`10.0–15.1 ms/batch`) & BSHD↔BHSD `Transpose` (`7.0 ms/batch`):** Multi-chunk `While` adds 7 transposes (`[B, H, N, C, D] ↔ [N, B, H, C, D]`) per layer (`10.0 ms` on `[32, 128]`, `15.1 ms` on `[43, 96]`).
+   - **Tiny batched `DotGeneral`s in `invertUnitLowerTriangular` (`3.4–5.4 ms/batch`):** `144` calls/batch of `[B, 32, N, 4, 16, 16]` (8,320 tiny 16×16 GEMMs) or `[524, 32, 1, 8, 8]` (16,768 tiny 8×8 GEMMs) via cuBLAS.
+   - **Why `cuda` shows `35.9 s` CPU time (`~2.0` cores) vs `xla:cuda`'s `2.7 s` (`0.3` cores):** `RetainDeviceContext` (`internal/driver/context.go:47`) retains the primary CUDA context with default `CU_CTX_SCHED_AUTO` (spin-wait), so both embedder threads busy-spin inside `cuStreamSynchronize` (`2 × 17.6 s ≈ 35.2 s`). This does not bottleneck GPU throughput on multi-core CPUs, but explains the 13× higher CPU time metric.
+
+#### 5. Projected Impact
+
+Fixing just the top 5 pure-backend bottlenecks — **(1) direct 1D depthwise `ConvGeneral` (`-44 ms`), (2) zero-copy/fast axis-0 `Gather` (`-45 ms` on `While` shapes), (3) `While` state donation + fast axis-0 `DynamicUpdateSlice` (`-8 ms` on `While` shapes), (4) vectorized FP32-only `ConvertDType` BF16↔F32 (`-6 ms`), (5) vectorized `Pad` (`-10 ms` on padded shapes)** — plus **(6) vectorized `ElemVM` / single-pass `L2Norm` & `RMSNormGated` (`-15–20 ms`)** eliminates **`~70–130 ms/batch`** across shapes, closing virtually the entire `17.6 s → ~10.4 s` gap vs. `xla:cuda` (while preserving `cuda`'s **27× faster warmup** and **1.6× lower RSS**).
+
+#### 6. Implemented Optimizations (Items 1–5) & Measured Results
+
+All 5 general-purpose backend optimizations were implemented across all applicable GoMLX data types:
+
+1. **Direct 1D Depthwise Channels-Last `ConvGeneral` (`kernels/gomlx/conv_pool_bn.cu`, `internal/ptx/conv_specs.go`, `exec_conv.go`):**
+   - Added `conv1d_depthwise_<f32|f64|f16|bf16>` (general coalesced kernel handling arbitrary channel count, kernel layout `[K, 1, C]` or `[C, 1, K]`, strides, padding, input/kernel dilations) and 128-bit vectorized `conv1d_depthwise_vec4_f32`, `conv1d_depthwise_vec2_f64`, `conv1d_depthwise_vec8_f16`, and `conv1d_depthwise_vec8_bf16` (zero scratch, zero `im2col`, zero cuBLAS).
+   - **Impact on `[43, 96]`:** `ConvGeneral` dropped **`1,947.2 µs → 181.7 µs`** (**10.7× faster**, `46.73 → 4.36 ms/batch`, saving **`42.4 ms/batch`** and `650 MiB` scratch/layer).
+2. **Contiguous Axis-0 `Gather` Fast Paths & Host-Scalar Bool Propagation (`kernels/gomlx/shape.cu`, `exec_shape.go`, `executable.go`, `exec_dynamic.go`, `buffer.go`, `exec_cudagraph.go`):**
+   - Added **Tier 1 zero-copy sub-buffer view** when `startIndices` is a host-cached scalar/1-element integer (`hasHostScalarInt`), preserving `hasHostScalarInt` across `Reshape(() ↔ [1])` (`addByteOffset == 0 && newShape.Size() == 1`) so GoMLX `graph.Gather`'s `ExpandDims(idx, -1)` hits the zero-copy path inside `While` loops (`0.00 ms` GPU time).
+   - Added **Tier 2 vectorized `gather_axis0_b<1|2|4|8|16>`** (all 15 GoMLX dtypes, automatic 16/8/4/2-byte alignment-safe vectorization, zero div/mod) for GPU-resident runtime indices and CUDA Graphs.
+   - Added `hasHostScalarBool` propagation for scalar integer comparisons and boolean ops so `While` loop conditions (`LessThan(idx, numChunks)`) evaluate without per-iteration `StreamSynchronize` stalls.
+3. **`While` State Donation & Fast Contiguous Axis-0 `DynamicUpdateSlice` (`exec_controlflow.go`, `executable.go`, `exec_shape.go`, `kernels/gomlx/shape.cu`):**
+   - Transferred uniquely-owned dead `While` init buffers into `execWhileInContext` and passed per-slot `donate`/`consumedDonate` (with duplicate-buffer and capture-aliasing guards) into `bodyCF`, allowing `DynamicUpdateSlice` and recurrent state updates to overwrite buffers in-place starting on iteration 0.
+   - Added fast contiguous axis-0 `DynamicUpdateSlice` (all 15 GoMLX dtypes): direct `MemcpyDtoDAsync` when `start0` is host-cached, and vectorized `dynamic_update_slice_axis0_b<1|2|4|8|16>` for GPU-resident indices.
+   - **Combined `While` Impact on `[43, 96]`:** `While` dropped **`105.44 → 35.76 ms/batch`** (**2.95× faster**, **`-69.7 ms/batch`**; Tier 2 alone saved `55.1 ms`, and preserving `hasHostScalarInt` across `ExpandDims(idx, -1)` saved another `14.6 ms` via zero-copy views).
+4. **Vectorized 128-Bit & FP32-Path `ConvertDType` (`kernels/gomlx/convert.cu`, `exec_elementwise.go`):**
+   - Added 128-bit `vec8` kernels (`convert_{bf16,f16}_to_f32_vec8`, `convert_f32_to_{bf16,f16}_vec8`, `convert_{bf16_to_f16,f16_to_bf16}_vec8`) plus a lossless pure-FP32 path in general `convert_dtype` (avoiding 1/64× FP64 `double` for all `{Bool, I8/16, U8/16, F16, BF16, F32}` pairs and `I32/U32 ↔ F32`), saturating **`~1,700 GB/s`** (95% of RTX 5090 peak memory bandwidth; `24.08 → 21.73 ms` / 3 runs on `[43, 96]`).
+5. **Axis-Collapsed 32-Bit & 128-Bit Vectorized `Pad` (`kernels/gomlx/shape.cu`, `exec_shape.go`):**
+   - Added `collapseAndVectorizePadSpec` merging adjacent unpadded axes, 32-bit `n <= 0xFFFFFFFF` div/mod + `interior_step == 1` fast paths in `pad_b<1|2|4|8|16>`, and 128-bit `pad_vec16_b<1|2|4|8>` covering all 15 GoMLX dtypes.
+   - **Impact on `[43, 96]`:** `Pad` dropped **`114.2 → 64.7 µs`** (**1.77× faster**, `13.71 → 7.77 ms/batch`, reaching ~1,460 GB/s = 82% of peak bandwidth).
+
+##### End-to-End & Per-Shape Results (`Qwen/Qwen3.5-4B`, RTX 5090 `sm_120`)
+
+- **Full `benchmark_embed` (`-limit 200 -num_embedders=2 -warmup -dynamic=false`):**
+  - `cuda` wall time: **`17.6 s → 13.2 s`** (**1.33× faster**, **`-4.4 s`**), throughput **`114 → 152 items/s`** (`12.0K → 16.0K tokens/s`, `8.7K → 11.6K non-pad tokens/s`, mid-run steady `165–169 items/s`), warmup **`3.3 s → 2.7 s`** (**34× faster** than `xla:cuda`'s `1m 31s`), Max RSS **`5.3 GiB`** (vs `8.5 GiB`).
+  - Gap vs `xla:cuda` (`10.4 s`, `192 items/s`) shrunk from **`1.69×` (`+7.2 s`) → `1.27×` (`+2.8 s`)** (**61% of the gap eliminated**).
+  - Numerical parity vs `xla:cuda` (`-limit 10 -test_backend=xla:cuda`, 100 passages): mean cosine distance **`9.40e-05`** (`cos = 0.99991`, max `4.49e-04`).
+
+| Shape `[B, S]` | `cuda` Before | **`cuda` After (Items 1–5)** | Speedup (`Δ ms`) | `xla:cuda` | Remaining Ratio |
+|---|---:|---:|---:|---:|---:|
+| `[524, 8]` | `270.22 ms` | **`214.17 ms`** | **`1.26×` (`-56.05 ms`)** | `171.00 ms` | `1.25×` |
+| `[131, 32]` | `268.02 ms` | **`211.41 ms`** | **`1.27×` (`-56.61 ms`)** | `174.79 ms` | `1.21×` |
+| `[65, 64]` | `273.20 ms` | **`215.74 ms`** | **`1.27×` (`-57.46 ms`)** | `174.94 ms` | `1.23×` |
+| `[43, 96]` | `412.61 ms` | **`295.74 ms`** | **`1.40×` (`-116.87 ms`)** | `232.66 ms` | `1.27×` |
+| `[32, 128]` | `350.99 ms` | **`257.91 ms`** | **`1.36×` (`-93.08 ms`)** | `210.81 ms` | `1.22×` |
+| `[16, 256]` | `350.49 ms` | **`252.13 ms`** | **`1.39×` (`-98.36 ms`)** | `203.70 ms` | `1.24×` |
+
+*(Remaining `~21–27%` gap vs `xla:cuda` is primarily item #6: unvectorized scalar `FusedElemVM` + two-pass `FusedElemVMReduce` on `17M–34M`-element DeltaNet tensors, plus `While` axis-0 `Transpose`s. Unit tests in `deltanet_ops_test.go` and `internal/ptx/ptx_test.go` verify all 5 optimizations across all applicable dtypes, aligned/unaligned layouts, clamping, `While` donation/aliasing, and CUDA Graph capture/replay under both `CGO_ENABLED=0` and `-race`.)*
+
+---
+
+### Follow-Up 14: Vectorized `ElemVM` (All 10 Domains), Single-Pass `FuseDecomposedNorm` (All Float DTypes), Vectorized `ElemVMReduce` & Small-Chunk Auto-Unroll (`2026-12-03`)
+
+Implemented the next three general-purpose optimizations across `compute-cuda` and `gomlx/ml/layers/attention/linear`:
+
+1. **Vectorized `ElemVM` across all 10 compute domains (all 13 non-complex GoMLX dtypes)** (`kernels/gomlx/{elem_vm_core.cuh,elem_vm.cu}`, `internal/ptx/elem_vm_specs.go`, `exec_elem_vm.go`):
+   - Added `fused_elem_vm_vec_<domain>` evaluating `VEC=4` contiguous elements/thread (`f32`/`i8`/`i16`/`i32`/`u8`/`u16`/`u32`) and `VEC=2` (`f64`/`i64`/`u64`) using `alignas(VEC*sizeof(T)) ElemVMVec<T, VEC>` register files (`float4` / `double2` / `uint2` / `uint4` loads & stores, 4×/2× fewer bytecode iterations) across all 5 broadcast modes (`FULL`, `SCALAR`, `DIV`, `MOD`, `DIV_MOD`) when `n >= 1024 && n%vec == 0`, pointers are vector-aligned, and `DIV`/`MOD`/`DIV_MOD` `InParam1 % vec == 0`.
+   - **Shared-constant scalar bytes retention (`shared_const.go`, `builder.go`, `const_hoist.go`)**: retained an immutable 16-byte `scalarBytes` copy for size-1 host-created `sharedConstData` nodes so `runGraphPasses` exposes scalar values to compile-time passes even under `Capabilities.SharedConstants` — restoring immediate constant folding (`VM_OP_LOAD_CONST`) in `ElemVM` and enabling `FuseDecomposedNorm` constant matching. Updated `analyzeCUDAGraphEligibility` so horizontally batched `fusedMultiElemVM` (`len(Items) > 1`) remains CUDA-Graph-capturable even when all scalar constants inline into a single kernel launch.
+2. **Single-pass `FuseDecomposedNorm` (all 4 float dtypes) + looping/vectorized `ElemVMReduce` (all 10 domains)** (`internal/passes/{passes,fuse_norm}.go`, `kernels/gomlx/{fused,elem_vm_reduce}.cu`, `exec_fused.go`, `exec_elem_vm.go`, `ops_dynamic.go`):
+   - Extended `fused_layernorm[_warp|_block]_{f32,f64,f16,bf16}` with `is_rms=2` (`IsL2Norm`, omitting `1/N`) and `has_gamma=2` (`HasOutputScale`, folding a scalar multiplier directly into `inv_std` once per row with zero inner-loop FLOPs).
+   - Added `FuseDecomposedNorm` (priority 75) recognizing trailing-axis decomposed `L2Norm` (`x * rsqrt(sum(x^2, -1) + eps) [* scale]`) and `RMSNorm` (`x * rsqrt(mean(x^2, -1) + eps) [* gamma]`) across `Float32`, `Float64`, `Float16`, and `BFloat16`, supporting both explicit `BroadcastInDim`/`DynamicBroadcastInDim` and GoMLX's implicit NumPy broadcasting in `Mul`. On Qwen3.5-4B, all 72 DeltaNet norms (`q` L2Norm + `queryScale`, `k` L2Norm, `RMSNormGated`) fuse cleanly into single-pass `FusedLayerNorm` (`FusedLayerNorm`: `81 → 153`, `Rsqrt`: `72 → 0`).
+   - Upgraded `fused_elem_vm_reduce_warp_<domain>` to loop over `red_size <= 256` without shared memory or `__syncthreads()`, and added 128-bit vectorized `fused_elem_vm_reduce_warp_vec_<domain>` across all 10 domains and all 10 reduction ops for contiguous trailing reductions (`red_size / vec <= 256`).
+3. **Auto-unroll small static chunks in `gomlx/ml/layers/attention/linear`** (`core.go`, `builder.go`):
+   - Added `DefaultMaxUnrollChunks = 4` and updated `Builder.DoneWithState()` to automatically unroll static sequences requiring `<= 4` chunks (`seqLen <= 256` at `ChunkSize=64`) unless `WithUnrollChunks` is explicitly set. This eliminates the 5D axis-0 `Transpose`s needed for `While`, lets DCE prune chunk-0 zero-state matmuls and dead final-state updates, restores full CUDA Graph capture on `seqLen <= 256`, and speeds up **both** `cuda` and `xla:cuda`.
+
+#### Results on RTX 5090 (`Qwen/Qwen3.5-4B`)
+
+**End-to-End `benchmark_embed -bucket=4192 -model 'Qwen/Qwen3.5-4B' -limit 200 -num_embedders=2 -warmup -dynamic=false`:**
+
+| Backend / Version | Warmup (10 shapes) | Benchmark Wall Time | Throughput (items/s) | Total Tokens/s | Non-Pad Tokens/s | Max RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| `cuda` (baseline, before Follow-Up 13) | `3.3 s` | `17.6 s` | `114` | `12.0K` | `8.7K` | `5.3 GiB` |
+| `cuda` (after Follow-Up 13) | `2.7 s` | `13.2 s` | `152` | `16.0K` | `11.6K` | `5.3 GiB` |
+| **`cuda` (after Follow-Up 14)** | **`2.6 s`** | **`12.1 s`** | **`164`** | **`17.3K`** | **`12.6K`** | **`5.3 GiB`** |
+| `xla:cuda` (before `linear` auto-unroll) | `1m 31s` | `10.4 s` | `192` | `20.2K` | `14.7K` | `8.5 GiB` |
+| `xla:cuda` (after `linear` auto-unroll) | `1m 19s` | `9.5 s` | `210` | `22.1K` | `16.1K` | `8.6 GiB` |
+
+**Per-Shape Steady-State Latency (`bench_shapes.go`, 1 embedder, 5 timed runs after 2 warmups):**
+
+| Bucket Shape `[B, S]` | `cuda` (Follow-Up 13) | **`cuda` (Follow-Up 14)** | Speedup vs FU13 | `xla:cuda` (Follow-Up 14) | Ratio (`cuda / xla`) |
+|---|---:|---:|---:|---:|---:|
+| `[524, 8]` | `214.17 ms` | **`209.51 ms`** | `1.02×` | `171.34 ms` | `1.22×` |
+| `[131, 32]` | `211.41 ms` | **`206.89 ms`** | `1.02×` | `174.96 ms` | `1.18×` |
+| `[65, 64]` | `215.74 ms` | **`211.34 ms`** | `1.02×` | `176.51 ms` | `1.20×` |
+| `[43, 96]` | `295.74 ms` | **`262.38 ms`** | **`1.13×`** | `199.25 ms` | `1.32×` |
+| `[32, 128]` | `257.91 ms` | **`233.27 ms`** | **`1.11×`** | `187.63 ms` | `1.24×` |
+| `[16, 256]` | `252.13 ms` | **`237.19 ms`** | **`1.06×`** | `193.00 ms` | `1.23×` |
+
+**Numerical Parity (`-limit 10 -test_backend=xla:cuda`, 100 MS MARCO passages):** mean cosine distance `9.20e-05` (`cos = 0.99991`, max `3.41e-04`), matching `xla:cuda` within normal BF16 accumulation precision.
+
+*(Cumulative `cuda` speedup on Qwen3.5-4B: **`17.6 s → 12.1 s` = `1.45×` faster**, with `30×` faster warmup (`2.6 s` vs `1m 19s`) and `38%` lower RAM (`5.3 GiB` vs `8.6 GiB`). Unit tests in `elem_vm_norm_opt_test.go` verify all 10 vectorized `ElemVM` domains, all 4 `FuseDecomposedNorm` float dtypes with explicit & implicit broadcasts, and all 10 `ElemVMReduce` `warp`/`warp_vec` domains under both `CGO_ENABLED=0` and `-race`.)*
+
+---
+
+### Follow-Up 15: GGML Quantized Prefill Optimization (`Qwen3.5-4B-GGUF:Q4_K_M`, All 12 GGML Formats) (`2026-12-03`)
+
+#### 1. Root-Cause Analysis: Why `Q4_K_M` Was Slower Than BF16 (`15.1 s` vs `12.1 s`)
+
+Profiling `benchmark_embed -bucket=4192 -model 'ggml-org/Qwen3.5-4B-GGUF:Q4_K_M' -limit 200 -num_embedders=2 -warmup -dynamic=false` on RTX 5090 (`sm_120`) revealed that baseline `Q4_K_M` took **`15.1 s`** (`132 items/s`, `13.9K tok/s`; `[65, 64]` steady-state **`276.70 ms`** vs BF16's `211.34 ms`, `+65.4 ms/batch`), with `FusedQuantizedDense` accounting for **`284.75 ms` across 248 calls** (75.0% of GPU time):
+
+1. **`Q8_0` & `Q8_K` were excluded from BF16 Tensor Core prefill (`exec_quant.go`):** Inspecting `Qwen3.5-4B-Q4_K_M.gguf` (426 tensors) showed that **all 152 attention & DeltaNet linear projections (`1,304.2M` weights — 37% of non-embedding weights)** are stored as **`Q8_0`** (while the 97 `ffn_gate`/`ffn_up`/`ffn_down`/`token_embd` tensors are `Q4_K`). Because `useBF16TensorCore` explicitly excluded `GGMLQ8_0` and `GGMLQ8_K`, all 152 `Q8_0` projections dequantized to 2× larger `Float32` (`5.2 GB` scratch traffic) and ran on **2× slower TF32 cuBLAS (`121.6 TFLOPs/s` vs `240.3 TFLOPs/s` BF16 Tensor Cores)**.
+2. **Unvectorized scalar GGML dequantization (`kernels/gomlx/quant.cu`):** `quant_dequant_ggml_to_float` wrote 1 element (2 bytes for BF16/F16) per thread with a per-element `switch(out_dt)`, redundant scale/min unpacking on every lane, and no fast case for `Q5_K`.
+3. **Unmerged sibling GGML projections (`internal/passes/fuse_sibling_dense.go`):** `FuseSiblingDense` only matched `OpTypeFusedDense`, leaving all 32 MLP `gate+up` pairs and attention/DeltaNet multi-projections (`Q+K+V`, `attn_qkv+attn_gate+ssm_alpha+ssm_beta`) as **248 separate GEMMs** instead of `96 + 32 FusedGatedDense` (including 48 tiny `N=32` `ssm_alpha`/`ssm_beta` launches and separate `SiLU` + `Mul` passes on 32 MLPs).
+4. **Float32 `mergedBuf` intermediate traffic:** In merged GGML prefill (`F32` model activations), writing `[M, 2*N]` or `[M, sum(N_i)]` from cuBLAS in `Float32` and reading it back in `fused_glu_act` / `fused_split_multi` added `~16.1 GB/batch` of extra intermediate VRAM traffic vs writing `BFloat16` directly and unpacking `8×BF16 → 8×F32` in the epilogue.
+
+#### 2. Implemented Optimizations (All 12 GGML Formats & `F32`/`F16`/`BF16`)
+
+1. **BF16 Tensor Core Prefill for All 12 GGML Types (`exec_quant.go`):**
+   - Removed the `Q8_0`/`Q8_K` exclusion from `useBF16TensorCore` (`M >= 32 && dt == Float32 && tf32 && nativeBF16`) and allowed `BFloat16` output buffers so merged GEMM intermediates avoid a `BF16→F32→BF16` round-trip.
+   - Micro-benchmark (`[4160, 2560] × [18432, 2560]` on RTX 5090): `Q8_0 × F32 → F32` jumped from **`~3.35 ms` (`117 TFLOPs/s`) → `1.778 ms` (`220.8 TFLOPs/s`)** — matching `Q4_K × F32 → F32` (`1.768 ms`, `221.9 TFLOPs/s`) and within 8% of native `BF16 × BF16 → BF16` (`1.633 ms`, `240.3 TFLOPs/s`).
+2. **128-Bit Vectorized GGML Dequantization (`kernels/gomlx/quant.cu`, `exec_quant.go`):**
+   - Added `quant_dequant_ggml_vec_bf16`, `quant_dequant_ggml_vec_f16`, and `quant_dequant_ggml_vec_f32` (8 contiguous elements/thread, coalesced `uint4` 16-byte stores for BF16/F16 and `2×float4` 32-byte stores for F32) across **all 12 GGML types** (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`), with hoisted per-8-element scale unpacking, a dedicated fast `Q5_K` unpacker, and wide aligned loads (`uint2` for `Q4_K`/`Q5_K`, `uint16_t` for `Q8_0`, `uint32_t` for `Q8_K`).
+3. **Compile-Time Sibling GGML `FusedQuantizedDense` Merging (`internal/passes/{passes,fuse_sibling_dense}.go`, `ops_quant.go`, `exec_multidense.go`, `executable.go`, `exec_cudagraph.go`, `graph_arena.go`):**
+   - Extended `FuseSiblingDense` (priority 85) via `QuantizedDenseGGMLInfo` to merge sibling constant-weight GGML `FusedQuantizedDense` nodes sharing `(X, GGMLType, K, BlockSize)` into `FusedGatedDense` (SwiGLU/GeGLU MLPs) and `FusedMultiDense` (`Q+K+V` / DeltaNet projections), concatenating raw GGML rows once and caching the merged weight on `Backend.mergedWeights`. On Qwen3.5-4B `Q4_K_M`, GEMM launches dropped from **`248 → 128` (`96` single/multi + `32` `FusedGatedDense`)**.
+4. **BF16 Merged Intermediate + Vectorized `BF16 → F32` Epilogues (`kernels/gomlx/fused.cu`, `exec_multidense.go`):**
+   - Added `fused_glu_act_bf16_to_f32_vec8` and `fused_split_multi_bf16_to_f32_vec8` (`uint4` 8×BF16 load → `2×float4` F32 store). When `spec.IsGGML && M >= 32 && dt == Float32 && tf32 && nativeBF16`, `execFusedGatedDenseInContext` and `execFusedMultiDenseInContext` write `mergedBuf` directly in `BFloat16` (halving intermediate VRAM traffic) and unpack to `Float32` in the epilogue.
+
+#### 3. Results on RTX 5090 (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`)
+
+**End-to-End `benchmark_embed -bucket=4192 -limit 200 -num_embedders=2 -warmup -dynamic=false`:**
+
+| Model / Backend | Warmup | Wall Time | Throughput | Total Tokens/s | Non-Pad Tokens/s | Max RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| `Q4_K_M` (`cuda` before Follow-Up 15) | `3.6 s` | `15.1 s` | `132 items/s` | `13.9K` | `10.1K` | `2.6 GiB` |
+| **`Q4_K_M` (`cuda` after Follow-Up 15)** | **`2.8 s`** | **`13.1 s`** | **`153 items/s`** *(peak 170)* | **`16.1K`** | **`11.7K`** | **`2.6 GiB`** |
+| `BF16` (`Qwen/Qwen3.5-4B`, `cuda` FU14) | `2.6 s` | `12.1 s` | `164 items/s` | `17.3K` | `12.6K` | `5.3 GiB` |
+
+**Per-Shape Steady-State Latency (`bench_shapes.go`, 1 embedder, 5 timed runs after 2 warmups):**
+
+| Bucket Shape `[B, S]` | `Q4_K_M` Before | **`Q4_K_M` After** | Speedup (`Δ ms`) | `BF16` (FU14) | Remaining `Q4_K_M − BF16` |
+|---|---:|---:|---:|---:|---:|
+| `[524, 8]` | `274.76 ms` | **`225.47 ms`** | **`1.22×` (`-49.3 ms`)** | `209.51 ms` | `+16.0 ms` (`+7.6%`) |
+| `[131, 32]` | `272.11 ms` | **`223.11 ms`** | **`1.22×` (`-49.0 ms`)** | `206.89 ms` | `+16.2 ms` (`+7.8%`) |
+| `[65, 64]` | `276.70 ms` | **`227.58 ms`** | **`1.22×` (`-49.1 ms`)** | `211.34 ms` | `+16.2 ms` (`+7.7%`) |
+| `[43, 96]` | `325.23 ms` | **`278.25 ms`** | **`1.17×` (`-47.0 ms`)** | `262.38 ms` | `+15.9 ms` (`+6.1%`) |
+| `[32, 128]` | `291.85 ms` | **`249.40 ms`** | **`1.17×` (`-42.5 ms`)** | `233.27 ms` | `+16.1 ms` (`+6.9%`) |
+| `[16, 256]` | `296.07 ms` | **`253.60 ms`** | **`1.17×` (`-42.5 ms`)** | `237.19 ms` | `+16.4 ms` (`+6.9%`) |
+
+**Numerical Parity (`-limit 5 -test_backend=xla:cuda`, 50 MS MARCO passages):** mean cosine distance **`1.49e-05`** (`cos = 0.999985`, max `6.87e-05`) — **6× tighter than BF16 safetensors (`9.20e-05`)**.
+
+**Remaining Gap Breakdown (`+16 ms/batch` vs `BF16`, and `153` vs `yzma+llama.cpp`'s `~169 passages/s`):**
+- Across all 6 bucket shapes, `Q4_K_M` is now a nearly constant **`+16.0 ms` (+6–8%)** behind native `BF16` (at **half the RAM**: `2.6 GiB` vs `5.3 GiB`). That constant `+16 ms` comes from (a) `~6.3 ms` dequantizing `3.56B` quantized weights to `BF16` scratch (`9.7 GB` at `~1.55 TB/s`) and (b) `~9.7 ms` from GGUF running activations & non-GEMM ops (`LayerNorm`, `RoPE`, `Conv1D`, DeltaNet, GEMM input/output casts) in `Float32` rather than `BFloat16`.
+- Closing the remaining gap vs `yzma+llama.cpp` (`~169 passages/s`) would require either (1) running GGUF activations in `BFloat16` (in `go-huggingface` / model layer dtype) so non-GEMM ops halve their memory traffic, (2) a fused Tensor-Core MMQ (`Q4_K`/`Q8_0 × Q8_1` or on-the-fly register dequant) avoiding the `7.1 GB` BF16 weight scratch write, or (3) a custom fused Gated DeltaNet CUDA kernel (as in `llama.cpp`'s `ggml_cuda_op_gated_delta_net`).
+
+*(Unit tests in `quant_opt_test.go` verify exact `quant_dequant_ggml_vec_f32` (`notf32`), BF16 Tensor Core prefill, `BFloat16`/`Float16` dequant across all 12 GGML formats, and GGML `FusedGatedDense` + `FusedMultiDense` at both decode `M=4` and prefill `M=48` with BF16 merged intermediates and CUDA Graph capture/replay under both `CGO_ENABLED=0` and `-race`.)*
+
+---
+
+### Follow-Up 16: Ampere+ INT8 Tensor Core MMQ (`mma.sync.m16n8k32` / `m16n8k16`) Across All 12 GGML Formats & `QuantLinear` (`2026-12-03`)
+
+#### 1. Architecture & Kernel Design (`kernels/gomlx/quant_mmq.cu`, `internal/ptx/{registry,quant_specs}.go`, `internal/driver/types.go`, `exec_quant.go`, `executable.go`, `exec_cudagraph.go`)
+
+Added a dedicated, lazy-loaded `compute_80` PTX module (`ptx.ModuleQuantMMQ` / `gen_quant_mmq.ptx`, `1.7 MB`, compiled by `scripts/build_kernels.sh` alongside the existing `compute_75` modules and loaded only when `DeviceInfo.SupportsInt8TensorCore()` (`sm_80+`) is true, preserving full Turing `sm_75` compatibility):
+
+1. **Dynamic SoA `Q8_1` Activation Quantization (`quant_x_to_q8_1_soa`) & Sibling Cache (`q8QuantCache`):**
+   - Quantizes floating-point activations `X[M, K]` (`Float32`, `Float16`, `BFloat16`) once into a 16-byte-aligned `int8_t[M, K]` payload plus an 8-byte `XQ8BlockMeta` (`{float d; float s}` pre-multiplying `s = d * sum(qs[0..31])`, or `{float d; int16_t sum_lo, sum_hi}` in `Q2_K` mode) — **7× smaller scratch than `[N, K]` BF16 weight dequantization** (`13.3 MB` vs `94.4 MB` for `[4160, 2560] × [18432, 2560]`).
+   - Added `q8QuantCache` in `executable.go` (mirroring `bf16CastCache`) so sibling `FusedQuantizedDense` projections sharing `X` (even with different GGML types) quantize `X` only once.
+2. **Double-Buffered `128×128` (`large`, 256 threads / 2 CTAs per SM) & `64×64` (`small`, 128 threads / 4 CTAs per SM) INT8 Tensor Core MMQ:**
+   - Uses `cp.async.cg.shared.global` (`16 B`) for `x_qs` and `cp.async.ca.shared.global` (`8 B`) for `x_meta`, zero-bank-conflict XOR-swizzled shared memory (0 bytes padding), **`ldmatrix.sync.aligned.m8n8.x4.shared.b16`** (4× fewer A/B shared-memory instructions), transposed `float2 smem_B_scale[2][BN]` for single **`float4` `LDS.128`** scale loads, 2D L2-friendly CTA swizzling (`GROUP_M = 8`), coalesced `float2`/`bf16x2` fast-path epilogue + shared-memory coalesced general epilogue (bias + all 11 activations + `Float16` + odd `N`).
+   - Covers **all 12 GGML formats** via 5 compact warp-uniform kernel families (keeping cold JIT fast and PTX at `1.7 MB`):
+     - `quant_mmq_q4_k_{large,small}`: dedicated 2×-coalesced split loader (`Q4_K`, `m16n8k32`).
+     - `quant_mmq_ggml_sym_{large,small}`: `Q8_0` (aligned 32-bit + `__funnelshift_r`), `Q4_0` (`__vsub4`), `Q5_0`, `IQ4_NL`, `Q8_K` (`m16n8k32`, `HasOffset=false`, 0 spills).
+     - `quant_mmq_ggml_aff_{large,small}`: `Q5_K` (2×-coalesced split loader), `Q4_1`, `Q5_1` (`m16n8k32`, `HasOffset=true`).
+     - `quant_mmq_ggml_q2k_{large,small}`: `Q2_K` (`sc * q` packed bytewise multiply `<= 45` fitting `int8`, `m16n8k32` + split `sum_lo`/`sum_hi`).
+     - `quant_mmq_ggml_k16_{large,small}`: `Q6_K`, `Q3_K` (word-wide unpackers + `m16n8k16` per-16-element scaling, 0 spills).
+   - Also covers **`QuantLinear`** (`quant_mmq_linear_{large,small}`, 0 spills) across `Int8`/`Uint8`/`Int4`/`Uint4`/`Int2`/`Uint2`, both layouts (`OutputsInput` & `InputOutputs`), symmetric & affine zero-points (shifting `Uint8` by `-128` into signed `int8`), and per-channel / group-32+ K-blocks.
+   - Dispatched automatically for `M >= 16, K % 32 == 0` whenever `QuantizedMatmul == true` (including merged `FusedGatedDense` and `FusedMultiDense`), while `QuantizedMatmul == false` preserves exact float weight-only matmuls.
+
+#### 2. Tuning Ablation Findings (RTX 5090 `sm_120`, `[4160, 2560] × [18432, 2560]`)
+
+- **Register-only INT8 MMA ceiling:** `0.408 ms` (`976 TOPs/s`) pure `s8×s8→s32`, `0.494 ms` (`806 TOPs/s`) with per-32 `I2F + 2×FFMA` — proving per-32 FP32 rescaling is *not* the bottleneck.
+- **Shared-memory LSU pipe was the primary bottleneck:** Naive `uint32_t` LDS + per-`mi` `LDS.64` scale loads took `1.163 ms` (`337 TOPs/s`) with zero global loads; switching to `ldmatrix.x4` + transposed `float4` `LDS.128` cut that to `0.856 ms` (`459 TOPs/s`).
+- **Tile & occupancy comparison (tried & discarded):**
+  - `BM=128, BN=64, 3 CTAs/SM` (`80` reg cap) spilled 88 B and halved arithmetic intensity (`2.80 ms` vs `1.52 ms`) — discarded.
+  - `BM=128, BN=128, 1 CTA/SM` (`BK=64` or `BK=128` single-buffered) ran `1.43 ms` (`Q4_K`) / `1.36–1.56 ms` (`Q8_0`) vs **`2 CTAs/SM` `BK=64` double-buffered (`1.12 ms` / `1.21 ms` K-loop)** — discarded.
+  - Software `prefetch.global.L1` before MMA added LSU pressure (`+0.15 ms`) — discarded.
+  - Pre-multiplying `s = d * sum(q)` into `XQ8BlockMeta` + word-wide zero-stack unpackers boosted `Q5_K`/`Q6_K`/`Q3_K` by `1.9×–2.5×` and `Q4_K`/`Q8_0` past native `BF16` cuBLAS.
+
+#### 3. Micro-Benchmark & End-to-End Results (RTX 5090 `sm_120`)
+
+**Single-GEMM Micro-Benchmark (`[4160, 2560] × [18432, 2560]`, incl. activation quant + output store):**
+
+| Path / Format | Latency | Effective Throughput | vs Native `BF16` cuBLAS |
+|---|---:|---:|---:|
+| `BF16 × BF16 → BF16` (cuBLAS) | `1.637 ms` | `239.7 TFLOPs/s` | `1.00×` |
+| `Q4_K × F32` (FU15 dequant+BF16) | `1.768 ms` | `222.0 TFLOPs/s` | `0.93×` |
+| **`Q4_K × F32` (INT8 MMQ)** | **`1.427 ms`** | **`275.0 TFLOPs/s`** | **`1.15×` faster** |
+| **`Q4_K × BF16` (INT8 MMQ)** | **`1.399 ms`** | **`280.5 TFLOPs/s`** | **`1.17×` faster** |
+| `Q8_0 × F32` (FU15 dequant+BF16) | `1.788 ms` | `219.5 TFLOPs/s` | `0.92×` |
+| **`Q8_0 × F32` (INT8 MMQ)** | **`1.501 ms`** | **`261.4 TFLOPs/s`** | **`1.09×` faster** |
+| **`Q8_0 × BF16` (INT8 MMQ)** | **`1.446 ms`** | **`271.3 TFLOPs/s`** | **`1.13×` faster** |
+| **`Q4_0 × F32` (INT8 MMQ)** | **`1.432 ms`** | **`274.1 TFLOPs/s`** | **`1.14×` faster** |
+| **`Q2_K × F32` (INT8 MMQ)** | **`1.568 ms`** | **`250.2 TFLOPs/s`** | **`1.04×` faster** |
+| **`Q5_K × F32` (INT8 MMQ)** | **`1.582 ms`** | **`248.1 TFLOPs/s`** | **`1.03×` faster** |
+| `Q6_K × F32` (INT8 MMQ `k16`) | `2.188 ms` | `179.4 TFLOPs/s` | `0.75×` |
+| `Q3_K × F32` (INT8 MMQ `k16`) | `2.311 ms` | `169.9 TFLOPs/s` | `0.71×` |
+
+**End-to-End `benchmark_embed -bucket=4192 -limit 200 -num_embedders=2 -warmup -dynamic=false` (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`):**
+
+| Model / Version | Warmup | Wall Time | Throughput | Total Tok/s | Non-Pad Tok/s | Max RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| `Q4_K_M` (baseline, before FU15) | `3.6 s` | `15.1 s` | `132 items/s` | `13.9K` | `10.1K` | `2.6 GiB` |
+| `Q4_K_M` (FU15, BF16 TC dequant) | `2.8 s` | `13.1 s` | `153 items/s` | `16.1K` | `11.7K` | `2.6 GiB` |
+| **`Q4_K_M` (FU16, INT8 TC MMQ)** | **`2.5 s`** | **`12.2 s`** | **`164 items/s`** *(peak `183`)* | **`17.3K`** | **`12.6K`** | **`2.3 GiB`** |
+| `BF16` (`Qwen/Qwen3.5-4B`, FU14) | `2.6 s` | `12.1 s` | `164 items/s` | `17.3K` | `12.6K` | `5.3 GiB` |
+
+**Per-Shape Steady-State Latency (`bench_shapes.go`):**
+
+| Bucket `[B, S]` | `Q4_K_M` Baseline | `Q4_K_M` FU15 | **`Q4_K_M` FU16 (INT8 MMQ)** | Native `BF16` (FU14) | `Q4_K_M − BF16` |
+|---|---:|---:|---:|---:|---:|
+| `[524, 8]` | `274.76 ms` | `225.47 ms` | **`211.90 ms`** (`1.30×`) | `209.51 ms` | `+2.4 ms` (`+1.1%`) |
+| `[131, 32]` | `272.11 ms` | `223.11 ms` | **`209.90 ms`** (`1.30×`) | `206.89 ms` | `+3.0 ms` (`+1.4%`) |
+| `[65, 64]` | `276.70 ms` | `227.58 ms` | **`213.94 ms`** (`1.29×`) | `211.34 ms` | `+2.6 ms` (`+1.2%`) |
+| `[43, 96]` | `325.23 ms` | `278.25 ms` | **`261.50 ms`** (`1.24×`) | `262.38 ms` | **`-0.9 ms` (faster)** |
+| `[32, 128]` | `291.85 ms` | `249.40 ms` | **`233.77 ms`** (`1.25×`) | `233.27 ms` | `+0.5 ms` (`+0.2%`) |
+| `[16, 256]` | `296.07 ms` | `253.60 ms` | **`238.77 ms`** (`1.24×`) | `237.19 ms` | `+1.6 ms` (`+0.7%`) |
+
+**Numerical Parity (`-limit 5 -test_backend=xla:cuda`, 50 MS MARCO passages):** mean cosine distance **`1.97e-04`** (`cos = 0.99980`, max `8.67e-04`).
+
+*(Unit tests in `quant_mmq_test.go` and `internal/ptx/ptx_test.go` verify all 12 GGML types across `small`/`large` odd-shaped tiles, `K % 64 == 32`, `Float32`/`Float16`/`BFloat16`, bias + activations, sibling `q8QuantCache` reuse, and `QuantLinear` `Int8`/`Uint8` across both layouts, zero-points, and K-groups with CUDA Graph capture/replay under both `CGO_ENABLED=0` and `-race`.)*
+
+---
+
+## Follow-Up 17: Small-`M` / Dynamic-Shape Prefill Optimizations (Split-K + `tiny` `16×64` MMQ & Dynamic-Mode Fusion / Sync Fixes) (2026-12-03)
+
+**Motivation & Baseline:** Profiling single-sentence prefill (`-bucket=0`, `batchSize=1`, `seqLen=8..256`, avg `76` non-pad tokens) on `ggml-org/Qwen3.5-4B-GGUF:Q4_K_M` (`-limit 200 -num_embedders=2 -warmup -mmap=false`, RTX 5090) exposed two major bottlenecks:
+- Baseline `-bucket=0 -dynamic=false`: **`86 items/s`** (`23.2 s`), with `FusedQuantizedDense` taking **`12.57 ms/passage` (51% of GPU time, avg `130.9 µs/call`)** because `BM=128, BN=128` (`M > 64`) launched only `gridM=1 × gridN=20 = 20` CTAs on 170 SMs (**88% of GPU idle**), `BM=64, BN=64` launched only `40` CTAs (**76% idle**), and `M < 16` fell back to `quant_dense_ggml_dp4a_q8_1` (re-reading compressed weights `M` times).
+- Baseline `-bucket=0 -dynamic=true`: **`63 items/s`** (`31.6 s`), with Go CPU profiling revealing **41.5% of total runtime** spent in `execDynamicPadInContext → readScalarIntInContext → cuStreamSynchronize` (**144 mid-graph GPU sync stalls per passage!**). Root cause: `FuseElementwiseSubgraphs` fused scalar `Rem(Sub(c, Rem(seqLenDyn, c)), c)` into a scalar `FusedElemVM` node, destroying `hasHostScalarInt`. In addition, `ScalarBroadcastFold` skipped `OpTypeDynamicBroadcastInDim`, `FuseDecomposedNorm` rejected `sqNode` because `graph.ReduceAndKeep` attached a `DynamicDimensionSize(sqNode, axis)` consumer (`useCount == 2`), and `FuseElementwiseSubgraphs` rejected all dynamic-shape nodes.
+
+### Optimizations Implemented
+
+1. **Dynamic-Mode Sync Stall Fix & Dynamic Compile-Time Fusions (`internal/passes/{elem_vm_ops,fuse_elem_vm,scalar_broadcast_fold,fuse_norm,passes}.go`, `builder.go`, `ops_dynamic.go`, `exec_dynamic.go`, `exec_elem_vm.go`, `executable.go`):**
+   - **Preserve Host-Scalar Propagation & Expand `hostOnly`:** Excluded scalar nodes (`IsScalar()`) from `elemVMNodeOp` so `FuseElementwiseSubgraphs` never destroys `hasHostScalarInt` / `hasHostScalarBool`; extended `builder.go` `hostOnly` analysis across scalar integer arithmetic (`Add`/`Sub`/`Mul`/`Div`/`Rem`/`Max`/`Min`) and `ConvertDType` derived from `DynamicDimensionSize` + host-cached scalar constants (including `sharedConstData`), eliminating all 144 mid-graph `DynamicPad` sync stalls.
+   - **Zero-Pad `DynamicPad` Alias:** Added a zero-copy alias fast path in `execDynamicPadInContext` when all runtime pad sizes are zero.
+   - **Dynamic `ScalarBroadcastFold` & `FuseDecomposedNorm`:** Extended `ScalarBroadcastFold` to fold `OpTypeDynamicBroadcastInDim` of size-1 scalars and taught `FuseDecomposedNorm` to rewire `OpTypeDynamicDimensionSize` consumers of absorbed intermediates (e.g. `Square(x)` from `graph.ReduceAndKeep`) onto `x`, fusing all **72/72** Qwen3.5-4B DeltaNet norms in `-dynamic=true` (`FusedLayerNorm` `81 → 153/run`, eliminating 72 `ReduceSum` + 72 `Rsqrt` + 24 `Div`).
+   - **Dynamic-Shape `FusedElemVM`:** Extended `FuseElementwiseSubgraphs` to cluster dynamic-shape elementwise subgraphs (matching named dynamic axes for sibling merges and direct edges for same-rank chains, folding `DynamicBroadcastInDim` whenever inner divisor/modulo runs are static, and deriving concrete output dimensions at runtime from a `ModeFull` input slot in `executable.go` + `execFusedElemVMInContext`).
+
+2. **Split-K & `tiny` (`16×64`) INT8 Tensor Core MMQ (`kernels/gomlx/quant_mmq.cu`, `internal/ptx/quant_specs.go`, `exec_quant.go`, `graph_arena.go`):**
+   - Added `tiny` (`BM=16, BN=64`, `WARPS_M=1, WARPS_N=4`, `WM=1, WN=2`, `ldmatrix.x2` for `BlockK=16`) tile kernels across all 5 GGML families and `QuantLinear` (`M >= 2`, replacing multi-pass DP4A for `M = 2..15`).
+   - Added deterministic Split-K (`gridDim.y = split_k`, balanced `K/64` partitioning writing FP32 partials via the `float2` fast epilogue + vectorized `float4` `quant_mmq_splitk_reduce` epilogue with fused bias, all 11 activations, and `Float32`/`Float16`/`BFloat16` output) across all 12 GGML formats and `QuantLinear`.
+   - Added `chooseMMQTileAndSplitK` in `exec_quant.go`: triggers Split-K only when `baseCTAs < 0.75 * numSMs` (`totalK64 >= 8`), targeting 1 full wave (`numSMs` CTAs) with `maxSplitK = 8`, `minK64PerSplit = 4` (`256` K-elements = 1 K-quant super-block), and a `16 MiB` scratch cap (zero overhead on large-`M` batches like `-bucket=1024`/`4192`).
+   - *Tuning note:* Targeting `2 * numSMs` (`maxSplitK = 16`, `32 MiB` cap) scored `122 items/s` on `-bucket=0 -dynamic=false`; tightening to `1 * numSMs` (`baseCTAs < 0.75 * numSMs`, `maxSplitK = 8`, `16 MiB` cap) eliminated excess partial-buffer write+read traffic on wide projections (`ffn_gate+up` `N=18432`) and improved `-bucket=0 -dynamic=false` to **`126 items/s`**.
+
+### Results (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, `-limit 200 -num_embedders=2 -warmup -mmap=false`, RTX 5090)
+
+| Mode | Before | After Follow-Up 17 | Speedup |
+|---|---:|---:|---:|
+| `-bucket=0 -dynamic=false` | `86 items/s` (`23.2 s`) | **`126 items/s`** (`15.9 s`, `11.5K tok/s`) | **`1.47×` (+46.5%)** |
+| `-bucket=0 -dynamic=true` | `63 items/s` (`31.6 s`) | **`112 items/s`** (`17.9 s`, `8.5K tok/s`) | **`1.78×` (+77.8%)** |
+| `-bucket=1024 -dynamic=false` | `211 items/s` (`9.5 s`) | **`209 items/s`** (`9.6 s`, `19.7K tok/s`) | neutral |
+
+- **Op Profile (`-bucket=0 -dynamic=false`, 1 embedder):** `FusedQuantizedDense` dropped **`12.57 → 4.43 ms/passage`** (**2.84× faster**, avg `130.9 → 46.1 µs/call`).
+- **Remaining Dominant Bottleneck:** Decomposed Gated DeltaNet now accounts for **~53% of remaining GPU time** (`~8.5 ms/passage` across 389 `DotGeneral`s, 342 `Slice`s, 267 `Concatenate`s, 144 `Transpose`s, and 932 `Reshape`s in `-dynamic=false`, and `~11.5 ms/passage` plus 24 `While` loops blocking CUDA Graph capture in `-dynamic=true`). Fusing Gated DeltaNet into a single register-resident recurrent kernel (analogous to `FusedScaledDotProductAttention` / `llama.cpp`'s `gated_delta_net.cu`) is the clear next lever to surpass `yzma`'s `169 items/s` on `-bucket=0` in both static and dynamic modes.
+- **Numerical Parity (`-bucket=0 -dynamic=false` vs `xla:cuda`, `-limit 5`, 50 passages):** Mean cosine distance **`1.92e-04`** (`cos = 0.99981`, max `6.15e-04`).
+
+*(Unit tests in `quant_mmq_test.go` (`TestGGMLMMQTinyAndSplitK`, `TestQuantLinearInt8TensorCoreMMQ`) and `compile_opt_test.go` (`TestDynamicModeFusionsAndHostOnlyScalarArith`) pass under both `CGO_ENABLED=0` and `-race`.)*
+
+---
+
+## Follow-Up 18: `FusedLinearAttention` (Register-Resident Gated DeltaNet & Linear Attention Kernel) (2026-12-03)
+
+**Motivation:** After Follow-Up 17, decomposed Gated DeltaNet accounted for ~53% of remaining GPU time on `ggml-org/Qwen3.5-4B-GGUF:Q4_K_M` `-bucket=0` (`~8.5 ms/passage` across hundreds of `DotGeneral`/`Slice`/`Concatenate`/`Transpose`/`Reshape` ops in `-dynamic=false`, and `~11.5 ms/passage` plus 24 `OpTypeWhile` loops blocking CUDA Graph capture in `-dynamic=true`).
+
+### Implementation (`compute`, `gomlx`, `compute-cuda`)
+
+1. **Backend Interface & Go Reference (`compute`):** Added `OpTypeFusedLinearAttention` and `FusedOps.FusedLinearAttention(query, key, value, axesLayout, options *FusedLinearAttentionConfig)` supporting all 6 linear-attention variants (`LogDecay` scalar/channel-wise, `Beta` delta rule, `InitialState`, `UseQKL2Norm`, `QueryScale`, `TiledKVHeads`, `ReturnFinalState`, `QuantizedMatmuls`), BSHD/BHSD layouts, dynamic batch/sequence dims, all 4 float dtypes (with mixed float aux dtypes), `"go"` backend reference implementation, and 11 compliance tests in `support/backendtest`.
+2. **GoMLX Graph & `ml/layers/attention/linear` Wiring (`gomlx`):** Added `NodeTypeFusedLinearAttention` / `BackendFusedLinearAttention` / `graphbridge.FusedLinearAttention`, and wired `linear.Core` / `linear.Builder` to dispatch to `FusedLinearAttention` via `FusedOpCallerMulti` (skipping decomposed alternate VJP graph construction during inference and skipping `finalState` materialization when unused, while preserving full decomposed fallback for training/autodiff and backends without `OpTypeFusedLinearAttention`). Eliminates all `OpTypeWhile` loops in Qwen3.5-4B dynamic inference, enabling full CUDA Graph capture in `-dynamic=true` mode as well.
+3. **CUDA Register-Resident Kernels (`compute-cuda`, `kernels/gomlx/linear_attn.cu`, `exec_linear_attn.go`, `internal/ptx/{registry,linear_attn_specs}.go`):**
+   - **Specialized Zero-Barrier Register-Resident Kernels (`fused_linear_attn_reg_d{32,64,128,256}`):** Evolved in two iterations:
+     - *v1 (shared-memory double-buffered):* 4 warps (`128` threads/block, 16 `Dv` cols/block), 1 `__syncthreads()`/token, `256` CTAs on 170 SMs (`1.51` waves), runtime dtype switches inside the token loop → `91.2 µs/call` (`2.19 ms/passage`), lifting `-bucket=0 -dynamic=false` `126 → 132 items/s` and `-dynamic=true` `112 → 122 items/s`.
+     - *v2 (zero-barrier, zero-smem, vectorized):* 2 warps (`64` threads/block, 8 `Dv` cols/block, `512` CTAs = `3.01` CTAs/SM eliminating 2-wave tail effect), each 8-lane column segment owns all `Dk` elements in 4-element contiguous vector chunks (`row = g*32 + lane_in_col*4 + c`) issuing coalesced 128-bit `float4` (`F32`) / 64-bit `uint2` (`F16`/`BF16`) loads hitting L1 broadcast across warps with **zero shared memory and zero `__syncthreads()`**, hoisted dtype/mode specialization (`la_loop_gdn_fast<DK, QKV_DT, USE_NORM>`), lane-0 `expf(g)` + `beta` warp-broadcast, algebraic `inv_k` folding (`delta_scaled = (v - g*kv)*beta*inv_k` saving `Dk/8` multiplies/token), and streamed 4-element `q` loads overlapping `s_shard` FMAs → cut kernel time **2.0×** (`91.2 → 45.6 µs/call`, `2.19 → 1.07 ms/passage`, **~7.9× faster than decomposed Gated DeltaNet**).
+   - **General Fallback Kernels (`fused_linear_attn_general_{f32,f64}`):** Arbitrary `Dk` (register-resident up to `Dk <= 256`, workspace-backed for `Dk > 256`) and full `Float64` precision.
+   - Compiled into lazy-loaded `ptx.ModuleLinearAttn` (`gen_linear_attn.ptx`, `compute_75`), preloaded before CUDA Graph capture in `exec_cudagraph.go`, and integrated with `graph_arena.go` and dynamic-shape execution (`exec_dynamic.go`).
+4. **Dynamic-Shape CUDA Graph LRU Cache (`compute-cuda/exec_cudagraph.go`):**
+   - Previously `maxCachedGraphsPerLane = 16` with full-cache wipe on overflow. In `-dynamic=true` mode (173 unique sequence lengths in MS MARCO), the cache thrashed every 16 passages, destroying all graphs and re-capturing/re-instantiating continuously.
+   - Raised `maxCachedGraphsPerLane` to `256` (all cached graphs share the lane's single VRAM arena, costing zero extra VRAM) and replaced full-cache wipe with single-entry LRU eviction (`lastUsed` counter), boosting `-bucket=0 -dynamic=true` from **`132 → 151 items/s`** (surpassing static `-dynamic=false`'s `144 items/s`!).
+5. **Discarded Experiment — Raising `chooseMMQTileAndSplitK` `Tiny`/`Small` Thresholds (`M <= 32` / `M <= 128`):**
+   - Tested raising `MMQTileTiny` (`16×64`) to `M <= 32` and `MMQTileSmall` (`64×64`) to `M <= 128` to increase base CTAs and cut Split-K on `M = 65..128`. Regressed `-bucket=0 -dynamic=true` from `151 → 143 items/s` (`13.2 → 13.9 s`), confirming that `M = 65..128` is weight-bandwidth bound: splitting M into `gridM = 2` reads compressed weights twice from DRAM, whereas keeping `M <= 16 → 16×64`, `M <= 64 → 64×64`, `M > 64 → 128×128` keeps `gridM == 1` (single weight read). Reverted.
+
+### Results (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, `-limit 200 -num_embedders=2 -warmup -mmap=false`, RTX 5090)
+
+| Mode | Pre-FU17 | After FU17 | FU18 v1 (smem) | **FU18 Final (zero-barrier + LRU 256)** | Speedup vs FU17 / Pre-FU17 |
+|---|---:|---:|---:|---:|---:|
+| `-bucket=0 -dynamic=true` | `63 items/s` (`31.6 s`) | `112 items/s` (`17.9 s`) | `122 items/s` (`16.4 s`) | **`151 items/s`** (`13.2 s`, `11.6K tok/s`) | **`+34.8%` / `2.40×`** |
+| `-bucket=0 -dynamic=false` | `86 items/s` (`23.2 s`) | `126 items/s` (`15.9 s`) | `132 items/s` (`15.1 s`) | **`144 items/s`** (`13.9 s`, warmup **`310 ms`**) | **`+14.3%` / `1.67×`** |
+| `-bucket=1024 -dynamic=false` | `211 items/s` (`9.5 s`) | `209 items/s` (`9.6 s`) | `223 items/s` (`9.0 s`) | **`232 items/s`** (`8.6 s`, warmup **`636 ms`**) | **`+11.0%` / `1.10×`** |
+
+- **Op Profile (`-bucket=0 -dynamic=false`, 1 embedder):** `FusedLinearAttention` is `1.07 ms/passage` (`45.6 µs/call`, **10.8%** of steady-state GPU time, down from `~8.5 ms/passage` decomposed). Remaining GPU time is dominated by `FusedQuantizedDense` (`4.48 ms`, 45.3%) and `FusedGatedDense` + `Mul` (`2.53 ms`, 25.6%).
+- **Numerical Parity (`-bucket=0 -dynamic=false` vs `xla:cuda`, `-limit 5`, 50 passages):** Mean cosine distance **`1.9334e-04`** (`cos = 0.99981`, max `8.04e-04`).
+- **Unit & Compliance Tests:** All 11 `backendtest` `FusedLinearAttention` compliance tests, `TestFusedLinearAttentionAllDimsAndCUDAGraph`, `gomlx/ml/layers/attention/linear/...`, and `go-huggingface/models/transformer` (`TestQwen35*`) pass under both `CGO_ENABLED=0` and `-race`.
+

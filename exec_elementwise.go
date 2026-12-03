@@ -419,6 +419,42 @@ func (e *Executable) execConvertDTypeInContext(in, out *Buffer, stream driver.St
 		}
 		return e.backend.api.MemcpyDtoDAsync(outPtr, inPtr, uintptr(out.shape.ByteSize()), stream)
 	}
+
+	// Dedicated 128-bit vectorized half/float conversion kernels (zero FP64 instructions).
+	if n%8 == 0 && uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
+		var vecName string
+		switch {
+		case in.shape.DType == dtypes.BFloat16 && out.shape.DType == dtypes.Float32:
+			vecName = "convert_bf16_to_f32_vec8"
+		case in.shape.DType == dtypes.Float32 && out.shape.DType == dtypes.BFloat16:
+			vecName = "convert_f32_to_bf16_vec8"
+		case in.shape.DType == dtypes.Float16 && out.shape.DType == dtypes.Float32:
+			vecName = "convert_f16_to_f32_vec8"
+		case in.shape.DType == dtypes.Float32 && out.shape.DType == dtypes.Float16:
+			vecName = "convert_f32_to_f16_vec8"
+		case in.shape.DType == dtypes.BFloat16 && out.shape.DType == dtypes.Float16:
+			vecName = "convert_bf16_to_f16_vec8"
+		case in.shape.DType == dtypes.Float16 && out.shape.DType == dtypes.BFloat16:
+			vecName = "convert_f16_to_bf16_vec8"
+		}
+		if vecName != "" {
+			fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvert, vecName)
+			if err != nil {
+				return err
+			}
+			nVec := n / 8
+			ka := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka)
+			ka.PushUint64(uint64(inPtr))
+			ka.PushUint64(uint64(outPtr))
+			ka.PushUint64(nVec)
+			grid := ptx.Grid1D(nVec, ptx.DefaultBlockSize)
+			err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return err
+		}
+	}
+
 	srcCode, ok := ptx.DTypeCode(in.shape.DType)
 	if !ok {
 		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: ConvertDType unsupported src %s", BackendName, in.shape.DType)

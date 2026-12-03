@@ -98,6 +98,9 @@ func resolveConcreteShape(node *irNode, inBufs []*Buffer) (shapes.Shape, error) 
 		}
 		return shapeinference.FusedActivationVJP(yShape, xShape, inBufs[idx].shape, p.Cfg)
 
+	case node.opType == compute.OpTypeFusedLinearAttention:
+		return inBufs[2].shape.Clone(), nil
+
 	case node.opType == compute.OpTypeFusedDense:
 		p := node.data.(fusedDenseParams)
 		biasShape := shapes.Invalid()
@@ -314,6 +317,42 @@ func evalHostScalarIntBinary(op compute.OpType, dtype dtypes.DType, a, b int64) 
 	return convertHostScalarInt(dtype, res)
 }
 
+func evalHostScalarIntCompare(op compute.OpType, a, b int64) (bool, bool) {
+	switch op {
+	case compute.OpTypeEqual, compute.OpTypeEqualTotalOrder:
+		return a == b, true
+	case compute.OpTypeNotEqual, compute.OpTypeNotEqualTotalOrder:
+		return a != b, true
+	case compute.OpTypeLessThan, compute.OpTypeLessThanTotalOrder:
+		return a < b, true
+	case compute.OpTypeLessOrEqual, compute.OpTypeLessOrEqualTotalOrder:
+		return a <= b, true
+	case compute.OpTypeGreaterThan, compute.OpTypeGreaterThanTotalOrder:
+		return a > b, true
+	case compute.OpTypeGreaterOrEqual, compute.OpTypeGreaterOrEqualTotalOrder:
+		return a >= b, true
+	default:
+		return false, false
+	}
+}
+
+func evalHostScalarBoolBinary(op compute.OpType, a, b bool) (bool, bool) {
+	switch op {
+	case compute.OpTypeLogicalAnd:
+		return a && b, true
+	case compute.OpTypeLogicalOr:
+		return a || b, true
+	case compute.OpTypeLogicalXor:
+		return a != b, true
+	case compute.OpTypeEqual, compute.OpTypeEqualTotalOrder:
+		return a == b, true
+	case compute.OpTypeNotEqual, compute.OpTypeNotEqualTotalOrder:
+		return a != b, true
+	default:
+		return false, false
+	}
+}
+
 func (e *Executable) readScalarIntInContext(buf *Buffer, stream driver.Stream) (int, error) {
 	if buf.shape.Size() != 1 {
 		return 0, errors.Errorf("backend %q: expected scalar integer buffer, got %s", BackendName, buf.shape)
@@ -358,6 +397,9 @@ func (e *Executable) readScalarIntInContext(buf *Buffer, stream driver.Stream) (
 func (e *Executable) readScalarBoolInContext(buf *Buffer, stream driver.Stream) (bool, error) {
 	if buf.shape.Size() != 1 || buf.shape.DType != dtypes.Bool {
 		return false, errors.Errorf("backend %q: expected scalar Bool buffer, got %s", BackendName, buf.shape)
+	}
+	if buf.hasHostScalarBool {
+		return buf.hostScalarBool, nil
 	}
 	ptr, err := buf.devicePtrLocked()
 	if err != nil {
@@ -656,6 +698,17 @@ func (e *Executable) execDynamicPadInContext(node *irNode, inBufs []*Buffer, dev
 			return nil, errors.Errorf("backend %q: DynamicPad interior padding %d < 0", BackendName, interior)
 		}
 		axesCfg[i] = compute.PadAxis{Start: start, End: end, Interior: interior}
+	}
+
+	allZeroPad := true
+	for _, cfg := range axesCfg {
+		if cfg.Start != 0 || cfg.End != 0 || cfg.Interior != 0 {
+			allZeroPad = false
+			break
+		}
+	}
+	if allZeroPad {
+		return operand.aliasWithShapeOffsetLocked(operand.shape, 0, false)
 	}
 
 	outShape, err := shapeinference.Pad(operand.shape, axesCfg...)

@@ -32,6 +32,114 @@ __device__ __forceinline__ bool is_unsigned_int(uint32_t dt) {
     return dt == DT_BOOL || (dt >= DT_U8 && dt <= DT_U64);
 }
 
+// Returns true when converting src_dt -> dst_dt through FP32 is lossless (no FP64 needed).
+// Consumer RTX GPUs have 1/64x FP64 throughput, so avoiding double for all non-64-bit float/int
+// conversions gives a large speedup even on unaligned/odd-sized tensors.
+__device__ __forceinline__ bool can_use_f32_path(uint32_t src_dt, uint32_t dst_dt) {
+    auto is_small_exact_in_f32 = [](uint32_t dt) {
+        return dt == DT_BOOL || dt == DT_I8 || dt == DT_I16 ||
+               dt == DT_U8 || dt == DT_U16 ||
+               dt == DT_F16 || dt == DT_BF16 || dt == DT_F32;
+    };
+    if (is_small_exact_in_f32(src_dt) && is_small_exact_in_f32(dst_dt)) {
+        return true;
+    }
+    // Direct single-rounding casts between F32 and 32-bit integers.
+    if (src_dt == DT_F32 && (dst_dt == DT_I32 || dst_dt == DT_U32)) {
+        return true;
+    }
+    if ((src_dt == DT_I32 || src_dt == DT_U32) && dst_dt == DT_F32) {
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// Dedicated 128-bit vectorized half <-> float32 / half <-> half kernels
+// ============================================================================
+
+extern "C" __global__ void convert_bf16_to_f32_vec8(const uint4* __restrict__ src, float4* __restrict__ dst, uint64_t n_vec8) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vec8) return;
+    uint4 v = src[i];
+    const uint16_t* p = reinterpret_cast<const uint16_t*>(&v);
+    dst[2 * i + 0] = make_float4(bf16_to_f32(p[0]), bf16_to_f32(p[1]), bf16_to_f32(p[2]), bf16_to_f32(p[3]));
+    dst[2 * i + 1] = make_float4(bf16_to_f32(p[4]), bf16_to_f32(p[5]), bf16_to_f32(p[6]), bf16_to_f32(p[7]));
+}
+
+extern "C" __global__ void convert_f32_to_bf16_vec8(const float4* __restrict__ src, uint4* __restrict__ dst, uint64_t n_vec8) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vec8) return;
+    float4 a = src[2 * i + 0];
+    float4 b = src[2 * i + 1];
+    uint4 out;
+    uint16_t* p = reinterpret_cast<uint16_t*>(&out);
+    p[0] = f32_to_bf16(a.x);
+    p[1] = f32_to_bf16(a.y);
+    p[2] = f32_to_bf16(a.z);
+    p[3] = f32_to_bf16(a.w);
+    p[4] = f32_to_bf16(b.x);
+    p[5] = f32_to_bf16(b.y);
+    p[6] = f32_to_bf16(b.z);
+    p[7] = f32_to_bf16(b.w);
+    dst[i] = out;
+}
+
+extern "C" __global__ void convert_f16_to_f32_vec8(const uint4* __restrict__ src, float4* __restrict__ dst, uint64_t n_vec8) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vec8) return;
+    uint4 v = src[i];
+    const uint16_t* p = reinterpret_cast<const uint16_t*>(&v);
+    dst[2 * i + 0] = make_float4(f16_to_f32(p[0]), f16_to_f32(p[1]), f16_to_f32(p[2]), f16_to_f32(p[3]));
+    dst[2 * i + 1] = make_float4(f16_to_f32(p[4]), f16_to_f32(p[5]), f16_to_f32(p[6]), f16_to_f32(p[7]));
+}
+
+extern "C" __global__ void convert_f32_to_f16_vec8(const float4* __restrict__ src, uint4* __restrict__ dst, uint64_t n_vec8) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vec8) return;
+    float4 a = src[2 * i + 0];
+    float4 b = src[2 * i + 1];
+    uint4 out;
+    uint16_t* p = reinterpret_cast<uint16_t*>(&out);
+    p[0] = f32_to_f16(a.x);
+    p[1] = f32_to_f16(a.y);
+    p[2] = f32_to_f16(a.z);
+    p[3] = f32_to_f16(a.w);
+    p[4] = f32_to_f16(b.x);
+    p[5] = f32_to_f16(b.y);
+    p[6] = f32_to_f16(b.z);
+    p[7] = f32_to_f16(b.w);
+    dst[i] = out;
+}
+
+extern "C" __global__ void convert_bf16_to_f16_vec8(const uint4* __restrict__ src, uint4* __restrict__ dst, uint64_t n_vec8) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vec8) return;
+    uint4 v = src[i];
+    const uint16_t* sp = reinterpret_cast<const uint16_t*>(&v);
+    uint4 out;
+    uint16_t* dp = reinterpret_cast<uint16_t*>(&out);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        dp[j] = f32_to_f16(bf16_to_f32(sp[j]));
+    }
+    dst[i] = out;
+}
+
+extern "C" __global__ void convert_f16_to_bf16_vec8(const uint4* __restrict__ src, uint4* __restrict__ dst, uint64_t n_vec8) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vec8) return;
+    uint4 v = src[i];
+    const uint16_t* sp = reinterpret_cast<const uint16_t*>(&v);
+    uint4 out;
+    uint16_t* dp = reinterpret_cast<uint16_t*>(&out);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        dp[j] = f32_to_bf16(f16_to_f32(sp[j]));
+    }
+    dst[i] = out;
+}
+
 extern "C" __global__ void convert_dtype(
     const void* src,
     void* dst,
@@ -83,6 +191,36 @@ extern "C" __global__ void convert_dtype(
                 case DT_U32:  reinterpret_cast<uint32_t*>(dst)[i] = static_cast<uint32_t>(v); break;
                 case DT_U64:  reinterpret_cast<uint64_t*>(dst)[i] = static_cast<uint64_t>(v); break;
             }
+        }
+        return;
+    }
+
+    // Fast FP32 path avoiding 1/64x FP64 throughput on consumer GPUs.
+    if (can_use_f32_path(src_dt, dst_dt)) {
+        float v = 0.0f;
+        switch (src_dt) {
+            case DT_BOOL: v = reinterpret_cast<const uint8_t*>(src)[i] != 0 ? 1.0f : 0.0f; break;
+            case DT_I8:   v = static_cast<float>(reinterpret_cast<const int8_t*>(src)[i]); break;
+            case DT_I16:  v = static_cast<float>(reinterpret_cast<const int16_t*>(src)[i]); break;
+            case DT_I32:  v = static_cast<float>(reinterpret_cast<const int32_t*>(src)[i]); break;
+            case DT_U8:   v = static_cast<float>(reinterpret_cast<const uint8_t*>(src)[i]); break;
+            case DT_U16:  v = static_cast<float>(reinterpret_cast<const uint16_t*>(src)[i]); break;
+            case DT_U32:  v = static_cast<float>(reinterpret_cast<const uint32_t*>(src)[i]); break;
+            case DT_F16:  v = f16_to_f32(reinterpret_cast<const uint16_t*>(src)[i]); break;
+            case DT_BF16: v = bf16_to_f32(reinterpret_cast<const uint16_t*>(src)[i]); break;
+            case DT_F32:  v = reinterpret_cast<const float*>(src)[i]; break;
+        }
+        switch (dst_dt) {
+            case DT_BOOL: reinterpret_cast<uint8_t*>(dst)[i] = (v != 0.0f) ? 1 : 0; break;
+            case DT_I8:   reinterpret_cast<int8_t*>(dst)[i] = static_cast<int8_t>(v); break;
+            case DT_I16:  reinterpret_cast<int16_t*>(dst)[i] = static_cast<int16_t>(v); break;
+            case DT_I32:  reinterpret_cast<int32_t*>(dst)[i] = static_cast<int32_t>(v); break;
+            case DT_U8:   reinterpret_cast<uint8_t*>(dst)[i] = static_cast<uint8_t>(v); break;
+            case DT_U16:  reinterpret_cast<uint16_t*>(dst)[i] = static_cast<uint16_t>(v); break;
+            case DT_U32:  reinterpret_cast<uint32_t*>(dst)[i] = static_cast<uint32_t>(v); break;
+            case DT_F16:  reinterpret_cast<uint16_t*>(dst)[i] = f32_to_f16(v); break;
+            case DT_BF16: reinterpret_cast<uint16_t*>(dst)[i] = f32_to_bf16(v); break;
+            case DT_F32:  reinterpret_cast<float*>(dst)[i] = v; break;
         }
         return;
     }

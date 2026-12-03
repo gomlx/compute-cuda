@@ -16,6 +16,8 @@ type dynamicDimSizeParams struct {
 	axis int
 }
 
+func (p dynamicDimSizeParams) GetAxis() int { return p.axis }
+
 type dynamicReshapeParams struct {
 	specs []compute.DynamicDimensionSpec
 }
@@ -24,6 +26,8 @@ type dynamicBroadcastInDimParams struct {
 	broadcastAxes []int
 	specs         []compute.DynamicDimensionSpec
 }
+
+func (p dynamicBroadcastInDimParams) GetBroadcastAxes() []int { return p.broadcastAxes }
 
 type dynamicIotaParams struct {
 	iotaAxis int

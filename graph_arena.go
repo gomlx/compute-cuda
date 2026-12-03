@@ -7,6 +7,7 @@ import (
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute-cuda/internal/driver"
+	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
 )
 
@@ -267,11 +268,16 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		// Estimate op-internal scratch peaks for ops that allocate temporary buffers.
 		var scratch uintptr
 		if spec, ok := cf.fusedGatedDense[step]; ok {
-			// Double-width [M, 2*halfDim] merged GEMM output.
+			// Double-width [M, 2*halfDim] merged GEMM output (+ GGML dequant/BF16-cast scratch).
 			scratch = nodeBytes[step] * 2
-			_ = spec
+			if spec.IsGGML {
+				scratch += alignUp256(uintptr(2*spec.HalfDim*spec.InDim) * 4)
+				if len(node.inputs) > 0 {
+					scratch += alignUp256(resolveBytes(node.inputs[0].shape))
+				}
+			}
 		} else if spec, ok := cf.fusedMultiDense[step]; ok {
-			// Merged [M, totalOut] GEMM output + split outputs.
+			// Merged [M, totalOut] GEMM output + split outputs (+ GGML dequant/BF16-cast scratch).
 			var sumOut uintptr
 			for _, id := range spec.MemberIDs {
 				b := resolveBytes(cf.nodes[id].shape)
@@ -280,6 +286,12 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 			}
 			live += sumOut - nodeBytes[step]
 			scratch = sumOut
+			if spec.IsGGML {
+				scratch += alignUp256(uintptr(spec.TotalOut*spec.InDim) * 4)
+				if len(node.inputs) > 0 {
+					scratch += alignUp256(resolveBytes(node.inputs[0].shape))
+				}
+			}
 		} else if spec, ok := cf.fusedElemVM[step]; ok {
 			var sumOut uintptr
 			for _, id := range spec.OutIDs {
@@ -326,15 +338,37 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 			}
 			live += sumOut - nodeBytes[step]
 		} else if node.opType == compute.OpTypeFusedQuantizedDense && len(node.inputs) >= 2 {
-			// BF16/FP32 dequantized weight scratch [N, K] + optional BF16 x cast.
+			// BF16/FP32 dequantized weight scratch [N, K] + Split-K partial buffer (up to 32 MiB) + x aux.
 			wShape := node.inputs[1].shape
 			if wShape.Rank() == 2 && !wShape.IsDynamic() {
 				// Worst-case 4x expansion from Q4 to BF16/F32.
 				scratch = alignUp256(uintptr(wShape.ByteSize()) * 4)
 			}
+			splitKPeak := min(alignUp256(nodeBytes[step]*32), uintptr(32<<20))
+			if splitKPeak > scratch {
+				scratch = splitKPeak
+			}
 		} else if node.opType == compute.OpTypeFusedScaledDotProductAttention {
 			// BHSD transposes + attention scores (capped at 64 MiB in hybrid SDPA).
 			scratch = nodeBytes[step]*4 + (4 << 20)
+		} else if node.opType == compute.OpTypeFusedLinearAttention {
+			// Optional Dk > 256 temporary state workspace when ReturnFinalState == false.
+			if p, ok := node.data.(fusedLinearAttentionParams); ok && !p.returnFinalState && len(node.inputs) >= 3 {
+				vShape := node.inputs[2].shape
+				qShape := node.inputs[0].shape
+				if qShape.Rank() == 4 && vShape.Rank() == 4 && qShape.Dimensions[3] > 256 {
+					stateDT := dtypes.Float32
+					if qShape.DType == dtypes.Float64 {
+						stateDT = dtypes.Float64
+					}
+					headsAxis := p.axesLayout.HeadsAxis()
+					bDim := vShape.Dimensions[0]
+					if bDim == shapes.DynamicDim {
+						bDim = 1
+					}
+					scratch = alignUp256(uintptr(bDim*vShape.Dimensions[headsAxis]*qShape.Dimensions[3]*vShape.Dimensions[3]) * uintptr(stateDT.Size()))
+				}
+			}
 		}
 		if scratch > maxScratch {
 			maxScratch = scratch

@@ -35,14 +35,14 @@ func (*ScalarBroadcastFold) Apply(g *Graph, state *State) bool {
 			continue
 		}
 		for i, in := range node.Inputs {
-			if in.OpType != compute.OpTypeBroadcastInDim || len(in.Inputs) != 1 {
+			if (in.OpType != compute.OpTypeBroadcastInDim && in.OpType != compute.OpTypeDynamicBroadcastInDim) || len(in.Inputs) < 1 {
 				continue
 			}
 			src := in.Inputs[0]
 			if !src.Shape.IsDynamic() && src.Shape.Size() == 1 && src.Shape.DType == dt {
 				// Avoid folding both inputs to scalars (would shrink output shape).
 				other := node.Inputs[1-i]
-				if other.Shape.Equal(node.Shape) {
+				if ShapesMatchForBinaryFusion(other.Shape, node.Shape) {
 					node.Inputs[i] = src
 					modified = true
 				}

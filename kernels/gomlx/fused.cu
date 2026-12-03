@@ -965,13 +965,16 @@ __device__ void layernorm_fwd_impl(
         }
         sdata[tid] = var_sum;
         block_sum_256(sdata, tid);
-        Acc inv_std = rsqrt(sdata[0] * inv_n + eps_acc);
+        // is_rms: 0 = LayerNorm (mean + var*inv_n), 1 = RMSNorm (sq*inv_n), 2 = L2Norm (sq without inv_n).
+        // has_gamma: 0 = none, 1 = per-channel gamma[c] + gamma_offset, 2 = scalar scale gamma_offset.
+        Acc inv_std = rsqrt(((is_rms == 2U) ? sdata[0] : (sdata[0] * inv_n)) + eps_acc);
+        if (has_gamma == 2U) inv_std *= g_off;
 
         for (uint64_t c = tid; c < norm_size; c += 256) {
             Acc xv = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c);
             if (residual_mode == 1U) xv += load_norm_val<T, Acc, IsF16, IsBF16>(residual, base + c);
             Acc v = (xv - mean) * inv_std;
-            if (has_gamma) v *= (load_norm_val<T, Acc, IsF16, IsBF16>(gamma, c) + g_off);
+            if (has_gamma == 1U) v *= (load_norm_val<T, Acc, IsF16, IsBF16>(gamma, c) + g_off);
             if (has_beta) v += load_norm_val<T, Acc, IsF16, IsBF16>(beta, c);
             if (residual_mode == 2U) v += load_norm_val<T, Acc, IsF16, IsBF16>(residual, base + c);
             store_norm_val<T, Acc, IsF16, IsBF16>(out, base + c, v);
@@ -1094,19 +1097,21 @@ __device__ void layernorm_fwd_warp_vec_impl(
                 }
             }
         }
-        float inv_std = rsqrtf(warp_reduce_sum_f32(sq_sum) * inv_n + eps_f);
+        float total_sq = warp_reduce_sum_f32(sq_sum);
+        float inv_std = rsqrtf(((is_rms == 2U) ? total_sq : (total_sq * inv_n)) + eps_f);
+        if (has_gamma == 2U) inv_std *= g_off;
 
         int r_idx = 0;
         for (uint64_t c = lane; c < n_vecs; c += 32ULL) {
             float gv[8], bv[8], rv[8];
-            if (has_gamma) ln_load_vec<Mode>(gamma, c, gv);
+            if (has_gamma == 1U) ln_load_vec<Mode>(gamma, c, gv);
             if (has_beta) ln_load_vec<Mode>(beta, c, bv);
             if (residual_mode == 2U) ln_load_vec<Mode>(residual, base + c, rv);
             float ov[8];
             #pragma unroll
             for (int k = 0; k < VEC; ++k) {
                 float v = reg[r_idx][k] * inv_std;
-                if (has_gamma) v *= (gv[k] + g_off);
+                if (has_gamma == 1U) v *= (gv[k] + g_off);
                 if (has_beta) v += bv[k];
                 if (residual_mode == 2U) v += rv[k];
                 ov[k] = v;
@@ -1190,7 +1195,11 @@ __device__ void layernorm_fwd_block_vec_impl(
         if (warp_id == 0) {
             float total = (lane < num_warps) ? s_warp[lane] : 0.0f;
             total = warp_reduce_sum_f32(total);
-            if (lane == 0) s_warp[0] = rsqrtf(total * inv_n + eps_f);
+            if (lane == 0) {
+                float inv_std_v = rsqrtf(((is_rms == 2U) ? total : (total * inv_n)) + eps_f);
+                if (has_gamma == 2U) inv_std_v *= g_off;
+                s_warp[0] = inv_std_v;
+            }
         }
         __syncthreads();
         float inv_std = s_warp[0];
@@ -1198,14 +1207,14 @@ __device__ void layernorm_fwd_block_vec_impl(
         int r_idx = 0;
         for (uint64_t c = tid; c < n_vecs; c += blockDim.x) {
             float gv[8], bv[8], rv[8];
-            if (has_gamma) ln_load_vec<Mode>(gamma, c, gv);
+            if (has_gamma == 1U) ln_load_vec<Mode>(gamma, c, gv);
             if (has_beta) ln_load_vec<Mode>(beta, c, bv);
             if (residual_mode == 2U) ln_load_vec<Mode>(residual, base + c, rv);
             float ov[8];
             #pragma unroll
             for (int k = 0; k < VEC; ++k) {
                 float v = reg[r_idx][k] * inv_std;
-                if (has_gamma) v *= (gv[k] + g_off);
+                if (has_gamma == 1U) v *= (gv[k] + g_off);
                 if (has_beta) v += bv[k];
                 if (residual_mode == 2U) v += rv[k];
                 ov[k] = v;
@@ -3063,6 +3072,47 @@ extern "C" __global__ void fused_glu_act_vec8_bf16(
     glu_act_vec8_half_impl<false>(in, out, num_rows, half_dim, act);
 }
 
+// Vectorized 128-bit BF16-in -> Float32-out GLU activation (halves merged GEMM intermediate VRAM traffic).
+extern "C" __global__ void fused_glu_act_bf16_to_f32_vec8(
+    const uint16_t* __restrict__ in, float* __restrict__ out,
+    uint64_t num_rows, uint64_t half_dim, uint32_t act
+) {
+    const uint64_t half_vecs = half_dim >> 3;
+    const uint64_t total_vecs = num_rows * half_vecs;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    const uint64_t row_stride = half_dim * 2ULL;
+
+    for (; idx < total_vecs; idx += stride) {
+        const uint64_t row = idx / half_vecs;
+        const uint64_t v = idx % half_vecs;
+        const uint64_t base = row * row_stride + (v << 3);
+        const uint4 gv = *reinterpret_cast<const uint4*>(in + base);
+        const uint4 uv = *reinterpret_cast<const uint4*>(in + base + half_dim);
+        float gf[8], uf[8], of[8];
+        unpack_bf16x8(gv, gf);
+        unpack_bf16x8(uv, uf);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float g = gf[k];
+            float a;
+            if (act == ACT_SILU) {
+                a = g / (1.0f + expf(-g));
+            } else if (act == ACT_GELU) {
+                a = 0.5f * g * (1.0f + erff(g * INV_SQRT_2_F32));
+            } else if (act == ACT_RELU) {
+                a = (g > 0.0f) ? g : 0.0f;
+            } else {
+                a = apply_act_f32(g, act);
+            }
+            of[k] = a * uf[k];
+        }
+        float4* out4 = reinterpret_cast<float4*>(out);
+        out4[idx * 2ULL]     = make_float4(of[0], of[1], of[2], of[3]);
+        out4[idx * 2ULL + 1] = make_float4(of[4], of[5], of[6], of[7]);
+    }
+}
+
 struct SplitMultiSpec {
     uint64_t out_ptrs[4];
     uint64_t bias_ptrs[4];
@@ -3087,6 +3137,32 @@ extern "C" __global__ void fused_split_multi_nobias_b16(const uint4* __restrict_
             if (col < spec.offsets[k] + spec.dims[k]) {
                 uint64_t local_col = col - spec.offsets[k];
                 reinterpret_cast<uint4*>(spec.out_ptrs[k])[row * spec.dims[k] + local_col] = v;
+                break;
+            }
+        }
+    }
+}
+
+// 128-bit BF16-in -> Float32-out column split for bias-free GGML sibling projections
+// (offsets/dims/total_out are in 8-element uint4 BF16 vector units).
+extern "C" __global__ void fused_split_multi_bf16_to_f32_vec8(const uint4* __restrict__ merged, SplitMultiSpec spec) {
+    const uint64_t total = spec.num_rows * spec.total_out;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (; idx < total; idx += stride) {
+        const uint64_t row = idx / spec.total_out;
+        const uint64_t col = idx % spec.total_out;
+        float vals[8];
+        unpack_bf16x8(merged[idx], vals);
+        const float4 f0 = make_float4(vals[0], vals[1], vals[2], vals[3]);
+        const float4 f1 = make_float4(vals[4], vals[5], vals[6], vals[7]);
+        for (uint32_t k = 0; k < spec.count; ++k) {
+            if (col < spec.offsets[k] + spec.dims[k]) {
+                const uint64_t local_col = col - spec.offsets[k];
+                const uint64_t dst_vec = (row * spec.dims[k] + local_col) * 2ULL;
+                float4* dst4 = reinterpret_cast<float4*>(spec.out_ptrs[k]);
+                dst4[dst_vec]     = f0;
+                dst4[dst_vec + 1] = f1;
                 break;
             }
         }

@@ -453,7 +453,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 
 	isTrailing, perm, invPerm := layerNormAxisPlan(xBuf.shape.Rank(), p.Axes)
 	// Fast zero-transpose direct split-S FP32 kernel for contiguous middle axes (e.g., NHWC spatial axes=[1,2]).
-	if !isTrailing && (out.shape.DType == dtypes.Float32 || out.shape.DType == dtypes.Float16 || out.shape.DType == dtypes.BFloat16) {
+	if !isTrailing && !p.IsL2Norm && !p.HasOutputScale && (out.shape.DType == dtypes.Float32 || out.shape.DType == dtypes.Float16 || out.shape.DType == dtypes.BFloat16) {
 		if midOuter, midNorm, midInner, ok := layerNormMidAxes(xBuf.shape.Dimensions, p.Axes); ok {
 			inPtr, err := xBuf.devicePtrLocked()
 			if err != nil {
@@ -661,8 +661,15 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	}
 
 	var isRMS uint32
-	if p.IsRMSNorm {
+	if p.IsL2Norm {
+		isRMS = 2
+	} else if p.IsRMSNorm {
 		isRMS = 1
+	}
+	gammaOffset := p.GammaOffset
+	if p.HasOutputScale && hasGamma == 0 {
+		hasGamma = 2
+		gammaOffset = p.OutputScale
 	}
 
 	// Fast 128-bit vectorized register-cached paths for F32 (4 elems/vec) and F16/BF16 (8 elems/vec).
@@ -674,7 +681,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 		vecElems = 8
 	}
 	aligned := uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 &&
-		(hasGamma == 0 || uint64(gammaPtr)%16 == 0) &&
+		(hasGamma != 1 || uint64(gammaPtr)%16 == 0) &&
 		(hasBeta == 0 || uint64(betaPtr)%16 == 0) &&
 		(p.ResidualMode == layerNormResidualNone || uint64(resPtr)%16 == 0)
 	if vecElems > 0 && aligned && normSize > 0 && normSize%vecElems == 0 {
@@ -710,7 +717,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			ka.PushUint64(outer)
 			ka.PushUint64(nVecs)
 			ka.PushFloat64(p.Epsilon)
-			ka.PushFloat64(p.GammaOffset)
+			ka.PushFloat64(gammaOffset)
 			ka.PushUint32(hasGamma)
 			ka.PushUint32(hasBeta)
 			ka.PushUint32(isRMS)
@@ -749,7 +756,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	ka.PushUint64(outer)
 	ka.PushUint64(normSize)
 	ka.PushFloat64(p.Epsilon)
-	ka.PushFloat64(p.GammaOffset)
+	ka.PushFloat64(gammaOffset)
 	ka.PushUint32(hasGamma)
 	ka.PushUint32(hasBeta)
 	ka.PushUint32(isRMS)

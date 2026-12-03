@@ -232,32 +232,64 @@ struct PadSpec {
     uint32_t _pad;
 };
 
+__device__ __forceinline__ bool decode_pad_offset(uint64_t idx, uint64_t n, const PadSpec& spec, uint64_t& in_off) {
+    in_off = 0ULL;
+    if (n <= 0xFFFFFFFFULL) {
+        uint32_t rem = static_cast<uint32_t>(idx);
+        for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {
+            uint32_t dim = static_cast<uint32_t>(spec.out_dims[d]);
+            uint32_t coord = rem % dim;
+            rem /= dim;
+            int64_t shifted = static_cast<int64_t>(coord) - spec.start[d];
+            if (shifted < 0) return false;
+            uint64_t step = spec.interior_step[d];
+            uint64_t ic;
+            if (step == 1ULL) {
+                ic = static_cast<uint64_t>(shifted);
+            } else {
+                uint64_t ushifted = static_cast<uint64_t>(shifted);
+                if ((ushifted % step) != 0ULL) return false;
+                ic = ushifted / step;
+            }
+            if (ic >= spec.in_dims[d]) return false;
+            in_off += ic * spec.in_strides[d];
+        }
+        return true;
+    }
+    uint64_t rem = idx;
+    for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {
+        uint64_t dim = spec.out_dims[d];
+        int64_t coord = static_cast<int64_t>(rem % dim);
+        rem /= dim;
+        int64_t shifted = coord - spec.start[d];
+        if (shifted < 0) return false;
+        uint64_t step = spec.interior_step[d];
+        uint64_t ic;
+        if (step == 1ULL) {
+            ic = static_cast<uint64_t>(shifted);
+        } else {
+            uint64_t ushifted = static_cast<uint64_t>(shifted);
+            if ((ushifted % step) != 0ULL) return false;
+            ic = ushifted / step;
+        }
+        if (ic >= spec.in_dims[d]) return false;
+        in_off += ic * spec.in_strides[d];
+    }
+    return true;
+}
+
 #define DEFINE_PAD_KERNEL(BYTES, T)                                                                              \
     extern "C" __global__ void pad_b##BYTES(                                                                     \
-        const T* in, const T* fill_ptr, T* out, uint64_t n, PadSpec spec) {                                      \
+        const T* __restrict__ in, const T* __restrict__ fill_ptr, T* __restrict__ out, uint64_t n, PadSpec spec  \
+    ) {                                                                                                          \
         uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                             \
         if (idx >= n) return;                                                                                    \
-        uint64_t rem = idx;                                                                                      \
-        uint64_t in_off = 0;                                                                                     \
-        bool inside = true;                                                                                      \
-        for (int d = static_cast<int>(spec.rank) - 1; d >= 0; --d) {                                             \
-            uint64_t dim = spec.out_dims[d];                                                                     \
-            int64_t coord = static_cast<int64_t>(rem % dim);                                                     \
-            rem /= dim;                                                                                          \
-            int64_t shifted = coord - spec.start[d];                                                             \
-            int64_t step = static_cast<int64_t>(spec.interior_step[d]);                                          \
-            if (shifted < 0 || (shifted % step) != 0) {                                                          \
-                inside = false;                                                                                  \
-                break;                                                                                           \
-            }                                                                                                    \
-            uint64_t ic = static_cast<uint64_t>(shifted / step);                                                 \
-            if (ic >= spec.in_dims[d]) {                                                                         \
-                inside = false;                                                                                  \
-                break;                                                                                           \
-            }                                                                                                    \
-            in_off += ic * spec.in_strides[d];                                                                   \
+        uint64_t in_off;                                                                                         \
+        if (decode_pad_offset(idx, n, spec, in_off)) {                                                           \
+            out[idx] = in[in_off];                                                                               \
+        } else {                                                                                                 \
+            out[idx] = fill_ptr[0];                                                                              \
         }                                                                                                        \
-        out[idx] = inside ? in[in_off] : fill_ptr[0];                                                            \
     }
 
 DEFINE_PAD_KERNEL(1, uint8_t)
@@ -265,6 +297,57 @@ DEFINE_PAD_KERNEL(2, uint16_t)
 DEFINE_PAD_KERNEL(4, uint32_t)
 DEFINE_PAD_KERNEL(8, uint64_t)
 DEFINE_PAD_KERNEL(16, double2)
+
+// 128-bit vectorized Pad kernels when the innermost unpadded contiguous axis is 16-byte aligned.
+extern "C" __global__ void pad_vec16_b1(const uint4* __restrict__ in, const uint8_t* __restrict__ fill_ptr, uint4* __restrict__ out, uint64_t n, PadSpec spec) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    uint64_t in_off;
+    if (decode_pad_offset(idx, n, spec, in_off)) {
+        out[idx] = in[in_off];
+    } else {
+        uint32_t v = static_cast<uint32_t>(fill_ptr[0]);
+        uint32_t p = v | (v << 8) | (v << 16) | (v << 24);
+        out[idx] = make_uint4(p, p, p, p);
+    }
+}
+
+extern "C" __global__ void pad_vec16_b2(const uint4* __restrict__ in, const uint16_t* __restrict__ fill_ptr, uint4* __restrict__ out, uint64_t n, PadSpec spec) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    uint64_t in_off;
+    if (decode_pad_offset(idx, n, spec, in_off)) {
+        out[idx] = in[in_off];
+    } else {
+        uint32_t v = static_cast<uint32_t>(fill_ptr[0]);
+        uint32_t p = v | (v << 16);
+        out[idx] = make_uint4(p, p, p, p);
+    }
+}
+
+extern "C" __global__ void pad_vec16_b4(const uint4* __restrict__ in, const uint32_t* __restrict__ fill_ptr, uint4* __restrict__ out, uint64_t n, PadSpec spec) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    uint64_t in_off;
+    if (decode_pad_offset(idx, n, spec, in_off)) {
+        out[idx] = in[in_off];
+    } else {
+        uint32_t p = fill_ptr[0];
+        out[idx] = make_uint4(p, p, p, p);
+    }
+}
+
+extern "C" __global__ void pad_vec16_b8(const uint4* __restrict__ in, const uint2* __restrict__ fill_ptr, uint4* __restrict__ out, uint64_t n, PadSpec spec) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    uint64_t in_off;
+    if (decode_pad_offset(idx, n, spec, in_off)) {
+        out[idx] = in[in_off];
+    } else {
+        uint2 p = fill_ptr[0];
+        out[idx] = make_uint4(p.x, p.y, p.x, p.y);
+    }
+}
 
 // ============================================================================
 // 3. Iota
@@ -361,6 +444,32 @@ DEFINE_GATHER_KERNEL(2, uint16_t)
 DEFINE_GATHER_KERNEL(4, uint32_t)
 DEFINE_GATHER_KERNEL(8, uint64_t)
 DEFINE_GATHER_KERNEL(16, double2)
+
+// Fast contiguous axis-0 Gather: single scalar index selecting a contiguous slice of elements
+// along axis 0 with zero coordinate division/modulo and 16/8/4/2/1-byte coalesced transfers.
+#define DEFINE_GATHER_AXIS0_KERNEL(BYTES, T)                                                                     \
+    extern "C" __global__ void gather_axis0_b##BYTES(                                                            \
+        const T* __restrict__ operand,                                                                           \
+        const void* __restrict__ start_index,                                                                    \
+        T* __restrict__ out,                                                                                     \
+        uint64_t n,                                                                                              \
+        uint64_t slice_stride,                                                                                   \
+        int64_t max_start,                                                                                       \
+        uint32_t idx_dt                                                                                          \
+    ) {                                                                                                          \
+        uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                               \
+        if (i >= n) return;                                                                                      \
+        int64_t raw = load_index_at(start_index, 0, idx_dt);                                                     \
+        if (raw < 0) raw = 0;                                                                                    \
+        if (raw > max_start) raw = max_start;                                                                    \
+        out[i] = operand[static_cast<uint64_t>(raw) * slice_stride + i];                                         \
+    }
+
+DEFINE_GATHER_AXIS0_KERNEL(1, uint8_t)
+DEFINE_GATHER_AXIS0_KERNEL(2, uint16_t)
+DEFINE_GATHER_AXIS0_KERNEL(4, uint32_t)
+DEFINE_GATHER_AXIS0_KERNEL(8, uint64_t)
+DEFINE_GATHER_AXIS0_KERNEL(16, double2)
 
 // ============================================================================
 // 5. Scatter (Sum / Max / Min with full atomic safety across all dtypes)
@@ -621,6 +730,33 @@ DEFINE_DYNSLICE_KERNELS(2, uint16_t)
 DEFINE_DYNSLICE_KERNELS(4, uint32_t)
 DEFINE_DYNSLICE_KERNELS(8, uint64_t)
 DEFINE_DYNSLICE_KERNELS(16, double2)
+
+// Fast contiguous axis-0 DynamicUpdateSlice: when update.Dims[1:] == operand.Dims[1:],
+// every trailing axis clamps to start 0, so the update writes a single contiguous region
+// at offset clamp(start0, 0, max_start) * slice_stride with 16/8/4/2/1-byte transfers.
+#define DEFINE_DYN_UPDATE_SLICE_AXIS0(BYTES, T)                                                                  \
+    extern "C" __global__ void dynamic_update_slice_axis0_b##BYTES(                                              \
+        T* __restrict__ out,                                                                                     \
+        const T* __restrict__ update,                                                                            \
+        const void* __restrict__ start0_ptr,                                                                     \
+        uint64_t n,                                                                                              \
+        uint64_t slice_stride,                                                                                   \
+        int64_t max_start,                                                                                       \
+        uint32_t idx_dt                                                                                          \
+    ) {                                                                                                          \
+        uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                               \
+        if (i >= n) return;                                                                                      \
+        int64_t raw = load_index_at(start0_ptr, 0, idx_dt);                                                      \
+        if (raw < 0) raw = 0;                                                                                    \
+        if (raw > max_start) raw = max_start;                                                                    \
+        out[static_cast<uint64_t>(raw) * slice_stride + i] = update[i];                                          \
+    }
+
+DEFINE_DYN_UPDATE_SLICE_AXIS0(1, uint8_t)
+DEFINE_DYN_UPDATE_SLICE_AXIS0(2, uint16_t)
+DEFINE_DYN_UPDATE_SLICE_AXIS0(4, uint32_t)
+DEFINE_DYN_UPDATE_SLICE_AXIS0(8, uint64_t)
+DEFINE_DYN_UPDATE_SLICE_AXIS0(16, double2)
 
 // ============================================================================
 // 7. Inline Int64 Write (sync-free DynamicShape / DynamicDimensionSize)

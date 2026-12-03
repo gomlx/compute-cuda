@@ -606,6 +606,96 @@ func (e *Executable) execPadInContext(node *irNode, in, fill, out *Buffer, strea
 	return e.execPadWithConfigInContext(in, fill, out, node.data.(padParams).axesConfig, stream)
 }
 
+func padVec16KernelName(elemBytes int) (string, bool) {
+	switch elemBytes {
+	case 1:
+		return "pad_vec16_b1", true
+	case 2:
+		return "pad_vec16_b2", true
+	case 4:
+		return "pad_vec16_b4", true
+	case 8:
+		return "pad_vec16_b8", true
+	default:
+		return "", false
+	}
+}
+
+// collapseAndVectorizePadSpec merges adjacent unpadded contiguous axes, drops trivial unpadded
+// size-1 axes, and widens the innermost unpadded contiguous axis to 16-byte uint4 transfers
+// whenever pointer alignment and stride divisibility allow.
+func collapseAndVectorizePadSpec(
+	spec ptx.PadSpec,
+	n uint64,
+	elemBytes int,
+	inPtr, outPtr driver.DevicePtr,
+	inZeroSize bool,
+) (ptx.PadSpec, uint64, bool) {
+	var out ptx.PadSpec
+	isUnpadded := func(s ptx.PadSpec, d int) bool {
+		return s.Start[d] == 0 && s.InteriorStep[d] == 1 && s.InDims[d] == s.OutDims[d]
+	}
+
+	rank := 0
+	for d := range int(spec.Rank) {
+		unp := isUnpadded(spec, d)
+		if unp && spec.OutDims[d] == 1 {
+			continue
+		}
+		if rank > 0 && unp && isUnpadded(out, rank-1) && out.InStrides[rank-1] == spec.OutDims[d]*spec.InStrides[d] {
+			out.OutDims[rank-1] *= spec.OutDims[d]
+			out.InDims[rank-1] *= spec.InDims[d]
+			out.InStrides[rank-1] = spec.InStrides[d]
+			continue
+		}
+		out.OutDims[rank] = spec.OutDims[d]
+		out.InDims[rank] = spec.InDims[d]
+		out.InStrides[rank] = spec.InStrides[d]
+		out.Start[rank] = spec.Start[d]
+		out.InteriorStep[rank] = spec.InteriorStep[d]
+		rank++
+	}
+	if rank == 0 {
+		out.Rank = 1
+		out.OutDims[0] = 1
+		out.InDims[0] = 1
+		out.InStrides[0] = 1
+		out.Start[0] = 0
+		out.InteriorStep[0] = 1
+		return out, n, false
+	}
+	out.Rank = uint32(rank)
+
+	// Widen innermost unpadded contiguous axis to 16 bytes (uint4) for 1/2/4/8-byte dtypes.
+	last := rank - 1
+	if !inZeroSize && elemBytes < 16 && 16%elemBytes == 0 &&
+		isUnpadded(out, last) && out.InStrides[last] == 1 &&
+		uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
+		vec := uint64(16 / elemBytes)
+		if out.OutDims[last]%vec == 0 && n%vec == 0 {
+			divisible := true
+			for d := range last {
+				if out.InStrides[d]%vec != 0 {
+					divisible = false
+					break
+				}
+			}
+			if divisible {
+				out.OutDims[last] /= vec
+				out.InDims[last] /= vec
+				for d := range last {
+					out.InStrides[d] /= vec
+				}
+				if out.OutDims[last] == 1 && rank > 1 {
+					out.Rank = uint32(rank - 1)
+				}
+				return out, n / vec, true
+			}
+		}
+	}
+	return out, n, false
+}
+
 func (e *Executable) execPadWithConfigInContext(in, fill, out *Buffer, axesCfg []compute.PadAxis, stream driver.Stream) error {
 	n := uint64(out.shape.Size())
 	if n == 0 {
@@ -647,7 +737,14 @@ func (e *Executable) execPadWithConfigInContext(in, fill, out *Buffer, axesCfg [
 	}
 
 	elemBytes := out.shape.DType.Size()
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, padKernelName(elemBytes))
+	spec, n, useVec16 := collapseAndVectorizePadSpec(spec, n, elemBytes, inPtr, outPtr, in.shape.IsZeroSize())
+	kname := padKernelName(elemBytes)
+	if useVec16 {
+		if vk, ok := padVec16KernelName(elemBytes); ok {
+			kname = vk
+		}
+	}
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, kname)
 	if err != nil {
 		return err
 	}
@@ -703,6 +800,71 @@ func (e *Executable) execIotaAxisInContext(axis int, out *Buffer, stream driver.
 	return err
 }
 
+// isContiguousAxis0Gather reports whether a Gather op extracts a single contiguous slice along
+// operand axis 0 using a single scalar (or 1-element) index, returning the inner element stride
+// per axis-0 step, the maximum clamped start index (dim0 - sliceSizes[0]), and ok=true.
+func isContiguousAxis0Gather(p gatherParams, opShape, idxShape, outShape shapes.Shape) (sliceStride uint64, maxStart int64, ok bool) {
+	opRank := opShape.Rank()
+	if opRank < 1 || idxShape.Size() != 1 || outShape.IsZeroSize() {
+		return 0, 0, false
+	}
+	if len(p.startIndexMap) != 1 || p.startIndexMap[0] != 0 {
+		return 0, 0, false
+	}
+	var collapsedAxis0 bool
+	switch len(p.collapsedSliceAxes) {
+	case 0:
+		collapsedAxis0 = false
+	case 1:
+		if p.collapsedSliceAxes[0] != 0 {
+			return 0, 0, false
+		}
+		collapsedAxis0 = true
+	default:
+		return 0, 0, false
+	}
+	if len(p.sliceSizes) != opRank {
+		return 0, 0, false
+	}
+	ss0 := p.sliceSizes[0]
+	if ss0 == shapes.DynamicDim {
+		ss0 = opShape.Dimensions[0]
+	}
+	if ss0 <= 0 || ss0 > opShape.Dimensions[0] {
+		return 0, 0, false
+	}
+	if collapsedAxis0 && ss0 != 1 {
+		return 0, 0, false
+	}
+	innerElems := uint64(1)
+	for d := 1; d < opRank; d++ {
+		ss := p.sliceSizes[d]
+		if ss == shapes.DynamicDim {
+			ss = opShape.Dimensions[d]
+		}
+		if ss != opShape.Dimensions[d] {
+			return 0, 0, false
+		}
+		innerElems *= uint64(opShape.Dimensions[d])
+	}
+	expectedOffsetAxes := opRank
+	if collapsedAxis0 {
+		expectedOffsetAxes = opRank - 1
+	}
+	if len(p.offsetOutputAxes) != expectedOffsetAxes {
+		return 0, 0, false
+	}
+	for k := 1; k < len(p.offsetOutputAxes); k++ {
+		if p.offsetOutputAxes[k] <= p.offsetOutputAxes[k-1] {
+			return 0, 0, false
+		}
+	}
+	if uint64(outShape.Size()) != uint64(ss0)*innerElems {
+		return 0, 0, false
+	}
+	return innerElems, int64(opShape.Dimensions[0] - ss0), true
+}
+
 func (e *Executable) execGatherInContext(node *irNode, operand, startIndices, out *Buffer, stream driver.Stream) error {
 	n := uint64(out.shape.Size())
 	if n == 0 {
@@ -730,6 +892,43 @@ func (e *Executable) execGatherInContext(node *irNode, operand, startIndices, ou
 	}
 	outPtr, err := out.devicePtrLocked()
 	if err != nil {
+		return err
+	}
+
+	// Fast vectorized contiguous axis-0 Gather for GPU-resident scalar indices (all 15 dtypes).
+	if sliceStride, maxStart, fastOK := isContiguousAxis0Gather(p, operand.shape, startIndices.shape, out.shape); fastOK {
+		elemBytes := out.shape.DType.Size()
+		vecBytes := elemBytes
+		for _, targetBytes := range [4]int{16, 8, 4, 2} {
+			if targetBytes <= elemBytes || targetBytes%elemBytes != 0 {
+				continue
+			}
+			vec := uint64(targetBytes / elemBytes)
+			if uint64(opPtr)%uint64(targetBytes) == 0 && uint64(outPtr)%uint64(targetBytes) == 0 &&
+				sliceStride%vec == 0 && n%vec == 0 {
+				vecBytes = targetBytes
+				break
+			}
+		}
+		vec := uint64(vecBytes / elemBytes)
+		nVec := n / vec
+		strideVec := sliceStride / vec
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, fmt.Sprintf("gather_axis0_b%d", vecBytes))
+		if err != nil {
+			return err
+		}
+		ka := arena.GetKernelArgs()
+		defer arena.PutKernelArgs(ka)
+		ka.PushUint64(uint64(opPtr))
+		ka.PushUint64(uint64(idxPtr))
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(nVec)
+		ka.PushUint64(strideVec)
+		ka.PushInt64(maxStart)
+		ka.PushUint32(idxDT)
+		grid := ptx.Grid1D(nVec, ptx.DefaultBlockSize)
+		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
 		return err
 	}
 
@@ -1026,18 +1225,97 @@ func (e *Executable) execDynamicUpdateSliceInContext(operand, update *Buffer, st
 	if n == 0 {
 		return nil
 	}
-	if operand.shape.Rank() == 0 {
+	rank := operand.shape.Rank()
+	if rank == 0 {
 		return e.execCopyBytesInContext(update, out, stream)
-	}
-	spec, err := buildDynamicSliceSpec(operand, update.shape.Dimensions, startBufs)
-	if err != nil {
-		return err
 	}
 	outPtr, err := out.devicePtrLocked()
 	if err != nil {
 		return err
 	}
 	updPtr, err := update.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+
+	// Fast contiguous axis-0 DynamicUpdateSlice: whenever update matches operand on all axes >= 1,
+	// clamping forces all trailing starts to 0 and the update is a single contiguous region.
+	validStarts := len(startBufs) == rank ||
+		(len(startBufs) == 1 && startBufs[0].shape.Rank() == 1 && startBufs[0].shape.Dimensions[0] == rank)
+	isAxis0Contig := validStarts && update.shape.Rank() == rank
+	innerElems := uint64(1)
+	if isAxis0Contig {
+		for d := 1; d < rank; d++ {
+			if update.shape.Dimensions[d] != operand.shape.Dimensions[d] {
+				isAxis0Contig = false
+				break
+			}
+			innerElems *= uint64(operand.shape.Dimensions[d])
+		}
+	}
+	if isAxis0Contig {
+		elemBytes := out.shape.DType.Size()
+		maxStart0 := int64(operand.shape.Dimensions[0] - update.shape.Dimensions[0])
+		if maxStart0 < 0 {
+			maxStart0 = 0
+		}
+		if len(startBufs) == rank && startBufs[0].hasHostScalarInt {
+			idx0 := startBufs[0].hostScalarInt
+			if idx0 < 0 {
+				idx0 = 0
+			}
+			if idx0 > maxStart0 {
+				idx0 = maxStart0
+			}
+			dstPtr := outPtr + driver.DevicePtr(uintptr(uint64(idx0)*innerElems*uint64(elemBytes)))
+			if dstPtr == updPtr {
+				return nil
+			}
+			return e.backend.api.MemcpyDtoDAsync(dstPtr, updPtr, uintptr(update.shape.ByteSize()), stream)
+		}
+		idxDT, ok := ptx.DTypeCode(startBufs[0].shape.DType)
+		if !ok {
+			return errors.Errorf("backend %q: DynamicUpdateSlice unsupported index dtype %s", BackendName, startBufs[0].shape.DType)
+		}
+		idx0Ptr, err := startBufs[0].devicePtrLocked()
+		if err != nil {
+			return err
+		}
+		vecBytes := elemBytes
+		for _, targetBytes := range [4]int{16, 8, 4, 2} {
+			if targetBytes <= elemBytes || targetBytes%elemBytes != 0 {
+				continue
+			}
+			vec := uint64(targetBytes / elemBytes)
+			if uint64(outPtr)%uint64(targetBytes) == 0 && uint64(updPtr)%uint64(targetBytes) == 0 &&
+				innerElems%vec == 0 && n%vec == 0 {
+				vecBytes = targetBytes
+				break
+			}
+		}
+		vec := uint64(vecBytes / elemBytes)
+		nVec := n / vec
+		strideVec := innerElems / vec
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, fmt.Sprintf("dynamic_update_slice_axis0_b%d", vecBytes))
+		if err != nil {
+			return err
+		}
+		ka := arena.GetKernelArgs()
+		defer arena.PutKernelArgs(ka)
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(uint64(updPtr))
+		ka.PushUint64(uint64(idx0Ptr))
+		ka.PushUint64(nVec)
+		ka.PushUint64(strideVec)
+		ka.PushInt64(maxStart0)
+		ka.PushUint32(idxDT)
+		grid := ptx.Grid1D(nVec, ptx.DefaultBlockSize)
+		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
+
+	spec, err := buildDynamicSliceSpec(operand, update.shape.Dimensions, startBufs)
 	if err != nil {
 		return err
 	}

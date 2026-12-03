@@ -849,3 +849,119 @@ func (f *Function) FusedRoPE(x, cos, sin compute.Value, config compute.FusedRoPE
 		},
 	}), nil
 }
+
+type fusedLinearAttentionParams struct {
+	axesLayout       compute.AttentionAxesLayout
+	logDecayIdx      int
+	betaIdx          int
+	initStateIdx     int
+	channelDecay     bool
+	useQKL2Norm      bool
+	queryScale       float64
+	tiledKVHeads     bool
+	returnFinalState bool
+	quantizedMatmuls bool
+}
+
+// FusedLinearAttention computes multi-head causal linear attention / gated delta-rule recurrences
+// (Simple, Mamba-2/SSD, GLA, DeltaNet, Gated DeltaNet, KDA) in a single fused CUDA kernel.
+func (f *Function) FusedLinearAttention(
+	query, key, value compute.Value,
+	axesLayout compute.AttentionAxesLayout,
+	options *compute.FusedLinearAttentionConfig,
+) (output, finalState compute.Value, err error) {
+	if err := f.checkWritable("FusedLinearAttention"); err != nil {
+		return nil, nil, err
+	}
+	qn, err := f.unwrapNode(query, "FusedLinearAttention(query)")
+	if err != nil {
+		return nil, nil, err
+	}
+	kn, err := f.unwrapNode(key, "FusedLinearAttention(key)")
+	if err != nil {
+		return nil, nil, err
+	}
+	vn, err := f.unwrapNode(value, "FusedLinearAttention(value)")
+	if err != nil {
+		return nil, nil, err
+	}
+	if !isFusedFloatDType(qn.shape.DType) {
+		return nil, nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLinearAttention unsupported dtype %s", BackendName, qn.shape.DType)
+	}
+
+	var cfg compute.FusedLinearAttentionConfig
+	if options != nil {
+		cfg = *options
+	}
+
+	inputs := []*irNode{qn, kn, vn}
+	params := fusedLinearAttentionParams{
+		axesLayout:       axesLayout,
+		logDecayIdx:      -1,
+		betaIdx:          -1,
+		initStateIdx:     -1,
+		useQKL2Norm:      cfg.UseQKL2Norm,
+		queryScale:       cfg.QueryScale,
+		tiledKVHeads:     cfg.TiledKVHeads,
+		returnFinalState: cfg.ReturnFinalState,
+		quantizedMatmuls: cfg.QuantizedMatmuls,
+	}
+
+	var logDecayShape, betaShape, initStateShape shapes.Shape
+	if cfg.LogDecay != nil {
+		gn, err := f.unwrapNode(cfg.LogDecay, "FusedLinearAttention(logDecay)")
+		if err != nil {
+			return nil, nil, err
+		}
+		if !isFusedFloatDType(gn.shape.DType) {
+			return nil, nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLinearAttention unsupported LogDecay dtype %s", BackendName, gn.shape.DType)
+		}
+		params.logDecayIdx = len(inputs)
+		params.channelDecay = gn.shape.Rank() == 4
+		inputs = append(inputs, gn)
+		logDecayShape = gn.shape
+	}
+	if cfg.Beta != nil {
+		bn, err := f.unwrapNode(cfg.Beta, "FusedLinearAttention(beta)")
+		if err != nil {
+			return nil, nil, err
+		}
+		if !isFusedFloatDType(bn.shape.DType) {
+			return nil, nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLinearAttention unsupported Beta dtype %s", BackendName, bn.shape.DType)
+		}
+		params.betaIdx = len(inputs)
+		inputs = append(inputs, bn)
+		betaShape = bn.shape
+	}
+	if cfg.InitialState != nil {
+		sn, err := f.unwrapNode(cfg.InitialState, "FusedLinearAttention(initialState)")
+		if err != nil {
+			return nil, nil, err
+		}
+		if !isFusedFloatDType(sn.shape.DType) {
+			return nil, nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLinearAttention unsupported InitialState dtype %s", BackendName, sn.shape.DType)
+		}
+		params.initStateIdx = len(inputs)
+		inputs = append(inputs, sn)
+		initStateShape = sn.shape
+	}
+
+	outShape, finalStateShape, err := shapeinference.FusedLinearAttention(
+		qn.shape, kn.shape, vn.shape, axesLayout, logDecayShape, betaShape, initStateShape, cfg.ReturnFinalState,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if cfg.ReturnFinalState {
+		projs := f.addMultiOutputNode(compute.OpTypeFusedLinearAttention, []shapes.Shape{outShape, finalStateShape}, inputs, params)
+		return projs[0], projs[1], nil
+	}
+	outNode := f.addNode(&irNode{
+		opType: compute.OpTypeFusedLinearAttention,
+		shape:  outShape,
+		inputs: inputs,
+		data:   params,
+	})
+	return outNode, nil, nil
+}

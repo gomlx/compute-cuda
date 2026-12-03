@@ -29,14 +29,23 @@ const (
 	preStageIntBoolMaxBytes uintptr = 64 << 10
 
 	// Maximum number of cached (shapeKey, donateMask) CUDA Graphs per (Executable, lane).
-	maxCachedGraphsPerLane = 16
+	// Dynamic-shape workloads (e.g. unpadded single-sequence inference across 100–256 lengths)
+	// share the lane's single VRAM arena across all cached graphs, so each entry costs only
+	// host/driver metadata (~tens of KB) and zero extra VRAM.
+	maxCachedGraphsPerLane = 256
 
 	// Stop attempting capture for a specific key after this many capture failures.
 	maxGraphCaptureFailures = 2
 )
 
 type laneGraphCache struct {
-	entries map[string]*capturedGraphEntry
+	entries   map[string]*capturedGraphEntry
+	accessSeq uint64
+}
+
+func (c *laneGraphCache) nextSeq() uint64 {
+	c.accessSeq++
+	return c.accessSeq
 }
 
 type stagedInputSlot struct {
@@ -81,6 +90,7 @@ type capturedGraphEntry struct {
 	outputSources    []graphOutSource
 	captureFailures  int
 	disabled         bool
+	lastUsed         uint64
 }
 
 func isPreStagedInput(buf *Buffer, byteSize uintptr) bool {
@@ -148,14 +158,28 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 		}
 
 		liveGPUOps++
-		if _, isGated := cf.fusedGatedDense[step]; isGated {
+		if gdSpec, isGated := cf.fusedGatedDense[step]; isGated {
 			cf.usesCuBLAS = true
 			addMod(ptx.ModuleFused)
+			if gdSpec.IsGGML {
+				addMod(ptx.ModuleQuant)
+				addMod(ptx.ModuleConvert)
+				if gdSpec.QuantizedMatmul {
+					addMod(ptx.ModuleQuantMMQ)
+				}
+			}
 			continue
 		}
-		if _, isMulti := cf.fusedMultiDense[step]; isMulti {
+		if mdSpec, isMulti := cf.fusedMultiDense[step]; isMulti {
 			cf.usesCuBLAS = true
 			addMod(ptx.ModuleFused)
+			if mdSpec.IsGGML {
+				addMod(ptx.ModuleQuant)
+				addMod(ptx.ModuleConvert)
+				if mdSpec.QuantizedMatmul {
+					addMod(ptx.ModuleQuantMMQ)
+				}
+			}
 			continue
 		}
 		if _, isActMul := cf.fusedActMul[step]; isActMul {
@@ -166,7 +190,10 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			addMod(ptx.ModuleElemVM)
 			continue
 		}
-		if _, isMVM := cf.fusedMultiElemVM[step]; isMVM {
+		if mspec, isMVM := cf.fusedMultiElemVM[step]; isMVM {
+			if len(mspec.Items) > 1 {
+				liveGPUOps += len(mspec.Items) - 1
+			}
 			addMod(ptx.ModuleElemVM)
 			continue
 		}
@@ -206,11 +233,19 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			addMod(ptx.ModuleQuant)
 			addMod(ptx.ModuleFused)
 			addMod(ptx.ModuleConvert)
+			if node.opType == compute.OpTypeFusedQuantizedDense {
+				if p, ok := node.data.(fusedQuantizedDenseParams); ok && p.quantizedMatmul {
+					addMod(ptx.ModuleQuantMMQ)
+				}
+			}
 		case compute.OpTypeFusedActivation, compute.OpTypeFusedActivationVJP,
 			compute.OpTypeFusedSoftmax, compute.OpTypeFusedLayerNorm, compute.OpTypeFusedLayerNormVJP,
 			compute.OpTypeFusedRoPE:
 			addMod(ptx.ModuleFused)
 			addMod(ptx.ModuleShape)
+		case compute.OpTypeFusedLinearAttention:
+			addMod(ptx.ModuleLinearAttn)
+			addMod(ptx.ModuleConvert)
 		case compute.OpTypeConvertDType:
 			addMod(ptx.ModuleConvert)
 		case compute.OpTypeTranspose, compute.OpTypeBroadcastInDim, compute.OpTypeDynamicBroadcastInDim,
@@ -334,6 +369,7 @@ func (e *Executable) execWithCUDAGraphInContext(
 
 	// Fast path: cache hit with valid arena generation and matching direct input pointers!
 	if entry != nil && entry.graphExec != 0 && entry.arenaGen == lane.graphArenaGen && entry.directPtrsMatch(paramBufs) {
+		entry.lastUsed = cache.nextSeq()
 		outs, rErr := e.replayCUDAGraphInContext(lane, entry, paramBufs, donate, deviceNum, consumedDonate)
 		return outs, true, rErr
 	}
@@ -629,18 +665,27 @@ func (e *Executable) execWithCUDAGraphInContext(
 	//    or instantiate a fresh GraphExec.
 	if entry == nil {
 		if len(cache.entries) >= maxCachedGraphsPerLane {
-			// Simple bounded eviction: destroy all cached graphs on this lane for this executable.
+			// Evict the single least-recently-used entry instead of wiping the whole cache.
+			var lruKey string
+			var lruEntry *capturedGraphEntry
 			for k, old := range cache.entries {
-				if old != nil && old.graphExec != 0 {
-					_ = api.GraphExecDestroy(old.graphExec)
-					old.graphExec = 0
+				if lruEntry == nil || old.lastUsed < lruEntry.lastUsed {
+					lruKey = k
+					lruEntry = old
 				}
-				delete(cache.entries, k)
+			}
+			if lruEntry != nil {
+				if lruEntry.graphExec != 0 {
+					_ = api.GraphExecDestroy(lruEntry.graphExec)
+					lruEntry.graphExec = 0
+				}
+				delete(cache.entries, lruKey)
 			}
 		}
 		entry = &capturedGraphEntry{}
 		cache.entries[key] = entry
 	}
+	entry.lastUsed = cache.nextSeq()
 
 	if entry.graphExec != 0 {
 		updated, _ := api.GraphExecUpdate(entry.graphExec, capturedGraph)
@@ -769,6 +814,7 @@ func (e *Executable) replayCUDAGraphInContext(
 		adopted.shape = src.shape.Clone()
 		adopted.byteOffset = src.byteOffset
 		adopted.hasHostScalarInt = false
+		adopted.hasHostScalarBool = false
 		if adoptedDirect == nil {
 			adoptedDirect = make(map[int]*Buffer, 4)
 		}
@@ -814,6 +860,7 @@ func (e *Executable) replayCUDAGraphInContext(
 					if err == nil {
 						consumedDonate[k] = true
 						adopted.hasHostScalarInt = false
+		adopted.hasHostScalarBool = false
 						dstBuf = adopted
 						break
 					}
