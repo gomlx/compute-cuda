@@ -844,3 +844,78 @@ Profiling `benchmark_embed -bucket=4192 -model 'ggml-org/Qwen3.5-4B-GGUF:Q4_K_M'
 - Closing the remaining gap vs `yzma+llama.cpp` (`~169 passages/s`) would require either (1) running GGUF activations in `BFloat16` (in `go-huggingface` / model layer dtype) so non-GEMM ops halve their memory traffic, (2) a fused Tensor-Core MMQ (`Q4_K`/`Q8_0 × Q8_1` or on-the-fly register dequant) avoiding the `7.1 GB` BF16 weight scratch write, or (3) a custom fused Gated DeltaNet CUDA kernel (as in `llama.cpp`'s `ggml_cuda_op_gated_delta_net`).
 
 *(Unit tests in `quant_opt_test.go` verify exact `quant_dequant_ggml_vec_f32` (`notf32`), BF16 Tensor Core prefill, `BFloat16`/`Float16` dequant across all 12 GGML formats, and GGML `FusedGatedDense` + `FusedMultiDense` at both decode `M=4` and prefill `M=48` with BF16 merged intermediates and CUDA Graph capture/replay under both `CGO_ENABLED=0` and `-race`.)*
+
+---
+
+### Follow-Up 16: Ampere+ INT8 Tensor Core MMQ (`mma.sync.m16n8k32` / `m16n8k16`) Across All 12 GGML Formats & `QuantLinear` (`2026-12-03`)
+
+#### 1. Architecture & Kernel Design (`kernels/gomlx/quant_mmq.cu`, `internal/ptx/{registry,quant_specs}.go`, `internal/driver/types.go`, `exec_quant.go`, `executable.go`, `exec_cudagraph.go`)
+
+Added a dedicated, lazy-loaded `compute_80` PTX module (`ptx.ModuleQuantMMQ` / `gen_quant_mmq.ptx`, `1.7 MB`, compiled by `scripts/build_kernels.sh` alongside the existing `compute_75` modules and loaded only when `DeviceInfo.SupportsInt8TensorCore()` (`sm_80+`) is true, preserving full Turing `sm_75` compatibility):
+
+1. **Dynamic SoA `Q8_1` Activation Quantization (`quant_x_to_q8_1_soa`) & Sibling Cache (`q8QuantCache`):**
+   - Quantizes floating-point activations `X[M, K]` (`Float32`, `Float16`, `BFloat16`) once into a 16-byte-aligned `int8_t[M, K]` payload plus an 8-byte `XQ8BlockMeta` (`{float d; float s}` pre-multiplying `s = d * sum(qs[0..31])`, or `{float d; int16_t sum_lo, sum_hi}` in `Q2_K` mode) — **7× smaller scratch than `[N, K]` BF16 weight dequantization** (`13.3 MB` vs `94.4 MB` for `[4160, 2560] × [18432, 2560]`).
+   - Added `q8QuantCache` in `executable.go` (mirroring `bf16CastCache`) so sibling `FusedQuantizedDense` projections sharing `X` (even with different GGML types) quantize `X` only once.
+2. **Double-Buffered `128×128` (`large`, 256 threads / 2 CTAs per SM) & `64×64` (`small`, 128 threads / 4 CTAs per SM) INT8 Tensor Core MMQ:**
+   - Uses `cp.async.cg.shared.global` (`16 B`) for `x_qs` and `cp.async.ca.shared.global` (`8 B`) for `x_meta`, zero-bank-conflict XOR-swizzled shared memory (0 bytes padding), **`ldmatrix.sync.aligned.m8n8.x4.shared.b16`** (4× fewer A/B shared-memory instructions), transposed `float2 smem_B_scale[2][BN]` for single **`float4` `LDS.128`** scale loads, 2D L2-friendly CTA swizzling (`GROUP_M = 8`), coalesced `float2`/`bf16x2` fast-path epilogue + shared-memory coalesced general epilogue (bias + all 11 activations + `Float16` + odd `N`).
+   - Covers **all 12 GGML formats** via 5 compact warp-uniform kernel families (keeping cold JIT fast and PTX at `1.7 MB`):
+     - `quant_mmq_q4_k_{large,small}`: dedicated 2×-coalesced split loader (`Q4_K`, `m16n8k32`).
+     - `quant_mmq_ggml_sym_{large,small}`: `Q8_0` (aligned 32-bit + `__funnelshift_r`), `Q4_0` (`__vsub4`), `Q5_0`, `IQ4_NL`, `Q8_K` (`m16n8k32`, `HasOffset=false`, 0 spills).
+     - `quant_mmq_ggml_aff_{large,small}`: `Q5_K` (2×-coalesced split loader), `Q4_1`, `Q5_1` (`m16n8k32`, `HasOffset=true`).
+     - `quant_mmq_ggml_q2k_{large,small}`: `Q2_K` (`sc * q` packed bytewise multiply `<= 45` fitting `int8`, `m16n8k32` + split `sum_lo`/`sum_hi`).
+     - `quant_mmq_ggml_k16_{large,small}`: `Q6_K`, `Q3_K` (word-wide unpackers + `m16n8k16` per-16-element scaling, 0 spills).
+   - Also covers **`QuantLinear`** (`quant_mmq_linear_{large,small}`, 0 spills) across `Int8`/`Uint8`/`Int4`/`Uint4`/`Int2`/`Uint2`, both layouts (`OutputsInput` & `InputOutputs`), symmetric & affine zero-points (shifting `Uint8` by `-128` into signed `int8`), and per-channel / group-32+ K-blocks.
+   - Dispatched automatically for `M >= 16, K % 32 == 0` whenever `QuantizedMatmul == true` (including merged `FusedGatedDense` and `FusedMultiDense`), while `QuantizedMatmul == false` preserves exact float weight-only matmuls.
+
+#### 2. Tuning Ablation Findings (RTX 5090 `sm_120`, `[4160, 2560] × [18432, 2560]`)
+
+- **Register-only INT8 MMA ceiling:** `0.408 ms` (`976 TOPs/s`) pure `s8×s8→s32`, `0.494 ms` (`806 TOPs/s`) with per-32 `I2F + 2×FFMA` — proving per-32 FP32 rescaling is *not* the bottleneck.
+- **Shared-memory LSU pipe was the primary bottleneck:** Naive `uint32_t` LDS + per-`mi` `LDS.64` scale loads took `1.163 ms` (`337 TOPs/s`) with zero global loads; switching to `ldmatrix.x4` + transposed `float4` `LDS.128` cut that to `0.856 ms` (`459 TOPs/s`).
+- **Tile & occupancy comparison (tried & discarded):**
+  - `BM=128, BN=64, 3 CTAs/SM` (`80` reg cap) spilled 88 B and halved arithmetic intensity (`2.80 ms` vs `1.52 ms`) — discarded.
+  - `BM=128, BN=128, 1 CTA/SM` (`BK=64` or `BK=128` single-buffered) ran `1.43 ms` (`Q4_K`) / `1.36–1.56 ms` (`Q8_0`) vs **`2 CTAs/SM` `BK=64` double-buffered (`1.12 ms` / `1.21 ms` K-loop)** — discarded.
+  - Software `prefetch.global.L1` before MMA added LSU pressure (`+0.15 ms`) — discarded.
+  - Pre-multiplying `s = d * sum(q)` into `XQ8BlockMeta` + word-wide zero-stack unpackers boosted `Q5_K`/`Q6_K`/`Q3_K` by `1.9×–2.5×` and `Q4_K`/`Q8_0` past native `BF16` cuBLAS.
+
+#### 3. Micro-Benchmark & End-to-End Results (RTX 5090 `sm_120`)
+
+**Single-GEMM Micro-Benchmark (`[4160, 2560] × [18432, 2560]`, incl. activation quant + output store):**
+
+| Path / Format | Latency | Effective Throughput | vs Native `BF16` cuBLAS |
+|---|---:|---:|---:|
+| `BF16 × BF16 → BF16` (cuBLAS) | `1.637 ms` | `239.7 TFLOPs/s` | `1.00×` |
+| `Q4_K × F32` (FU15 dequant+BF16) | `1.768 ms` | `222.0 TFLOPs/s` | `0.93×` |
+| **`Q4_K × F32` (INT8 MMQ)** | **`1.427 ms`** | **`275.0 TFLOPs/s`** | **`1.15×` faster** |
+| **`Q4_K × BF16` (INT8 MMQ)** | **`1.399 ms`** | **`280.5 TFLOPs/s`** | **`1.17×` faster** |
+| `Q8_0 × F32` (FU15 dequant+BF16) | `1.788 ms` | `219.5 TFLOPs/s` | `0.92×` |
+| **`Q8_0 × F32` (INT8 MMQ)** | **`1.501 ms`** | **`261.4 TFLOPs/s`** | **`1.09×` faster** |
+| **`Q8_0 × BF16` (INT8 MMQ)** | **`1.446 ms`** | **`271.3 TFLOPs/s`** | **`1.13×` faster** |
+| **`Q4_0 × F32` (INT8 MMQ)** | **`1.432 ms`** | **`274.1 TFLOPs/s`** | **`1.14×` faster** |
+| **`Q2_K × F32` (INT8 MMQ)** | **`1.568 ms`** | **`250.2 TFLOPs/s`** | **`1.04×` faster** |
+| **`Q5_K × F32` (INT8 MMQ)** | **`1.582 ms`** | **`248.1 TFLOPs/s`** | **`1.03×` faster** |
+| `Q6_K × F32` (INT8 MMQ `k16`) | `2.188 ms` | `179.4 TFLOPs/s` | `0.75×` |
+| `Q3_K × F32` (INT8 MMQ `k16`) | `2.311 ms` | `169.9 TFLOPs/s` | `0.71×` |
+
+**End-to-End `benchmark_embed -bucket=4192 -limit 200 -num_embedders=2 -warmup -dynamic=false` (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`):**
+
+| Model / Version | Warmup | Wall Time | Throughput | Total Tok/s | Non-Pad Tok/s | Max RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| `Q4_K_M` (baseline, before FU15) | `3.6 s` | `15.1 s` | `132 items/s` | `13.9K` | `10.1K` | `2.6 GiB` |
+| `Q4_K_M` (FU15, BF16 TC dequant) | `2.8 s` | `13.1 s` | `153 items/s` | `16.1K` | `11.7K` | `2.6 GiB` |
+| **`Q4_K_M` (FU16, INT8 TC MMQ)** | **`2.5 s`** | **`12.2 s`** | **`164 items/s`** *(peak `183`)* | **`17.3K`** | **`12.6K`** | **`2.3 GiB`** |
+| `BF16` (`Qwen/Qwen3.5-4B`, FU14) | `2.6 s` | `12.1 s` | `164 items/s` | `17.3K` | `12.6K` | `5.3 GiB` |
+
+**Per-Shape Steady-State Latency (`bench_shapes.go`):**
+
+| Bucket `[B, S]` | `Q4_K_M` Baseline | `Q4_K_M` FU15 | **`Q4_K_M` FU16 (INT8 MMQ)** | Native `BF16` (FU14) | `Q4_K_M − BF16` |
+|---|---:|---:|---:|---:|---:|
+| `[524, 8]` | `274.76 ms` | `225.47 ms` | **`211.90 ms`** (`1.30×`) | `209.51 ms` | `+2.4 ms` (`+1.1%`) |
+| `[131, 32]` | `272.11 ms` | `223.11 ms` | **`209.90 ms`** (`1.30×`) | `206.89 ms` | `+3.0 ms` (`+1.4%`) |
+| `[65, 64]` | `276.70 ms` | `227.58 ms` | **`213.94 ms`** (`1.29×`) | `211.34 ms` | `+2.6 ms` (`+1.2%`) |
+| `[43, 96]` | `325.23 ms` | `278.25 ms` | **`261.50 ms`** (`1.24×`) | `262.38 ms` | **`-0.9 ms` (faster)** |
+| `[32, 128]` | `291.85 ms` | `249.40 ms` | **`233.77 ms`** (`1.25×`) | `233.27 ms` | `+0.5 ms` (`+0.2%`) |
+| `[16, 256]` | `296.07 ms` | `253.60 ms` | **`238.77 ms`** (`1.24×`) | `237.19 ms` | `+1.6 ms` (`+0.7%`) |
+
+**Numerical Parity (`-limit 5 -test_backend=xla:cuda`, 50 MS MARCO passages):** mean cosine distance **`1.97e-04`** (`cos = 0.99980`, max `8.67e-04`).
+
+*(Unit tests in `quant_mmq_test.go` and `internal/ptx/ptx_test.go` verify all 12 GGML types across `small`/`large` odd-shaped tiles, `K % 64 == 32`, `Float32`/`Float16`/`BFloat16`, bias + activations, sibling `q8QuantCache` reuse, and `QuantLinear` `Int8`/`Uint8` across both layouts, zero-points, and K-groups with CUDA Graph capture/replay under both `CGO_ENABLED=0` and `-race`.)*

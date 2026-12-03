@@ -28,6 +28,8 @@ echo "Building PTX with ${NVCC_BIN} (-arch=${ARCH})..."
 mkdir -p "${OUT_DIR}"
 
 MODULES=(bootstrap unary binary convert shape reduce dot conv_pool_bn fused quant elem_vm elem_vm_reduce)
+# Ampere+ (sm_80) modules lazy-loaded only when DeviceInfo.SupportsInt8TensorCore() is true.
+MODULES_SM80=(quant_mmq)
 
 for mod in "${MODULES[@]}"; do
     src="${ROOT_DIR}/kernels/gomlx/${mod}.cu"
@@ -36,4 +38,14 @@ for mod in "${MODULES[@]}"; do
         -I"${ROOT_DIR}/kernels/gomlx" \
         "${src}" -o "${dst}"
     echo "Generated ${dst} ($(wc -c < "${dst}") bytes)"
+done
+
+ARCH_SM80="${CUDA_PTX_ARCH_SM80:-compute_80}"
+for mod in "${MODULES_SM80[@]}"; do
+    src="${ROOT_DIR}/kernels/gomlx/${mod}.cu"
+    dst="${OUT_DIR}/gen_${mod}.ptx"
+    "${NVCC_BIN}" --ptx -arch="${ARCH_SM80}" -O3 \
+        -I"${ROOT_DIR}/kernels/gomlx" \
+        "${src}" -o "${dst}"
+    echo "Generated ${dst} (${ARCH_SM80}, $(wc -c < "${dst}") bytes)"
 done

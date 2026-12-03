@@ -252,11 +252,16 @@ func (e *Executable) execFuncInContextWithProf(
 	nodeBufs := make([]*Buffer, len(cf.nodes))
 	owned := make([]bool, len(cf.nodes))
 	var bf16CastCache map[int]*Buffer // ephemeral F32->BF16 casts shared across sibling FusedQuantizedDense calls
+	var q8QuantCache map[int]*Buffer  // ephemeral SoA Q8_1 activations shared across sibling MMQ calls
 
 	freeCastCache := func() {
 		for id, cb := range bf16CastCache {
 			_ = cb.finalizeOnStreamInContextLocked(baseStream)
 			delete(bf16CastCache, id)
+		}
+		for id, qb := range q8QuantCache {
+			_ = qb.finalizeOnStreamInContextLocked(baseStream)
+			delete(q8QuantCache, id)
 		}
 	}
 
@@ -1811,14 +1816,20 @@ func (e *Executable) execFuncInContextWithProf(
 				return nil, err
 			}
 			xNodeID := node.inputs[0].id
-			var xBF16Cached *Buffer
+			var xBF16Cached, xQ8Cached *Buffer
 			if bf16CastCache != nil {
 				xBF16Cached = bf16CastCache[xNodeID]
 			}
-			var xBF16Produced *Buffer
-			if err = e.execFusedQuantizedDenseInContext(node, inBufs, outBuf, xBF16Cached, cf.lastUse[xNodeID] > step, &xBF16Produced, deviceNum, stream); err != nil {
+			if q8QuantCache != nil {
+				xQ8Cached = q8QuantCache[xNodeID]
+			}
+			var xBF16Produced, xQ8Produced *Buffer
+			if err = e.execFusedQuantizedDenseInContext(node, inBufs, outBuf, xBF16Cached, xQ8Cached, cf.lastUse[xNodeID] > step, &xBF16Produced, &xQ8Produced, deviceNum, stream); err != nil {
 				if xBF16Produced != nil {
 					_ = xBF16Produced.finalizeOnStreamInContextLocked(stream)
+				}
+				if xQ8Produced != nil {
+					_ = xQ8Produced.finalizeOnStreamInContextLocked(stream)
 				}
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
@@ -1829,6 +1840,12 @@ func (e *Executable) execFuncInContextWithProf(
 					bf16CastCache = make(map[int]*Buffer)
 				}
 				bf16CastCache[xNodeID] = xBF16Produced
+			}
+			if xQ8Produced != nil {
+				if q8QuantCache == nil {
+					q8QuantCache = make(map[int]*Buffer)
+				}
+				q8QuantCache[xNodeID] = xQ8Produced
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
@@ -1872,6 +1889,10 @@ func (e *Executable) execFuncInContextWithProf(
 				if cb, ok := bf16CastCache[in.id]; ok {
 					_ = cb.finalizeOnStreamInContextLocked(stream)
 					delete(bf16CastCache, in.id)
+				}
+				if qb, ok := q8QuantCache[in.id]; ok {
+					_ = qb.finalizeOnStreamInContextLocked(stream)
+					delete(q8QuantCache, in.id)
 				}
 				if owned[in.id] && !cf.isOutput[in.id] && nodeBufs[in.id] != nil {
 					if forkSched == nil || forkSched.canRecycleArenaBlock(in.id, curStreamIdx) {

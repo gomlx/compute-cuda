@@ -486,7 +486,7 @@ func (e *Executable) execMergedGGMLGemmInContext(
 			outZPIdx:        -1,
 		},
 	}
-	return e.execFusedQuantizedDenseInContext(synthNode, []*Buffer{xBuf, mergedW}, mergedOut, nil, false, nil, deviceNum, stream)
+	return e.execFusedQuantizedDenseInContext(synthNode, []*Buffer{xBuf, mergedW}, mergedOut, nil, nil, false, nil, nil, deviceNum, stream)
 }
 
 func makeDenseOutShape(xShape shapes.Shape, outDim int) shapes.Shape {

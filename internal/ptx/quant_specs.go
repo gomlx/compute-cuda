@@ -2,10 +2,80 @@
 
 package ptx
 
-import "github.com/gomlx/compute/dtypes"
+import (
+	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/dtypes"
+)
 
 // QuantWarpBlockSize is the block size (4 warps = 128 threads) used by warp-per-output quantized dense kernels.
 const QuantWarpBlockSize uint32 = 128
+
+// XQ8BlockMetaBytes is the byte size of struct XQ8BlockMeta in kernels/gomlx/quant_mmq.cu.
+const XQ8BlockMetaBytes uint64 = 8
+
+// QuantMMQGGMLKernelName returns the INT8 Tensor Core MMQ family kernel name for ggmlType and tile size.
+func QuantMMQGGMLKernelName(ggmlType compute.GGMLQuantType, large bool) (string, bool) {
+	var base string
+	switch ggmlType {
+	case compute.GGMLQ8_0, compute.GGMLQ4_0, compute.GGMLQ5_0, compute.GGMLIQ4NL, compute.GGMLQ8_K:
+		base = "quant_mmq_ggml_sym_"
+	case compute.GGMLQ4_K:
+		base = "quant_mmq_q4_k_"
+	case compute.GGMLQ5_K, compute.GGMLQ4_1, compute.GGMLQ5_1:
+		base = "quant_mmq_ggml_aff_"
+	case compute.GGMLQ2_K:
+		base = "quant_mmq_ggml_q2k_"
+	case compute.GGMLQ6_K, compute.GGMLQ3_K:
+		base = "quant_mmq_ggml_k16_"
+	default:
+		return "", false
+	}
+	if large {
+		return base + "large", true
+	}
+	return base + "small", true
+}
+
+// QuantMMQSpec matches struct QuantMMQSpec in kernels/gomlx/quant_mmq.cu (64 bytes, 8-byte aligned).
+type QuantMMQSpec struct {
+	M            uint64
+	K            uint64
+	N            uint64
+	WBytesPerRow uint64
+	OutDT        uint32
+	BiasDT       uint32
+	HasBias      uint32
+	ActType      uint32
+	GridM        uint32
+	GridN        uint32
+	GGMLType     uint32
+	_            uint32
+}
+
+// QuantMMQLinearSpec matches struct QuantMMQLinearSpec in kernels/gomlx/quant_mmq.cu (120 bytes, 8-byte aligned).
+type QuantMMQLinearSpec struct {
+	M            uint64
+	K            uint64
+	N            uint64
+	WSRowBlk     uint64
+	WSColBlk     uint64
+	WSNumColBlks uint64
+	WZRowBlk     uint64
+	WZColBlk     uint64
+	WZNumColBlks uint64
+	WeightLayout uint32
+	WDT          uint32
+	WSDT         uint32
+	WZDT         uint32
+	HasWZP       uint32
+	OutDT        uint32
+	BiasDT       uint32
+	HasBias      uint32
+	ActType      uint32
+	GridM        uint32
+	GridN        uint32
+	_            uint32
+}
 
 // QuantDTypeCode maps compute dtypes to the QDT_* constants in kernels/gomlx/quant.cu.
 func QuantDTypeCode(dt dtypes.DType) (uint32, bool) {

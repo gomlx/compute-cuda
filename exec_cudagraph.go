@@ -154,6 +154,9 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			if gdSpec.IsGGML {
 				addMod(ptx.ModuleQuant)
 				addMod(ptx.ModuleConvert)
+				if gdSpec.QuantizedMatmul {
+					addMod(ptx.ModuleQuantMMQ)
+				}
 			}
 			continue
 		}
@@ -163,6 +166,9 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			if mdSpec.IsGGML {
 				addMod(ptx.ModuleQuant)
 				addMod(ptx.ModuleConvert)
+				if mdSpec.QuantizedMatmul {
+					addMod(ptx.ModuleQuantMMQ)
+				}
 			}
 			continue
 		}
@@ -217,6 +223,11 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			addMod(ptx.ModuleQuant)
 			addMod(ptx.ModuleFused)
 			addMod(ptx.ModuleConvert)
+			if node.opType == compute.OpTypeFusedQuantizedDense {
+				if p, ok := node.data.(fusedQuantizedDenseParams); ok && p.quantizedMatmul {
+					addMod(ptx.ModuleQuantMMQ)
+				}
+			}
 		case compute.OpTypeFusedActivation, compute.OpTypeFusedActivationVJP,
 			compute.OpTypeFusedSoftmax, compute.OpTypeFusedLayerNorm, compute.OpTypeFusedLayerNormVJP,
 			compute.OpTypeFusedRoPE:

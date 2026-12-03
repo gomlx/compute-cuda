@@ -193,6 +193,11 @@ func (d DeviceInfo) SupportsDP4A() bool {
 	return d.ComputeCapability() >= 61
 }
 
+// SupportsInt8TensorCore reports whether the GPU supports Ampere+ mma.sync.m16n8k32/m16n8k16 Int8 Tensor Core instructions (sm_80+).
+func (d DeviceInfo) SupportsInt8TensorCore() bool {
+	return d.ComputeCapability() >= 80
+}
+
 // String returns a concise human-readable description of the device.
 func (d DeviceInfo) String() string {
 	return fmt.Sprintf("%s (sm_%d%d, %s, %d SMs)",

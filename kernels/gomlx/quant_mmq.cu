@@ -1,0 +1,1242 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+//
+// Ampere+ (compute_80) INT8 Tensor Core MMQ (Matrix-Matrix Quantized) kernels for
+// FusedQuantizedDense prefill / batching across all 12 QuantGGML block formats
+// (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K)
+// and QuantLinear (Int8/Uint8/Int4/Uint4/Int2/Uint2).
+//
+// Activations X[M, K] (Float32 / Float16 / BFloat16) are dynamically quantized once
+// into an SoA Q8_1 representation (16-byte aligned int8_t[M, K] + 8-byte XQ8BlockMeta
+// per 32-element block) and multiplied against compressed weights directly in shared
+// memory using cp.async, ldmatrix.x4, and hardware mma.sync.aligned.m16n8k32 / m16n8k16
+// INT8 Tensor Core ops without materializing dequantized [N, K] float weights in VRAM.
+//
+// All kernels in this file are authored natively for GoMLX; the GGML quantization
+// block layouts follow the specifications defined by ggml / llama.cpp
+// (https://github.com/ggml-org/llama.cpp).
+
+#include "common.cuh"
+
+// DType codes matching ptx.QuantDTypeCode in internal/ptx/quant_specs.go.
+#define QDT_FLOAT32  0U
+#define QDT_FLOAT16  1U
+#define QDT_BFLOAT16 2U
+#define QDT_INT8     3U
+#define QDT_UINT8    4U
+#define QDT_INT4     11U
+#define QDT_UINT4    12U
+#define QDT_INT2     13U
+#define QDT_UINT2    14U
+
+// GGMLQuantType codes matching compute.GGMLQuantType.
+#define GGML_Q4_0   0U
+#define GGML_Q8_0   1U
+#define GGML_IQ4_NL 2U
+#define GGML_Q2_K   3U
+#define GGML_Q3_K   4U
+#define GGML_Q4_K   5U
+#define GGML_Q5_K   6U
+#define GGML_Q6_K   7U
+#define GGML_Q8_K   8U
+#define GGML_Q4_1   9U
+#define GGML_Q5_0   10U
+#define GGML_Q5_1   11U
+
+// ActivationType codes matching compute.ActivationType.
+#define ACT_NONE         0U
+#define ACT_RELU         1U
+#define ACT_SIGMOID      2U
+#define ACT_HARD_SIGMOID 3U
+#define ACT_LEAKY_RELU   4U
+#define ACT_SELU         5U
+#define ACT_SILU         6U
+#define ACT_HARD_SWISH   7U
+#define ACT_TANH         8U
+#define ACT_GELU         9U
+#define ACT_GELU_APPROX  10U
+
+#define SELU_ALPHA_F32     1.6732632423543772848170429916717f
+#define SELU_SCALE_F32     1.0507009873554804934193349852946f
+#define SQRT_2_OVER_PI_F32 0.79788456080286535587989211986876f
+#define INV_SQRT_2_F32     0.70710678118654752440084436210485f
+
+__device__ __constant__ int8_t kMMQIQ4NLLUT[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+    1, 13, 25, 38, 53, 69, 89, 113
+};
+
+// ============================================================================
+// Shared SoA Q8_1 Activation Block Metadata & Descriptors
+// ============================================================================
+
+// Per-32-element activation metadata (8 bytes, 8-byte aligned).
+// Default mode (q2k_mode == 0): d = amax/127, s = d * sum(qs[0..31]).
+// Q2_K mode    (q2k_mode == 1): d = amax/127, sum_lo = sum(qs[0..15]), sum_hi = sum(qs[16..31]).
+struct __align__(8) XQ8BlockMeta {
+    float d;
+    union {
+        float s;
+        struct {
+            int16_t sum_lo;
+            int16_t sum_hi;
+        } sums;
+    };
+};
+static_assert(sizeof(XQ8BlockMeta) == 8, "XQ8BlockMeta must be 8 bytes");
+
+// QuantMMQSpec matches ptx.QuantMMQSpec in internal/ptx/quant_specs.go (64 bytes, 8-byte aligned).
+struct QuantMMQSpec {
+    uint64_t M;
+    uint64_t K;
+    uint64_t N;
+    uint64_t w_bytes_per_row;
+    uint32_t out_dt;
+    uint32_t bias_dt;
+    uint32_t has_bias;
+    uint32_t act_type;
+    uint32_t grid_m;
+    uint32_t grid_n;
+    uint32_t ggml_type;
+    uint32_t _pad1;
+};
+static_assert(sizeof(QuantMMQSpec) == 64, "QuantMMQSpec size mismatch");
+
+// QuantMMQLinearSpec matches ptx.QuantMMQLinearSpec in internal/ptx/quant_specs.go (120 bytes, 8-byte aligned).
+struct QuantMMQLinearSpec {
+    uint64_t M;
+    uint64_t K;
+    uint64_t N;
+    uint64_t ws_row_blk;
+    uint64_t ws_col_blk;
+    uint64_t ws_num_col_blks;
+    uint64_t wz_row_blk;
+    uint64_t wz_col_blk;
+    uint64_t wz_num_col_blks;
+    uint32_t weight_layout; // 0 = [K, N], 1 = [N, K]
+    uint32_t w_dt;
+    uint32_t ws_dt;
+    uint32_t wz_dt;
+    uint32_t has_w_zp;
+    uint32_t out_dt;
+    uint32_t bias_dt;
+    uint32_t has_bias;
+    uint32_t act_type;
+    uint32_t grid_m;
+    uint32_t grid_n;
+    uint32_t _pad0;
+};
+static_assert(sizeof(QuantMMQLinearSpec) == 120, "QuantMMQLinearSpec size mismatch");
+
+// ============================================================================
+// Low-level Helpers & PTX INT8 Tensor Core Intrinsics (sm_80+)
+// ============================================================================
+
+__device__ __forceinline__ uint16_t mmq_read_u16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+__device__ __forceinline__ uint32_t mmq_read_u32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+__device__ __forceinline__ float mmq_read_f32(const uint8_t* p) {
+    return __uint_as_float(mmq_read_u32(p));
+}
+
+// Fast 16-byte load handling 16-byte, 4-byte, and 2-byte aligned pointers safely (100% in-bounds).
+__device__ __forceinline__ uint4 mmq_load_u4_align2(const uint8_t* p) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    if ((addr & 15U) == 0U) {
+        return *reinterpret_cast<const uint4*>(p);
+    }
+    if ((addr & 3U) == 0U) {
+        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p);
+        return make_uint4(p32[0], p32[1], p32[2], p32[3]);
+    }
+    uint32_t head = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(p));
+    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p + 2U);
+    uint32_t m0 = p32[0], m1 = p32[1], m2 = p32[2];
+    uint32_t tail = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(p + 14U));
+    return make_uint4(
+        head | (m0 << 16),
+        __funnelshift_r(m0, m1, 16),
+        __funnelshift_r(m1, m2, 16),
+        (m2 >> 16) | (tail << 16));
+}
+
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
+}
+
+__device__ __forceinline__ void cp_async_ca_8(void* smem_ptr, const void* gmem_ptr) {
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(smem_addr), "l"(gmem_ptr));
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+
+__device__ __forceinline__ void cp_async_wait_all() {
+    asm volatile("cp.async.wait_group 0;\n" ::);
+}
+
+__device__ __forceinline__ void ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr
+) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+
+__device__ __forceinline__ void mma_m16n8k32_s8(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    int32_t z = 0;
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
+}
+
+__device__ __forceinline__ void mma_m16n8k16_s8(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1,
+    uint32_t b0
+) {
+    int32_t z = 0;
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "r"(a0), "r"(a1), "r"(b0), "r"(z), "r"(z), "r"(z), "r"(z));
+}
+
+__device__ __forceinline__ uint32_t pack4_i8(int32_t b0, int32_t b1, int32_t b2, int32_t b3) {
+    return (static_cast<uint32_t>(b0) & 0xFFU) |
+           ((static_cast<uint32_t>(b1) & 0xFFU) << 8) |
+           ((static_cast<uint32_t>(b2) & 0xFFU) << 16) |
+           ((static_cast<uint32_t>(b3) & 0xFFU) << 24);
+}
+
+__device__ __forceinline__ float mmq_load_float(const uint8_t* ptr, uint64_t idx, uint32_t dt) {
+    switch (dt) {
+        case QDT_FLOAT32:  return reinterpret_cast<const float*>(ptr)[idx];
+        case QDT_FLOAT16:  return f16_to_f32(reinterpret_cast<const uint16_t*>(ptr)[idx]);
+        case QDT_BFLOAT16: return bf16_to_f32(reinterpret_cast<const uint16_t*>(ptr)[idx]);
+        default:           return 0.0f;
+    }
+}
+
+__device__ __forceinline__ int32_t mmq_load_int_elem(const uint8_t* ptr, uint64_t idx, uint32_t dt) {
+    switch (dt) {
+        case QDT_INT8:
+            return static_cast<int32_t>(reinterpret_cast<const int8_t*>(ptr)[idx]);
+        case QDT_UINT8:
+            return static_cast<int32_t>(ptr[idx]);
+        case QDT_INT4: {
+            uint8_t b = ptr[idx >> 1];
+            uint32_t v = (idx & 1ULL) ? (b >> 4) : (b & 0x0FU);
+            return (v >= 8U) ? (static_cast<int32_t>(v) - 16) : static_cast<int32_t>(v);
+        }
+        case QDT_UINT4: {
+            uint8_t b = ptr[idx >> 1];
+            return static_cast<int32_t>((idx & 1ULL) ? (b >> 4) : (b & 0x0FU));
+        }
+        case QDT_INT2: {
+            uint8_t b = ptr[idx >> 2];
+            uint32_t v = (b >> ((idx & 3ULL) * 2ULL)) & 0x03U;
+            return (v >= 2U) ? (static_cast<int32_t>(v) - 4) : static_cast<int32_t>(v);
+        }
+        case QDT_UINT2: {
+            uint8_t b = ptr[idx >> 2];
+            return static_cast<int32_t>((b >> ((idx & 3ULL) * 2ULL)) & 0x03U);
+        }
+        default:
+            return 0;
+    }
+}
+
+__device__ __forceinline__ void mmq_store_float(uint8_t* ptr, uint64_t idx, uint32_t dt, float v) {
+    switch (dt) {
+        case QDT_FLOAT32:
+            reinterpret_cast<float*>(ptr)[idx] = v;
+            break;
+        case QDT_FLOAT16:
+            reinterpret_cast<uint16_t*>(ptr)[idx] = f32_to_f16(v);
+            break;
+        case QDT_BFLOAT16:
+            reinterpret_cast<uint16_t*>(ptr)[idx] = f32_to_bf16(v);
+            break;
+        default:
+            break;
+    }
+}
+
+__device__ __forceinline__ float mmq_apply_act(float x, uint32_t act) {
+    switch (act) {
+        case ACT_NONE:         return x;
+        case ACT_RELU:         return x > 0.0f ? x : 0.0f;
+        case ACT_SIGMOID:      return 1.0f / (1.0f + expf(-x));
+        case ACT_HARD_SIGMOID: {
+            float v = 0.2f * x + 0.5f;
+            return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+        }
+        case ACT_LEAKY_RELU:   return x >= 0.0f ? x : 0.3f * x;
+        case ACT_SELU:         return x > 0.0f ? SELU_SCALE_F32 * x : SELU_SCALE_F32 * SELU_ALPHA_F32 * expm1f(x);
+        case ACT_SILU:         return x / (1.0f + expf(-x));
+        case ACT_HARD_SWISH: {
+            float v = (x + 3.0f) * (1.0f / 6.0f);
+            float c = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+            return x * c;
+        }
+        case ACT_TANH:         return tanhf(x);
+        case ACT_GELU:         return 0.5f * x * (1.0f + erff(x * INV_SQRT_2_F32));
+        case ACT_GELU_APPROX: {
+            float inner = SQRT_2_OVER_PI_F32 * (x + 0.044715f * x * x * x);
+            return 0.5f * x * (1.0f + tanhf(inner));
+        }
+        default: return x;
+    }
+}
+
+__device__ __forceinline__ void mmq_get_scale_min_k4(uint32_t j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4U) {
+        d = q[j] & 63U;
+        m = q[j + 4U] & 63U;
+    } else {
+        d = (q[j + 4U] & 0x0FU) | ((q[j - 4U] >> 6) << 4);
+        m = (q[j + 4U] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+__device__ __forceinline__ int32_t mmq_get_scale_q3k(uint32_t idx, const uint8_t* scales) {
+    uint32_t grp = idx >> 2;
+    uint32_t i = idx & 3U;
+    uint8_t lo4;
+    if (grp == 0U)      lo4 = scales[i] & 0x0FU;
+    else if (grp == 1U) lo4 = scales[4U + i] & 0x0FU;
+    else if (grp == 2U) lo4 = scales[i] >> 4;
+    else                lo4 = scales[4U + i] >> 4;
+    uint8_t hi2 = (scales[8U + i] >> (grp * 2U)) & 3U;
+    return static_cast<int32_t>(lo4 | (hi2 << 4)) - 32;
+}
+
+// ============================================================================
+// 1. Dynamic SoA Q8_1 Activation Quantizer: X[M, K] -> (x_qs[M, K], x_meta[M, K/32])
+// ============================================================================
+
+extern "C" __global__ void quant_x_to_q8_1_soa(
+    const uint8_t* __restrict__ x,
+    int8_t* __restrict__ x_qs,
+    XQ8BlockMeta* __restrict__ x_meta,
+    uint64_t total_blocks,
+    uint32_t x_dt,
+    uint32_t q2k_mode
+) {
+    uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    uint32_t lane = threadIdx.x & 31U;
+    uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;
+
+    for (uint64_t blk = warp_id; blk < total_blocks; blk += num_warps) {
+        float v = mmq_load_float(x, blk * 32ULL + lane, x_dt);
+        float amax = fabsf(v);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float other = __shfl_xor_sync(0xFFFFFFFFU, amax, off);
+            if (other > amax) amax = other;
+        }
+        float d = amax * (1.0f / 127.0f);
+        float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int32_t q = __float2int_rn(v * inv_d);
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        x_qs[blk * 32ULL + lane] = static_cast<int8_t>(q);
+
+        int32_t sum_half = q;
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            sum_half += __shfl_xor_sync(0xFFFFFFFFU, sum_half, off);
+        }
+        int32_t sum_hi = __shfl_sync(0xFFFFFFFFU, sum_half, 16);
+        if (lane == 0U) {
+            XQ8BlockMeta meta;
+            meta.d = d;
+            if (q2k_mode) {
+                meta.sums.sum_lo = static_cast<int16_t>(sum_half);
+                meta.sums.sum_hi = static_cast<int16_t>(sum_hi);
+            } else {
+                meta.s = d * static_cast<float>(sum_half + sum_hi);
+            }
+            x_meta[blk] = meta;
+        }
+    }
+}
+
+// ============================================================================
+// 2. Shared-Memory XOR Swizzle Helpers (Zero Bank Conflicts, 0 Padding)
+//    Row stride = 64 bytes = 4 uint4s.
+// ============================================================================
+
+__device__ __forceinline__ uint32_t swiz_q(uint32_t row, uint32_t q) {
+    return q ^ ((row >> 1) & 3U);
+}
+
+__device__ __forceinline__ void smem_store_u4(uint4* smem, uint32_t row, uint32_t q, uint4 val) {
+    smem[row * 4U + swiz_q(row, q)] = val;
+}
+
+// ============================================================================
+// 3. Family-Dispatched GGML Weight Tile Unpackers (4 families covering all 12 types)
+//    Family 0 (Sym): Q8_0, Q4_0, Q5_0, IQ4_NL, Q8_K    (BlockK=32, HasOffset=false)
+//    Family 1 (Aff): Q4_K, Q5_K, Q4_1, Q5_1            (BlockK=32, HasOffset=true)
+//    Family 2 (Q2K): Q2_K                              (BlockK=32, HasOffset=true, IsQ2K=true)
+//    Family 3 (K16): Q6_K, Q3_K                        (BlockK=16, HasOffset=false)
+//
+//    Transposed scale layout smem_B_scale[2][BN] enables single float4 LDS.128 loads
+//    for adjacent (c0, c0+1) columns in the MMA loop.
+// ============================================================================
+
+template <int Family, int BN>
+__device__ __forceinline__ void load_ggml_w_tile(
+    const uint8_t* __restrict__ w,
+    uint64_t N, uint64_t K, uint64_t w_bytes_per_row, uint32_t ggml_type,
+    uint64_t block_n, uint64_t k_base,
+    uint32_t tid,
+    uint4* smem_B, float2 smem_B_scale[2][BN], float smem_B_s2[2][Family == 2 ? BN : 1]
+) {
+    const uint32_t n_local = tid >> 1;
+    const uint32_t kb = tid & 1U;
+    const uint64_t n_global = block_n + n_local;
+
+    if constexpr (Family == 4) {
+        // Dedicated zero-branch 2x-coalesced split loader for Q4_K.
+        if (n_global >= N || k_base >= K) {
+            smem_store_u4(smem_B, n_local, kb, make_uint4(0U, 0U, 0U, 0U));
+            smem_store_u4(smem_B, n_local, 2U + kb, make_uint4(0U, 0U, 0U, 0U));
+            smem_B_scale[kb][n_local] = make_float2(0.0f, 0.0f);
+            return;
+        }
+        const uint8_t* w_row = w + n_global * w_bytes_per_row;
+        const uint32_t chunk = static_cast<uint32_t>((k_base >> 6) & 3ULL);
+        const uint32_t sub = chunk * 2U + kb;
+        const uint8_t* blk = w_row + (k_base >> 8) * 144ULL;
+        uint4 p = reinterpret_cast<const uint4*>(blk + 16U + chunk * 32U)[kb];
+        smem_store_u4(smem_B, n_local, kb, make_uint4(
+            p.x & 0x0F0F0F0FU, p.y & 0x0F0F0F0FU, p.z & 0x0F0F0F0FU, p.w & 0x0F0F0F0FU));
+        smem_store_u4(smem_B, n_local, 2U + kb, make_uint4(
+            (p.x >> 4) & 0x0F0F0F0FU, (p.y >> 4) & 0x0F0F0F0FU, (p.z >> 4) & 0x0F0F0F0FU, (p.w >> 4) & 0x0F0F0F0FU));
+        float d = f16_to_f32(mmq_read_u16(blk));
+        float dmin = f16_to_f32(mmq_read_u16(blk + 2U));
+        uint8_t sc, mn;
+        mmq_get_scale_min_k4(sub, blk + 4U, sc, mn);
+        smem_B_scale[kb][n_local] = make_float2(d * static_cast<float>(sc), -dmin * static_cast<float>(mn));
+        return;
+    }
+
+    if constexpr (Family == 1) {
+        if (ggml_type == GGML_Q5_K) {
+            if (n_global >= N || k_base >= K) {
+                smem_store_u4(smem_B, n_local, kb, make_uint4(0U, 0U, 0U, 0U));
+                smem_store_u4(smem_B, n_local, 2U + kb, make_uint4(0U, 0U, 0U, 0U));
+                smem_B_scale[kb][n_local] = make_float2(0.0f, 0.0f);
+                return;
+            }
+            const uint8_t* w_row = w + n_global * w_bytes_per_row;
+            const uint32_t chunk = static_cast<uint32_t>((k_base >> 6) & 3ULL);
+            const uint32_t sub = chunk * 2U + kb;
+            const uint8_t* blk = w_row + (k_base >> 8) * 176ULL;
+            float d = f16_to_f32(mmq_read_u16(blk));
+            float dmin = f16_to_f32(mmq_read_u16(blk + 2U));
+            uint8_t sc, mn;
+            mmq_get_scale_min_k4(sub, blk + 4U, sc, mn);
+            smem_B_scale[kb][n_local] = make_float2(d * static_cast<float>(sc), -dmin * static_cast<float>(mn));
+            uint4 h = reinterpret_cast<const uint4*>(blk + 16U)[kb];
+            uint4 p = reinterpret_cast<const uint4*>(blk + 48U + chunk * 32U)[kb];
+            uint32_t sub0 = chunk * 2U;
+            uint32_t sub1 = sub0 + 1U;
+            auto hi_bit = [](uint32_t h_w, uint32_t s) -> uint32_t {
+                return ((s <= 4U) ? (h_w << (4U - s)) : (h_w >> (s - 4U))) & 0x10101010U;
+            };
+            uint4 ulo = make_uint4(
+                (p.x & 0x0F0F0F0FU) | hi_bit(h.x, sub0), (p.y & 0x0F0F0F0FU) | hi_bit(h.y, sub0),
+                (p.z & 0x0F0F0F0FU) | hi_bit(h.z, sub0), (p.w & 0x0F0F0F0FU) | hi_bit(h.w, sub0));
+            uint4 uhi = make_uint4(
+                ((p.x >> 4) & 0x0F0F0F0FU) | hi_bit(h.x, sub1), ((p.y >> 4) & 0x0F0F0F0FU) | hi_bit(h.y, sub1),
+                ((p.z >> 4) & 0x0F0F0F0FU) | hi_bit(h.z, sub1), ((p.w >> 4) & 0x0F0F0F0FU) | hi_bit(h.w, sub1));
+            smem_store_u4(smem_B, n_local, kb, ulo);
+            smem_store_u4(smem_B, n_local, 2U + kb, uhi);
+            return;
+        }
+    }
+
+    const uint64_t k_col = k_base + static_cast<uint64_t>(kb) * 32ULL;
+    const uint32_t q0 = kb * 2U;
+    if (n_global >= N || k_col >= K) {
+        smem_store_u4(smem_B, n_local, q0, make_uint4(0U, 0U, 0U, 0U));
+        smem_store_u4(smem_B, n_local, q0 + 1U, make_uint4(0U, 0U, 0U, 0U));
+        smem_B_scale[kb][n_local] = make_float2(0.0f, 0.0f);
+        if constexpr (Family == 2) {
+            smem_B_s2[kb][n_local] = 0.0f;
+        }
+        return;
+    }
+
+    const uint8_t* w_row = w + n_global * w_bytes_per_row;
+    uint4 u_lo = make_uint4(0U, 0U, 0U, 0U), u_hi = make_uint4(0U, 0U, 0U, 0U);
+    float s0 = 0.0f, s1 = 0.0f;
+
+    if constexpr (Family == 0) {
+        switch (ggml_type) {
+            case GGML_Q8_0: {
+                const uint8_t* blk = w_row + (k_col >> 5) * 34ULL;
+                if ((reinterpret_cast<uintptr_t>(blk) & 3U) == 0U) {
+                    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(blk);
+                    uint32_t w0 = p32[0], w1 = p32[1], w2 = p32[2], w3 = p32[3];
+                    uint32_t w4 = p32[4], w5 = p32[5], w6 = p32[6], w7 = p32[7];
+                    uint32_t tail = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(blk + 32U));
+                    s0 = f16_to_f32(static_cast<uint16_t>(w0 & 0xFFFFU));
+                    u_lo = make_uint4(
+                        __funnelshift_r(w0, w1, 16), __funnelshift_r(w1, w2, 16),
+                        __funnelshift_r(w2, w3, 16), __funnelshift_r(w3, w4, 16));
+                    u_hi = make_uint4(
+                        __funnelshift_r(w4, w5, 16), __funnelshift_r(w5, w6, 16),
+                        __funnelshift_r(w6, w7, 16), (w7 >> 16) | (tail << 16));
+                } else {
+                    s0 = f16_to_f32(*reinterpret_cast<const uint16_t*>(blk));
+                    const uint32_t* q32 = reinterpret_cast<const uint32_t*>(blk + 2U);
+                    u_lo = make_uint4(q32[0], q32[1], q32[2], q32[3]);
+                    u_hi = make_uint4(q32[4], q32[5], q32[6], q32[7]);
+                }
+                break;
+            }
+            case GGML_Q4_0: {
+                const uint8_t* blk = w_row + (k_col >> 5) * 18ULL;
+                s0 = f16_to_f32(mmq_read_u16(blk));
+                uint4 p = mmq_load_u4_align2(blk + 2U);
+                u_lo = make_uint4(
+                    __vsub4(p.x & 0x0F0F0F0FU, 0x08080808U), __vsub4(p.y & 0x0F0F0F0FU, 0x08080808U),
+                    __vsub4(p.z & 0x0F0F0F0FU, 0x08080808U), __vsub4(p.w & 0x0F0F0F0FU, 0x08080808U));
+                u_hi = make_uint4(
+                    __vsub4((p.x >> 4) & 0x0F0F0F0FU, 0x08080808U), __vsub4((p.y >> 4) & 0x0F0F0F0FU, 0x08080808U),
+                    __vsub4((p.z >> 4) & 0x0F0F0F0FU, 0x08080808U), __vsub4((p.w >> 4) & 0x0F0F0F0FU, 0x08080808U));
+                break;
+            }
+            case GGML_Q5_0: {
+                const uint8_t* blk = w_row + (k_col >> 5) * 22ULL;
+                s0 = f16_to_f32(mmq_read_u16(blk));
+                uint32_t qh = mmq_read_u32(blk + 2U);
+                uint4 p = mmq_load_u4_align2(blk + 6U);
+                auto unpack_q5 = [](uint32_t q_w, uint32_t hb4, uint32_t sh) -> uint32_t {
+                    uint32_t lo4 = (q_w >> sh) & 0x0F0F0F0FU;
+                    uint32_t hi1 = ((hb4 & 1U) << 4) | ((hb4 & 2U) << 11) | ((hb4 & 4U) << 18) | ((hb4 & 8U) << 25);
+                    return __vsub4(lo4 | hi1, 0x10101010U);
+                };
+                u_lo = make_uint4(unpack_q5(p.x, qh, 0U), unpack_q5(p.y, qh >> 4, 0U),
+                                  unpack_q5(p.z, qh >> 8, 0U), unpack_q5(p.w, qh >> 12, 0U));
+                u_hi = make_uint4(unpack_q5(p.x, qh >> 16, 4U), unpack_q5(p.y, qh >> 20, 4U),
+                                  unpack_q5(p.z, qh >> 24, 4U), unpack_q5(p.w, qh >> 28, 4U));
+                break;
+            }
+            case GGML_IQ4_NL: {
+                const uint8_t* blk = w_row + (k_col >> 5) * 18ULL;
+                s0 = f16_to_f32(mmq_read_u16(blk));
+                uint4 p = mmq_load_u4_align2(blk + 2U);
+                auto lut4 = [](uint32_t w4, uint32_t sh) -> uint32_t {
+                    return pack4_i8(
+                        kMMQIQ4NLLUT[(w4 >> sh) & 0x0FU], kMMQIQ4NLLUT[(w4 >> (sh + 8U)) & 0x0FU],
+                        kMMQIQ4NLLUT[(w4 >> (sh + 16U)) & 0x0FU], kMMQIQ4NLLUT[(w4 >> (sh + 24U)) & 0x0FU]);
+                };
+                u_lo = make_uint4(lut4(p.x, 0U), lut4(p.y, 0U), lut4(p.z, 0U), lut4(p.w, 0U));
+                u_hi = make_uint4(lut4(p.x, 4U), lut4(p.y, 4U), lut4(p.z, 4U), lut4(p.w, 4U));
+                break;
+            }
+            case GGML_Q8_K: {
+                const uint8_t* blk = w_row + (k_col >> 8) * 292ULL;
+                uint32_t sub = static_cast<uint32_t>((k_col >> 5) & 7ULL);
+                s0 = mmq_read_f32(blk);
+                const uint32_t* q32 = reinterpret_cast<const uint32_t*>(blk + 4U + sub * 32U);
+                u_lo = make_uint4(q32[0], q32[1], q32[2], q32[3]);
+                u_hi = make_uint4(q32[4], q32[5], q32[6], q32[7]);
+                break;
+            }
+        }
+    } else if constexpr (Family == 1) {
+        if (ggml_type == GGML_Q4_1) {
+            const uint8_t* blk = w_row + (k_col >> 5) * 20ULL;
+            s0 = f16_to_f32(mmq_read_u16(blk));
+            s1 = f16_to_f32(mmq_read_u16(blk + 2U));
+            uint4 p = mmq_load_u4_align2(blk + 4U);
+            u_lo = make_uint4(p.x & 0x0F0F0F0FU, p.y & 0x0F0F0F0FU, p.z & 0x0F0F0F0FU, p.w & 0x0F0F0F0FU);
+            u_hi = make_uint4((p.x >> 4) & 0x0F0F0F0FU, (p.y >> 4) & 0x0F0F0F0FU, (p.z >> 4) & 0x0F0F0F0FU, (p.w >> 4) & 0x0F0F0F0FU);
+        } else { // GGML_Q5_1
+            const uint8_t* blk = w_row + (k_col >> 5) * 24ULL;
+            s0 = f16_to_f32(mmq_read_u16(blk));
+            s1 = f16_to_f32(mmq_read_u16(blk + 2U));
+            uint32_t qh = mmq_read_u32(blk + 4U);
+            uint4 p = mmq_load_u4_align2(blk + 8U);
+            auto unpack_q5u = [](uint32_t q_w, uint32_t hb4, uint32_t sh) -> uint32_t {
+                uint32_t lo4 = (q_w >> sh) & 0x0F0F0F0FU;
+                uint32_t hi1 = ((hb4 & 1U) << 4) | ((hb4 & 2U) << 11) | ((hb4 & 4U) << 18) | ((hb4 & 8U) << 25);
+                return lo4 | hi1;
+            };
+            u_lo = make_uint4(unpack_q5u(p.x, qh, 0U), unpack_q5u(p.y, qh >> 4, 0U),
+                              unpack_q5u(p.z, qh >> 8, 0U), unpack_q5u(p.w, qh >> 12, 0U));
+            u_hi = make_uint4(unpack_q5u(p.x, qh >> 16, 4U), unpack_q5u(p.y, qh >> 20, 4U),
+                              unpack_q5u(p.z, qh >> 24, 4U), unpack_q5u(p.w, qh >> 28, 4U));
+        }
+    } else if constexpr (Family == 2) {
+        // GGML_Q2_K
+        const uint8_t* blk = w_row + (k_col >> 8) * 84ULL;
+        uint32_t sub = static_cast<uint32_t>((k_col >> 5) & 7ULL);
+        uint32_t half = sub >> 2;
+        uint32_t j = sub & 3U;
+        float d = f16_to_f32(mmq_read_u16(blk + 80U));
+        float dmin = f16_to_f32(mmq_read_u16(blk + 82U));
+        uint8_t sc_byte0 = blk[sub * 2U];
+        uint8_t sc_byte1 = blk[sub * 2U + 1U];
+        uint32_t sc0 = sc_byte0 & 0x0FU;
+        uint32_t mn0 = sc_byte0 >> 4;
+        uint32_t sc1 = sc_byte1 & 0x0FU;
+        uint32_t mn1 = sc_byte1 >> 4;
+        uint32_t shift = j * 2U;
+        const uint32_t* q32 = reinterpret_cast<const uint32_t*>(blk + 16U + half * 32U);
+        u_lo = make_uint4(
+            ((q32[0] >> shift) & 0x03030303U) * sc0, ((q32[1] >> shift) & 0x03030303U) * sc0,
+            ((q32[2] >> shift) & 0x03030303U) * sc0, ((q32[3] >> shift) & 0x03030303U) * sc0);
+        u_hi = make_uint4(
+            ((q32[4] >> shift) & 0x03030303U) * sc1, ((q32[5] >> shift) & 0x03030303U) * sc1,
+            ((q32[6] >> shift) & 0x03030303U) * sc1, ((q32[7] >> shift) & 0x03030303U) * sc1);
+        s0 = d;
+        s1 = -dmin * static_cast<float>(mn0);
+        smem_B_s2[kb][n_local] = -dmin * static_cast<float>(mn1);
+    } else {
+        // Family 3: GGML_Q6_K and GGML_Q3_K (BlockK = 16)
+        if (ggml_type == GGML_Q6_K) {
+            const uint8_t* blk = w_row + (k_col >> 8) * 210ULL;
+            uint32_t sub = static_cast<uint32_t>((k_col >> 5) & 7ULL);
+            uint32_t half = sub >> 2;
+            uint32_t q_grp = sub & 3U;
+            float d = f16_to_f32(mmq_read_u16(blk + 208U));
+            uint32_t is_base = half * 8U + q_grp * 2U;
+            s0 = d * static_cast<float>(static_cast<int8_t>(blk[192U + is_base]));
+            s1 = d * static_cast<float>(static_cast<int8_t>(blk[192U + is_base + 1U]));
+            const uint8_t* ql = blk + half * 64U + (q_grp & 1U) * 32U;
+            const uint8_t* qh = blk + 128U + half * 32U;
+            uint4 l0 = mmq_load_u4_align2(ql);
+            uint4 l1 = mmq_load_u4_align2(ql + 16U);
+            uint4 h0 = mmq_load_u4_align2(qh);
+            uint4 h1 = mmq_load_u4_align2(qh + 16U);
+            uint32_t ql_sh = (q_grp >= 2U) ? 4U : 0U;
+            uint32_t qh_sh = q_grp * 2U;
+            auto unpack_q6k = [ql_sh, qh_sh](uint32_t ql_w, uint32_t qh_w) -> uint32_t {
+                uint32_t lo4 = (ql_w >> ql_sh) & 0x0F0F0F0FU;
+                uint32_t hi2 = ((qh_w >> qh_sh) & 0x03030303U) << 4;
+                return __vsub4(lo4 | hi2, 0x20202020U);
+            };
+            u_lo = make_uint4(unpack_q6k(l0.x, h0.x), unpack_q6k(l0.y, h0.y), unpack_q6k(l0.z, h0.z), unpack_q6k(l0.w, h0.w));
+            u_hi = make_uint4(unpack_q6k(l1.x, h1.x), unpack_q6k(l1.y, h1.y), unpack_q6k(l1.z, h1.z), unpack_q6k(l1.w, h1.w));
+        } else { // GGML_Q3_K
+            const uint8_t* blk = w_row + (k_col >> 8) * 110ULL;
+            uint32_t sub = static_cast<uint32_t>((k_col >> 5) & 7ULL);
+            uint32_t half = sub >> 2;
+            uint32_t j = sub & 3U;
+            float d_all = f16_to_f32(mmq_read_u16(blk + 108U));
+            int32_t sc0 = mmq_get_scale_q3k(sub * 2U, blk + 96U);
+            int32_t sc1 = mmq_get_scale_q3k(sub * 2U + 1U, blk + 96U);
+            s0 = d_all * static_cast<float>(sc0);
+            s1 = d_all * static_cast<float>(sc1);
+            uint4 h0 = mmq_load_u4_align2(blk);
+            uint4 h1 = mmq_load_u4_align2(blk + 16U);
+            uint4 p0 = mmq_load_u4_align2(blk + 32U + half * 32U);
+            uint4 p1 = mmq_load_u4_align2(blk + 48U + half * 32U);
+            uint32_t shift = j * 2U;
+            auto unpack_q3k = [shift, sub](uint32_t q_w, uint32_t h_w) -> uint32_t {
+                uint32_t lo2 = (q_w >> shift) & 0x03030303U;
+                uint32_t sub4 = ((~(h_w >> sub)) & 0x01010101U) << 2;
+                return __vsub4(lo2, sub4);
+            };
+            u_lo = make_uint4(unpack_q3k(p0.x, h0.x), unpack_q3k(p0.y, h0.y), unpack_q3k(p0.z, h0.z), unpack_q3k(p0.w, h0.w));
+            u_hi = make_uint4(unpack_q3k(p1.x, h1.x), unpack_q3k(p1.y, h1.y), unpack_q3k(p1.z, h1.z), unpack_q3k(p1.w, h1.w));
+        }
+    }
+
+    smem_store_u4(smem_B, n_local, q0, u_lo);
+    smem_store_u4(smem_B, n_local, q0 + 1U, u_hi);
+    smem_B_scale[kb][n_local] = make_float2(s0, s1);
+}
+
+// ============================================================================
+// 4. Shared Tensor Core MMA Compute Stage (ldmatrix.x4 + LDS.128)
+// ============================================================================
+
+template <int BM, int BN, int WM, int WN, bool HasOffset, bool IsQ2K, int BlockK>
+__device__ __forceinline__ void mmq_mma_stage(
+    const uint4* sA,
+    const XQ8BlockMeta sA_meta[2][BM],
+    const uint4* sB,
+    const float2 sB_scale[2][BN],
+    const float sB_s2[2][IsQ2K ? BN : 1],
+    uint32_t warp_m_base,
+    uint32_t warp_n_base,
+    uint32_t lane,
+    uint32_t gid,
+    uint32_t tid_g,
+    float acc[WM][WN][4]
+) {
+    const uint32_t m_idx = (lane >> 3) & 3U;
+    const uint32_t r_in = lane & 7U;
+
+    #pragma unroll 1
+    for (int kb = 0; kb < 2; ++kb) {
+        const uint32_t q_lo = static_cast<uint32_t>(kb * 2);
+        const uint32_t q_hi = q_lo + 1U;
+
+        if constexpr (BlockK == 32) {
+            // Load ALL WN=4 B tiles via ONLY TWO ldmatrix.x4 instructions.
+            uint32_t bf[WN][2];
+            {
+                uint32_t q_sel = (m_idx & 1U) ? q_hi : q_lo;
+                uint32_t r0 = warp_n_base + (m_idx >> 1) * 8U + r_in;
+                uint32_t r1 = warp_n_base + 16U + (m_idx >> 1) * 8U + r_in;
+                ldmatrix_x4(bf[0][0], bf[0][1], bf[1][0], bf[1][1], &sB[r0 * 4U + swiz_q(r0, q_sel)]);
+                ldmatrix_x4(bf[2][0], bf[2][1], bf[3][0], bf[3][1], &sB[r1 * 4U + swiz_q(r1, q_sel)]);
+            }
+
+            #pragma unroll
+            for (int mi = 0; mi < WM; ++mi) {
+                uint32_t a_row = warp_m_base + mi * 16U + ((m_idx & 1U) ? 8U : 0U) + r_in;
+                uint32_t a_q = (m_idx >= 2U) ? q_hi : q_lo;
+                uint32_t a0, a1, a2, a3;
+                ldmatrix_x4(a0, a1, a2, a3, &sA[a_row * 4U + swiz_q(a_row, a_q)]);
+
+                uint32_t r0 = warp_m_base + mi * 16U + gid;
+                uint32_t r1 = r0 + 8U;
+                XQ8BlockMeta m0 = sA_meta[kb][r0];
+                XQ8BlockMeta m1 = sA_meta[kb][r1];
+                float xd0 = m0.d, xd1 = m1.d;
+                float xs0 = 0.0f, xs1 = 0.0f, xs0_hi = 0.0f, xs1_hi = 0.0f;
+                if constexpr (IsQ2K) {
+                    xs0 = xd0 * static_cast<float>(m0.sums.sum_lo);
+                    xs1 = xd1 * static_cast<float>(m1.sums.sum_lo);
+                    xs0_hi = xd0 * static_cast<float>(m0.sums.sum_hi);
+                    xs1_hi = xd1 * static_cast<float>(m1.sums.sum_hi);
+                } else if constexpr (HasOffset) {
+                    xs0 = m0.s;
+                    xs1 = m1.s;
+                }
+
+                #pragma unroll
+                for (int ni = 0; ni < WN; ++ni) {
+                    int32_t d0, d1, d2, d3;
+                    mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, bf[ni][0], bf[ni][1]);
+
+                    uint32_t c0 = warp_n_base + ni * 8U + tid_g * 2U;
+                    float4 bsv = *reinterpret_cast<const float4*>(&sB_scale[kb][c0]);
+                    if constexpr (IsQ2K) {
+                        float2 bs2 = *reinterpret_cast<const float2*>(&sB_s2[kb][c0]);
+                        acc[mi][ni][0] = fmaf(xd0 * bsv.x, __int2float_rn(d0), fmaf(xs0, bsv.y, fmaf(xs0_hi, bs2.x, acc[mi][ni][0])));
+                        acc[mi][ni][1] = fmaf(xd0 * bsv.z, __int2float_rn(d1), fmaf(xs0, bsv.w, fmaf(xs0_hi, bs2.y, acc[mi][ni][1])));
+                        acc[mi][ni][2] = fmaf(xd1 * bsv.x, __int2float_rn(d2), fmaf(xs1, bsv.y, fmaf(xs1_hi, bs2.x, acc[mi][ni][2])));
+                        acc[mi][ni][3] = fmaf(xd1 * bsv.z, __int2float_rn(d3), fmaf(xs1, bsv.w, fmaf(xs1_hi, bs2.y, acc[mi][ni][3])));
+                    } else if constexpr (HasOffset) {
+                        acc[mi][ni][0] = fmaf(xd0 * bsv.x, __int2float_rn(d0), fmaf(xs0, bsv.y, acc[mi][ni][0]));
+                        acc[mi][ni][1] = fmaf(xd0 * bsv.z, __int2float_rn(d1), fmaf(xs0, bsv.w, acc[mi][ni][1]));
+                        acc[mi][ni][2] = fmaf(xd1 * bsv.x, __int2float_rn(d2), fmaf(xs1, bsv.y, acc[mi][ni][2]));
+                        acc[mi][ni][3] = fmaf(xd1 * bsv.z, __int2float_rn(d3), fmaf(xs1, bsv.w, acc[mi][ni][3]));
+                    } else {
+                        acc[mi][ni][0] = fmaf(xd0 * bsv.x, __int2float_rn(d0), acc[mi][ni][0]);
+                        acc[mi][ni][1] = fmaf(xd0 * bsv.z, __int2float_rn(d1), acc[mi][ni][1]);
+                        acc[mi][ni][2] = fmaf(xd1 * bsv.x, __int2float_rn(d2), acc[mi][ni][2]);
+                        acc[mi][ni][3] = fmaf(xd1 * bsv.z, __int2float_rn(d3), acc[mi][ni][3]);
+                    }
+                }
+            }
+        } else {
+            // BlockK == 16 (Q6_K, Q3_K): ONE ldmatrix.x4 loads ALL 4 B tiles; ONE ldmatrix.x4 loads TWO A tiles!
+            #pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+                uint32_t q_half = (half == 0) ? q_lo : q_hi;
+                uint32_t bf[WN];
+                {
+                    uint32_t b_row = warp_n_base + m_idx * 8U + r_in;
+                    ldmatrix_x4(bf[0], bf[1], bf[2], bf[3], &sB[b_row * 4U + swiz_q(b_row, q_half)]);
+                }
+                #pragma unroll
+                for (int mi_pair = 0; mi_pair < WM; mi_pair += 2) {
+                    uint32_t a0_0, a1_0, a0_1, a1_1;
+                    uint32_t a_row = warp_m_base + mi_pair * 16U + m_idx * 8U + r_in;
+                    ldmatrix_x4(a0_0, a1_0, a0_1, a1_1, &sA[a_row * 4U + swiz_q(a_row, q_half)]);
+
+                    #pragma unroll
+                    for (int p = 0; p < 2; ++p) {
+                        const int mi = mi_pair + p;
+                        const uint32_t a0 = (p == 0) ? a0_0 : a0_1;
+                        const uint32_t a1 = (p == 0) ? a1_0 : a1_1;
+                        uint32_t r0 = warp_m_base + mi * 16U + gid;
+                        float xd0 = sA_meta[kb][r0].d;
+                        float xd1 = sA_meta[kb][r0 + 8U].d;
+                        #pragma unroll
+                        for (int ni = 0; ni < WN; ++ni) {
+                            int32_t d0, d1, d2, d3;
+                            mma_m16n8k16_s8(d0, d1, d2, d3, a0, a1, bf[ni]);
+                            uint32_t c0 = warp_n_base + ni * 8U + tid_g * 2U;
+                            float4 bsv = *reinterpret_cast<const float4*>(&sB_scale[kb][c0]);
+                            float wd0 = (half == 0) ? bsv.x : bsv.y;
+                            float wd1 = (half == 0) ? bsv.z : bsv.w;
+                            acc[mi][ni][0] = fmaf(xd0 * wd0, __int2float_rn(d0), acc[mi][ni][0]);
+                            acc[mi][ni][1] = fmaf(xd0 * wd1, __int2float_rn(d1), acc[mi][ni][1]);
+                            acc[mi][ni][2] = fmaf(xd1 * wd0, __int2float_rn(d2), acc[mi][ni][2]);
+                            acc[mi][ni][3] = fmaf(xd1 * wd1, __int2float_rn(d3), acc[mi][ni][3]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 5. Cooperative Async X Tile Loader (cp.async for both x_qs and x_meta)
+// ============================================================================
+
+template <int BM, int NTHREADS>
+__device__ __forceinline__ void load_x_tile_async(
+    const int8_t* __restrict__ x_qs,
+    const XQ8BlockMeta* __restrict__ x_meta,
+    uint64_t M, uint64_t K, uint64_t k_blocks_per_row,
+    uint64_t block_m, uint64_t k_base,
+    uint32_t tid,
+    uint4* smem_A, XQ8BlockMeta smem_A_meta[2][BM]
+) {
+    constexpr uint32_t rows_per_iter = NTHREADS / 4U;
+    const uint32_t q = tid & 3U;
+    const uint32_t r_off = tid >> 2;
+    const uint64_t k_col = k_base + static_cast<uint64_t>(q) * 16ULL;
+    const bool k_in = (k_col < K);
+
+    #pragma unroll
+    for (uint32_t r_base = 0U; r_base < BM; r_base += rows_per_iter) {
+        uint32_t r = r_base + r_off;
+        uint64_t m_global = block_m + r;
+        uint4* dst = &smem_A[r * 4U + swiz_q(r, q)];
+        if (m_global < M && k_in) {
+            cp_async_cg_16(dst, x_qs + m_global * K + k_col);
+        } else {
+            *dst = make_uint4(0U, 0U, 0U, 0U);
+        }
+    }
+
+    const uint32_t m_local = tid >> 1;
+    const uint32_t kb = tid & 1U;
+    const uint64_t m_global = block_m + m_local;
+    const uint64_t kb_global = (k_base >> 5) + kb;
+    XQ8BlockMeta* dst_meta = &smem_A_meta[kb][m_local];
+    if (m_global < M && kb_global < k_blocks_per_row) {
+        cp_async_ca_8(dst_meta, &x_meta[m_global * k_blocks_per_row + kb_global]);
+    } else {
+        XQ8BlockMeta zero_meta;
+        zero_meta.d = 0.0f;
+        zero_meta.s = 0.0f;
+        *dst_meta = zero_meta;
+    }
+    cp_async_commit();
+}
+
+// ============================================================================
+// 6. Epilogue: Vectorized Fast Path + Coalesced Shared-Memory General Path
+// ============================================================================
+
+template <int BM, int BN, int WARPS_M, int WARPS_N, int WM, int WN>
+__device__ __forceinline__ void mmq_store_epilogue(
+    float acc[WM][WN][4],
+    float* smem_epilogue,
+    const uint8_t* __restrict__ bias,
+    uint8_t* __restrict__ out,
+    uint64_t M, uint64_t N,
+    uint64_t block_m, uint64_t block_n,
+    uint32_t warp_m, uint32_t warp_m_base, uint32_t warp_n_base,
+    uint32_t tid, uint32_t gid, uint32_t tid_g,
+    uint32_t out_dt, uint32_t bias_dt, uint32_t has_bias, uint32_t act_type
+) {
+    if (has_bias == 0U && act_type == ACT_NONE && (N & 1ULL) == 0ULL) {
+        if (out_dt == QDT_FLOAT32) {
+            float* out_f = reinterpret_cast<float*>(out);
+            #pragma unroll
+            for (int ni = 0; ni < WN; ++ni) {
+                uint64_t n0 = block_n + warp_n_base + ni * 8U + tid_g * 2U;
+                if (n0 >= N) continue;
+                #pragma unroll
+                for (int mi = 0; mi < WM; ++mi) {
+                    uint64_t m0 = block_m + warp_m_base + mi * 16U + gid;
+                    uint64_t m1 = m0 + 8ULL;
+                    if (m0 < M) *reinterpret_cast<float2*>(out_f + m0 * N + n0) = make_float2(acc[mi][ni][0], acc[mi][ni][1]);
+                    if (m1 < M) *reinterpret_cast<float2*>(out_f + m1 * N + n0) = make_float2(acc[mi][ni][2], acc[mi][ni][3]);
+                }
+            }
+            return;
+        }
+        if (out_dt == QDT_BFLOAT16) {
+            uint16_t* out_b = reinterpret_cast<uint16_t*>(out);
+            #pragma unroll
+            for (int ni = 0; ni < WN; ++ni) {
+                uint64_t n0 = block_n + warp_n_base + ni * 8U + tid_g * 2U;
+                if (n0 >= N) continue;
+                #pragma unroll
+                for (int mi = 0; mi < WM; ++mi) {
+                    uint64_t m0 = block_m + warp_m_base + mi * 16U + gid;
+                    uint64_t m1 = m0 + 8ULL;
+                    if (m0 < M) {
+                        uint32_t p = static_cast<uint32_t>(f32_to_bf16(acc[mi][ni][0])) |
+                                     (static_cast<uint32_t>(f32_to_bf16(acc[mi][ni][1])) << 16);
+                        *reinterpret_cast<uint32_t*>(out_b + m0 * N + n0) = p;
+                    }
+                    if (m1 < M) {
+                        uint32_t p = static_cast<uint32_t>(f32_to_bf16(acc[mi][ni][2])) |
+                                     (static_cast<uint32_t>(f32_to_bf16(acc[mi][ni][3])) << 16);
+                        *reinterpret_cast<uint32_t*>(out_b + m1 * N + n0) = p;
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    constexpr uint32_t NTHREADS = WARPS_M * WARPS_N * 32U;
+    constexpr uint32_t STAGE_ROWS = WARPS_M * 16U;
+    constexpr uint32_t STAGE_ELEMS = STAGE_ROWS * BN;
+    #pragma unroll
+    for (int mi = 0; mi < WM; ++mi) {
+        __syncthreads();
+        uint32_t sm_r0 = warp_m * 16U + gid;
+        uint32_t sm_r1 = sm_r0 + 8U;
+        #pragma unroll
+        for (int ni = 0; ni < WN; ++ni) {
+            uint32_t sm_c0 = warp_n_base + ni * 8U + tid_g * 2U;
+            smem_epilogue[sm_r0 * BN + sm_c0]      = acc[mi][ni][0];
+            smem_epilogue[sm_r0 * BN + sm_c0 + 1U] = acc[mi][ni][1];
+            smem_epilogue[sm_r1 * BN + sm_c0]      = acc[mi][ni][2];
+            smem_epilogue[sm_r1 * BN + sm_c0 + 1U] = acc[mi][ni][3];
+        }
+        __syncthreads();
+        #pragma unroll 1
+        for (uint32_t idx = tid; idx < STAGE_ELEMS; idx += NTHREADS) {
+            uint32_t sr = idx / BN;
+            uint32_t sc = idx % BN;
+            uint32_t wm_idx = sr >> 4;
+            uint32_t r_in_tile = sr & 15U;
+            uint64_t m_global = block_m + wm_idx * (BM / WARPS_M) + static_cast<uint64_t>(mi) * 16ULL + r_in_tile;
+            uint64_t n_global = block_n + sc;
+            if (m_global < M && n_global < N) {
+                float v = smem_epilogue[idx];
+                if (has_bias) v += mmq_load_float(bias, n_global, bias_dt);
+                if (act_type != ACT_NONE) v = mmq_apply_act(v, act_type);
+                mmq_store_float(out, m_global * N + n_global, out_dt, v);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void mmq_swizzle_cta(
+    uint32_t linear_bid, uint32_t grid_m, uint32_t grid_n,
+    uint32_t& tile_m, uint32_t& tile_n
+) {
+    constexpr uint32_t GROUP_M = 8U;
+    uint32_t num_in_group = GROUP_M * grid_n;
+    uint32_t group_id = linear_bid / num_in_group;
+    uint32_t first_m = group_id * GROUP_M;
+    uint32_t group_size_m = grid_m - first_m;
+    if (group_size_m > GROUP_M) group_size_m = GROUP_M;
+    uint32_t in_group = linear_bid - group_id * num_in_group;
+    tile_m = first_m + (in_group % group_size_m);
+    tile_n = in_group / group_size_m;
+}
+
+// ============================================================================
+// 7. Double-Buffered GGML MMQ Kernels (4 Families x 2 Tile Sizes = 8 Kernels)
+// ============================================================================
+
+template <int Family, int BM, int BN, int WARPS_M, int WARPS_N>
+__device__ void mmq_ggml_family_impl(
+    const int8_t* __restrict__ x_qs,
+    const XQ8BlockMeta* __restrict__ x_meta,
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ bias,
+    uint8_t* __restrict__ out,
+    QuantMMQSpec spec
+) {
+    constexpr int NTHREADS = WARPS_M * WARPS_N * 32;
+    constexpr int WM = (BM / WARPS_M) / 16;
+    constexpr int WN = (BN / WARPS_N) / 8;
+    constexpr bool HasOffset = (Family == 1 || Family == 2 || Family == 4);
+    constexpr bool IsQ2K = (Family == 2);
+    constexpr int BlockK = (Family == 3) ? 16 : 32;
+
+    uint32_t tile_m, tile_n;
+    mmq_swizzle_cta(blockIdx.x, spec.grid_m, spec.grid_n, tile_m, tile_n);
+    const uint64_t block_m = static_cast<uint64_t>(tile_m) * BM;
+    const uint64_t block_n = static_cast<uint64_t>(tile_n) * BN;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t lane = tid & 31U;
+    const uint32_t gid = lane >> 2;
+    const uint32_t tid_g = lane & 3U;
+    const uint32_t warp_m = warp_id / WARPS_N;
+    const uint32_t warp_n = warp_id % WARPS_N;
+    const uint32_t warp_m_base = warp_m * (BM / WARPS_M);
+    const uint32_t warp_n_base = warp_n * (BN / WARPS_N);
+
+    __shared__ uint4 smem_A[2][BM * 4];
+    __shared__ XQ8BlockMeta smem_A_meta[2][2][BM];
+    __shared__ uint4 smem_B[2][BN * 4];
+    __shared__ float2 smem_B_scale[2][2][BN];
+    __shared__ float smem_B_s2[2][2][IsQ2K ? BN : 1];
+
+    float acc[WM][WN][4];
+    #pragma unroll
+    for (int mi = 0; mi < WM; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < WN; ++ni) {
+            acc[mi][ni][0] = 0.0f;
+            acc[mi][ni][1] = 0.0f;
+            acc[mi][ni][2] = 0.0f;
+            acc[mi][ni][3] = 0.0f;
+        }
+    }
+
+    const uint64_t k_blocks_per_row = spec.K >> 5;
+
+    load_x_tile_async<BM, NTHREADS>(x_qs, x_meta, spec.M, spec.K, k_blocks_per_row, block_m, 0ULL, tid, smem_A[0], smem_A_meta[0]);
+    load_ggml_w_tile<Family, BN>(w, spec.N, spec.K, spec.w_bytes_per_row, spec.ggml_type, block_n, 0ULL, tid,
+        smem_B[0], smem_B_scale[0], smem_B_s2[0]);
+    cp_async_wait_all();
+    __syncthreads();
+
+    int stage = 0;
+    for (uint64_t k_base = 0ULL; k_base < spec.K; k_base += 64ULL) {
+        const int next_stage = stage ^ 1;
+        const uint64_t next_k = k_base + 64ULL;
+
+        if (next_k < spec.K) {
+            load_x_tile_async<BM, NTHREADS>(x_qs, x_meta, spec.M, spec.K, k_blocks_per_row, block_m, next_k, tid, smem_A[next_stage], smem_A_meta[next_stage]);
+        }
+
+        mmq_mma_stage<BM, BN, WM, WN, HasOffset, IsQ2K, BlockK>(
+            smem_A[stage], smem_A_meta[stage], smem_B[stage], smem_B_scale[stage], smem_B_s2[stage],
+            warp_m_base, warp_n_base, lane, gid, tid_g, acc);
+
+        if (next_k < spec.K) {
+            load_ggml_w_tile<Family, BN>(w, spec.N, spec.K, spec.w_bytes_per_row, spec.ggml_type, block_n, next_k, tid,
+                smem_B[next_stage], smem_B_scale[next_stage], smem_B_s2[next_stage]);
+            cp_async_wait_all();
+            __syncthreads();
+        }
+        stage = next_stage;
+    }
+
+    mmq_store_epilogue<BM, BN, WARPS_M, WARPS_N, WM, WN>(
+        acc, reinterpret_cast<float*>(smem_A), bias, out, spec.M, spec.N, block_m, block_n,
+        warp_m, warp_m_base, warp_n_base, tid, gid, tid_g, spec.out_dt, spec.bias_dt, spec.has_bias, spec.act_type);
+}
+
+#define DEFINE_MMQ_FAMILY_KERNELS(NAME, FAMILY)                                                        \
+extern "C" __global__ __launch_bounds__(256, 2) void quant_mmq_##NAME##_large(                         \
+    const int8_t* __restrict__ x_qs, const XQ8BlockMeta* __restrict__ x_meta,                          \
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias,                                   \
+    uint8_t* __restrict__ out, QuantMMQSpec spec                                                       \
+) {                                                                                                    \
+    mmq_ggml_family_impl<FAMILY, 128, 128, 2, 4>(x_qs, x_meta, w, bias, out, spec);                    \
+}                                                                                                      \
+extern "C" __global__ __launch_bounds__(128, 4) void quant_mmq_##NAME##_small(                         \
+    const int8_t* __restrict__ x_qs, const XQ8BlockMeta* __restrict__ x_meta,                          \
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias,                                   \
+    uint8_t* __restrict__ out, QuantMMQSpec spec                                                       \
+) {                                                                                                    \
+    mmq_ggml_family_impl<FAMILY, 64, 64, 2, 2>(x_qs, x_meta, w, bias, out, spec);                      \
+}
+
+DEFINE_MMQ_FAMILY_KERNELS(ggml_sym, 0)
+DEFINE_MMQ_FAMILY_KERNELS(ggml_aff, 1)
+DEFINE_MMQ_FAMILY_KERNELS(ggml_q2k, 2)
+DEFINE_MMQ_FAMILY_KERNELS(ggml_k16, 3)
+DEFINE_MMQ_FAMILY_KERNELS(q4_k,     4)
+
+// ============================================================================
+// 8. QuantLinear INT8 Tensor Core MMQ (Int8/Uint8/Int4/Uint4/Int2/Uint2)
+// ============================================================================
+
+template <int BN>
+__device__ __forceinline__ void load_linear_w_tile(
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ w_scale,
+    const uint8_t* __restrict__ w_zp,
+    const QuantMMQLinearSpec& spec,
+    uint64_t block_n, uint64_t k_base,
+    uint32_t tid,
+    uint4* smem_B, float2 smem_B_scale[2][BN]
+) {
+    const uint32_t n_local = tid >> 1;
+    const uint32_t kb = tid & 1U;
+    const uint64_t n_global = block_n + n_local;
+    const uint64_t k_col = k_base + static_cast<uint64_t>(kb) * 32ULL;
+    const uint32_t q0 = kb * 2U;
+
+    if (n_global >= spec.N || k_col >= spec.K) {
+        smem_store_u4(smem_B, n_local, q0, make_uint4(0U, 0U, 0U, 0U));
+        smem_store_u4(smem_B, n_local, q0 + 1U, make_uint4(0U, 0U, 0U, 0U));
+        smem_B_scale[kb][n_local] = make_float2(0.0f, 0.0f);
+        return;
+    }
+
+    uint64_t d0 = spec.weight_layout ? n_global : k_col;
+    uint64_t d1 = spec.weight_layout ? k_col : n_global;
+    uint64_t ws_idx = (d0 / spec.ws_row_blk) * spec.ws_num_col_blks + (d1 / spec.ws_col_blk);
+    float ws = mmq_load_float(w_scale, ws_idx, spec.ws_dt);
+    float wzp = 0.0f;
+    if (spec.has_w_zp) {
+        uint64_t wz_idx = (d0 / spec.wz_row_blk) * spec.wz_num_col_blks + (d1 / spec.wz_col_blk);
+        wzp = (spec.wz_dt <= QDT_BFLOAT16)
+            ? mmq_load_float(w_zp, wz_idx, spec.wz_dt)
+            : static_cast<float>(mmq_load_int_elem(w_zp, wz_idx, spec.wz_dt));
+    }
+
+    const bool is_u8 = (spec.w_dt == QDT_UINT8);
+    const float wm = is_u8 ? (ws * (128.0f - wzp)) : (-ws * wzp);
+    smem_B_scale[kb][n_local] = make_float2(ws, wm);
+
+    uint4 u_lo, u_hi;
+    if (spec.weight_layout == 1U && (spec.w_dt == QDT_INT8 || spec.w_dt == QDT_UINT8)) {
+        const uint8_t* ptr = w + n_global * spec.K + k_col;
+        u_lo = mmq_load_u4_align2(ptr);
+        u_hi = mmq_load_u4_align2(ptr + 16U);
+        if (is_u8) {
+            u_lo = make_uint4(
+                __vsub4(u_lo.x, 0x80808080U), __vsub4(u_lo.y, 0x80808080U),
+                __vsub4(u_lo.z, 0x80808080U), __vsub4(u_lo.w, 0x80808080U));
+            u_hi = make_uint4(
+                __vsub4(u_hi.x, 0x80808080U), __vsub4(u_hi.y, 0x80808080U),
+                __vsub4(u_hi.z, 0x80808080U), __vsub4(u_hi.w, 0x80808080U));
+        }
+    } else {
+        auto pack4_lin = [&](uint64_t k_off) -> uint32_t {
+            int32_t v[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint64_t kk = k_col + k_off + j;
+                uint64_t idx = spec.weight_layout ? (n_global * spec.K + kk) : (kk * spec.N + n_global);
+                v[j] = mmq_load_int_elem(w, idx, spec.w_dt) - (is_u8 ? 128 : 0);
+            }
+            return pack4_i8(v[0], v[1], v[2], v[3]);
+        };
+        u_lo = make_uint4(pack4_lin(0ULL), pack4_lin(4ULL), pack4_lin(8ULL), pack4_lin(12ULL));
+        u_hi = make_uint4(pack4_lin(16ULL), pack4_lin(20ULL), pack4_lin(24ULL), pack4_lin(28ULL));
+    }
+
+    smem_store_u4(smem_B, n_local, q0, u_lo);
+    smem_store_u4(smem_B, n_local, q0 + 1U, u_hi);
+}
+
+template <int BM, int BN, int WARPS_M, int WARPS_N>
+__device__ void mmq_linear_impl(
+    const int8_t* __restrict__ x_qs,
+    const XQ8BlockMeta* __restrict__ x_meta,
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ w_scale,
+    const uint8_t* __restrict__ w_zp,
+    const uint8_t* __restrict__ bias,
+    uint8_t* __restrict__ out,
+    QuantMMQLinearSpec spec
+) {
+    constexpr int NTHREADS = WARPS_M * WARPS_N * 32;
+    constexpr int WM = (BM / WARPS_M) / 16;
+    constexpr int WN = (BN / WARPS_N) / 8;
+
+    uint32_t tile_m, tile_n;
+    mmq_swizzle_cta(blockIdx.x, spec.grid_m, spec.grid_n, tile_m, tile_n);
+    const uint64_t block_m = static_cast<uint64_t>(tile_m) * BM;
+    const uint64_t block_n = static_cast<uint64_t>(tile_n) * BN;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t lane = tid & 31U;
+    const uint32_t gid = lane >> 2;
+    const uint32_t tid_g = lane & 3U;
+    const uint32_t warp_m = warp_id / WARPS_N;
+    const uint32_t warp_n = warp_id % WARPS_N;
+    const uint32_t warp_m_base = warp_m * (BM / WARPS_M);
+    const uint32_t warp_n_base = warp_n * (BN / WARPS_N);
+
+    __shared__ uint4 smem_A[2][BM * 4];
+    __shared__ XQ8BlockMeta smem_A_meta[2][2][BM];
+    __shared__ uint4 smem_B[2][BN * 4];
+    __shared__ float2 smem_B_scale[2][2][BN];
+    __shared__ float smem_B_s2_unused[2][2][1];
+
+    float acc[WM][WN][4];
+    #pragma unroll
+    for (int mi = 0; mi < WM; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < WN; ++ni) {
+            acc[mi][ni][0] = 0.0f;
+            acc[mi][ni][1] = 0.0f;
+            acc[mi][ni][2] = 0.0f;
+            acc[mi][ni][3] = 0.0f;
+        }
+    }
+
+    const uint64_t k_blocks_per_row = spec.K >> 5;
+
+    load_x_tile_async<BM, NTHREADS>(x_qs, x_meta, spec.M, spec.K, k_blocks_per_row, block_m, 0ULL, tid, smem_A[0], smem_A_meta[0]);
+    load_linear_w_tile<BN>(w, w_scale, w_zp, spec, block_n, 0ULL, tid, smem_B[0], smem_B_scale[0]);
+    cp_async_wait_all();
+    __syncthreads();
+
+    int stage = 0;
+    for (uint64_t k_base = 0ULL; k_base < spec.K; k_base += 64ULL) {
+        const int next_stage = stage ^ 1;
+        const uint64_t next_k = k_base + 64ULL;
+
+        if (next_k < spec.K) {
+            load_x_tile_async<BM, NTHREADS>(x_qs, x_meta, spec.M, spec.K, k_blocks_per_row, block_m, next_k, tid, smem_A[next_stage], smem_A_meta[next_stage]);
+        }
+
+        mmq_mma_stage<BM, BN, WM, WN, true, false, 32>(
+            smem_A[stage], smem_A_meta[stage], smem_B[stage], smem_B_scale[stage], smem_B_s2_unused[stage],
+            warp_m_base, warp_n_base, lane, gid, tid_g, acc);
+
+        if (next_k < spec.K) {
+            load_linear_w_tile<BN>(w, w_scale, w_zp, spec, block_n, next_k, tid, smem_B[next_stage], smem_B_scale[next_stage]);
+            cp_async_wait_all();
+            __syncthreads();
+        }
+        stage = next_stage;
+    }
+
+    mmq_store_epilogue<BM, BN, WARPS_M, WARPS_N, WM, WN>(
+        acc, reinterpret_cast<float*>(smem_A), bias, out, spec.M, spec.N, block_m, block_n,
+        warp_m, warp_m_base, warp_n_base, tid, gid, tid_g, spec.out_dt, spec.bias_dt, spec.has_bias, spec.act_type);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void quant_mmq_linear_large(
+    const int8_t* __restrict__ x_qs, const XQ8BlockMeta* __restrict__ x_meta,
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ w_scale, const uint8_t* __restrict__ w_zp,
+    const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, QuantMMQLinearSpec spec
+) {
+    mmq_linear_impl<128, 128, 2, 4>(x_qs, x_meta, w, w_scale, w_zp, bias, out, spec);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void quant_mmq_linear_small(
+    const int8_t* __restrict__ x_qs, const XQ8BlockMeta* __restrict__ x_meta,
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ w_scale, const uint8_t* __restrict__ w_zp,
+    const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, QuantMMQLinearSpec spec
+) {
+    mmq_linear_impl<64, 64, 2, 2>(x_qs, x_meta, w, w_scale, w_zp, bias, out, spec);
+}
