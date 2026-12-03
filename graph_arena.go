@@ -7,6 +7,7 @@ import (
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute-cuda/internal/driver"
+	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
 )
 
@@ -350,6 +351,24 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		} else if node.opType == compute.OpTypeFusedScaledDotProductAttention {
 			// BHSD transposes + attention scores (capped at 64 MiB in hybrid SDPA).
 			scratch = nodeBytes[step]*4 + (4 << 20)
+		} else if node.opType == compute.OpTypeFusedLinearAttention {
+			// Optional Dk > 256 temporary state workspace when ReturnFinalState == false.
+			if p, ok := node.data.(fusedLinearAttentionParams); ok && !p.returnFinalState && len(node.inputs) >= 3 {
+				vShape := node.inputs[2].shape
+				qShape := node.inputs[0].shape
+				if qShape.Rank() == 4 && vShape.Rank() == 4 && qShape.Dimensions[3] > 256 {
+					stateDT := dtypes.Float32
+					if qShape.DType == dtypes.Float64 {
+						stateDT = dtypes.Float64
+					}
+					headsAxis := p.axesLayout.HeadsAxis()
+					bDim := vShape.Dimensions[0]
+					if bDim == shapes.DynamicDim {
+						bDim = 1
+					}
+					scratch = alignUp256(uintptr(bDim*vShape.Dimensions[headsAxis]*qShape.Dimensions[3]*vShape.Dimensions[3]) * uintptr(stateDT.Size()))
+				}
+			}
 		}
 		if scratch > maxScratch {
 			maxScratch = scratch

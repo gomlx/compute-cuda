@@ -955,3 +955,38 @@ Added a dedicated, lazy-loaded `compute_80` PTX module (`ptx.ModuleQuantMMQ` / `
 - **Numerical Parity (`-bucket=0 -dynamic=false` vs `xla:cuda`, `-limit 5`, 50 passages):** Mean cosine distance **`1.92e-04`** (`cos = 0.99981`, max `6.15e-04`).
 
 *(Unit tests in `quant_mmq_test.go` (`TestGGMLMMQTinyAndSplitK`, `TestQuantLinearInt8TensorCoreMMQ`) and `compile_opt_test.go` (`TestDynamicModeFusionsAndHostOnlyScalarArith`) pass under both `CGO_ENABLED=0` and `-race`.)*
+
+---
+
+## Follow-Up 18: `FusedLinearAttention` (Register-Resident Gated DeltaNet & Linear Attention Kernel) (2026-12-03)
+
+**Motivation:** After Follow-Up 17, decomposed Gated DeltaNet accounted for ~53% of remaining GPU time on `ggml-org/Qwen3.5-4B-GGUF:Q4_K_M` `-bucket=0` (`~8.5 ms/passage` across hundreds of `DotGeneral`/`Slice`/`Concatenate`/`Transpose`/`Reshape` ops in `-dynamic=false`, and `~11.5 ms/passage` plus 24 `OpTypeWhile` loops blocking CUDA Graph capture in `-dynamic=true`).
+
+### Implementation (`compute`, `gomlx`, `compute-cuda`)
+
+1. **Backend Interface & Go Reference (`compute`):** Added `OpTypeFusedLinearAttention` and `FusedOps.FusedLinearAttention(query, key, value, axesLayout, options *FusedLinearAttentionConfig)` supporting all 6 linear-attention variants (`LogDecay` scalar/channel-wise, `Beta` delta rule, `InitialState`, `UseQKL2Norm`, `QueryScale`, `TiledKVHeads`, `ReturnFinalState`, `QuantizedMatmuls`), BSHD/BHSD layouts, dynamic batch/sequence dims, all 4 float dtypes (with mixed float aux dtypes), `"go"` backend reference implementation, and 11 compliance tests in `support/backendtest`.
+2. **GoMLX Graph & `ml/layers/attention/linear` Wiring (`gomlx`):** Added `NodeTypeFusedLinearAttention` / `BackendFusedLinearAttention` / `graphbridge.FusedLinearAttention`, and wired `linear.Core` / `linear.Builder` to dispatch to `FusedLinearAttention` via `FusedOpCallerMulti` (skipping decomposed alternate VJP graph construction during inference and skipping `finalState` materialization when unused, while preserving full decomposed fallback for training/autodiff and backends without `OpTypeFusedLinearAttention`). Eliminates all `OpTypeWhile` loops in Qwen3.5-4B dynamic inference, enabling full CUDA Graph capture in `-dynamic=true` mode as well.
+3. **CUDA Register-Resident Kernels (`compute-cuda`, `kernels/gomlx/linear_attn.cu`, `exec_linear_attn.go`, `internal/ptx/{registry,linear_attn_specs}.go`):**
+   - **Specialized Zero-Barrier Register-Resident Kernels (`fused_linear_attn_reg_d{32,64,128,256}`):** Evolved in two iterations:
+     - *v1 (shared-memory double-buffered):* 4 warps (`128` threads/block, 16 `Dv` cols/block), 1 `__syncthreads()`/token, `256` CTAs on 170 SMs (`1.51` waves), runtime dtype switches inside the token loop → `91.2 µs/call` (`2.19 ms/passage`), lifting `-bucket=0 -dynamic=false` `126 → 132 items/s` and `-dynamic=true` `112 → 122 items/s`.
+     - *v2 (zero-barrier, zero-smem, vectorized):* 2 warps (`64` threads/block, 8 `Dv` cols/block, `512` CTAs = `3.01` CTAs/SM eliminating 2-wave tail effect), each 8-lane column segment owns all `Dk` elements in 4-element contiguous vector chunks (`row = g*32 + lane_in_col*4 + c`) issuing coalesced 128-bit `float4` (`F32`) / 64-bit `uint2` (`F16`/`BF16`) loads hitting L1 broadcast across warps with **zero shared memory and zero `__syncthreads()`**, hoisted dtype/mode specialization (`la_loop_gdn_fast<DK, QKV_DT, USE_NORM>`), lane-0 `expf(g)` + `beta` warp-broadcast, algebraic `inv_k` folding (`delta_scaled = (v - g*kv)*beta*inv_k` saving `Dk/8` multiplies/token), and streamed 4-element `q` loads overlapping `s_shard` FMAs → cut kernel time **2.0×** (`91.2 → 45.6 µs/call`, `2.19 → 1.07 ms/passage`, **~7.9× faster than decomposed Gated DeltaNet**).
+   - **General Fallback Kernels (`fused_linear_attn_general_{f32,f64}`):** Arbitrary `Dk` (register-resident up to `Dk <= 256`, workspace-backed for `Dk > 256`) and full `Float64` precision.
+   - Compiled into lazy-loaded `ptx.ModuleLinearAttn` (`gen_linear_attn.ptx`, `compute_75`), preloaded before CUDA Graph capture in `exec_cudagraph.go`, and integrated with `graph_arena.go` and dynamic-shape execution (`exec_dynamic.go`).
+4. **Dynamic-Shape CUDA Graph LRU Cache (`compute-cuda/exec_cudagraph.go`):**
+   - Previously `maxCachedGraphsPerLane = 16` with full-cache wipe on overflow. In `-dynamic=true` mode (173 unique sequence lengths in MS MARCO), the cache thrashed every 16 passages, destroying all graphs and re-capturing/re-instantiating continuously.
+   - Raised `maxCachedGraphsPerLane` to `256` (all cached graphs share the lane's single VRAM arena, costing zero extra VRAM) and replaced full-cache wipe with single-entry LRU eviction (`lastUsed` counter), boosting `-bucket=0 -dynamic=true` from **`132 → 151 items/s`** (surpassing static `-dynamic=false`'s `144 items/s`!).
+5. **Discarded Experiment — Raising `chooseMMQTileAndSplitK` `Tiny`/`Small` Thresholds (`M <= 32` / `M <= 128`):**
+   - Tested raising `MMQTileTiny` (`16×64`) to `M <= 32` and `MMQTileSmall` (`64×64`) to `M <= 128` to increase base CTAs and cut Split-K on `M = 65..128`. Regressed `-bucket=0 -dynamic=true` from `151 → 143 items/s` (`13.2 → 13.9 s`), confirming that `M = 65..128` is weight-bandwidth bound: splitting M into `gridM = 2` reads compressed weights twice from DRAM, whereas keeping `M <= 16 → 16×64`, `M <= 64 → 64×64`, `M > 64 → 128×128` keeps `gridM == 1` (single weight read). Reverted.
+
+### Results (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, `-limit 200 -num_embedders=2 -warmup -mmap=false`, RTX 5090)
+
+| Mode | Pre-FU17 | After FU17 | FU18 v1 (smem) | **FU18 Final (zero-barrier + LRU 256)** | Speedup vs FU17 / Pre-FU17 |
+|---|---:|---:|---:|---:|---:|
+| `-bucket=0 -dynamic=true` | `63 items/s` (`31.6 s`) | `112 items/s` (`17.9 s`) | `122 items/s` (`16.4 s`) | **`151 items/s`** (`13.2 s`, `11.6K tok/s`) | **`+34.8%` / `2.40×`** |
+| `-bucket=0 -dynamic=false` | `86 items/s` (`23.2 s`) | `126 items/s` (`15.9 s`) | `132 items/s` (`15.1 s`) | **`144 items/s`** (`13.9 s`, warmup **`310 ms`**) | **`+14.3%` / `1.67×`** |
+| `-bucket=1024 -dynamic=false` | `211 items/s` (`9.5 s`) | `209 items/s` (`9.6 s`) | `223 items/s` (`9.0 s`) | **`232 items/s`** (`8.6 s`, warmup **`636 ms`**) | **`+11.0%` / `1.10×`** |
+
+- **Op Profile (`-bucket=0 -dynamic=false`, 1 embedder):** `FusedLinearAttention` is `1.07 ms/passage` (`45.6 µs/call`, **10.8%** of steady-state GPU time, down from `~8.5 ms/passage` decomposed). Remaining GPU time is dominated by `FusedQuantizedDense` (`4.48 ms`, 45.3%) and `FusedGatedDense` + `Mul` (`2.53 ms`, 25.6%).
+- **Numerical Parity (`-bucket=0 -dynamic=false` vs `xla:cuda`, `-limit 5`, 50 passages):** Mean cosine distance **`1.9334e-04`** (`cos = 0.99981`, max `8.04e-04`).
+- **Unit & Compliance Tests:** All 11 `backendtest` `FusedLinearAttention` compliance tests, `TestFusedLinearAttentionAllDimsAndCUDAGraph`, `gomlx/ml/layers/attention/linear/...`, and `go-huggingface/models/transformer` (`TestQwen35*`) pass under both `CGO_ENABLED=0` and `-race`.
+

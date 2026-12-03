@@ -98,6 +98,9 @@ func resolveConcreteShape(node *irNode, inBufs []*Buffer) (shapes.Shape, error) 
 		}
 		return shapeinference.FusedActivationVJP(yShape, xShape, inBufs[idx].shape, p.Cfg)
 
+	case node.opType == compute.OpTypeFusedLinearAttention:
+		return inBufs[2].shape.Clone(), nil
+
 	case node.opType == compute.OpTypeFusedDense:
 		p := node.data.(fusedDenseParams)
 		biasShape := shapes.Invalid()

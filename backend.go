@@ -348,6 +348,7 @@ func New(config string) (compute.Backend, error) {
 			compute.OpTypeFusedDense:                     true,
 			compute.OpTypeFusedDenseVJP:                  true,
 			compute.OpTypeFusedScaledDotProductAttention: true,
+			compute.OpTypeFusedLinearAttention:           true,
 			compute.OpTypeFusedAttentionQKVProjection:    true,
 			compute.OpTypeFusedRoPE:                      true,
 			compute.OpTypeFusedTopK:                      true,
