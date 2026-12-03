@@ -314,6 +314,42 @@ func evalHostScalarIntBinary(op compute.OpType, dtype dtypes.DType, a, b int64) 
 	return convertHostScalarInt(dtype, res)
 }
 
+func evalHostScalarIntCompare(op compute.OpType, a, b int64) (bool, bool) {
+	switch op {
+	case compute.OpTypeEqual, compute.OpTypeEqualTotalOrder:
+		return a == b, true
+	case compute.OpTypeNotEqual, compute.OpTypeNotEqualTotalOrder:
+		return a != b, true
+	case compute.OpTypeLessThan, compute.OpTypeLessThanTotalOrder:
+		return a < b, true
+	case compute.OpTypeLessOrEqual, compute.OpTypeLessOrEqualTotalOrder:
+		return a <= b, true
+	case compute.OpTypeGreaterThan, compute.OpTypeGreaterThanTotalOrder:
+		return a > b, true
+	case compute.OpTypeGreaterOrEqual, compute.OpTypeGreaterOrEqualTotalOrder:
+		return a >= b, true
+	default:
+		return false, false
+	}
+}
+
+func evalHostScalarBoolBinary(op compute.OpType, a, b bool) (bool, bool) {
+	switch op {
+	case compute.OpTypeLogicalAnd:
+		return a && b, true
+	case compute.OpTypeLogicalOr:
+		return a || b, true
+	case compute.OpTypeLogicalXor:
+		return a != b, true
+	case compute.OpTypeEqual, compute.OpTypeEqualTotalOrder:
+		return a == b, true
+	case compute.OpTypeNotEqual, compute.OpTypeNotEqualTotalOrder:
+		return a != b, true
+	default:
+		return false, false
+	}
+}
+
 func (e *Executable) readScalarIntInContext(buf *Buffer, stream driver.Stream) (int, error) {
 	if buf.shape.Size() != 1 {
 		return 0, errors.Errorf("backend %q: expected scalar integer buffer, got %s", BackendName, buf.shape)
@@ -358,6 +394,9 @@ func (e *Executable) readScalarIntInContext(buf *Buffer, stream driver.Stream) (
 func (e *Executable) readScalarBoolInContext(buf *Buffer, stream driver.Stream) (bool, error) {
 	if buf.shape.Size() != 1 || buf.shape.DType != dtypes.Bool {
 		return false, errors.Errorf("backend %q: expected scalar Bool buffer, got %s", BackendName, buf.shape)
+	}
+	if buf.hasHostScalarBool {
+		return buf.hostScalarBool, nil
 	}
 	ptr, err := buf.devicePtrLocked()
 	if err != nil {

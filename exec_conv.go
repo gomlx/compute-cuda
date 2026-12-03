@@ -43,6 +43,17 @@ func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel, bias,
 	}
 
 	dt := out.shape.DType
+	if handled, err := e.tryExecConv1DDepthwiseInContext(p, input, kernel, out, stream); err != nil {
+		return err
+	} else if handled {
+		if bias != nil || res != nil || p.Activation != compute.ActivationNone {
+			N := out.shape.Dimensions[p.Axes.OutputChannels]
+			M := out.shape.Size() / N
+			return e.launchConvBiasActInContext(out, bias, res, M, N, p.Activation, stream)
+		}
+		return nil
+	}
+
 	nativeBF16 := e.backend.devCtx.Info().SupportsNativeBF16()
 	canUseIm2ColGEMM := p.BatchGroupCount == 1 &&
 		(dt == dtypes.Float32 || dt == dtypes.Float64 || dt == dtypes.Float16 || (dt == dtypes.BFloat16 && nativeBF16)) &&
@@ -236,6 +247,152 @@ func (e *Executable) tryExecConv2D3x3SmallCInInContext(
 	gridY := uint32((iH + 7) / 8)
 	gridZ := uint32(B)
 	err = e.backend.api.LaunchKernel(fn, gridX, gridY, gridZ, 32, 8, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return true, err
+}
+
+// tryExecConv1DDepthwiseInContext accelerates 1D depthwise channels-last convolutions
+// (input [B, inS, C], output [B, outS, C], ChannelGroupCount == C, BatchGroupCount == 1)
+// across Float32, Float16, BFloat16, and Float64 with zero im2col scratch and 128-bit
+// vectorized coalesced channel reads/writes when aligned.
+func (e *Executable) tryExecConv1DDepthwiseInContext(
+	p convGeneralParams,
+	input, kernel, out *Buffer,
+	stream driver.Stream,
+) (bool, error) {
+	if out.shape.Rank() != 3 || input.shape.Rank() != 3 || kernel.shape.Rank() != 3 {
+		return false, nil
+	}
+	if p.BatchGroupCount != 1 {
+		return false, nil
+	}
+	dt := out.shape.DType
+	if input.shape.DType != dt || kernel.shape.DType != dt {
+		return false, nil
+	}
+	var suffix string
+	var vecKName string
+	var vecElems int
+	switch dt {
+	case dtypes.Float32:
+		suffix = "f32"
+		vecKName = "conv1d_depthwise_vec4_f32"
+		vecElems = 4
+	case dtypes.Float64:
+		suffix = "f64"
+		vecKName = "conv1d_depthwise_vec2_f64"
+		vecElems = 2
+	case dtypes.Float16:
+		suffix = "f16"
+		vecKName = "conv1d_depthwise_vec8_f16"
+		vecElems = 8
+	case dtypes.BFloat16:
+		suffix = "bf16"
+		vecKName = "conv1d_depthwise_vec8_bf16"
+		vecElems = 8
+	default:
+		return false, nil
+	}
+
+	axes := p.Axes
+	if len(axes.InputSpatial) != 1 || len(axes.OutputSpatial) != 1 || len(axes.KernelSpatial) != 1 {
+		return false, nil
+	}
+	if axes.InputBatch != 0 || axes.InputSpatial[0] != 1 || axes.InputChannels != 2 {
+		return false, nil
+	}
+	if axes.OutputBatch != 0 || axes.OutputSpatial[0] != 1 || axes.OutputChannels != 2 {
+		return false, nil
+	}
+
+	B := out.shape.Dimensions[0]
+	outS := out.shape.Dimensions[1]
+	C := out.shape.Dimensions[2]
+	inS := input.shape.Dimensions[1]
+	inC := input.shape.Dimensions[2]
+	if C <= 0 || p.ChannelGroupCount != C || inC != C {
+		return false, nil
+	}
+	if kernel.shape.Dimensions[axes.KernelInputChannels] != 1 || kernel.shape.Dimensions[axes.KernelOutputChannels] != C {
+		return false, nil
+	}
+	kSize := kernel.shape.Dimensions[axes.KernelSpatial[0]]
+
+	stride := 1
+	if len(p.Strides) > 0 && p.Strides[0] > 0 {
+		stride = p.Strides[0]
+	}
+	padLow := 0
+	if len(p.Paddings) > 0 {
+		padLow = p.Paddings[0][0]
+	}
+	inDil := 1
+	if len(p.InputDilations) > 0 && p.InputDilations[0] > 0 {
+		inDil = p.InputDilations[0]
+	}
+	kDil := 1
+	if len(p.KernelDilations) > 0 && p.KernelDilations[0] > 0 {
+		kDil = p.KernelDilations[0]
+	}
+
+	// Ensure all dimensions and dilated bounds fit safely in 32-bit signed/unsigned indices.
+	if int64(inS)*int64(inDil) >= math.MaxInt32 || int64(outS)*int64(stride)+int64(kSize)*int64(kDil) >= math.MaxInt32 ||
+		padLow < math.MinInt32/2 || padLow > math.MaxInt32/2 ||
+		B > math.MaxInt32 || C > math.MaxInt32 {
+		return false, nil
+	}
+
+	inPtr, err := input.devicePtrLocked()
+	if err != nil {
+		return true, err
+	}
+	kPtr, err := kernel.devicePtrLocked()
+	if err != nil {
+		return true, err
+	}
+	outPtr, err := out.devicePtrLocked()
+	if err != nil {
+		return true, err
+	}
+
+	kStrides := ptx.RowMajorStrides(kernel.shape.Dimensions)
+	kSpStride := kStrides[axes.KernelSpatial[0]]
+	kChanStride := kStrides[axes.KernelOutputChannels]
+
+	spec := ptx.Conv1DDepthwiseSpec{
+		KSpStride:   kSpStride,
+		KChanStride: kChanStride,
+		Batch:       uint32(B),
+		InS:         uint32(inS),
+		OutS:        uint32(outS),
+		Channels:    uint32(C),
+		KSize:       uint32(kSize),
+		Stride:      uint32(stride),
+		PadLow:      int32(padLow),
+		InDil:       uint32(inDil),
+		KDil:        uint32(kDil),
+	}
+
+	kname := "conv1d_depthwise_" + suffix
+	totalWork := uint64(out.shape.Size())
+	if inDil == 1 && kChanStride == 1 && C%vecElems == 0 && kSpStride%uint64(vecElems) == 0 &&
+		uint64(inPtr)%16 == 0 && uint64(kPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
+		kname = vecKName
+		totalWork /= uint64(vecElems)
+	}
+
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, kname)
+	if err != nil {
+		return true, err
+	}
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(inPtr))
+	ka.PushUint64(uint64(kPtr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(totalWork)
+	arena.PushValue(ka, spec)
+	err = e.backend.api.LaunchKernel(fn, ptx.Grid1D(totalWork, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return true, err
 }

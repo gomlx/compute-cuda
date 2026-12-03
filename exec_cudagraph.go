@@ -769,6 +769,7 @@ func (e *Executable) replayCUDAGraphInContext(
 		adopted.shape = src.shape.Clone()
 		adopted.byteOffset = src.byteOffset
 		adopted.hasHostScalarInt = false
+		adopted.hasHostScalarBool = false
 		if adoptedDirect == nil {
 			adoptedDirect = make(map[int]*Buffer, 4)
 		}
@@ -814,6 +815,7 @@ func (e *Executable) replayCUDAGraphInContext(
 					if err == nil {
 						consumedDonate[k] = true
 						adopted.hasHostScalarInt = false
+		adopted.hasHostScalarBool = false
 						dstBuf = adopted
 						break
 					}

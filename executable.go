@@ -5,6 +5,7 @@ package cudabackend
 import (
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute-cuda/internal/driver"
+	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/compute/support/xsync"
 	"github.com/pkg/errors"
@@ -291,6 +292,7 @@ func (e *Executable) execFuncInContextWithProf(
 				nodeBufs[in.id] = nil
 				owned[in.id] = false
 				inBuf.hasHostScalarInt = false
+				inBuf.hasHostScalarBool = false
 				return inBuf
 			}
 			if in.opType == compute.OpTypeParameter && !cf.isOutput[in.id] {
@@ -300,6 +302,7 @@ func (e *Executable) execFuncInContextWithProf(
 					if err == nil {
 						consumedDonate[pIdx] = true
 						adopted.hasHostScalarInt = false
+						adopted.hasHostScalarBool = false
 						nodeBufs[in.id] = adopted
 						return adopted
 					}
@@ -544,6 +547,12 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, sErr
 			}
+			var hostScalarBoolVal bool
+			var hasHostScalarBool bool
+			if node.opType == compute.OpTypeLogicalNot && outShape.IsScalar() && outShape.DType == dtypes.Bool && inBufs[0].hasHostScalarBool {
+				hostScalarBoolVal = !inBufs[0].hostScalarBool
+				hasHostScalarBool = true
+			}
 			var outBuf *Buffer
 			if inBufs[0].shape.DType == outShape.DType {
 				outBuf = tryReuseInputLocked(step, outShape, node.inputs[0])
@@ -563,6 +572,10 @@ func (e *Executable) execFuncInContextWithProf(
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
+			}
+			if hasHostScalarBool {
+				outBuf.hasHostScalarBool = true
+				outBuf.hostScalarBool = hostScalarBoolVal
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
@@ -593,8 +606,16 @@ func (e *Executable) execFuncInContextWithProf(
 			}
 			var hostScalarVal int64
 			var hasHostScalar bool
+			var hostScalarBoolVal bool
+			var hasHostScalarBool bool
 			if outShape.IsScalar() && outShape.DType.IsInt() && inBufs[0].hasHostScalarInt && inBufs[1].hasHostScalarInt {
 				hostScalarVal, hasHostScalar = evalHostScalarIntBinary(node.opType, outShape.DType, inBufs[0].hostScalarInt, inBufs[1].hostScalarInt)
+			} else if outShape.IsScalar() && outShape.DType == dtypes.Bool {
+				if inBufs[0].hasHostScalarInt && inBufs[1].hasHostScalarInt && inBufs[0].shape.DType == inBufs[1].shape.DType {
+					hostScalarBoolVal, hasHostScalarBool = evalHostScalarIntCompare(node.opType, inBufs[0].hostScalarInt, inBufs[1].hostScalarInt)
+				} else if inBufs[0].hasHostScalarBool && inBufs[1].hasHostScalarBool {
+					hostScalarBoolVal, hasHostScalarBool = evalHostScalarBoolBinary(node.opType, inBufs[0].hostScalarBool, inBufs[1].hostScalarBool)
+				}
 			}
 			outBuf := tryReuseInputLocked(step, outShape, node.inputs[0], node.inputs[1])
 			lhsBuf := nodeBufs[node.inputs[0].id]
@@ -625,6 +646,10 @@ func (e *Executable) execFuncInContextWithProf(
 			if hasHostScalar {
 				outBuf.hasHostScalarInt = true
 				outBuf.hostScalarInt = hostScalarVal
+			}
+			if hasHostScalarBool {
+				outBuf.hasHostScalarBool = true
+				outBuf.hostScalarBool = hostScalarBoolVal
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
@@ -934,6 +959,29 @@ func (e *Executable) execFuncInContextWithProf(
 			if sErr != nil {
 				cleanupOnErr()
 				return nil, sErr
+			}
+			// Zero-copy sub-buffer view for contiguous axis-0 Gather when the scalar index is
+			// known on host (e.g., While loop chunk indexing).
+			if inBufs[1].hasHostScalarInt {
+				gp := node.data.(gatherParams)
+				if sliceStride, maxStart, ok := isContiguousAxis0Gather(gp, inBufs[0].shape, inBufs[1].shape, outShape); ok {
+					idx := inBufs[1].hostScalarInt
+					if idx < 0 {
+						idx = 0
+					}
+					if idx > maxStart {
+						idx = maxStart
+					}
+					byteOff := uintptr(uint64(idx) * sliceStride * uint64(outShape.DType.Size()))
+					outBuf, aErr := inBufs[0].aliasWithShapeOffsetLocked(outShape, byteOff, false)
+					if aErr != nil {
+						cleanupOnErr()
+						return nil, aErr
+					}
+					nodeBufs[node.id] = outBuf
+					owned[node.id] = true
+					break
+				}
 			}
 			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
@@ -1389,7 +1437,46 @@ func (e *Executable) execFuncInContextWithProf(
 
 		case node.opType == compute.OpTypeWhile:
 			capBufs := e.gatherClosureCaptures(node, nodeBufs)
-			outs, err := e.execWhileInContext(node, gatherInputs(node), capBufs, deviceNum, stream)
+			initBufs := make([]*Buffer, len(node.inputs))
+			initOwned := make([]bool, len(node.inputs))
+			for i, in := range node.inputs {
+				initBufs[i] = nodeBufs[in.id]
+			}
+			// Transfer ownership of uniquely-owned dead input buffers (e.g., While loop state
+			// and output accumulators) directly into execWhileInContext so DynamicUpdateSlice
+			// and in-place state updates avoid full-tensor copies even on iteration 0.
+			for i, in := range node.inputs {
+				inBuf := initBufs[i]
+				if inBuf == nil || cf.lastUse[in.id] != step || !owned[in.id] || cf.isOutput[in.id] || !inBuf.isUniquelyOwnedLocked() {
+					continue
+				}
+				aliased := false
+				for j, other := range node.inputs {
+					if j != i && other.id == in.id {
+						aliased = true
+						break
+					}
+				}
+				if !aliased {
+					for _, capList := range node.closureCaptures {
+						for _, capNode := range capList {
+							if capNode.id == in.id {
+								aliased = true
+								break
+							}
+						}
+						if aliased {
+							break
+						}
+					}
+				}
+				if !aliased {
+					initOwned[i] = true
+					owned[in.id] = false
+					nodeBufs[in.id] = nil
+				}
+			}
+			outs, err := e.execWhileInContext(node, initBufs, initOwned, capBufs, deviceNum, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err

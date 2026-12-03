@@ -161,6 +161,240 @@ DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_b2,       uint16_t, 0,                     
 DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_b4,       uint32_t, 0,                             0)
 DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_vec4_f32, uint4,    make_uint4(0U, 0U, 0U, 0U),    2)
 
+// ============================================================================
+// 1b. Direct 1D Depthwise Channels-Last Convolution: [B, in_s, C] * K -> [B, out_s, C]
+//     Zero im2col scratch, 100% coalesced across channels C, FP32/FP64 accumulation.
+// ============================================================================
+
+struct Conv1DDepthwiseSpec {
+    uint64_t k_sp_stride;
+    uint64_t k_chan_stride;
+    uint32_t batch;
+    uint32_t in_s;
+    uint32_t out_s;
+    uint32_t channels;
+    uint32_t k_size;
+    uint32_t stride;
+    int32_t  pad_low;
+    uint32_t in_dil;
+    uint32_t k_dil;
+    uint32_t _pad;
+};
+
+#define DEFINE_CONV1D_DEPTHWISE_SCALAR(SUFFIX, IN_T, ACC_T, ZERO_EXPR, LOAD_EXPR, STORE_EXPR, FMA_EXPR)  \
+    extern "C" __global__ void conv1d_depthwise_##SUFFIX(                                                \
+        const IN_T* __restrict__ in,                                                                     \
+        const IN_T* __restrict__ kernel,                                                                 \
+        IN_T* __restrict__ out,                                                                          \
+        uint64_t total,                                                                                  \
+        Conv1DDepthwiseSpec s                                                                            \
+    ) {                                                                                                  \
+        uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                   \
+        if (idx64 >= total) return;                                                                      \
+        uint32_t c, os, b;                                                                               \
+        if (idx64 <= 0xFFFFFFFFULL) {                                                                    \
+            uint32_t idx = static_cast<uint32_t>(idx64);                                                 \
+            uint32_t bs = idx / s.channels;                                                              \
+            c = idx - bs * s.channels;                                                                   \
+            b = bs / s.out_s;                                                                            \
+            os = bs - b * s.out_s;                                                                       \
+        } else {                                                                                         \
+            uint64_t bs64 = idx64 / s.channels;                                                          \
+            c = static_cast<uint32_t>(idx64 - bs64 * s.channels);                                        \
+            uint64_t b64 = bs64 / s.out_s;                                                               \
+            b = static_cast<uint32_t>(b64);                                                              \
+            os = static_cast<uint32_t>(bs64 - b64 * s.out_s);                                            \
+        }                                                                                                \
+        uint64_t in_batch_base = static_cast<uint64_t>(b) * s.in_s * s.channels + c;                     \
+        uint64_t k_base = static_cast<uint64_t>(c) * s.k_chan_stride;                                    \
+        int32_t base_pos = static_cast<int32_t>(os * s.stride) - s.pad_low;                              \
+        ACC_T acc = ZERO_EXPR;                                                                           \
+        if (s.in_dil == 1U) {                                                                            \
+            int32_t in_s_i = static_cast<int32_t>(s.in_s);                                               \
+            for (uint32_t k = 0U; k < s.k_size; ++k) {                                                   \
+                int32_t pos = base_pos + static_cast<int32_t>(k * s.k_dil);                              \
+                if (pos >= 0 && pos < in_s_i) {                                                          \
+                    ACC_T iv = LOAD_EXPR(in[in_batch_base + static_cast<uint64_t>(pos) * s.channels]);   \
+                    ACC_T kv = LOAD_EXPR(kernel[k_base + static_cast<uint64_t>(k) * s.k_sp_stride]);     \
+                    acc = FMA_EXPR(iv, kv, acc);                                                         \
+                }                                                                                        \
+            }                                                                                            \
+        } else {                                                                                         \
+            int32_t dil_in = static_cast<int32_t>((s.in_s - 1U) * s.in_dil + 1U);                        \
+            for (uint32_t k = 0U; k < s.k_size; ++k) {                                                   \
+                int32_t pos = base_pos + static_cast<int32_t>(k * s.k_dil);                              \
+                if (pos >= 0 && pos < dil_in && (static_cast<uint32_t>(pos) % s.in_dil) == 0U) {         \
+                    uint32_t ipos = static_cast<uint32_t>(pos) / s.in_dil;                               \
+                    ACC_T iv = LOAD_EXPR(in[in_batch_base + static_cast<uint64_t>(ipos) * s.channels]);  \
+                    ACC_T kv = LOAD_EXPR(kernel[k_base + static_cast<uint64_t>(k) * s.k_sp_stride]);     \
+                    acc = FMA_EXPR(iv, kv, acc);                                                         \
+                }                                                                                        \
+            }                                                                                            \
+        }                                                                                                \
+        out[idx64] = STORE_EXPR(acc);                                                                    \
+    }
+
+DEFINE_CONV1D_DEPTHWISE_SCALAR(f32,  float,    float,  0.0f, (float),     (float),     fmaf)
+DEFINE_CONV1D_DEPTHWISE_SCALAR(f64,  double,   double, 0.0,  (double),    (double),    fma)
+DEFINE_CONV1D_DEPTHWISE_SCALAR(f16,  uint16_t, float,  0.0f, f16_to_f32,  f32_to_f16,  fmaf)
+DEFINE_CONV1D_DEPTHWISE_SCALAR(bf16, uint16_t, float,  0.0f, bf16_to_f32, f32_to_bf16, fmaf)
+
+// 128-bit vectorized 1D depthwise channels-last convolution (k_chan_stride == 1, in_dil == 1).
+extern "C" __global__ void conv1d_depthwise_vec4_f32(
+    const float4* __restrict__ in,
+    const float4* __restrict__ kernel,
+    float4* __restrict__ out,
+    uint64_t total_vec,
+    Conv1DDepthwiseSpec s
+) {
+    uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx64 >= total_vec) return;
+    uint32_t c_vec = s.channels >> 2;
+    uint64_t k_sp_vec = s.k_sp_stride >> 2;
+    uint32_t c, os, b;
+    if (idx64 <= 0xFFFFFFFFULL) {
+        uint32_t idx = static_cast<uint32_t>(idx64);
+        uint32_t bs = idx / c_vec;
+        c = idx - bs * c_vec;
+        b = bs / s.out_s;
+        os = bs - b * s.out_s;
+    } else {
+        uint64_t bs64 = idx64 / c_vec;
+        c = static_cast<uint32_t>(idx64 - bs64 * c_vec);
+        uint64_t b64 = bs64 / s.out_s;
+        b = static_cast<uint32_t>(b64);
+        os = static_cast<uint32_t>(bs64 - b64 * s.out_s);
+    }
+    uint64_t in_batch_base = static_cast<uint64_t>(b) * s.in_s * c_vec + c;
+    int32_t base_pos = static_cast<int32_t>(os * s.stride) - s.pad_low;
+    int32_t in_s_i = static_cast<int32_t>(s.in_s);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    #pragma unroll 4
+    for (uint32_t k = 0U; k < s.k_size; ++k) {
+        int32_t pos = base_pos + static_cast<int32_t>(k * s.k_dil);
+        if (pos >= 0 && pos < in_s_i) {
+            float4 iv = in[in_batch_base + static_cast<uint64_t>(pos) * c_vec];
+            float4 kv = kernel[static_cast<uint64_t>(k) * k_sp_vec + c];
+            a0 = fmaf(iv.x, kv.x, a0);
+            a1 = fmaf(iv.y, kv.y, a1);
+            a2 = fmaf(iv.z, kv.z, a2);
+            a3 = fmaf(iv.w, kv.w, a3);
+        }
+    }
+    out[idx64] = make_float4(a0, a1, a2, a3);
+}
+
+extern "C" __global__ void conv1d_depthwise_vec2_f64(
+    const double2* __restrict__ in,
+    const double2* __restrict__ kernel,
+    double2* __restrict__ out,
+    uint64_t total_vec,
+    Conv1DDepthwiseSpec s
+) {
+    uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx64 >= total_vec) return;
+    uint32_t c_vec = s.channels >> 1;
+    uint64_t k_sp_vec = s.k_sp_stride >> 1;
+    uint32_t c, os, b;
+    if (idx64 <= 0xFFFFFFFFULL) {
+        uint32_t idx = static_cast<uint32_t>(idx64);
+        uint32_t bs = idx / c_vec;
+        c = idx - bs * c_vec;
+        b = bs / s.out_s;
+        os = bs - b * s.out_s;
+    } else {
+        uint64_t bs64 = idx64 / c_vec;
+        c = static_cast<uint32_t>(idx64 - bs64 * c_vec);
+        uint64_t b64 = bs64 / s.out_s;
+        b = static_cast<uint32_t>(b64);
+        os = static_cast<uint32_t>(bs64 - b64 * s.out_s);
+    }
+    uint64_t in_batch_base = static_cast<uint64_t>(b) * s.in_s * c_vec + c;
+    int32_t base_pos = static_cast<int32_t>(os * s.stride) - s.pad_low;
+    int32_t in_s_i = static_cast<int32_t>(s.in_s);
+    double a0 = 0.0, a1 = 0.0;
+    #pragma unroll 4
+    for (uint32_t k = 0U; k < s.k_size; ++k) {
+        int32_t pos = base_pos + static_cast<int32_t>(k * s.k_dil);
+        if (pos >= 0 && pos < in_s_i) {
+            double2 iv = in[in_batch_base + static_cast<uint64_t>(pos) * c_vec];
+            double2 kv = kernel[static_cast<uint64_t>(k) * k_sp_vec + c];
+            a0 = fma(iv.x, kv.x, a0);
+            a1 = fma(iv.y, kv.y, a1);
+        }
+    }
+    out[idx64] = make_double2(a0, a1);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void conv1d_depthwise_vec8_half_impl(
+    const uint4* __restrict__ in,
+    const uint4* __restrict__ kernel,
+    uint4* __restrict__ out,
+    uint64_t total_vec,
+    Conv1DDepthwiseSpec s
+) {
+    uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx64 >= total_vec) return;
+    uint32_t c_vec = s.channels >> 3;
+    uint64_t k_sp_vec = s.k_sp_stride >> 3;
+    uint32_t c, os, b;
+    if (idx64 <= 0xFFFFFFFFULL) {
+        uint32_t idx = static_cast<uint32_t>(idx64);
+        uint32_t bs = idx / c_vec;
+        c = idx - bs * c_vec;
+        b = bs / s.out_s;
+        os = bs - b * s.out_s;
+    } else {
+        uint64_t bs64 = idx64 / c_vec;
+        c = static_cast<uint32_t>(idx64 - bs64 * c_vec);
+        uint64_t b64 = bs64 / s.out_s;
+        b = static_cast<uint32_t>(b64);
+        os = static_cast<uint32_t>(bs64 - b64 * s.out_s);
+    }
+    uint64_t in_batch_base = static_cast<uint64_t>(b) * s.in_s * c_vec + c;
+    int32_t base_pos = static_cast<int32_t>(os * s.stride) - s.pad_low;
+    int32_t in_s_i = static_cast<int32_t>(s.in_s);
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll 4
+    for (uint32_t k = 0U; k < s.k_size; ++k) {
+        int32_t pos = base_pos + static_cast<int32_t>(k * s.k_dil);
+        if (pos >= 0 && pos < in_s_i) {
+            uint4 iv = in[in_batch_base + static_cast<uint64_t>(pos) * c_vec];
+            uint4 kv = kernel[static_cast<uint64_t>(k) * k_sp_vec + c];
+            const uint16_t* ip = reinterpret_cast<const uint16_t*>(&iv);
+            const uint16_t* kp = reinterpret_cast<const uint16_t*>(&kv);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float ivf = IS_BF16 ? bf16_to_f32(ip[j]) : f16_to_f32(ip[j]);
+                float kvf = IS_BF16 ? bf16_to_f32(kp[j]) : f16_to_f32(kp[j]);
+                acc[j] = fmaf(ivf, kvf, acc[j]);
+            }
+        }
+    }
+    uint4 ov;
+    uint16_t* op = reinterpret_cast<uint16_t*>(&ov);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        op[j] = IS_BF16 ? f32_to_bf16(acc[j]) : f32_to_f16(acc[j]);
+    }
+    out[idx64] = ov;
+}
+
+extern "C" __global__ void conv1d_depthwise_vec8_f16(
+    const uint4* __restrict__ in, const uint4* __restrict__ kernel, uint4* __restrict__ out,
+    uint64_t total_vec, Conv1DDepthwiseSpec s
+) {
+    conv1d_depthwise_vec8_half_impl<false>(in, kernel, out, total_vec, s);
+}
+
+extern "C" __global__ void conv1d_depthwise_vec8_bf16(
+    const uint4* __restrict__ in, const uint4* __restrict__ kernel, uint4* __restrict__ out,
+    uint64_t total_vec, Conv1DDepthwiseSpec s
+) {
+    conv1d_depthwise_vec8_half_impl<true>(in, kernel, out, total_vec, s);
+}
+
 // Direct shared-memory 3x3 stride-1 pad-1 NHWC Float32 forward convolution for small C_in <= 4
 // and C_out <= 64, with optional fused bias and activation (0=None, 1=ReLU, 2=GELUApprox).
 // Eliminates im2col global memory traffic completely and produces 100% coalesced NHWC stores.

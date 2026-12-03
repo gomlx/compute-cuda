@@ -45,7 +45,7 @@ func (e *Executable) execIfInContext(node *irNode, predBuf *Buffer, capBufs [][]
 	return e.execFuncInContext(cf, nil, nil, caps, deviceNum, stream)
 }
 
-func (e *Executable) execWhileInContext(node *irNode, initBufs []*Buffer, capBufs [][]*Buffer, deviceNum compute.DeviceNum, stream driver.Stream) ([]*Buffer, error) {
+func (e *Executable) execWhileInContext(node *irNode, initBufs []*Buffer, initOwned []bool, capBufs [][]*Buffer, deviceNum compute.DeviceNum, stream driver.Stream) ([]*Buffer, error) {
 	p := node.data.(whileParams)
 	condCF, ok := e.compiledMap[p.cond]
 	if !ok {
@@ -60,28 +60,34 @@ func (e *Executable) execWhileInContext(node *irNode, initBufs []*Buffer, capBuf
 	bodyCaps := capBufs[1]
 	state := make([]*Buffer, len(initBufs))
 	copy(state, initBufs)
-	stateOwned := make([]bool, len(initBufs)) // initially borrowed from caller
+	stateOwned := make([]bool, len(initBufs))
+	if len(initOwned) == len(initBufs) {
+		copy(stateOwned, initOwned)
+	}
 
-	freeOwnedState := func() {
+	freeOwnedState := func(consumed []bool) {
 		for i, b := range state {
-			if b != nil && stateOwned[i] {
+			if b != nil && stateOwned[i] && (consumed == nil || !consumed[i]) {
 				_ = b.finalizeOnStreamInContextLocked(stream)
-				state[i] = nil
-				stateOwned[i] = false
 			}
+			state[i] = nil
+			stateOwned[i] = false
 		}
 	}
+
+	donate := make([]bool, len(state))
+	consumedDonate := make([]bool, len(state))
 
 	for {
 		condOuts, err := e.execFuncInContext(condCF, state, nil, condCaps, deviceNum, stream)
 		if err != nil {
-			freeOwnedState()
+			freeOwnedState(nil)
 			return nil, err
 		}
 		keepGoing, err := e.readScalarBoolInContext(condOuts[0], stream)
 		_ = condOuts[0].finalizeOnStreamInContextLocked(stream)
 		if err != nil {
-			freeOwnedState()
+			freeOwnedState(nil)
 			return nil, err
 		}
 		if !keepGoing {
@@ -90,7 +96,7 @@ func (e *Executable) execWhileInContext(node *irNode, initBufs []*Buffer, capBuf
 				if !stateOwned[i] {
 					cp, err := e.backend.copyBufferInContextLocked(b, deviceNum)
 					if err != nil {
-						freeOwnedState()
+						freeOwnedState(nil)
 						return nil, err
 					}
 					state[i] = cp
@@ -100,8 +106,32 @@ func (e *Executable) execWhileInContext(node *irNode, initBufs []*Buffer, capBuf
 			return state, nil
 		}
 
-		nextState, err := e.execFuncInContext(bodyCF, state, nil, bodyCaps, deviceNum, stream)
-		freeOwnedState()
+		// Donate uniquely-owned state buffers to bodyCF so ops like DynamicUpdateSlice and
+		// state recurrences can overwrite buffers in-place without allocating/copying every step.
+		for i, b := range state {
+			consumedDonate[i] = false
+			canDonate := b != nil && stateOwned[i] && b.isUniquelyOwnedLocked()
+			if canDonate {
+				for j, other := range state {
+					if j != i && other != nil && other.storage == b.storage {
+						canDonate = false
+						break
+					}
+				}
+			}
+			if canDonate {
+				for _, capBuf := range bodyCaps {
+					if capBuf != nil && capBuf.storage == b.storage {
+						canDonate = false
+						break
+					}
+				}
+			}
+			donate[i] = canDonate
+		}
+
+		nextState, err := e.execFuncInContext(bodyCF, state, donate, bodyCaps, deviceNum, stream, consumedDonate)
+		freeOwnedState(consumedDonate)
 		if err != nil {
 			return nil, err
 		}

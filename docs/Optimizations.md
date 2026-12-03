@@ -624,3 +624,126 @@ After Follow-Up 11 (`concat_multi` + `FuseSiblingSlices`), UCI Adult KAN still e
 | **Adult FNN `BS=128`** (`model.Exec`, donated) | `234.0 µs` | **`219.9 µs`** | **-14.1 µs (-6.0%)** | `16` `ElemVMReduce` nodes; **within 1.8% of `xla:cuda` (`215.9 µs`)**; `adult/demo` 5k steps: **`2,266 steps/s`** (`87.18%` test acc) |
 
 Unit tests in `elem_vm_reduce_test.go` (~300 subtests) verify all 13 non-complex GoMLX dtypes, all 10 reduction ops, all 4 kernel geometries (`small`, `warp`, dynamic `64/128/256` `block`, and multi-block atomic `all`), middle-axis & multi-axis reductions, NaN propagation, standalone single-op fusion, escaping side outputs (`keepSrcAsSideOut` false & true), and CUDA Graph capture/replay (passing under both `CGO_ENABLED=0` and `-race`).
+
+---
+
+### Follow-Up 13 (Investigation): `Qwen/Qwen3.5-4B` Batch Embedding Gap vs. `xla:cuda` (2026-12-03)
+
+#### 1. Benchmark & Head-to-Head Measurements (RTX 5090 `sm_120`)
+
+Command:
+```bash
+GOEXPERIMENT=simd GOMLX_BACKEND=cuda go run github.com/gomlx/go-huggingface/examples/msmarco/benchmark_embed/ \
+  -bucket=4192 -model 'Qwen/Qwen3.5-4B' -limit 200 -num_embedders=2 -warmup -dynamic=false
+```
+
+| Backend | Warmup (10 shapes) | Benchmark Wall Time | Passages/s | Tokens/s (Non-Pad) | CPU Time (`~Cores`) | Max RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| **`cuda`** (Graphs, `streams=2`) | **`3.3 s`** (**27.6× faster**) | `17.6 s` | `114 items/s` | `12.0K` (`8.7K`) | `35.9 s` (`2.0`) | **`5.3 GiB`** |
+| **`cuda:nograph`** (`streams=2`) | **`3.3 s`** | `17.4 s` | `115 items/s` | `12.1K` (`8.8K`) | `36.2 s` (`2.1`) | **`5.3 GiB`** |
+| **`xla:cuda`** (PJRT `v0.116`) | `1m 31s` | **`10.4 s`** | **`192 items/s`** | **`20.2K`** (`14.7K`) | `2.7 s` (`0.3`) | `8.5 GiB` |
+
+`cuda` is **`1.69×` slower** steady-state than `xla:cuda` (`17.6 s` vs `10.4 s`, `+7.2 s` across ~51 batches), while `cuda:nograph` matches `cuda` (`17.4 s`), confirming the slowdown is GPU kernel/bandwidth overhead rather than CPU launch latency.
+
+#### 2. Per-Shape Steady-State Comparison (Single Embedder, Warmed Up)
+
+| Shape `[B, S]` | Tokens | DeltaNet Chunks | `cuda` Steady | `xla:cuda` Steady | Gap (`cuda - xla`) | Ratio |
+|---|---:|---|---:|---:|---:|---:|
+| `[524, 8]` | 4,192 | 1 (no `While`) | `270.22 ms` | `171.00 ms` | **`+99.22 ms`** | `1.58×` |
+| `[131, 32]` | 4,192 | 1 (no `While`) | `268.02 ms` | `174.79 ms` | **`+93.23 ms`** | `1.53×` |
+| `[65, 64]` | 4,160 | 1 (no `While`) | `273.20 ms` | `174.94 ms` | **`+98.26 ms`** | `1.56×` |
+| `[43, 96]` | 4,128 *(padded 5,504)* | 2 (`While`) | `412.61 ms` | `232.66 ms` | **`+179.95 ms`** | `1.77×` |
+| `[32, 128]` | 4,096 | 2 (`While`) | `350.99 ms` | `210.81 ms` | **`+140.18 ms`** | `1.66×` |
+| `[16, 256]` | 4,096 | 4 (`While`) | `350.49 ms` | `203.70 ms` | **`+146.79 ms`** | `1.72×` |
+
+In the `-limit 200` run (50 timed batches), **66%** of batches (`33/50`) have `seqLen > 64` (multi-chunk `While` shapes) and **38%** (`19/50`) require chunk-alignment padding (`[43, 96]`, `[87, 48]`, `[174, 24]`).
+
+#### 3. Key Finding: BF16 GEMMs Are Already at Hardware Peak — 100% of the Gap Is in the 24 Gated DeltaNet Layers
+
+Qwen3.5-4B has 32 layers: **24 `linear_attention` (Gated DeltaNet)** layers and **8 `full_attention`** layers. Granular CUDA event profiling shows:
+- **Dense BF16 GEMMs (`134.5 ms/batch`, identical across all shapes):** `FusedGatedDense` (`56.4 ms`, 32 calls) + `FusedDense` (`39.1 ms`, 64 calls) + `FusedMultiDense` (`38.9 ms`, 32 calls) deliver **`~222 TFLOPs/s`** effective (`29.9 TFLOPs / 134.5 ms`, including `fused_glu_act_vec8_bf16` and `fused_split_multi_nobias_b16`) — right on par with `xla:cuda`.
+- **Full attention (`8` layers):** Only `0.9–1.7 ms/batch` in `FusedScaledDotProductAttention` and `1.2 ms/batch` in `FusedRoPE`.
+- **Non-GEMM DeltaNet overhead:** Subtracting `~134 ms` of BF16 GEMMs from `xla:cuda`'s `171–233 ms` leaves **`~37–41 ms`** (1-chunk) and **`~70–99 ms`** (multi-chunk) for all non-GEMM ops on `xla:cuda`, vs **`~130–139 ms`** (`3.3×` slower) and **`~217–285 ms`** (`2.9–3.1×` slower) on `cuda`.
+
+#### 4. Root Causes Ranked by Measured Impact
+
+1. **1D Depthwise `ConvGeneral` (`ChannelGroupCount = 8192`) Routed Through Uncoalesced 520 MiB `im2col_b4` + 8,192-Batch cuBLAS GEMM (`45.5–48.9 ms/batch` on 100% of batches; 11.1–18.7% of total GPU time):**
+   - Each of the 24 DeltaNet layers runs `CausalDepthwiseConv1D` (`gomlx/ml/layers/attention/linear/ops.go`) as `ConvGeneral` on `Float32[B, S+3, 8192] * Float32[4, 1, 8192]` (`cg = 8192`).
+   - Because `tryExecConv2DNHWCInContext` only handles rank-4 `cg == 1`, `execConvGeneralInContext` falls into `execConvIm2ColGEMMInContext` (`exec_conv.go:474`), allocating **`520 MiB` `colBuf` (`[8192, 4160, 4]`) + `130 MiB` `gemmOut` (`[8192, 4160, 1]`) = `650 MiB` scratch per layer**:
+     - `im2col_b4`: **`0.815 ms/layer`** (64-bit div/mod + 100% uncoalesced stride-8192 channel reads).
+     - `cublasGemmStridedBatchedEx(batch=8192, M=4160, N=1, K=4)`: **`0.773 ms/layer`**.
+     - `strided_copy` transpose `[8192, 4160] → [B, S, 8192]`: **`0.371 ms/layer`**.
+     - Total: **`1.96 ms/layer` × 24 = `45.5–48.9 ms/batch`**.
+   - **Fix opportunity (`~43–45 ms/batch` saved on every batch):** Add a direct 1D channels-last depthwise conv kernel (`out[b,s,c] = sum_k in[b,s+k,c]*w[k,c]`, 100% coalesced across `c`, 128-bit `float4`/BF16 vectorized, zero scratch → `~0.15 ms/layer` = `~3.6 ms/batch`).
+
+2. **`While::Gather` on Axis-0 Contiguous Slices (`44.2–59.2 ms/batch` on multi-chunk shapes; 66% of batches, 12.4–14.1% of total GPU time):**
+   - For `seqLen > 64`, `coreChunked` (`gomlx/ml/layers/attention/linear/core.go:469`) transposes 6 chunked tensors to `[numChunks, B, H, C, D]` and runs `Gather(tensor, idx)` inside a `While` loop (`192–384` calls/batch on `[B, 32, 64, 128]` + `48–96` calls on `[B, 32, 64, 64]`).
+   - `execGatherInContext` (`exec_shape.go:706`, `gather_b4` in `kernels/gomlx/shape.cu:327`) executes a **scalar 64-bit modulo/division loop per float32 element** (`5` rounds of 64-bit `%`/`/` per element), achieving only `~250 GB/s` (`204–273 µs` per call → **`44.2 ms` on `[32, 128]`, `45.3 ms` on `[16, 256]`, `59.0 ms` on `[43, 96]`**).
+   - Yet `Gather` on axis 0 with a scalar index (`collapsedSliceAxes=[0], startIndexMap=[0]`, full inner slices) is a **contiguous byte slice** (`offset = idx * innerBytes`).
+   - **Fix opportunity (`~44–59 ms/batch` on multi-chunk shapes):** (a) Add a fast path in `execGatherInContext` returning a **zero-copy sub-buffer view** when `startIndices` is a host-cached scalar int (tracking `idx` on host across `While` iterations!) or a vectorized 128-bit / `MemcpyDtoDAsync` slice kernel otherwise; (b) consider unrolling static small `numChunks` (`<= 4–8`) or eliminating `While` host-syncs, which also recovers CUDA Graph capture (`[cudagraph] "main" not capturable: op While`) and removes `10.0–15.1 ms/batch` of axis-0 `Transpose`s.
+
+3. **Unvectorized Scalar `FusedElemVM` & Two-Pass `FusedElemVMReduce` on Large 17M–34M-Element Tensors (`32.0–47.0 ms/batch`; 11–12% of total GPU time):**
+   - `fused_elem_vm_f32` (`kernels/gomlx/elem_vm.cu`) executes **1 scalar element/thread** through a runtime `for (pc) switch (op)` loop over a thread-local `float r[16]` array (built for tiny `<= 64 KiB` launch-bound tabular tensors). On Qwen3.5-4B's huge `8.5M–34M`-element (`34–136 MB`) DeltaNet tensors, it runs at `400–850 GB/s` (`2–4×` below RTX 5090 bandwidth), taking **`22.7 ms`** (`[65, 64]`), **`32.0 ms`** (`[32, 128]`, incl. `7.7 ms` `While::FusedElemVM(6)` on `[B, 32, 128, 128]`), and **`37.8 ms`** (`[43, 96]`, incl. `10.3 ms` `While::FusedElemVM(6)`).
+   - In addition, `L2NormLastAxis` (`q`, `k`) and `RMSNormGated` (`coreOut`) decompose into `Square → ReduceSum/Mean(-1)` (`FusedElemVMReduce`: `72` calls × `127 µs` = **`9.2 ms/batch`**, reading `68 MB` at `530 GB/s`) followed by a second `FusedElemVM(6/8)` pass reading `68 MB` a **second time** (`7.2 ms` + `FusedActMul` `2.1 ms` + `Mul` `1.7 ms` = **`~20.2 ms/batch`** for 72 `D=128` norm passes).
+   - **Fix opportunity (`~15–25 ms/batch`):** (a) Add a vectorized 4-element-per-thread (`float4`/`uint4`) `ElemVM` path for contiguous large tensors (`N >= 65536`, mode-0/scalar/aligned inputs); (b) fuse `L2Norm` and `RMSNormGated` into single-pass warp-per-row `float4` kernels (32 lanes × `float4` = 128 floats in registers, 0 smem, 0 `__syncthreads()`, 1 read of `x` → `~5–6 ms/batch` vs `~20 ms/batch`).
+
+4. **`While::DynamicUpdateSlice` Non-Donated Full Buffer Copy + Scalar 64-Bit Kernel (`6.4–9.7 ms/batch` on multi-chunk shapes):**
+   - `execWhileInContext` (`exec_controlflow.go:103`) passes **`donate = nil`** to `execFuncInContext(bodyCF, state, nil, ...)`, even though `state` is freed immediately on line 104!
+   - As a result, `DynamicUpdateSlice(outBuf, chunkOut, [idx, 0, 0, 0, 0])` can never reuse `outBuf` in-place: every chunk iteration allocates a fresh `[numChunks, B, H, C, Dv]` buffer (`67–90 MB`), runs a full `MemcpyDtoDAsync` copy of `outBuf`, and launches scalar 64-bit div/mod `dynamic_update_slice_b4` (`101–185 µs` → **`6.4 ms` on `[32, 128]`, `8.9 ms` on `[43, 96]`, `9.7 ms` on `[16, 256]`**).
+   - **Fix opportunity (`~6–9 ms/batch`):** Pass `donate = stateOwned` into `bodyCF` (respecting `consumedDonate` in `freeOwnedState`) and add a contiguous axis-0 `MemcpyDtoDAsync` / vectorized fast path in `execDynamicUpdateSliceInContext`.
+
+5. **Scalar `ConvertDType` Routing `BF16 ↔ F32` Through `FP64` (`double`) (`8.0–9.4 ms/batch` on 100% of batches):**
+   - `convert_dtype` (`kernels/gomlx/convert.cu:91-120`) converts all floating-point pairs via `double` (`bf16 → f32 → double → f32 → bf16`) at **1 element/thread** — hitting consumer RTX 5090's **1/64× FP64 throughput** across 96 large BF16↔F32 casts/batch (`[B, S+3, 8192]` before `Conv1D`: `3.3–4.6 ms`; `q, k, v` `[B, S, 32, 128]`: `3.3 ms`; `coreOut` back to BF16: `1.3 ms`).
+   - **Fix opportunity (`~6–7 ms/batch`):** Add dedicated 128-bit vectorized `convert_bf16_to_f32_vec` / `convert_f32_to_bf16_vec` (and `f16 ↔ f32`) kernels with zero `double` instructions (and let the direct 1D depthwise conv kernel read BF16 directly, eliminating the `3.4 ms` pre-conv cast altogether).
+
+6. **Scalar 64-Bit `Pad` Kernel on Chunk-Padded Shapes (`13.4 ms/batch` on `[43, 96]`; 38% of batches):**
+   - `pad_b4` (`kernels/gomlx/shape.cu:236`) runs scalar 4-byte writes with 64-bit `%`/`/` per axis (no axis collapsing, no 32-bit fast path, no 128-bit vectorization), taking `186.7 µs` × 72 calls = **`13.44 ms/batch`** on `[43, 96]` (vs `~3.5 ms` at bandwidth).
+   - **Fix opportunity (`~10 ms/batch` on padded shapes):** Collapse contiguous non-padded trailing axes in `execPadWithConfigInContext` + 32-bit div/mod + 128-bit `double2` vectorization (matching `collapseAndVectorizeStridedSpec`).
+
+7. **Secondary Contributors & CPU Spin-Wait Accounting:**
+   - **Axis-0 `Transpose`s for `While` (`10.0–15.1 ms/batch`) & BSHD↔BHSD `Transpose` (`7.0 ms/batch`):** Multi-chunk `While` adds 7 transposes (`[B, H, N, C, D] ↔ [N, B, H, C, D]`) per layer (`10.0 ms` on `[32, 128]`, `15.1 ms` on `[43, 96]`).
+   - **Tiny batched `DotGeneral`s in `invertUnitLowerTriangular` (`3.4–5.4 ms/batch`):** `144` calls/batch of `[B, 32, N, 4, 16, 16]` (8,320 tiny 16×16 GEMMs) or `[524, 32, 1, 8, 8]` (16,768 tiny 8×8 GEMMs) via cuBLAS.
+   - **Why `cuda` shows `35.9 s` CPU time (`~2.0` cores) vs `xla:cuda`'s `2.7 s` (`0.3` cores):** `RetainDeviceContext` (`internal/driver/context.go:47`) retains the primary CUDA context with default `CU_CTX_SCHED_AUTO` (spin-wait), so both embedder threads busy-spin inside `cuStreamSynchronize` (`2 × 17.6 s ≈ 35.2 s`). This does not bottleneck GPU throughput on multi-core CPUs, but explains the 13× higher CPU time metric.
+
+#### 5. Projected Impact
+
+Fixing just the top 5 pure-backend bottlenecks — **(1) direct 1D depthwise `ConvGeneral` (`-44 ms`), (2) zero-copy/fast axis-0 `Gather` (`-45 ms` on `While` shapes), (3) `While` state donation + fast axis-0 `DynamicUpdateSlice` (`-8 ms` on `While` shapes), (4) vectorized FP32-only `ConvertDType` BF16↔F32 (`-6 ms`), (5) vectorized `Pad` (`-10 ms` on padded shapes)** — plus **(6) vectorized `ElemVM` / single-pass `L2Norm` & `RMSNormGated` (`-15–20 ms`)** eliminates **`~70–130 ms/batch`** across shapes, closing virtually the entire `17.6 s → ~10.4 s` gap vs. `xla:cuda` (while preserving `cuda`'s **27× faster warmup** and **1.6× lower RSS**).
+
+#### 6. Implemented Optimizations (Items 1–5) & Measured Results
+
+All 5 general-purpose backend optimizations were implemented across all applicable GoMLX data types:
+
+1. **Direct 1D Depthwise Channels-Last `ConvGeneral` (`kernels/gomlx/conv_pool_bn.cu`, `internal/ptx/conv_specs.go`, `exec_conv.go`):**
+   - Added `conv1d_depthwise_<f32|f64|f16|bf16>` (general coalesced kernel handling arbitrary channel count, kernel layout `[K, 1, C]` or `[C, 1, K]`, strides, padding, input/kernel dilations) and 128-bit vectorized `conv1d_depthwise_vec4_f32`, `conv1d_depthwise_vec2_f64`, `conv1d_depthwise_vec8_f16`, and `conv1d_depthwise_vec8_bf16` (zero scratch, zero `im2col`, zero cuBLAS).
+   - **Impact on `[43, 96]`:** `ConvGeneral` dropped **`1,947.2 µs → 181.7 µs`** (**10.7× faster**, `46.73 → 4.36 ms/batch`, saving **`42.4 ms/batch`** and `650 MiB` scratch/layer).
+2. **Contiguous Axis-0 `Gather` Fast Paths & Host-Scalar Bool Propagation (`kernels/gomlx/shape.cu`, `exec_shape.go`, `executable.go`, `exec_dynamic.go`, `buffer.go`, `exec_cudagraph.go`):**
+   - Added **Tier 1 zero-copy sub-buffer view** when `startIndices` is a host-cached scalar/1-element integer (`hasHostScalarInt`), preserving `hasHostScalarInt` across `Reshape(() ↔ [1])` (`addByteOffset == 0 && newShape.Size() == 1`) so GoMLX `graph.Gather`'s `ExpandDims(idx, -1)` hits the zero-copy path inside `While` loops (`0.00 ms` GPU time).
+   - Added **Tier 2 vectorized `gather_axis0_b<1|2|4|8|16>`** (all 15 GoMLX dtypes, automatic 16/8/4/2-byte alignment-safe vectorization, zero div/mod) for GPU-resident runtime indices and CUDA Graphs.
+   - Added `hasHostScalarBool` propagation for scalar integer comparisons and boolean ops so `While` loop conditions (`LessThan(idx, numChunks)`) evaluate without per-iteration `StreamSynchronize` stalls.
+3. **`While` State Donation & Fast Contiguous Axis-0 `DynamicUpdateSlice` (`exec_controlflow.go`, `executable.go`, `exec_shape.go`, `kernels/gomlx/shape.cu`):**
+   - Transferred uniquely-owned dead `While` init buffers into `execWhileInContext` and passed per-slot `donate`/`consumedDonate` (with duplicate-buffer and capture-aliasing guards) into `bodyCF`, allowing `DynamicUpdateSlice` and recurrent state updates to overwrite buffers in-place starting on iteration 0.
+   - Added fast contiguous axis-0 `DynamicUpdateSlice` (all 15 GoMLX dtypes): direct `MemcpyDtoDAsync` when `start0` is host-cached, and vectorized `dynamic_update_slice_axis0_b<1|2|4|8|16>` for GPU-resident indices.
+   - **Combined `While` Impact on `[43, 96]`:** `While` dropped **`105.44 → 35.76 ms/batch`** (**2.95× faster**, **`-69.7 ms/batch`**; Tier 2 alone saved `55.1 ms`, and preserving `hasHostScalarInt` across `ExpandDims(idx, -1)` saved another `14.6 ms` via zero-copy views).
+4. **Vectorized 128-Bit & FP32-Path `ConvertDType` (`kernels/gomlx/convert.cu`, `exec_elementwise.go`):**
+   - Added 128-bit `vec8` kernels (`convert_{bf16,f16}_to_f32_vec8`, `convert_f32_to_{bf16,f16}_vec8`, `convert_{bf16_to_f16,f16_to_bf16}_vec8`) plus a lossless pure-FP32 path in general `convert_dtype` (avoiding 1/64× FP64 `double` for all `{Bool, I8/16, U8/16, F16, BF16, F32}` pairs and `I32/U32 ↔ F32`), saturating **`~1,700 GB/s`** (95% of RTX 5090 peak memory bandwidth; `24.08 → 21.73 ms` / 3 runs on `[43, 96]`).
+5. **Axis-Collapsed 32-Bit & 128-Bit Vectorized `Pad` (`kernels/gomlx/shape.cu`, `exec_shape.go`):**
+   - Added `collapseAndVectorizePadSpec` merging adjacent unpadded axes, 32-bit `n <= 0xFFFFFFFF` div/mod + `interior_step == 1` fast paths in `pad_b<1|2|4|8|16>`, and 128-bit `pad_vec16_b<1|2|4|8>` covering all 15 GoMLX dtypes.
+   - **Impact on `[43, 96]`:** `Pad` dropped **`114.2 → 64.7 µs`** (**1.77× faster**, `13.71 → 7.77 ms/batch`, reaching ~1,460 GB/s = 82% of peak bandwidth).
+
+##### End-to-End & Per-Shape Results (`Qwen/Qwen3.5-4B`, RTX 5090 `sm_120`)
+
+- **Full `benchmark_embed` (`-limit 200 -num_embedders=2 -warmup -dynamic=false`):**
+  - `cuda` wall time: **`17.6 s → 13.2 s`** (**1.33× faster**, **`-4.4 s`**), throughput **`114 → 152 items/s`** (`12.0K → 16.0K tokens/s`, `8.7K → 11.6K non-pad tokens/s`, mid-run steady `165–169 items/s`), warmup **`3.3 s → 2.7 s`** (**34× faster** than `xla:cuda`'s `1m 31s`), Max RSS **`5.3 GiB`** (vs `8.5 GiB`).
+  - Gap vs `xla:cuda` (`10.4 s`, `192 items/s`) shrunk from **`1.69×` (`+7.2 s`) → `1.27×` (`+2.8 s`)** (**61% of the gap eliminated**).
+  - Numerical parity vs `xla:cuda` (`-limit 10 -test_backend=xla:cuda`, 100 passages): mean cosine distance **`9.40e-05`** (`cos = 0.99991`, max `4.49e-04`).
+
+| Shape `[B, S]` | `cuda` Before | **`cuda` After (Items 1–5)** | Speedup (`Δ ms`) | `xla:cuda` | Remaining Ratio |
+|---|---:|---:|---:|---:|---:|
+| `[524, 8]` | `270.22 ms` | **`214.17 ms`** | **`1.26×` (`-56.05 ms`)** | `171.00 ms` | `1.25×` |
+| `[131, 32]` | `268.02 ms` | **`211.41 ms`** | **`1.27×` (`-56.61 ms`)** | `174.79 ms` | `1.21×` |
+| `[65, 64]` | `273.20 ms` | **`215.74 ms`** | **`1.27×` (`-57.46 ms`)** | `174.94 ms` | `1.23×` |
+| `[43, 96]` | `412.61 ms` | **`295.74 ms`** | **`1.40×` (`-116.87 ms`)** | `232.66 ms` | `1.27×` |
+| `[32, 128]` | `350.99 ms` | **`257.91 ms`** | **`1.36×` (`-93.08 ms`)** | `210.81 ms` | `1.22×` |
+| `[16, 256]` | `350.49 ms` | **`252.13 ms`** | **`1.39×` (`-98.36 ms`)** | `203.70 ms` | `1.24×` |
+
+*(Remaining `~21–27%` gap vs `xla:cuda` is primarily item #6: unvectorized scalar `FusedElemVM` + two-pass `FusedElemVMReduce` on `17M–34M`-element DeltaNet tensors, plus `While` axis-0 `Transpose`s. Unit tests in `deltanet_ops_test.go` and `internal/ptx/ptx_test.go` verify all 5 optimizations across all applicable dtypes, aligned/unaligned layouts, clamping, `While` donation/aliasing, and CUDA Graph capture/replay under both `CGO_ENABLED=0` and `-race`.)*

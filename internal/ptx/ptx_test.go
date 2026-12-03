@@ -198,6 +198,9 @@ func TestShapeMultiSpecSizes(t *testing.T) {
 	if sz := unsafe.Sizeof(ptx.SliceMultiSpec{}); sz != 608 {
 		t.Fatalf("sizeof(SliceMultiSpec) = %d, want 608", sz)
 	}
+	if sz := unsafe.Sizeof(ptx.Conv1DDepthwiseSpec{}); sz != 56 {
+		t.Fatalf("sizeof(Conv1DDepthwiseSpec) = %d, want 56", sz)
+	}
 }
 
 func TestMagicDivU32(t *testing.T) {
