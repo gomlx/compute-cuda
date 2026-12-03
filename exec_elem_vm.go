@@ -43,7 +43,14 @@ func (e *Executable) execFusedElemVMInContext(
 		ptrs.OutPtrs[i] = uint64(p)
 	}
 
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleElemVM, ptx.ElemVMSingleKernelName(spec.Prog.Domain))
+	kname := ptx.ElemVMSingleKernelName(spec.Prog.Domain)
+	launchCount := n
+	if vec := ptx.ElemVMVecWidth(spec.Prog.Domain); canUseElemVMVec(spec, ptrs, n, vec) {
+		kname = ptx.ElemVMVecKernelName(spec.Prog.Domain)
+		launchCount = n / vec
+	}
+
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleElemVM, kname)
 	if err != nil {
 		return err
 	}
@@ -52,12 +59,53 @@ func (e *Executable) execFusedElemVMInContext(
 	defer arena.PutKernelArgs(ka)
 	arena.PushValue(ka, spec.Prog)
 	arena.PushValue(ka, ptrs)
-	ka.PushUint64(n)
+	ka.PushUint64(launchCount)
 
-	grid := ptx.Grid1D(n, ptx.DefaultBlockSize)
+	grid := ptx.Grid1D(launchCount, ptx.DefaultBlockSize)
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err
+}
+
+// canUseElemVMVec returns true if fused_elem_vm_vec_<domain> (VEC elements/thread) can safely
+// execute spec without out-of-bounds, unaligned vector accesses, or non-uniform broadcast indexing.
+func canUseElemVMVec(spec fusedElemVMSpec, ptrs ptx.ElemVMPtrs, n, vec uint64) bool {
+	if n < 1024 || n%vec != 0 {
+		return false
+	}
+	for i := range spec.NumInputs {
+		mode := spec.Prog.InModes[i]
+		switch mode {
+		case ptx.ElemVMModeFull:
+			eb := ptx.ElemVMDTypeBytes(spec.Prog.InDTypes[i])
+			if eb == 0 || ptrs.InPtrs[i]%(vec*eb) != 0 {
+				return false
+			}
+		case ptx.ElemVMModeMod:
+			if uint64(spec.Prog.InParam1[i])%vec != 0 {
+				return false
+			}
+			eb := ptx.ElemVMDTypeBytes(spec.Prog.InDTypes[i])
+			if eb == 0 || ptrs.InPtrs[i]%(vec*eb) != 0 {
+				return false
+			}
+		case ptx.ElemVMModeDiv, ptx.ElemVMModeDivMod:
+			if uint64(spec.Prog.InParam1[i])%vec != 0 {
+				return false
+			}
+		case ptx.ElemVMModeScalar:
+			// Scalar splat: no vector alignment needed.
+		default:
+			return false
+		}
+	}
+	for i := range len(spec.OutIDs) {
+		eb := ptx.ElemVMDTypeBytes(spec.Prog.OutDTypes[i])
+		if eb == 0 || ptrs.OutPtrs[i]%(vec*eb) != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // execFusedMultiElemVMInContext launches the horizontally batched multi-tensor VM kernel
@@ -192,10 +240,14 @@ func (e *Executable) execFusedElemVMReduceInContext(
 
 	var variant string
 	var gridX, blockX uint32 = 1, ptx.DefaultBlockSize
+	vec := ptx.ElemVMVecWidth(spec.Prog.Domain)
 	if redSpec.RedSize <= 4 && outSize >= 32 && spec.Prog.NumInsts <= 6 {
 		variant = "small"
 		gridX = ptx.Grid1D(outSize, ptx.DefaultBlockSize)
-	} else if redSpec.RedSize <= 32 && outSize >= 8 {
+	} else if canUseElemVMReduceWarpVec(spec, ptrs, redSpec, outSize, vec) {
+		variant = "warp_vec"
+		gridX = ptx.Grid1D(outSize, 8)
+	} else if redSpec.RedSize <= 256 && outSize >= 8 {
 		variant = "warp"
 		gridX = ptx.Grid1D(outSize, 8)
 	} else {
@@ -230,6 +282,60 @@ func (e *Executable) execFusedElemVMReduceInContext(
 	err = e.backend.api.LaunchKernel(fn, gridX, 1, 1, blockX, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err
+}
+
+// canUseElemVMReduceWarpVec reports whether fused_elem_vm_reduce_warp_vec_<domain> can safely
+// execute spec: requires a contiguous trailing reduction whose length & outer strides are
+// multiples of vec, up to 256 vectors per row, and vector-aligned ElemVM inputs/side-outputs.
+func canUseElemVMReduceWarpVec(
+	spec fusedElemVMReduceSpec,
+	ptrs ptx.ElemVMPtrs,
+	redSpec ptx.ReduceSpec,
+	outSize, vec uint64,
+) bool {
+	if outSize < 8 || redSpec.RedRank != 1 || redSpec.RedInStrides[0] != 1 {
+		return false
+	}
+	if redSpec.RedSize < vec || redSpec.RedSize%vec != 0 || redSpec.RedSize/vec > 256 {
+		return false
+	}
+	for d := uint32(0); d < redSpec.OutRank; d++ {
+		if redSpec.OutInStrides[d]%vec != 0 {
+			return false
+		}
+	}
+	for i := range spec.NumInputs {
+		mode := spec.Prog.InModes[i]
+		switch mode {
+		case ptx.ElemVMModeFull:
+			eb := ptx.ElemVMDTypeBytes(spec.Prog.InDTypes[i])
+			if eb == 0 || ptrs.InPtrs[i]%(vec*eb) != 0 {
+				return false
+			}
+		case ptx.ElemVMModeMod:
+			if uint64(spec.Prog.InParam1[i])%vec != 0 {
+				return false
+			}
+			eb := ptx.ElemVMDTypeBytes(spec.Prog.InDTypes[i])
+			if eb == 0 || ptrs.InPtrs[i]%(vec*eb) != 0 {
+				return false
+			}
+		case ptx.ElemVMModeDiv, ptx.ElemVMModeDivMod:
+			if uint64(spec.Prog.InParam1[i])%vec != 0 {
+				return false
+			}
+		case ptx.ElemVMModeScalar:
+		default:
+			return false
+		}
+	}
+	for i := range len(spec.SideOutIDs) {
+		eb := ptx.ElemVMDTypeBytes(spec.Prog.OutDTypes[i])
+		if eb == 0 || ptrs.OutPtrs[i]%(vec*eb) != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // allocElemVMOutputLocked tries to reuse one of the preferred dead/donated mode-0 input buffers

@@ -689,3 +689,1293 @@ __device__ __forceinline__ T elem_vm_exec_int(
     }
     return static_cast<T>(0);
 }
+
+// ============================================================================
+// Vectorized Register-VM Evaluators (All 10 Domains)
+// ============================================================================
+//
+// Each thread evaluates VEC contiguous elements (i0, i0+1, ..., i0+VEC-1) per
+// bytecode loop iteration (VEC=4 for 1/2/4-byte domains, VEC=2 for 8-byte domains).
+// Preconditions guaranteed by the host launcher:
+//   - i0 % VEC == 0 and i0 + VEC <= n
+//   - Every FULL or MOD input pointer is aligned to VEC * elemBytes(in_dtype)
+//   - Every output pointer is aligned to VEC * elemBytes(out_dtype)
+//   - Every DIV, MOD, or DIV_MOD input satisfies in_param1 % VEC == 0
+//     (so DIV/DIV_MOD are uniform across the VEC lanes and MOD stays VEC-aligned).
+
+template <typename T, int VEC>
+struct alignas(VEC * sizeof(T)) ElemVMVec {
+    T v[VEC];
+};
+
+template <typename T, int VEC>
+__device__ __forceinline__ ElemVMVec<T, VEC> elem_vm_splat(T s) {
+    ElemVMVec<T, VEC> out;
+    #pragma unroll
+    for (int k = 0; k < VEC; ++k) {
+        out.v[k] = s;
+    }
+    return out;
+}
+
+// --- Vectorized Domain 0: Float32 / Float16 / BFloat16 / Bool (VEC = 4) ---
+
+__device__ __forceinline__ ElemVMVec<float, 4> elem_vm_load_f32_vec4(uint64_t ptr, uint64_t idx, uint8_t dtype) {
+    ElemVMVec<float, 4> out;
+    const uint64_t vidx = idx >> 2;
+    switch (dtype) {
+        case ELEM_VM_DT_F32: {
+            const float4 f = reinterpret_cast<const float4*>(ptr)[vidx];
+            out.v[0] = f.x; out.v[1] = f.y; out.v[2] = f.z; out.v[3] = f.w;
+            return out;
+        }
+        case ELEM_VM_DT_BOOL: {
+            const uint32_t raw = reinterpret_cast<const uint32_t*>(ptr)[vidx];
+            out.v[0] = ((raw & 0xFFU) != 0U) ? 1.0f : 0.0f;
+            out.v[1] = (((raw >> 8) & 0xFFU) != 0U) ? 1.0f : 0.0f;
+            out.v[2] = (((raw >> 16) & 0xFFU) != 0U) ? 1.0f : 0.0f;
+            out.v[3] = (((raw >> 24) & 0xFFU) != 0U) ? 1.0f : 0.0f;
+            return out;
+        }
+        case ELEM_VM_DT_F16: {
+            const uint2 raw = reinterpret_cast<const uint2*>(ptr)[vidx];
+            out.v[0] = f16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFU));
+            out.v[1] = f16_to_f32(static_cast<uint16_t>(raw.x >> 16));
+            out.v[2] = f16_to_f32(static_cast<uint16_t>(raw.y & 0xFFFFU));
+            out.v[3] = f16_to_f32(static_cast<uint16_t>(raw.y >> 16));
+            return out;
+        }
+        case ELEM_VM_DT_BF16: {
+            const uint2 raw = reinterpret_cast<const uint2*>(ptr)[vidx];
+            out.v[0] = bf16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFU));
+            out.v[1] = bf16_to_f32(static_cast<uint16_t>(raw.x >> 16));
+            out.v[2] = bf16_to_f32(static_cast<uint16_t>(raw.y & 0xFFFFU));
+            out.v[3] = bf16_to_f32(static_cast<uint16_t>(raw.y >> 16));
+            return out;
+        }
+        default:
+            return elem_vm_splat<float, 4>(0.0f);
+    }
+}
+
+__device__ __forceinline__ void elem_vm_store_f32_vec4(uint64_t ptr, uint64_t idx, const ElemVMVec<float, 4>& val, uint8_t dtype) {
+    const uint64_t vidx = idx >> 2;
+    switch (dtype) {
+        case ELEM_VM_DT_F32:
+            reinterpret_cast<float4*>(ptr)[vidx] = make_float4(val.v[0], val.v[1], val.v[2], val.v[3]);
+            return;
+        case ELEM_VM_DT_BOOL: {
+            uint32_t raw = ((val.v[0] != 0.0f) ? 1U : 0U)
+                         | (((val.v[1] != 0.0f) ? 1U : 0U) << 8)
+                         | (((val.v[2] != 0.0f) ? 1U : 0U) << 16)
+                         | (((val.v[3] != 0.0f) ? 1U : 0U) << 24);
+            reinterpret_cast<uint32_t*>(ptr)[vidx] = raw;
+            return;
+        }
+        case ELEM_VM_DT_F16: {
+            uint2 raw;
+            raw.x = static_cast<uint32_t>(f32_to_f16(val.v[0])) | (static_cast<uint32_t>(f32_to_f16(val.v[1])) << 16);
+            raw.y = static_cast<uint32_t>(f32_to_f16(val.v[2])) | (static_cast<uint32_t>(f32_to_f16(val.v[3])) << 16);
+            reinterpret_cast<uint2*>(ptr)[vidx] = raw;
+            return;
+        }
+        case ELEM_VM_DT_BF16: {
+            uint2 raw;
+            raw.x = static_cast<uint32_t>(f32_to_bf16(val.v[0])) | (static_cast<uint32_t>(f32_to_bf16(val.v[1])) << 16);
+            raw.y = static_cast<uint32_t>(f32_to_bf16(val.v[2])) | (static_cast<uint32_t>(f32_to_bf16(val.v[3])) << 16);
+            reinterpret_cast<uint2*>(ptr)[vidx] = raw;
+            return;
+        }
+        default:
+            return;
+    }
+}
+
+template <typename Resolver, bool RET_REG = false>
+__device__ __forceinline__ ElemVMVec<float, 4> elem_vm_exec_f32_vec4(
+    const ElemVMProgram& prog,
+    uint64_t i0,
+    const Resolver& res,
+    uint8_t ret_reg = 0
+) {
+    ElemVMVec<float, 4> r[ELEM_VM_MAX_REGS];
+    const uint32_t num_insts = prog.num_insts;
+    for (uint32_t pc = 0; pc < num_insts; ++pc) {
+        const uint32_t inst = prog.insts[pc];
+        const uint8_t op   = static_cast<uint8_t>(inst & 0xFFU);
+        const uint8_t dst  = static_cast<uint8_t>((inst >> 8) & 0xFFU);
+        const uint8_t src0 = static_cast<uint8_t>((inst >> 16) & 0xFFU);
+        const uint8_t src1 = static_cast<uint8_t>((inst >> 24) & 0xFFU);
+
+        switch (op) {
+            case VM_OP_LOAD_INPUT: {
+                const uint8_t mode = prog.in_modes[src0];
+                if (mode == ELEM_VM_MODE_FULL) {
+                    r[dst] = elem_vm_load_f32_vec4(res.in_ptr(src0), i0, prog.in_dtypes[src0]);
+                } else if (mode == ELEM_VM_MODE_MOD) {
+                    uint64_t idx = elem_vm_input_index(i0, prog, src0);
+                    r[dst] = elem_vm_load_f32_vec4(res.in_ptr(src0), idx, prog.in_dtypes[src0]);
+                } else {
+                    uint64_t idx = elem_vm_input_index(i0, prog, src0);
+                    r[dst] = elem_vm_splat<float, 4>(elem_vm_load_f32(res.in_ptr(src0), idx, prog.in_dtypes[src0]));
+                }
+                break;
+            }
+            case VM_OP_LOAD_CONST:
+                r[dst] = elem_vm_splat<float, 4>(__uint_as_float(static_cast<uint32_t>(prog.consts[src0])));
+                break;
+            case VM_OP_STORE_OUTPUT:
+                elem_vm_store_f32_vec4(res.out_ptr(dst), i0, r[src0], prog.out_dtypes[dst]);
+                break;
+            case VM_OP_COPY: r[dst] = r[src0]; break;
+            case VM_OP_ROUND_F16: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = f16_to_f32(f32_to_f16(a.v[k]));
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_ROUND_BF16: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = bf16_to_f32(f32_to_bf16(a.v[k]));
+                r[dst] = o;
+                break;
+            }
+
+            // --- Unary ops ---
+            case VM_OP_NEG: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = -a.v[k];
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_ABS: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = fabsf(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SIGN: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float x = a.v[k];
+                    o.v[k] = isnan(x) ? x : (x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f));
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SQRT: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = sqrtf(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_RSQRT: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = rsqrtf(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_EXP: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = expf(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_EXPM1: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = expm1f(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LOG: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = logf(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LOG1P: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = log1pf(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SIN: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = sinf(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_COS: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = cosf(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_TANH: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = tanhf(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SIGMOID: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = 1.0f / (1.0f + expf(-a.v[k]));
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_RELU: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float x = a.v[k];
+                    o.v[k] = isnan(x) ? x : (x > 0.0f ? x : 0.0f);
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SILU: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float x = a.v[k];
+                    o.v[k] = x / (1.0f + expf(-x));
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_FLOOR: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = floorf(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_CEIL: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = ceilf(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_ROUND: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = roundf(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_ERF: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = erff(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LOGICAL_NOT: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = (a.v[k] == 0.0f) ? 1.0f : 0.0f;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_TO_BOOL: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = (a.v[k] != 0.0f) ? 1.0f : 0.0f;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_IS_FINITE: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = isfinite(a.v[k]) ? 1.0f : 0.0f;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_IS_NAN: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = isnan(a.v[k]) ? 1.0f : 0.0f;
+                r[dst] = o;
+                break;
+            }
+
+            // --- Binary arithmetic ops ---
+            case VM_OP_ADD: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = a.v[k] + b.v[k];
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SUB: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = a.v[k] - b.v[k];
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_MUL: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = a.v[k] * b.v[k];
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_DIV: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = a.v[k] / b.v[k];
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_MAX: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float av = a.v[k], bv = b.v[k];
+                    o.v[k] = (isnan(av) || isnan(bv)) ? NAN : (av > bv ? av : bv);
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_MIN: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float av = a.v[k], bv = b.v[k];
+                    o.v[k] = (isnan(av) || isnan(bv)) ? NAN : (av < bv ? av : bv);
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_POW: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = powf(a.v[k], b.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_REM: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = fmodf(a.v[k], b.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_ATAN2: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = atan2f(a.v[k], b.v[k]);
+                r[dst] = o;
+                break;
+            }
+
+            // --- Comparisons & logical ops ---
+            case VM_OP_EQ: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = (a.v[k] == b.v[k]) ? 1.0f : 0.0f;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_NE: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = (a.v[k] != b.v[k]) ? 1.0f : 0.0f;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_GT: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = (a.v[k] > b.v[k]) ? 1.0f : 0.0f;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_GE: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = (a.v[k] >= b.v[k]) ? 1.0f : 0.0f;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LT: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = (a.v[k] < b.v[k]) ? 1.0f : 0.0f;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LE: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = (a.v[k] <= b.v[k]) ? 1.0f : 0.0f;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LOG_AND: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = ((a.v[k] != 0.0f) && (b.v[k] != 0.0f)) ? 1.0f : 0.0f;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LOG_OR: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = ((a.v[k] != 0.0f) || (b.v[k] != 0.0f)) ? 1.0f : 0.0f;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LOG_XOR: {
+                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = ((a.v[k] != 0.0f) != (b.v[k] != 0.0f)) ? 1.0f : 0.0f;
+                r[dst] = o;
+                break;
+            }
+
+            // --- Ternary ops ---
+            case VM_OP_WHERE: {
+                const uint8_t rb = src1 & 0xFU;
+                const uint8_t rc = (src1 >> 4) & 0xFU;
+                ElemVMVec<float, 4> c = r[src0], tb = r[rb], fc = r[rc], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) o.v[k] = (c.v[k] != 0.0f) ? tb.v[k] : fc.v[k];
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_CLAMP: {
+                const uint8_t rx = src1 & 0xFU;
+                const uint8_t rh = (src1 >> 4) & 0xFU;
+                ElemVMVec<float, 4> lv = r[src0], xv = r[rx], hv = r[rh], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float lo = lv.v[k], x = xv.v[k], hi = hv.v[k];
+                    o.v[k] = (isnan(lo) || isnan(x) || isnan(hi)) ? NAN : (x < lo ? lo : (x > hi ? hi : x));
+                }
+                r[dst] = o;
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    if constexpr (RET_REG) {
+        return r[ret_reg];
+    }
+    return elem_vm_splat<float, 4>(0.0f);
+}
+
+// --- Vectorized Domain 1: Float64 / Bool (VEC = 2) ---
+
+__device__ __forceinline__ ElemVMVec<double, 2> elem_vm_load_f64_vec2(uint64_t ptr, uint64_t idx, uint8_t dtype) {
+    ElemVMVec<double, 2> out;
+    const uint64_t vidx = idx >> 1;
+    if (dtype == ELEM_VM_DT_BOOL) {
+        const uint16_t raw = reinterpret_cast<const uint16_t*>(ptr)[vidx];
+        out.v[0] = ((raw & 0xFFU) != 0U) ? 1.0 : 0.0;
+        out.v[1] = (((raw >> 8) & 0xFFU) != 0U) ? 1.0 : 0.0;
+        return out;
+    }
+    const double2 d = reinterpret_cast<const double2*>(ptr)[vidx];
+    out.v[0] = d.x; out.v[1] = d.y;
+    return out;
+}
+
+__device__ __forceinline__ void elem_vm_store_f64_vec2(uint64_t ptr, uint64_t idx, const ElemVMVec<double, 2>& val, uint8_t dtype) {
+    const uint64_t vidx = idx >> 1;
+    if (dtype == ELEM_VM_DT_BOOL) {
+        uint16_t raw = static_cast<uint16_t>(((val.v[0] != 0.0) ? 1U : 0U) | (((val.v[1] != 0.0) ? 1U : 0U) << 8));
+        reinterpret_cast<uint16_t*>(ptr)[vidx] = raw;
+        return;
+    }
+    reinterpret_cast<double2*>(ptr)[vidx] = make_double2(val.v[0], val.v[1]);
+}
+
+template <typename Resolver, bool RET_REG = false>
+__device__ __forceinline__ ElemVMVec<double, 2> elem_vm_exec_f64_vec2(
+    const ElemVMProgram& prog,
+    uint64_t i0,
+    const Resolver& res,
+    uint8_t ret_reg = 0
+) {
+    ElemVMVec<double, 2> r[ELEM_VM_MAX_REGS];
+    const uint32_t num_insts = prog.num_insts;
+    for (uint32_t pc = 0; pc < num_insts; ++pc) {
+        const uint32_t inst = prog.insts[pc];
+        const uint8_t op   = static_cast<uint8_t>(inst & 0xFFU);
+        const uint8_t dst  = static_cast<uint8_t>((inst >> 8) & 0xFFU);
+        const uint8_t src0 = static_cast<uint8_t>((inst >> 16) & 0xFFU);
+        const uint8_t src1 = static_cast<uint8_t>((inst >> 24) & 0xFFU);
+
+        switch (op) {
+            case VM_OP_LOAD_INPUT: {
+                const uint8_t mode = prog.in_modes[src0];
+                if (mode == ELEM_VM_MODE_FULL) {
+                    r[dst] = elem_vm_load_f64_vec2(res.in_ptr(src0), i0, prog.in_dtypes[src0]);
+                } else if (mode == ELEM_VM_MODE_MOD) {
+                    uint64_t idx = elem_vm_input_index(i0, prog, src0);
+                    r[dst] = elem_vm_load_f64_vec2(res.in_ptr(src0), idx, prog.in_dtypes[src0]);
+                } else {
+                    uint64_t idx = elem_vm_input_index(i0, prog, src0);
+                    r[dst] = elem_vm_splat<double, 2>(elem_vm_load_f64(res.in_ptr(src0), idx, prog.in_dtypes[src0]));
+                }
+                break;
+            }
+            case VM_OP_LOAD_CONST:
+                r[dst] = elem_vm_splat<double, 2>(__longlong_as_double(static_cast<long long>(prog.consts[src0])));
+                break;
+            case VM_OP_STORE_OUTPUT:
+                elem_vm_store_f64_vec2(res.out_ptr(dst), i0, r[src0], prog.out_dtypes[dst]);
+                break;
+            case VM_OP_COPY: r[dst] = r[src0]; break;
+
+            // --- Unary ops ---
+            case VM_OP_NEG: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = -a.v[k];
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_ABS: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = fabs(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SIGN: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    double x = a.v[k];
+                    o.v[k] = isnan(x) ? x : (x > 0.0 ? 1.0 : (x < 0.0 ? -1.0 : 0.0));
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SQRT: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = sqrt(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_RSQRT: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = rsqrt(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_EXP: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = exp(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_EXPM1: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = expm1(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LOG: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = log(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LOG1P: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = log1p(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SIN: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = sin(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_COS: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = cos(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_TANH: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = tanh(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SIGMOID: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = 1.0 / (1.0 + exp(-a.v[k]));
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_RELU: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    double x = a.v[k];
+                    o.v[k] = isnan(x) ? x : (x > 0.0 ? x : 0.0);
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SILU: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    double x = a.v[k];
+                    o.v[k] = x / (1.0 + exp(-x));
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_FLOOR: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = floor(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_CEIL: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = ceil(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_ROUND: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = round(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_ERF: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = erf(a.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LOGICAL_NOT: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = (a.v[k] == 0.0) ? 1.0 : 0.0;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_TO_BOOL: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = (a.v[k] != 0.0) ? 1.0 : 0.0;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_IS_FINITE: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = isfinite(a.v[k]) ? 1.0 : 0.0;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_IS_NAN: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = isnan(a.v[k]) ? 1.0 : 0.0;
+                r[dst] = o;
+                break;
+            }
+
+            // --- Binary arithmetic ops ---
+            case VM_OP_ADD: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = a.v[k] + b.v[k];
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SUB: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = a.v[k] - b.v[k];
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_MUL: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = a.v[k] * b.v[k];
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_DIV: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = a.v[k] / b.v[k];
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_MAX: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    double av = a.v[k], bv = b.v[k];
+                    o.v[k] = (isnan(av) || isnan(bv)) ? static_cast<double>(NAN) : (av > bv ? av : bv);
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_MIN: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    double av = a.v[k], bv = b.v[k];
+                    o.v[k] = (isnan(av) || isnan(bv)) ? static_cast<double>(NAN) : (av < bv ? av : bv);
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_POW: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = pow(a.v[k], b.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_REM: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = fmod(a.v[k], b.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_ATAN2: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = atan2(a.v[k], b.v[k]);
+                r[dst] = o;
+                break;
+            }
+
+            // --- Comparisons & logical ops ---
+            case VM_OP_EQ: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = (a.v[k] == b.v[k]) ? 1.0 : 0.0;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_NE: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = (a.v[k] != b.v[k]) ? 1.0 : 0.0;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_GT: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = (a.v[k] > b.v[k]) ? 1.0 : 0.0;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_GE: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = (a.v[k] >= b.v[k]) ? 1.0 : 0.0;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LT: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = (a.v[k] < b.v[k]) ? 1.0 : 0.0;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LE: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = (a.v[k] <= b.v[k]) ? 1.0 : 0.0;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LOG_AND: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = ((a.v[k] != 0.0) && (b.v[k] != 0.0)) ? 1.0 : 0.0;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LOG_OR: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = ((a.v[k] != 0.0) || (b.v[k] != 0.0)) ? 1.0 : 0.0;
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LOG_XOR: {
+                ElemVMVec<double, 2> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = ((a.v[k] != 0.0) != (b.v[k] != 0.0)) ? 1.0 : 0.0;
+                r[dst] = o;
+                break;
+            }
+
+            // --- Ternary ops ---
+            case VM_OP_WHERE: {
+                const uint8_t rb = src1 & 0xFU;
+                const uint8_t rc = (src1 >> 4) & 0xFU;
+                ElemVMVec<double, 2> c = r[src0], tb = r[rb], fc = r[rc], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) o.v[k] = (c.v[k] != 0.0) ? tb.v[k] : fc.v[k];
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_CLAMP: {
+                const uint8_t rx = src1 & 0xFU;
+                const uint8_t rh = (src1 >> 4) & 0xFU;
+                ElemVMVec<double, 2> lv = r[src0], xv = r[rx], hv = r[rh], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    double lo = lv.v[k], x = xv.v[k], hi = hv.v[k];
+                    o.v[k] = (isnan(lo) || isnan(x) || isnan(hi)) ? static_cast<double>(NAN) : (x < lo ? lo : (x > hi ? hi : x));
+                }
+                r[dst] = o;
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    if constexpr (RET_REG) {
+        return r[ret_reg];
+    }
+    return elem_vm_splat<double, 2>(0.0);
+}
+
+// --- Vectorized Domains 2..9: Exact-Width Signed & Unsigned Integers (+ Bool) ---
+
+template <typename T, int VEC>
+__device__ __forceinline__ ElemVMVec<T, VEC> elem_vm_load_int_vec(uint64_t ptr, uint64_t idx, uint8_t dtype) {
+    ElemVMVec<T, VEC> out;
+    if (dtype == ELEM_VM_DT_BOOL) {
+        if constexpr (VEC == 4) {
+            const uint32_t raw = reinterpret_cast<const uint32_t*>(ptr)[idx >> 2];
+            out.v[0] = ((raw & 0xFFU) != 0U) ? static_cast<T>(1) : static_cast<T>(0);
+            out.v[1] = (((raw >> 8) & 0xFFU) != 0U) ? static_cast<T>(1) : static_cast<T>(0);
+            out.v[2] = (((raw >> 16) & 0xFFU) != 0U) ? static_cast<T>(1) : static_cast<T>(0);
+            out.v[3] = (((raw >> 24) & 0xFFU) != 0U) ? static_cast<T>(1) : static_cast<T>(0);
+        } else {
+            const uint16_t raw = reinterpret_cast<const uint16_t*>(ptr)[idx >> 1];
+            out.v[0] = ((raw & 0xFFU) != 0U) ? static_cast<T>(1) : static_cast<T>(0);
+            out.v[1] = (((raw >> 8) & 0xFFU) != 0U) ? static_cast<T>(1) : static_cast<T>(0);
+        }
+        return out;
+    }
+    return reinterpret_cast<const ElemVMVec<T, VEC>*>(ptr)[idx / static_cast<uint64_t>(VEC)];
+}
+
+template <typename T, int VEC>
+__device__ __forceinline__ void elem_vm_store_int_vec(uint64_t ptr, uint64_t idx, const ElemVMVec<T, VEC>& val, uint8_t dtype) {
+    if (dtype == ELEM_VM_DT_BOOL) {
+        if constexpr (VEC == 4) {
+            uint32_t raw = ((val.v[0] != static_cast<T>(0)) ? 1U : 0U)
+                         | (((val.v[1] != static_cast<T>(0)) ? 1U : 0U) << 8)
+                         | (((val.v[2] != static_cast<T>(0)) ? 1U : 0U) << 16)
+                         | (((val.v[3] != static_cast<T>(0)) ? 1U : 0U) << 24);
+            reinterpret_cast<uint32_t*>(ptr)[idx >> 2] = raw;
+        } else {
+            uint16_t raw = static_cast<uint16_t>(
+                ((val.v[0] != static_cast<T>(0)) ? 1U : 0U)
+                | (((val.v[1] != static_cast<T>(0)) ? 1U : 0U) << 8)
+            );
+            reinterpret_cast<uint16_t*>(ptr)[idx >> 1] = raw;
+        }
+        return;
+    }
+    reinterpret_cast<ElemVMVec<T, VEC>*>(ptr)[idx / static_cast<uint64_t>(VEC)] = val;
+}
+
+template <typename T, typename U, int BITS, bool SIGNED, int VEC, typename Resolver, bool RET_REG = false>
+__device__ __forceinline__ ElemVMVec<T, VEC> elem_vm_exec_int_vec(
+    const ElemVMProgram& prog,
+    uint64_t i0,
+    const Resolver& res,
+    uint8_t ret_reg = 0
+) {
+    ElemVMVec<T, VEC> r[ELEM_VM_MAX_REGS];
+    const uint32_t num_insts = prog.num_insts;
+    for (uint32_t pc = 0; pc < num_insts; ++pc) {
+        const uint32_t inst = prog.insts[pc];
+        const uint8_t op   = static_cast<uint8_t>(inst & 0xFFU);
+        const uint8_t dst  = static_cast<uint8_t>((inst >> 8) & 0xFFU);
+        const uint8_t src0 = static_cast<uint8_t>((inst >> 16) & 0xFFU);
+        const uint8_t src1 = static_cast<uint8_t>((inst >> 24) & 0xFFU);
+
+        switch (op) {
+            case VM_OP_LOAD_INPUT: {
+                const uint8_t mode = prog.in_modes[src0];
+                if (mode == ELEM_VM_MODE_FULL) {
+                    r[dst] = elem_vm_load_int_vec<T, VEC>(res.in_ptr(src0), i0, prog.in_dtypes[src0]);
+                } else if (mode == ELEM_VM_MODE_MOD) {
+                    uint64_t idx = elem_vm_input_index(i0, prog, src0);
+                    r[dst] = elem_vm_load_int_vec<T, VEC>(res.in_ptr(src0), idx, prog.in_dtypes[src0]);
+                } else {
+                    uint64_t idx = elem_vm_input_index(i0, prog, src0);
+                    r[dst] = elem_vm_splat<T, VEC>(elem_vm_load_int<T>(res.in_ptr(src0), idx, prog.in_dtypes[src0]));
+                }
+                break;
+            }
+            case VM_OP_LOAD_CONST:
+                r[dst] = elem_vm_splat<T, VEC>(static_cast<T>(prog.consts[src0]));
+                break;
+            case VM_OP_STORE_OUTPUT:
+                elem_vm_store_int_vec<T, VEC>(res.out_ptr(dst), i0, r[src0], prog.out_dtypes[dst]);
+                break;
+            case VM_OP_COPY: r[dst] = r[src0]; break;
+
+            // --- Unary integer & bool ops ---
+            case VM_OP_NEG: {
+                ElemVMVec<T, VEC> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = static_cast<T>(-static_cast<U>(a.v[k]));
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_ABS: {
+                ElemVMVec<T, VEC> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    if constexpr (SIGNED) {
+                        o.v[k] = (a.v[k] < static_cast<T>(0)) ? static_cast<T>(-static_cast<U>(a.v[k])) : a.v[k];
+                    } else {
+                        o.v[k] = a.v[k];
+                    }
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SIGN: {
+                ElemVMVec<T, VEC> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    T x = a.v[k];
+                    if constexpr (SIGNED) {
+                        o.v[k] = (x > static_cast<T>(0)) ? static_cast<T>(1)
+                               : ((x < static_cast<T>(0)) ? static_cast<T>(-1) : static_cast<T>(0));
+                    } else {
+                        o.v[k] = (x > static_cast<T>(0)) ? static_cast<T>(1) : static_cast<T>(0);
+                    }
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_BIT_NOT: {
+                ElemVMVec<T, VEC> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = static_cast<T>(~static_cast<U>(a.v[k]));
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_BIT_COUNT: {
+                ElemVMVec<T, VEC> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    U u = static_cast<U>(a.v[k]);
+                    if constexpr (BITS <= 32) {
+                        o.v[k] = static_cast<T>(__popc(static_cast<uint32_t>(u)));
+                    } else {
+                        o.v[k] = static_cast<T>(__popcll(static_cast<unsigned long long>(u)));
+                    }
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_CLZ: {
+                ElemVMVec<T, VEC> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    U u = static_cast<U>(a.v[k]);
+                    if (u == static_cast<U>(0)) {
+                        o.v[k] = static_cast<T>(BITS);
+                    } else if constexpr (BITS < 32) {
+                        o.v[k] = static_cast<T>(__clz(static_cast<uint32_t>(u)) - (32 - BITS));
+                    } else if constexpr (BITS == 32) {
+                        o.v[k] = static_cast<T>(__clz(static_cast<uint32_t>(u)));
+                    } else {
+                        o.v[k] = static_cast<T>(__clzll(static_cast<unsigned long long>(u)));
+                    }
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LOGICAL_NOT: {
+                ElemVMVec<T, VEC> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = (a.v[k] == static_cast<T>(0)) ? static_cast<T>(1) : static_cast<T>(0);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_TO_BOOL: {
+                ElemVMVec<T, VEC> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = (a.v[k] != static_cast<T>(0)) ? static_cast<T>(1) : static_cast<T>(0);
+                r[dst] = o;
+                break;
+            }
+
+            // --- Binary arithmetic ops ---
+            case VM_OP_ADD: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = static_cast<T>(static_cast<U>(a.v[k]) + static_cast<U>(b.v[k]));
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SUB: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = static_cast<T>(static_cast<U>(a.v[k]) - static_cast<U>(b.v[k]));
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_MUL: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = static_cast<T>(static_cast<U>(a.v[k]) * static_cast<U>(b.v[k]));
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_DIV: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = static_cast<T>(a.v[k] / b.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_REM: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = static_cast<T>(a.v[k] % b.v[k]);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_MAX: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = (a.v[k] > b.v[k]) ? a.v[k] : b.v[k];
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_MIN: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = (a.v[k] < b.v[k]) ? a.v[k] : b.v[k];
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_POW: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    if constexpr (SIGNED) {
+                        o.v[k] = ipow_signed<T>(a.v[k], b.v[k]);
+                    } else {
+                        o.v[k] = ipow_unsigned<T>(a.v[k], b.v[k]);
+                    }
+                }
+                r[dst] = o;
+                break;
+            }
+
+            // --- Bitwise & shift ops ---
+            case VM_OP_BIT_AND: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = static_cast<T>(static_cast<U>(a.v[k]) & static_cast<U>(b.v[k]));
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_BIT_OR: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = static_cast<T>(static_cast<U>(a.v[k]) | static_cast<U>(b.v[k]));
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_BIT_XOR: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = static_cast<T>(static_cast<U>(a.v[k]) ^ static_cast<U>(b.v[k]));
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SHL: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    U sh = static_cast<U>(b.v[k]);
+                    o.v[k] = (sh >= static_cast<U>(BITS)) ? static_cast<T>(0) : static_cast<T>(static_cast<U>(a.v[k]) << sh);
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SHR_ARITH: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    U sh = static_cast<U>(b.v[k]);
+                    if constexpr (SIGNED) {
+                        if (sh >= static_cast<U>(BITS)) {
+                            o.v[k] = (a.v[k] < static_cast<T>(0)) ? static_cast<T>(-1) : static_cast<T>(0);
+                        } else {
+                            o.v[k] = static_cast<T>(a.v[k] >> sh);
+                        }
+                    } else {
+                        o.v[k] = (sh >= static_cast<U>(BITS)) ? static_cast<T>(0) : static_cast<T>(static_cast<U>(a.v[k]) >> sh);
+                    }
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SHR_LOG: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    U sh = static_cast<U>(b.v[k]);
+                    o.v[k] = (sh >= static_cast<U>(BITS)) ? static_cast<T>(0) : static_cast<T>(static_cast<U>(a.v[k]) >> sh);
+                }
+                r[dst] = o;
+                break;
+            }
+
+            // --- Comparisons & logical ops ---
+            case VM_OP_EQ: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = (a.v[k] == b.v[k]) ? static_cast<T>(1) : static_cast<T>(0);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_NE: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = (a.v[k] != b.v[k]) ? static_cast<T>(1) : static_cast<T>(0);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_GT: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = (a.v[k] > b.v[k]) ? static_cast<T>(1) : static_cast<T>(0);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_GE: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = (a.v[k] >= b.v[k]) ? static_cast<T>(1) : static_cast<T>(0);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LT: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = (a.v[k] < b.v[k]) ? static_cast<T>(1) : static_cast<T>(0);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LE: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = (a.v[k] <= b.v[k]) ? static_cast<T>(1) : static_cast<T>(0);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LOG_AND: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = ((a.v[k] != static_cast<T>(0)) && (b.v[k] != static_cast<T>(0))) ? static_cast<T>(1) : static_cast<T>(0);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LOG_OR: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = ((a.v[k] != static_cast<T>(0)) || (b.v[k] != static_cast<T>(0))) ? static_cast<T>(1) : static_cast<T>(0);
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_LOG_XOR: {
+                ElemVMVec<T, VEC> a = r[src0], b = r[src1], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = ((a.v[k] != static_cast<T>(0)) != (b.v[k] != static_cast<T>(0))) ? static_cast<T>(1) : static_cast<T>(0);
+                r[dst] = o;
+                break;
+            }
+
+            // --- Ternary ops ---
+            case VM_OP_WHERE: {
+                const uint8_t rb = src1 & 0xFU;
+                const uint8_t rc = (src1 >> 4) & 0xFU;
+                ElemVMVec<T, VEC> c = r[src0], tb = r[rb], fc = r[rc], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) o.v[k] = (c.v[k] != static_cast<T>(0)) ? tb.v[k] : fc.v[k];
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_CLAMP: {
+                const uint8_t rx = src1 & 0xFU;
+                const uint8_t rh = (src1 >> 4) & 0xFU;
+                ElemVMVec<T, VEC> lv = r[src0], xv = r[rx], hv = r[rh], o;
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    T lo = lv.v[k], x = xv.v[k], hi = hv.v[k];
+                    o.v[k] = (x < lo) ? lo : ((x > hi) ? hi : x);
+                }
+                r[dst] = o;
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    if constexpr (RET_REG) {
+        return r[ret_reg];
+    }
+    return elem_vm_splat<T, VEC>(static_cast<T>(0));
+}

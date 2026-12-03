@@ -179,10 +179,20 @@ __device__ __forceinline__ T vmred_combine_int(T a, T b, uint32_t op) {
 }
 
 // ============================================================================
-// Three General Kernel Geometries per Domain: small, warp (red_size <= 32), block (64/128/256)
+// Four General Kernel Geometries per Domain: small, warp (red_size <= 256),
+// warp_vec (vectorized trailing reduction), block (64/128/256)
 // ============================================================================
 
-#define DEFINE_ELEM_VM_REDUCE_KERNELS(SUFFIX, ACC_T, EVAL_FN, STORE_FN, INIT_FN, COMBINE_FN)                     \
+template <typename ACC_T, int VEC, typename CombineFn>
+__device__ __forceinline__ ACC_T vmred_combine_vec(ACC_T acc, const ElemVMVec<ACC_T, VEC>& v, uint32_t red_op, CombineFn comb) {
+    #pragma unroll
+    for (int k = 0; k < VEC; ++k) {
+        acc = comb(acc, v.v[k], red_op);
+    }
+    return acc;
+}
+
+#define DEFINE_ELEM_VM_REDUCE_KERNELS(SUFFIX, ACC_T, VEC, EVAL_FN, EVAL_VEC_FN, STORE_FN, INIT_FN, COMBINE_FN)   \
     extern "C" __global__ void fused_elem_vm_reduce_small_##SUFFIX(                                              \
         ElemVMProgram prog, ElemVMPtrs ptrs, uint64_t reduce_out_ptr, uint64_t out_size,                         \
         uint32_t red_op, uint32_t red_meta, ReduceSpec spec                                                      \
@@ -214,13 +224,45 @@ __device__ __forceinline__ T vmred_combine_int(T a, T b, uint32_t op) {
         const uint8_t ret_reg = static_cast<uint8_t>(red_meta & 0xFFU);                                          \
         const uint8_t out_dt  = static_cast<uint8_t>((red_meta >> 8) & 0xFFU);                                   \
         const uint64_t out_base = vmred_decode_off(out_idx, spec.out_dims, spec.out_in_strides, spec.out_rank);  \
+        const bool fast1 = (spec.red_rank == 1U);                                                                \
+        const uint64_t rstride = fast1 ? spec.red_in_strides[0] : 0ULL;                                          \
         SinglePtrResolver res{ptrs};                                                                             \
         ACC_T acc = INIT_FN(red_op);                                                                             \
-        if (static_cast<uint64_t>(lane) < spec.red_size) {                                                       \
-            uint64_t red_off = (spec.red_rank == 1U)                                                             \
-                ? (static_cast<uint64_t>(lane) * spec.red_in_strides[0])                                         \
-                : vmred_decode_off(lane, spec.red_dims, spec.red_in_strides, spec.red_rank);                     \
-            acc = EVAL_FN(prog, out_base + red_off, res, ret_reg);                                               \
+        for (uint64_t r = static_cast<uint64_t>(lane); r < spec.red_size; r += 32ULL) {                          \
+            uint64_t red_off = fast1 ? (r * rstride)                                                             \
+                                     : vmred_decode_off(r, spec.red_dims, spec.red_in_strides, spec.red_rank);   \
+            ACC_T v = EVAL_FN(prog, out_base + red_off, res, ret_reg);                                           \
+            acc = COMBINE_FN(acc, v, red_op);                                                                    \
+        }                                                                                                        \
+        if (red_op == RED_SUM) {                                                                                 \
+            for (int offset = 16; offset > 0; offset >>= 1) {                                                    \
+                acc = COMBINE_FN(acc, vmred_shfl_down<ACC_T>(acc, offset), RED_SUM);                             \
+            }                                                                                                    \
+        } else {                                                                                                 \
+            for (int offset = 16; offset > 0; offset >>= 1) {                                                    \
+                acc = COMBINE_FN(acc, vmred_shfl_down<ACC_T>(acc, offset), red_op);                              \
+            }                                                                                                    \
+        }                                                                                                        \
+        if (lane == 0U) {                                                                                        \
+            STORE_FN(reduce_out_ptr, out_idx, acc, out_dt);                                                      \
+        }                                                                                                        \
+    }                                                                                                            \
+    extern "C" __global__ void fused_elem_vm_reduce_warp_vec_##SUFFIX(                                           \
+        ElemVMProgram prog, ElemVMPtrs ptrs, uint64_t reduce_out_ptr, uint64_t out_size,                         \
+        uint32_t red_op, uint32_t red_meta, ReduceSpec spec                                                      \
+    ) {                                                                                                          \
+        const uint32_t lane = threadIdx.x & 31U;                                                                 \
+        const uint64_t out_idx = static_cast<uint64_t>(blockIdx.x) * 8ULL + static_cast<uint64_t>(threadIdx.x >> 5); \
+        if (out_idx >= out_size) return;                                                                         \
+        const uint8_t ret_reg = static_cast<uint8_t>(red_meta & 0xFFU);                                          \
+        const uint8_t out_dt  = static_cast<uint8_t>((red_meta >> 8) & 0xFFU);                                   \
+        const uint64_t out_base = vmred_decode_off(out_idx, spec.out_dims, spec.out_in_strides, spec.out_rank);  \
+        const uint64_t red_vecs = spec.red_size / static_cast<uint64_t>(VEC);                                    \
+        SinglePtrResolver res{ptrs};                                                                             \
+        ACC_T acc = INIT_FN(red_op);                                                                             \
+        for (uint64_t rv = static_cast<uint64_t>(lane); rv < red_vecs; rv += 32ULL) {                            \
+            ElemVMVec<ACC_T, VEC> v = EVAL_VEC_FN(prog, out_base + rv * static_cast<uint64_t>(VEC), res, ret_reg); \
+            acc = vmred_combine_vec<ACC_T, VEC>(acc, v, red_op, COMBINE_FN);                                     \
         }                                                                                                        \
         if (red_op == RED_SUM) {                                                                                 \
             for (int offset = 16; offset > 0; offset >>= 1) {                                                    \
@@ -342,40 +384,52 @@ __device__ __forceinline__ void vmred_atomic_add<uint64_t>(uint64_t out_ptr, uin
 __device__ __forceinline__ float vmred_eval_f32(const ElemVMProgram& prog, uint64_t i, const SinglePtrResolver& res, uint8_t ret_reg) {
     return elem_vm_exec_f32<SinglePtrResolver, true>(prog, i, res, ret_reg);
 }
+__device__ __forceinline__ ElemVMVec<float, 4> vmred_eval_vec_f32(const ElemVMProgram& prog, uint64_t i0, const SinglePtrResolver& res, uint8_t ret_reg) {
+    return elem_vm_exec_f32_vec4<SinglePtrResolver, true>(prog, i0, res, ret_reg);
+}
 __device__ __forceinline__ double vmred_eval_f64(const ElemVMProgram& prog, uint64_t i, const SinglePtrResolver& res, uint8_t ret_reg) {
     return elem_vm_exec_f64<SinglePtrResolver, true>(prog, i, res, ret_reg);
 }
+__device__ __forceinline__ ElemVMVec<double, 2> vmred_eval_vec_f64(const ElemVMProgram& prog, uint64_t i0, const SinglePtrResolver& res, uint8_t ret_reg) {
+    return elem_vm_exec_f64_vec2<SinglePtrResolver, true>(prog, i0, res, ret_reg);
+}
 
-DEFINE_ELEM_VM_REDUCE_KERNELS(f32, float,  vmred_eval_f32, elem_vm_store_f32, vmred_init_f32, vmred_combine_f32)
-DEFINE_ELEM_VM_REDUCE_KERNELS(f64, double, vmred_eval_f64, elem_vm_store_f64, vmred_init_f64, vmred_combine_f64)
+DEFINE_ELEM_VM_REDUCE_KERNELS(f32, float,  4, vmred_eval_f32, vmred_eval_vec_f32, elem_vm_store_f32, vmred_init_f32, vmred_combine_f32)
+DEFINE_ELEM_VM_REDUCE_KERNELS(f64, double, 2, vmred_eval_f64, vmred_eval_vec_f64, elem_vm_store_f64, vmred_init_f64, vmred_combine_f64)
 DEFINE_ELEM_VM_REDUCE_ALL_SUM(f32, float,  vmred_eval_f32)
 DEFINE_ELEM_VM_REDUCE_ALL_SUM(f64, double, vmred_eval_f64)
 
-#define DEFINE_ELEM_VM_REDUCE_SIGNED_INT(SUFFIX, T, U, BITS, MIN_V, MAX_V)                                       \
+#define DEFINE_ELEM_VM_REDUCE_SIGNED_INT(SUFFIX, T, U, BITS, VEC, MIN_V, MAX_V)                                  \
     __device__ __forceinline__ T vmred_eval_##SUFFIX(const ElemVMProgram& prog, uint64_t i, const SinglePtrResolver& res, uint8_t ret_reg) { \
         return elem_vm_exec_int<T, U, BITS, true, SinglePtrResolver, true>(prog, i, res, ret_reg);               \
     }                                                                                                            \
+    __device__ __forceinline__ ElemVMVec<T, VEC> vmred_eval_vec_##SUFFIX(const ElemVMProgram& prog, uint64_t i0, const SinglePtrResolver& res, uint8_t ret_reg) { \
+        return elem_vm_exec_int_vec<T, U, BITS, true, VEC, SinglePtrResolver, true>(prog, i0, res, ret_reg);     \
+    }                                                                                                            \
     __device__ __forceinline__ T vmred_init_##SUFFIX(uint32_t op) { return vmred_init_int<T, U, MIN_V, MAX_V>(op); } \
     __device__ __forceinline__ T vmred_comb_##SUFFIX(T a, T b, uint32_t op) { return vmred_combine_int<T, U>(a, b, op); } \
-    DEFINE_ELEM_VM_REDUCE_KERNELS(SUFFIX, T, vmred_eval_##SUFFIX, elem_vm_store_int<T>, vmred_init_##SUFFIX, vmred_comb_##SUFFIX)
+    DEFINE_ELEM_VM_REDUCE_KERNELS(SUFFIX, T, VEC, vmred_eval_##SUFFIX, vmred_eval_vec_##SUFFIX, elem_vm_store_int<T>, vmred_init_##SUFFIX, vmred_comb_##SUFFIX)
 
-#define DEFINE_ELEM_VM_REDUCE_UNSIGNED_INT(SUFFIX, U, BITS, MAX_V)                                               \
+#define DEFINE_ELEM_VM_REDUCE_UNSIGNED_INT(SUFFIX, U, BITS, VEC, MAX_V)                                          \
     __device__ __forceinline__ U vmred_eval_##SUFFIX(const ElemVMProgram& prog, uint64_t i, const SinglePtrResolver& res, uint8_t ret_reg) { \
         return elem_vm_exec_int<U, U, BITS, false, SinglePtrResolver, true>(prog, i, res, ret_reg);              \
     }                                                                                                            \
+    __device__ __forceinline__ ElemVMVec<U, VEC> vmred_eval_vec_##SUFFIX(const ElemVMProgram& prog, uint64_t i0, const SinglePtrResolver& res, uint8_t ret_reg) { \
+        return elem_vm_exec_int_vec<U, U, BITS, false, VEC, SinglePtrResolver, true>(prog, i0, res, ret_reg);    \
+    }                                                                                                            \
     __device__ __forceinline__ U vmred_init_##SUFFIX(uint32_t op) { return vmred_init_int<U, U, 0, MAX_V>(op); } \
     __device__ __forceinline__ U vmred_comb_##SUFFIX(U a, U b, uint32_t op) { return vmred_combine_int<U, U>(a, b, op); } \
-    DEFINE_ELEM_VM_REDUCE_KERNELS(SUFFIX, U, vmred_eval_##SUFFIX, elem_vm_store_int<U>, vmred_init_##SUFFIX, vmred_comb_##SUFFIX)
+    DEFINE_ELEM_VM_REDUCE_KERNELS(SUFFIX, U, VEC, vmred_eval_##SUFFIX, vmred_eval_vec_##SUFFIX, elem_vm_store_int<U>, vmred_init_##SUFFIX, vmred_comb_##SUFFIX)
 
-DEFINE_ELEM_VM_REDUCE_SIGNED_INT(i8,  int8_t,  uint8_t,  8,  SCHAR_MIN, SCHAR_MAX)
-DEFINE_ELEM_VM_REDUCE_SIGNED_INT(i16, int16_t, uint16_t, 16, SHRT_MIN,  SHRT_MAX)
-DEFINE_ELEM_VM_REDUCE_SIGNED_INT(i32, int32_t, uint32_t, 32, INT_MIN,   INT_MAX)
-DEFINE_ELEM_VM_REDUCE_SIGNED_INT(i64, int64_t, uint64_t, 64, LLONG_MIN, LLONG_MAX)
+DEFINE_ELEM_VM_REDUCE_SIGNED_INT(i8,  int8_t,  uint8_t,  8,  4, SCHAR_MIN, SCHAR_MAX)
+DEFINE_ELEM_VM_REDUCE_SIGNED_INT(i16, int16_t, uint16_t, 16, 4, SHRT_MIN,  SHRT_MAX)
+DEFINE_ELEM_VM_REDUCE_SIGNED_INT(i32, int32_t, uint32_t, 32, 4, INT_MIN,   INT_MAX)
+DEFINE_ELEM_VM_REDUCE_SIGNED_INT(i64, int64_t, uint64_t, 64, 2, LLONG_MIN, LLONG_MAX)
 
-DEFINE_ELEM_VM_REDUCE_UNSIGNED_INT(u8,  uint8_t,  8,  UCHAR_MAX)
-DEFINE_ELEM_VM_REDUCE_UNSIGNED_INT(u16, uint16_t, 16, USHRT_MAX)
-DEFINE_ELEM_VM_REDUCE_UNSIGNED_INT(u32, uint32_t, 32, UINT_MAX)
-DEFINE_ELEM_VM_REDUCE_UNSIGNED_INT(u64, uint64_t, 64, ULLONG_MAX)
+DEFINE_ELEM_VM_REDUCE_UNSIGNED_INT(u8,  uint8_t,  8,  4, UCHAR_MAX)
+DEFINE_ELEM_VM_REDUCE_UNSIGNED_INT(u16, uint16_t, 16, 4, USHRT_MAX)
+DEFINE_ELEM_VM_REDUCE_UNSIGNED_INT(u32, uint32_t, 32, 4, UINT_MAX)
+DEFINE_ELEM_VM_REDUCE_UNSIGNED_INT(u64, uint64_t, 64, 2, ULLONG_MAX)
 
 DEFINE_ELEM_VM_REDUCE_ALL_SUM(i32, int32_t,  vmred_eval_i32)
 DEFINE_ELEM_VM_REDUCE_ALL_SUM(i64, int64_t,  vmred_eval_i64)

@@ -25,6 +25,8 @@ type dynamicBroadcastInDimParams struct {
 	specs         []compute.DynamicDimensionSpec
 }
 
+func (p dynamicBroadcastInDimParams) GetBroadcastAxes() []int { return p.broadcastAxes }
+
 type dynamicIotaParams struct {
 	iotaAxis int
 	specs    []compute.DynamicDimensionSpec

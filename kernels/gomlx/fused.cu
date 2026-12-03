@@ -965,13 +965,16 @@ __device__ void layernorm_fwd_impl(
         }
         sdata[tid] = var_sum;
         block_sum_256(sdata, tid);
-        Acc inv_std = rsqrt(sdata[0] * inv_n + eps_acc);
+        // is_rms: 0 = LayerNorm (mean + var*inv_n), 1 = RMSNorm (sq*inv_n), 2 = L2Norm (sq without inv_n).
+        // has_gamma: 0 = none, 1 = per-channel gamma[c] + gamma_offset, 2 = scalar scale gamma_offset.
+        Acc inv_std = rsqrt(((is_rms == 2U) ? sdata[0] : (sdata[0] * inv_n)) + eps_acc);
+        if (has_gamma == 2U) inv_std *= g_off;
 
         for (uint64_t c = tid; c < norm_size; c += 256) {
             Acc xv = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c);
             if (residual_mode == 1U) xv += load_norm_val<T, Acc, IsF16, IsBF16>(residual, base + c);
             Acc v = (xv - mean) * inv_std;
-            if (has_gamma) v *= (load_norm_val<T, Acc, IsF16, IsBF16>(gamma, c) + g_off);
+            if (has_gamma == 1U) v *= (load_norm_val<T, Acc, IsF16, IsBF16>(gamma, c) + g_off);
             if (has_beta) v += load_norm_val<T, Acc, IsF16, IsBF16>(beta, c);
             if (residual_mode == 2U) v += load_norm_val<T, Acc, IsF16, IsBF16>(residual, base + c);
             store_norm_val<T, Acc, IsF16, IsBF16>(out, base + c, v);
@@ -1094,19 +1097,21 @@ __device__ void layernorm_fwd_warp_vec_impl(
                 }
             }
         }
-        float inv_std = rsqrtf(warp_reduce_sum_f32(sq_sum) * inv_n + eps_f);
+        float total_sq = warp_reduce_sum_f32(sq_sum);
+        float inv_std = rsqrtf(((is_rms == 2U) ? total_sq : (total_sq * inv_n)) + eps_f);
+        if (has_gamma == 2U) inv_std *= g_off;
 
         int r_idx = 0;
         for (uint64_t c = lane; c < n_vecs; c += 32ULL) {
             float gv[8], bv[8], rv[8];
-            if (has_gamma) ln_load_vec<Mode>(gamma, c, gv);
+            if (has_gamma == 1U) ln_load_vec<Mode>(gamma, c, gv);
             if (has_beta) ln_load_vec<Mode>(beta, c, bv);
             if (residual_mode == 2U) ln_load_vec<Mode>(residual, base + c, rv);
             float ov[8];
             #pragma unroll
             for (int k = 0; k < VEC; ++k) {
                 float v = reg[r_idx][k] * inv_std;
-                if (has_gamma) v *= (gv[k] + g_off);
+                if (has_gamma == 1U) v *= (gv[k] + g_off);
                 if (has_beta) v += bv[k];
                 if (residual_mode == 2U) v += rv[k];
                 ov[k] = v;
@@ -1190,7 +1195,11 @@ __device__ void layernorm_fwd_block_vec_impl(
         if (warp_id == 0) {
             float total = (lane < num_warps) ? s_warp[lane] : 0.0f;
             total = warp_reduce_sum_f32(total);
-            if (lane == 0) s_warp[0] = rsqrtf(total * inv_n + eps_f);
+            if (lane == 0) {
+                float inv_std_v = rsqrtf(((is_rms == 2U) ? total : (total * inv_n)) + eps_f);
+                if (has_gamma == 2U) inv_std_v *= g_off;
+                s_warp[0] = inv_std_v;
+            }
         }
         __syncthreads();
         float inv_std = s_warp[0];
@@ -1198,14 +1207,14 @@ __device__ void layernorm_fwd_block_vec_impl(
         int r_idx = 0;
         for (uint64_t c = tid; c < n_vecs; c += blockDim.x) {
             float gv[8], bv[8], rv[8];
-            if (has_gamma) ln_load_vec<Mode>(gamma, c, gv);
+            if (has_gamma == 1U) ln_load_vec<Mode>(gamma, c, gv);
             if (has_beta) ln_load_vec<Mode>(beta, c, bv);
             if (residual_mode == 2U) ln_load_vec<Mode>(residual, base + c, rv);
             float ov[8];
             #pragma unroll
             for (int k = 0; k < VEC; ++k) {
                 float v = reg[r_idx][k] * inv_std;
-                if (has_gamma) v *= (gv[k] + g_off);
+                if (has_gamma == 1U) v *= (gv[k] + g_off);
                 if (has_beta) v += bv[k];
                 if (residual_mode == 2U) v += rv[k];
                 ov[k] = v;

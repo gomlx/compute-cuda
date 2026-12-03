@@ -15,14 +15,25 @@ import (
 // sharedConstData holds constant storage that may be shared across multiple Builders
 // and Executables on the same Backend when Capabilities.SharedConstants is true.
 type sharedConstData struct {
-	mu           sync.Mutex
-	backend      *Backend
-	shape        shapes.Shape
-	buf          *Buffer
-	bytes        []byte
-	hasScalarInt bool
-	scalarIntVal int64
-	finalized    bool
+	mu             sync.Mutex
+	backend        *Backend
+	shape          shapes.Shape
+	buf            *Buffer
+	bytes          []byte
+	scalarBytes    [16]byte // immutable copy for size-1 constants (retained after VRAM upload for IR passes)
+	scalarBytesLen uint8
+	hasScalarInt   bool
+	scalarIntVal   int64
+	finalized      bool
+}
+
+// hostScalarBytes returns an immutable slice of the raw little-endian bytes for a
+// size-1 host-created constant (or nil if the constant is non-scalar or buffer-backed).
+func (sc *sharedConstData) hostScalarBytes() []byte {
+	if sc == nil || sc.scalarBytesLen == 0 {
+		return nil
+	}
+	return sc.scalarBytes[:sc.scalarBytesLen]
 }
 
 // aliasBufferLocked returns a zero-copy aliased *Buffer referencing this constant's GPU memory,

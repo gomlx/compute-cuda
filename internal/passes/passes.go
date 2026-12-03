@@ -20,6 +20,7 @@
 //   -  88: FuseConvBiasAct
 //   -  85: FuseSiblingDense
 //   -  80: FuseLayerNormResidual
+//   -  75: FuseDecomposedNorm (fuses decomposed trailing-axis L2Norm / RMSNorm into FusedLayerNorm)
 //   -  60: FuseElementwiseSubgraphs (vertical/diamond/multi-output ElemVM + horizontal batching)
 //   -  58: FuseElemVMReduce (fuses ElemVM or standalone elementwise ops into downstream Reduce*)
 //   -  55: FuseSiblingSlices
@@ -53,6 +54,14 @@ const (
 // BroadcastInDimParams holds immutable parameters for OpTypeBroadcastInDim.
 type BroadcastInDimParams struct {
 	BroadcastAxes []int
+}
+
+// GetBroadcastAxes returns the broadcast axis mapping (shared with dynamicBroadcastInDimParams).
+func (p BroadcastInDimParams) GetBroadcastAxes() []int { return p.BroadcastAxes }
+
+// BroadcastAxesProvider is implemented by both BroadcastInDimParams and dynamicBroadcastInDimParams.
+type BroadcastAxesProvider interface {
+	GetBroadcastAxes() []int
 }
 
 // SliceParams holds immutable parameters for OpTypeSlice.
@@ -99,15 +108,18 @@ type FusedDenseParams struct {
 	HasBias bool
 }
 
-// FusedLayerNormParams holds immutable parameters (and pass-fused residual mode) for OpTypeFusedLayerNorm.
+// FusedLayerNormParams holds immutable parameters (and pass-fused residual/norm modes) for OpTypeFusedLayerNorm.
 type FusedLayerNormParams struct {
-	Axes         []int
-	Epsilon      float64
-	HasGamma     bool
-	HasBeta      bool
-	IsRMSNorm    bool
-	GammaOffset  float64
-	ResidualMode uint32 // LayerNormResidualNone, Pre, or Post; residual is last input when != 0
+	Axes           []int
+	Epsilon        float64
+	HasGamma       bool
+	HasBeta        bool
+	IsRMSNorm      bool
+	IsL2Norm       bool    // when true, omits 1/N mean factor: x * rsqrt(sum(x^2) + eps)
+	HasOutputScale bool    // when true (and !HasGamma), scales normalized output by OutputScale
+	OutputScale    float64 // scalar output scale when HasOutputScale is true
+	GammaOffset    float64
+	ResidualMode   uint32 // LayerNormResidualNone, Pre, or Post; residual is last input when != 0
 }
 
 // Node is the driver-free SSA IR node view operated on by compile-time passes.

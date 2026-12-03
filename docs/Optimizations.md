@@ -747,3 +747,46 @@ All 5 general-purpose backend optimizations were implemented across all applicab
 | `[16, 256]` | `350.49 ms` | **`252.13 ms`** | **`1.39×` (`-98.36 ms`)** | `203.70 ms` | `1.24×` |
 
 *(Remaining `~21–27%` gap vs `xla:cuda` is primarily item #6: unvectorized scalar `FusedElemVM` + two-pass `FusedElemVMReduce` on `17M–34M`-element DeltaNet tensors, plus `While` axis-0 `Transpose`s. Unit tests in `deltanet_ops_test.go` and `internal/ptx/ptx_test.go` verify all 5 optimizations across all applicable dtypes, aligned/unaligned layouts, clamping, `While` donation/aliasing, and CUDA Graph capture/replay under both `CGO_ENABLED=0` and `-race`.)*
+
+---
+
+### Follow-Up 14: Vectorized `ElemVM` (All 10 Domains), Single-Pass `FuseDecomposedNorm` (All Float DTypes), Vectorized `ElemVMReduce` & Small-Chunk Auto-Unroll (`2026-12-03`)
+
+Implemented the next three general-purpose optimizations across `compute-cuda` and `gomlx/ml/layers/attention/linear`:
+
+1. **Vectorized `ElemVM` across all 10 compute domains (all 13 non-complex GoMLX dtypes)** (`kernels/gomlx/{elem_vm_core.cuh,elem_vm.cu}`, `internal/ptx/elem_vm_specs.go`, `exec_elem_vm.go`):
+   - Added `fused_elem_vm_vec_<domain>` evaluating `VEC=4` contiguous elements/thread (`f32`/`i8`/`i16`/`i32`/`u8`/`u16`/`u32`) and `VEC=2` (`f64`/`i64`/`u64`) using `alignas(VEC*sizeof(T)) ElemVMVec<T, VEC>` register files (`float4` / `double2` / `uint2` / `uint4` loads & stores, 4×/2× fewer bytecode iterations) across all 5 broadcast modes (`FULL`, `SCALAR`, `DIV`, `MOD`, `DIV_MOD`) when `n >= 1024 && n%vec == 0`, pointers are vector-aligned, and `DIV`/`MOD`/`DIV_MOD` `InParam1 % vec == 0`.
+   - **Shared-constant scalar bytes retention (`shared_const.go`, `builder.go`, `const_hoist.go`)**: retained an immutable 16-byte `scalarBytes` copy for size-1 host-created `sharedConstData` nodes so `runGraphPasses` exposes scalar values to compile-time passes even under `Capabilities.SharedConstants` — restoring immediate constant folding (`VM_OP_LOAD_CONST`) in `ElemVM` and enabling `FuseDecomposedNorm` constant matching. Updated `analyzeCUDAGraphEligibility` so horizontally batched `fusedMultiElemVM` (`len(Items) > 1`) remains CUDA-Graph-capturable even when all scalar constants inline into a single kernel launch.
+2. **Single-pass `FuseDecomposedNorm` (all 4 float dtypes) + looping/vectorized `ElemVMReduce` (all 10 domains)** (`internal/passes/{passes,fuse_norm}.go`, `kernels/gomlx/{fused,elem_vm_reduce}.cu`, `exec_fused.go`, `exec_elem_vm.go`, `ops_dynamic.go`):
+   - Extended `fused_layernorm[_warp|_block]_{f32,f64,f16,bf16}` with `is_rms=2` (`IsL2Norm`, omitting `1/N`) and `has_gamma=2` (`HasOutputScale`, folding a scalar multiplier directly into `inv_std` once per row with zero inner-loop FLOPs).
+   - Added `FuseDecomposedNorm` (priority 75) recognizing trailing-axis decomposed `L2Norm` (`x * rsqrt(sum(x^2, -1) + eps) [* scale]`) and `RMSNorm` (`x * rsqrt(mean(x^2, -1) + eps) [* gamma]`) across `Float32`, `Float64`, `Float16`, and `BFloat16`, supporting both explicit `BroadcastInDim`/`DynamicBroadcastInDim` and GoMLX's implicit NumPy broadcasting in `Mul`. On Qwen3.5-4B, all 72 DeltaNet norms (`q` L2Norm + `queryScale`, `k` L2Norm, `RMSNormGated`) fuse cleanly into single-pass `FusedLayerNorm` (`FusedLayerNorm`: `81 → 153`, `Rsqrt`: `72 → 0`).
+   - Upgraded `fused_elem_vm_reduce_warp_<domain>` to loop over `red_size <= 256` without shared memory or `__syncthreads()`, and added 128-bit vectorized `fused_elem_vm_reduce_warp_vec_<domain>` across all 10 domains and all 10 reduction ops for contiguous trailing reductions (`red_size / vec <= 256`).
+3. **Auto-unroll small static chunks in `gomlx/ml/layers/attention/linear`** (`core.go`, `builder.go`):
+   - Added `DefaultMaxUnrollChunks = 4` and updated `Builder.DoneWithState()` to automatically unroll static sequences requiring `<= 4` chunks (`seqLen <= 256` at `ChunkSize=64`) unless `WithUnrollChunks` is explicitly set. This eliminates the 5D axis-0 `Transpose`s needed for `While`, lets DCE prune chunk-0 zero-state matmuls and dead final-state updates, restores full CUDA Graph capture on `seqLen <= 256`, and speeds up **both** `cuda` and `xla:cuda`.
+
+#### Results on RTX 5090 (`Qwen/Qwen3.5-4B`)
+
+**End-to-End `benchmark_embed -bucket=4192 -model 'Qwen/Qwen3.5-4B' -limit 200 -num_embedders=2 -warmup -dynamic=false`:**
+
+| Backend / Version | Warmup (10 shapes) | Benchmark Wall Time | Throughput (items/s) | Total Tokens/s | Non-Pad Tokens/s | Max RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| `cuda` (baseline, before Follow-Up 13) | `3.3 s` | `17.6 s` | `114` | `12.0K` | `8.7K` | `5.3 GiB` |
+| `cuda` (after Follow-Up 13) | `2.7 s` | `13.2 s` | `152` | `16.0K` | `11.6K` | `5.3 GiB` |
+| **`cuda` (after Follow-Up 14)** | **`2.6 s`** | **`12.1 s`** | **`164`** | **`17.3K`** | **`12.6K`** | **`5.3 GiB`** |
+| `xla:cuda` (before `linear` auto-unroll) | `1m 31s` | `10.4 s` | `192` | `20.2K` | `14.7K` | `8.5 GiB` |
+| `xla:cuda` (after `linear` auto-unroll) | `1m 19s` | `9.5 s` | `210` | `22.1K` | `16.1K` | `8.6 GiB` |
+
+**Per-Shape Steady-State Latency (`bench_shapes.go`, 1 embedder, 5 timed runs after 2 warmups):**
+
+| Bucket Shape `[B, S]` | `cuda` (Follow-Up 13) | **`cuda` (Follow-Up 14)** | Speedup vs FU13 | `xla:cuda` (Follow-Up 14) | Ratio (`cuda / xla`) |
+|---|---:|---:|---:|---:|---:|
+| `[524, 8]` | `214.17 ms` | **`209.51 ms`** | `1.02×` | `171.34 ms` | `1.22×` |
+| `[131, 32]` | `211.41 ms` | **`206.89 ms`** | `1.02×` | `174.96 ms` | `1.18×` |
+| `[65, 64]` | `215.74 ms` | **`211.34 ms`** | `1.02×` | `176.51 ms` | `1.20×` |
+| `[43, 96]` | `295.74 ms` | **`262.38 ms`** | **`1.13×`** | `199.25 ms` | `1.32×` |
+| `[32, 128]` | `257.91 ms` | **`233.27 ms`** | **`1.11×`** | `187.63 ms` | `1.24×` |
+| `[16, 256]` | `252.13 ms` | **`237.19 ms`** | **`1.06×`** | `193.00 ms` | `1.23×` |
+
+**Numerical Parity (`-limit 10 -test_backend=xla:cuda`, 100 MS MARCO passages):** mean cosine distance `9.20e-05` (`cos = 0.99991`, max `3.41e-04`), matching `xla:cuda` within normal BF16 accumulation precision.
+
+*(Cumulative `cuda` speedup on Qwen3.5-4B: **`17.6 s → 12.1 s` = `1.45×` faster**, with `30×` faster warmup (`2.6 s` vs `1m 19s`) and `38%` lower RAM (`5.3 GiB` vs `8.6 GiB`). Unit tests in `elem_vm_norm_opt_test.go` verify all 10 vectorized `ElemVM` domains, all 4 `FuseDecomposedNorm` float dtypes with explicit & implicit broadcasts, and all 10 `ElemVMReduce` `warp`/`warp_vec` domains under both `CGO_ENABLED=0` and `-race`.)*

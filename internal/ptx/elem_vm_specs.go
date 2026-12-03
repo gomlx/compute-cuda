@@ -76,6 +76,39 @@ func ElemVMSingleKernelName(domain uint8) string {
 	return "fused_elem_vm_" + ElemVMDomainSuffix(domain)
 }
 
+// ElemVMVecKernelName returns the vectorized CUDA kernel entry point in ModuleElemVM
+// for a single-tensor fusedElemVM in the given compute domain.
+func ElemVMVecKernelName(domain uint8) string {
+	return "fused_elem_vm_vec_" + ElemVMDomainSuffix(domain)
+}
+
+// ElemVMVecWidth returns the vector width (elements per thread) of fused_elem_vm_vec_<domain>.
+// Domains with 1/2/4-byte elements use 4; 8-byte domains (f64, i64, u64) use 2.
+func ElemVMVecWidth(domain uint8) uint64 {
+	switch domain {
+	case ElemVMDomainF64, ElemVMDomainI64, ElemVMDomainU64:
+		return 2
+	default:
+		return 4
+	}
+}
+
+// ElemVMDTypeBytes returns the storage byte width for an ElemVMDType code.
+func ElemVMDTypeBytes(dt uint8) uint64 {
+	switch dt {
+	case ElemVMDTypeBool, ElemVMDTypeI8, ElemVMDTypeU8:
+		return 1
+	case ElemVMDTypeF16, ElemVMDTypeBF16, ElemVMDTypeI16, ElemVMDTypeU16:
+		return 2
+	case ElemVMDTypeF32, ElemVMDTypeI32, ElemVMDTypeU32:
+		return 4
+	case ElemVMDTypeF64, ElemVMDTypeI64, ElemVMDTypeU64:
+		return 8
+	default:
+		return 0
+	}
+}
+
 // ElemVMMultiKernelName returns the CUDA kernel entry point in ModuleElemVM
 // for a horizontally batched fusedMultiElemVM in the given compute domain.
 func ElemVMMultiKernelName(domain uint8) string {

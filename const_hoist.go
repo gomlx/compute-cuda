@@ -45,8 +45,12 @@ func runGraphPasses(fn *Function, state *passes.State) {
 	pNodes := make([]*passes.Node, n)
 	for i, node := range fn.nodes {
 		var hostConst []byte
-		if node.opType == compute.OpTypeConstant && node.constBuf == nil && node.sharedConst == nil {
-			hostConst = node.constBytes
+		if node.opType == compute.OpTypeConstant {
+			if node.constBuf == nil && node.sharedConst == nil {
+				hostConst = node.constBytes
+			} else if node.sharedConst != nil {
+				hostConst = node.sharedConst.hostScalarBytes()
+			}
 		}
 		pNodes[i] = &passes.Node{
 			ID:            node.id,

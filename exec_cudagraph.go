@@ -166,7 +166,10 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			addMod(ptx.ModuleElemVM)
 			continue
 		}
-		if _, isMVM := cf.fusedMultiElemVM[step]; isMVM {
+		if mspec, isMVM := cf.fusedMultiElemVM[step]; isMVM {
+			if len(mspec.Items) > 1 {
+				liveGPUOps += len(mspec.Items) - 1
+			}
 			addMod(ptx.ModuleElemVM)
 			continue
 		}

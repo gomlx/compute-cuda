@@ -763,6 +763,10 @@ func (f *Function) Constant(flat any, dims ...int) (compute.Value, error) {
 		hasScalarInt: hasScalarInt,
 		scalarIntVal: scalarIntVal,
 	}
+	if shape.Size() == 1 && len(copied) > 0 && len(copied) <= len(sc.scalarBytes) {
+		copy(sc.scalarBytes[:], copied)
+		sc.scalarBytesLen = uint8(len(copied))
+	}
 	return f.addNode(&irNode{
 		opType:      compute.OpTypeConstant,
 		shape:       shape,
