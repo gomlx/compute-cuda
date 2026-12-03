@@ -13,8 +13,17 @@ const QuantWarpBlockSize uint32 = 128
 // XQ8BlockMetaBytes is the byte size of struct XQ8BlockMeta in kernels/gomlx/quant_mmq.cu.
 const XQ8BlockMetaBytes uint64 = 8
 
-// QuantMMQGGMLKernelName returns the INT8 Tensor Core MMQ family kernel name for ggmlType and tile size.
-func QuantMMQGGMLKernelName(ggmlType compute.GGMLQuantType, large bool) (string, bool) {
+// MMQTileVariant selects the tile dimensions for INT8 Tensor Core MMQ kernels.
+type MMQTileVariant uint8
+
+const (
+	MMQTileTiny  MMQTileVariant = iota // BM=16, BN=64, 128 threads (small-M prefill M <= 16)
+	MMQTileSmall                       // BM=64, BN=64, 128 threads (medium-M / narrow-N)
+	MMQTileLarge                       // BM=128, BN=128, 256 threads (large prefill / batching)
+)
+
+// QuantMMQGGMLKernelName returns the INT8 Tensor Core MMQ family kernel name for ggmlType and tile variant.
+func QuantMMQGGMLKernelName(ggmlType compute.GGMLQuantType, tile MMQTileVariant) (string, bool) {
 	var base string
 	switch ggmlType {
 	case compute.GGMLQ8_0, compute.GGMLQ4_0, compute.GGMLQ5_0, compute.GGMLIQ4NL, compute.GGMLQ8_K:
@@ -30,10 +39,16 @@ func QuantMMQGGMLKernelName(ggmlType compute.GGMLQuantType, large bool) (string,
 	default:
 		return "", false
 	}
-	if large {
+	switch tile {
+	case MMQTileLarge:
 		return base + "large", true
+	case MMQTileSmall:
+		return base + "small", true
+	case MMQTileTiny:
+		return base + "tiny", true
+	default:
+		return "", false
 	}
-	return base + "small", true
 }
 
 // QuantMMQSpec matches struct QuantMMQSpec in kernels/gomlx/quant_mmq.cu (64 bytes, 8-byte aligned).

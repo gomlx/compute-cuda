@@ -697,6 +697,17 @@ func (e *Executable) execDynamicPadInContext(node *irNode, inBufs []*Buffer, dev
 		axesCfg[i] = compute.PadAxis{Start: start, End: end, Interior: interior}
 	}
 
+	allZeroPad := true
+	for _, cfg := range axesCfg {
+		if cfg.Start != 0 || cfg.End != 0 || cfg.Interior != 0 {
+			allZeroPad = false
+			break
+		}
+	}
+	if allZeroPad {
+		return operand.aliasWithShapeOffsetLocked(operand.shape, 0, false)
+	}
+
 	outShape, err := shapeinference.Pad(operand.shape, axesCfg...)
 	if err != nil {
 		return nil, err

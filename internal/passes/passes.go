@@ -64,6 +64,12 @@ type BroadcastAxesProvider interface {
 	GetBroadcastAxes() []int
 }
 
+// AxisProvider is implemented by dynamicDimSizeParams so passes can inspect/rewire
+// OpTypeDynamicDimensionSize consumers when absorbing intermediate nodes.
+type AxisProvider interface {
+	GetAxis() int
+}
+
 // QuantizedDenseGGMLInfo is implemented by cudabackend's fusedQuantizedDenseParams so
 // FuseSiblingDense can safely merge sibling constant-weight GGML projections without
 // importing root-package types.

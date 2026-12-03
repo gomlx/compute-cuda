@@ -26,14 +26,15 @@ const (
 // The cluster is anchored at leadNode = max(MemberIDs) so all external inputs are
 // already materialized and all external consumers run strictly after the lead step.
 type FusedElemVMSpec struct {
-	Prog       ptx.ElemVMProgram
-	Shape      shapes.Shape // output dimensions (all outputs share these dimensions)
-	NumInputs  int
-	InputIDs   []int   // external input node IDs, aligned 1:1 with lead.Inputs
-	OutIDs     []int   // escaping output node IDs (1..ElemVMMaxOutputs)
-	OutShapes  []shapes.Shape
-	MemberIDs  []int   // all fused node IDs (sorted ascending)
-	ReusePrefs [][]int // per output slot: preferred mode-0 input slot indices for in-place reuse
+	Prog               ptx.ElemVMProgram
+	Shape              shapes.Shape // output dimensions (all outputs share these dimensions; may be dynamic)
+	FullShapeInputSlot int          // index in InputIDs with ModeFull used to resolve concrete dynamic shape at runtime (-1 if static)
+	NumInputs          int
+	InputIDs           []int   // external input node IDs, aligned 1:1 with lead.Inputs
+	OutIDs             []int   // escaping output node IDs (1..ElemVMMaxOutputs)
+	OutShapes          []shapes.Shape
+	MemberIDs          []int   // all fused node IDs (sorted ascending)
+	ReusePrefs         [][]int // per output slot: preferred mode-0 input slot indices for in-place reuse
 }
 
 // FusedMultiElemVMItem describes one tensor instance inside a horizontal multi-tensor VM batch.
@@ -133,8 +134,10 @@ func elemVMDTypeMatchesDomain(dt dtypes.DType, domain uint8) bool {
 
 // elemVMNodeOp maps an eligible IR node to its ElemVM opcode and compute domain.
 // Returns ok=false if the node cannot be represented inside an ElemVM cluster.
+// Scalar nodes are excluded so host-cached scalar int/bool propagation (hasHostScalarInt /
+// hasHostScalarBool) and hostOnly dynamic-shape arithmetic remain intact.
 func elemVMNodeOp(node *Node) (op uint8, domain uint8, ok bool) {
-	if !node.Shape.Ok() || node.Shape.IsDynamic() || node.Shape.IsZeroSize() {
+	if !node.Shape.Ok() || node.Shape.IsScalar() || node.Shape.IsZeroSize() {
 		return 0, 0, false
 	}
 	dt := node.Shape.DType
@@ -379,23 +382,23 @@ func elemVMNodeOp(node *Node) (op uint8, domain uint8, ok bool) {
 
 // classifyBroadcastToElemVM checks whether broadcasting srcShape into dstShape via axes
 // maps to one of ElemVM's 5 compact index modes (Full, Scalar, Div, Mod, DivMod).
+// Dynamic dimensions are supported whenever all divisor/modulo parameters (inner runs) are
+// statically known and every copied dynamic axis carries an identical non-empty axis name.
 func classifyBroadcastToElemVM(srcShape, dstShape shapes.Shape, axes []int) (mode uint8, p1, p2 uint32, ok bool) {
-	if !srcShape.Ok() || !dstShape.Ok() || srcShape.IsDynamic() || dstShape.IsDynamic() {
+	if !srcShape.Ok() || !dstShape.Ok() {
 		return 0, 0, 0, false
 	}
 	if srcShape.IsZeroSize() || dstShape.IsZeroSize() {
 		return 0, 0, 0, false
 	}
-	srcSize := srcShape.Size()
-	dstSize := dstShape.Size()
-	if srcSize == 1 {
+	if !srcShape.IsDynamic() && srcShape.Size() == 1 {
 		return ptx.ElemVMModeScalar, 0, 0, true
 	}
 	if len(axes) != srcShape.Rank() {
 		return 0, 0, 0, false
 	}
 
-	// Mark which non-trivial (>1) dst axes receive copied src axes, verifying ascending order.
+	// Mark which non-trivial (>1 or dynamic) dst axes receive copied src axes, verifying ascending order.
 	dstRank := dstShape.Rank()
 	copied := make([]bool, dstRank)
 	prevOut := -1
@@ -403,10 +406,19 @@ func classifyBroadcastToElemVM(srcShape, dstShape shapes.Shape, axes []int) (mod
 		if outAxis < 0 || outAxis >= dstRank {
 			return 0, 0, 0, false
 		}
-		if srcShape.Dimensions[inAxis] == 1 {
+		srcDim := srcShape.Dimensions[inAxis]
+		dstDim := dstShape.Dimensions[outAxis]
+		if srcDim == 1 {
 			continue
 		}
-		if srcShape.Dimensions[inAxis] != dstShape.Dimensions[outAxis] {
+		if srcDim == shapes.DynamicDim {
+			// A dynamic source axis is safely copied only when it shares a named dynamic axis
+			// with dst (guaranteeing srcDim == dstDim rather than runtime size-1 broadcasting).
+			srcName := srcShape.AxisName(inAxis)
+			if dstDim != shapes.DynamicDim || srcName == "" || srcName != dstShape.AxisName(outAxis) {
+				return 0, 0, 0, false
+			}
+		} else if srcDim != dstDim {
 			return 0, 0, 0, false
 		}
 		if outAxis <= prevOut {
@@ -419,19 +431,29 @@ func classifyBroadcastToElemVM(srcShape, dstShape shapes.Shape, axes []int) (mod
 
 	// Collapse consecutive copied / broadcast non-trivial runs.
 	type run struct {
-		isCopied bool
-		size     int
+		isCopied  bool
+		isDynamic bool
+		size      int
 	}
 	var runs []run
 	for d, dim := range dstShape.Dimensions {
-		if dim <= 1 {
+		if dim == 1 {
 			continue
 		}
 		c := copied[d]
+		dyn := dim == shapes.DynamicDim
 		if len(runs) > 0 && runs[len(runs)-1].isCopied == c {
-			runs[len(runs)-1].size *= dim
+			if dyn {
+				runs[len(runs)-1].isDynamic = true
+			} else if !runs[len(runs)-1].isDynamic {
+				runs[len(runs)-1].size *= dim
+			}
 		} else {
-			runs = append(runs, run{isCopied: c, size: dim})
+			sz := dim
+			if dyn {
+				sz = 0
+			}
+			runs = append(runs, run{isCopied: c, isDynamic: dyn, size: sz})
 		}
 	}
 	if len(runs) == 0 {
@@ -439,29 +461,30 @@ func classifyBroadcastToElemVM(srcShape, dstShape shapes.Shape, axes []int) (mod
 	}
 	if len(runs) == 1 {
 		if runs[0].isCopied {
-			if srcSize == dstSize {
-				return ptx.ElemVMModeFull, 0, 0, true
+			if !srcShape.IsDynamic() && !dstShape.IsDynamic() && srcShape.Size() != dstShape.Size() {
+				return 0, 0, 0, false
 			}
-			return 0, 0, 0, false
+			return ptx.ElemVMModeFull, 0, 0, true
 		}
 		return ptx.ElemVMModeScalar, 0, 0, true
 	}
 	if len(runs) == 2 {
 		if runs[0].isCopied && !runs[1].isCopied {
-			if runs[1].size > math.MaxUint32 {
+			if runs[1].isDynamic || runs[1].size <= 0 || runs[1].size > math.MaxUint32 {
 				return 0, 0, 0, false
 			}
 			return ptx.ElemVMModeDiv, uint32(runs[1].size), 0, true
 		}
 		if !runs[0].isCopied && runs[1].isCopied {
-			if runs[1].size > math.MaxUint32 {
+			if runs[1].isDynamic || runs[1].size <= 0 || runs[1].size > math.MaxUint32 {
 				return 0, 0, 0, false
 			}
 			return ptx.ElemVMModeMod, uint32(runs[1].size), 0, true
 		}
 	}
 	if len(runs) == 3 && !runs[0].isCopied && runs[1].isCopied && !runs[2].isCopied {
-		if runs[2].size > math.MaxUint32 || runs[1].size > math.MaxUint32 {
+		if runs[1].isDynamic || runs[2].isDynamic || runs[1].size <= 0 || runs[2].size <= 0 ||
+			runs[2].size > math.MaxUint32 || runs[1].size > math.MaxUint32 {
 			return 0, 0, 0, false
 		}
 		return ptx.ElemVMModeDivMod, uint32(runs[2].size), uint32(runs[1].size), true
@@ -469,30 +492,57 @@ func classifyBroadcastToElemVM(srcShape, dstShape shapes.Shape, axes []int) (mod
 	return 0, 0, 0, false
 }
 
-// resolveElemVMExternalInput maps an external operand node (possibly a BroadcastInDim or
-// right-aligned NumPy-broadcasted operand) to its underlying source node and ElemVM mode,
-// verifying that the source dtype is loadable by `domain`.
+// shapesHaveSameSymbolicDims reports whether a and b have identical rank and dimensions,
+// requiring matching non-empty AxisNames on any DynamicDim axis so unrelated dynamic tensors
+// are never falsely treated as identical.
+func shapesHaveSameSymbolicDims(a, b shapes.Shape) bool {
+	if a.Rank() != b.Rank() {
+		return false
+	}
+	for i, da := range a.Dimensions {
+		db := b.Dimensions[i]
+		if da != db {
+			return false
+		}
+		if da == shapes.DynamicDim {
+			na, nb := a.AxisName(i), b.AxisName(i)
+			if na == "" || nb == "" || na != nb {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// resolveElemVMExternalInput maps an external operand node (possibly a BroadcastInDim,
+// DynamicBroadcastInDim, or right-aligned NumPy-broadcasted operand) to its underlying source
+// node and ElemVM mode, verifying that the source dtype is loadable by `domain`.
 func resolveElemVMExternalInput(opIn *Node, targetShape shapes.Shape, domain uint8) (src *Node, mode uint8, p1, p2 uint32, foldedBcast bool, ok bool) {
-	if !opIn.Shape.Ok() || opIn.Shape.IsDynamic() {
+	if !opIn.Shape.Ok() {
 		return nil, 0, 0, 0, false, false
 	}
-	if opIn.OpType == compute.OpTypeBroadcastInDim && len(opIn.Inputs) == 1 && opIn.Shape.EqualDimensions(targetShape) {
+	if (opIn.OpType == compute.OpTypeBroadcastInDim || opIn.OpType == compute.OpTypeDynamicBroadcastInDim) &&
+		len(opIn.Inputs) >= 1 && opIn.Shape.EqualDimensions(targetShape) {
 		bSrc := opIn.Inputs[0]
-		if _, dtOK := ptx.ElemVMDTypeCode(bSrc.Shape.DType); dtOK && elemVMDTypeMatchesDomain(bSrc.Shape.DType, domain) {
-			axes := opIn.Data.(BroadcastInDimParams).BroadcastAxes
-			if m, d1, d2, mOK := classifyBroadcastToElemVM(bSrc.Shape, targetShape, axes); mOK {
-				return bSrc, m, d1, d2, true, true
+		if bp, hasAxes := opIn.Data.(BroadcastAxesProvider); hasAxes {
+			if _, dtOK := ptx.ElemVMDTypeCode(bSrc.Shape.DType); dtOK && elemVMDTypeMatchesDomain(bSrc.Shape.DType, domain) {
+				if m, d1, d2, mOK := classifyBroadcastToElemVM(bSrc.Shape, targetShape, bp.GetBroadcastAxes()); mOK {
+					return bSrc, m, d1, d2, true, true
+				}
 			}
 		}
 	}
 	if _, dtOK := ptx.ElemVMDTypeCode(opIn.Shape.DType); !dtOK || !elemVMDTypeMatchesDomain(opIn.Shape.DType, domain) {
 		return nil, 0, 0, 0, false, false
 	}
-	if opIn.Shape.EqualDimensions(targetShape) {
-		return opIn, ptx.ElemVMModeFull, 0, 0, false, true
-	}
-	if opIn.Shape.Size() == 1 {
+	if !opIn.Shape.IsDynamic() && opIn.Shape.Size() == 1 {
 		return opIn, ptx.ElemVMModeScalar, 0, 0, false, true
+	}
+	if opIn.Shape.EqualDimensions(targetShape) {
+		// Elementwise ops in compute require matching runtime dims on equal-rank operands
+		// (unless a size-1 dim is broadcast, which EqualDimensions already rules out when dims match).
+		// For dynamic dims, verify no unnamed dynamic mismatch by relying on the op's own input contract.
+		return opIn, ptx.ElemVMModeFull, 0, 0, false, true
 	}
 	if opIn.Shape.Rank() <= targetShape.Rank() {
 		axes := make([]int, opIn.Shape.Rank())

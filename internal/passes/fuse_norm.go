@@ -32,6 +32,15 @@ func (*FuseDecomposedNorm) Name() string { return "FuseDecomposedNorm" }
 
 func (*FuseDecomposedNorm) Apply(g *Graph, state *State) bool {
 	useCount := state.CountUses(g)
+	consumers := make([][]*Node, len(g.Nodes))
+	for step, node := range g.Nodes {
+		if !state.Live[step] {
+			continue
+		}
+		for _, in := range node.Inputs {
+			consumers[in.ID] = append(consumers[in.ID], node)
+		}
+	}
 	modified := false
 
 	// Stage 1: Fuse x * rsqrt(reduce_sum(x^2, -1) [* 1/D] + eps) -> FusedLayerNorm.
@@ -42,8 +51,8 @@ func (*FuseDecomposedNorm) Apply(g *Graph, state *State) bool {
 		if !IsFusedFloatDType(node.Shape.DType) || node.Shape.Rank() < 1 || node.Shape.IsZeroSize() {
 			continue
 		}
-		if tryFuseNormMul(node, node.Inputs[0], node.Inputs[1], state, useCount) ||
-			tryFuseNormMul(node, node.Inputs[1], node.Inputs[0], state, useCount) {
+		if tryFuseNormMul(node, node.Inputs[0], node.Inputs[1], state, useCount, consumers) ||
+			tryFuseNormMul(node, node.Inputs[1], node.Inputs[0], state, useCount, consumers) {
 			modified = true
 		}
 	}
@@ -71,7 +80,7 @@ func (*FuseDecomposedNorm) Apply(g *Graph, state *State) bool {
 	return modified
 }
 
-func tryFuseNormMul(mulNode, x, invStdCand *Node, state *State, useCount []int) bool {
+func tryFuseNormMul(mulNode, x, invStdCand *Node, state *State, useCount []int, consumers [][]*Node) bool {
 	if x == invStdCand || !ShapesMatchForBinaryFusion(x.Shape, mulNode.Shape) {
 		return false
 	}
@@ -80,8 +89,44 @@ func tryFuseNormMul(mulNode, x, invStdCand *Node, state *State, useCount []int) 
 	normDim := x.Shape.Dimensions[lastAxis]
 
 	absorbed := make([]*Node, 0, 8)
+	var dimSizeRewires []*Node
+	// canAbsorb accepts nodes with 1 real data consumer plus any number of
+	// OpTypeDynamicDimensionSize consumers on axes whose size matches x.
 	canAbsorb := func(n *Node) bool {
-		return n != nil && state.Live[n.ID] && !state.IsOutput[n.ID] && !n.IsCaptured && useCount[n.ID] == 1
+		if n == nil || !state.Live[n.ID] || state.IsOutput[n.ID] || n.IsCaptured {
+			return false
+		}
+		if useCount[n.ID] == 1 {
+			return true
+		}
+		realUses := 0
+		var localRewires []*Node
+		for _, c := range consumers[n.ID] {
+			if !state.Live[c.ID] {
+				continue
+			}
+			if c.OpType == compute.OpTypeDynamicDimensionSize && len(c.Inputs) == 1 && c.Inputs[0] == n {
+				ap, ok := c.Data.(AxisProvider)
+				if !ok {
+					return false
+				}
+				ax := ap.GetAxis()
+				if ax < 0 || ax >= rank {
+					return false
+				}
+				if ax == lastAxis && (n.Shape.Rank() != rank || n.Shape.Dimensions[lastAxis] != x.Shape.Dimensions[lastAxis]) {
+					return false
+				}
+				localRewires = append(localRewires, c)
+				continue
+			}
+			realUses++
+		}
+		if realUses != 1 {
+			return false
+		}
+		dimSizeRewires = append(dimSizeRewires, localRewires...)
+		return true
 	}
 
 	// 1. Unwrap explicit BroadcastInDim or accept implicit NumPy-broadcasted [outer..., 1] input.
@@ -243,6 +288,12 @@ func tryFuseNormMul(mulNode, x, invStdCand *Node, state *State, useCount []int) 
 		Epsilon:   eps,
 		IsRMSNorm: true,
 		IsL2Norm:  !isRMS,
+	}
+	// Rewire any DynamicDimensionSize consumers of absorbed intermediates onto x
+	// (which has identical dimensions on the queried axes).
+	for _, ds := range dimSizeRewires {
+		ds.Inputs[0] = x
+		consumers[x.ID] = append(consumers[x.ID], ds)
 	}
 	for _, dead := range absorbed {
 		state.Live[dead.ID] = false

@@ -337,11 +337,15 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 			}
 			live += sumOut - nodeBytes[step]
 		} else if node.opType == compute.OpTypeFusedQuantizedDense && len(node.inputs) >= 2 {
-			// BF16/FP32 dequantized weight scratch [N, K] + optional BF16 x cast.
+			// BF16/FP32 dequantized weight scratch [N, K] + Split-K partial buffer (up to 32 MiB) + x aux.
 			wShape := node.inputs[1].shape
 			if wShape.Rank() == 2 && !wShape.IsDynamic() {
 				// Worst-case 4x expansion from Q4 to BF16/F32.
 				scratch = alignUp256(uintptr(wShape.ByteSize()) * 4)
+			}
+			splitKPeak := min(alignUp256(nodeBytes[step]*32), uintptr(32<<20))
+			if splitKPeak > scratch {
+				scratch = splitKPeak
 			}
 		} else if node.opType == compute.OpTypeFusedScaledDotProductAttention {
 			// BHSD transposes + attention scores (capped at 64 MiB in hybrid SDPA).

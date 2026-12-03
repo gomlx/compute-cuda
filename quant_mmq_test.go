@@ -289,6 +289,8 @@ func TestQuantLinearInt8TensorCoreMMQ(t *testing.T) {
 		{name: "Uint8_IO_small_zp_bf16", wDT: dtypes.Uint8, layout: compute.DenseLayoutInputOutputs, M: 24, K: 96, N: 36, groupK: 32, withZP: true, xDT: dtypes.BFloat16},
 		{name: "Int8_OI_small_group32_f16_silu", wDT: dtypes.Int8, layout: compute.DenseLayoutOutputsInput, M: 28, K: 96, N: 40, groupK: 32, withBias: true, act: compute.ActivationSilu, xDT: dtypes.Float16},
 		{name: "Uint8_OI_large_group64_zp", wDT: dtypes.Uint8, layout: compute.DenseLayoutOutputsInput, M: 130, K: 128, N: 130, groupK: 64, withZP: true, xDT: dtypes.Float32},
+		{name: "Int8_OI_tiny_splitk_oddN", wDT: dtypes.Int8, layout: compute.DenseLayoutOutputsInput, M: 7, K: 1024, N: 37, groupK: 32, withBias: true, act: compute.ActivationRelu, xDT: dtypes.Float32},
+		{name: "Uint8_OI_small_splitk_bf16", wDT: dtypes.Uint8, layout: compute.DenseLayoutOutputsInput, M: 48, K: 1024, N: 128, groupK: 64, withZP: true, withBias: true, act: compute.ActivationSilu, xDT: dtypes.BFloat16},
 	}
 
 	for _, tc := range cases {
@@ -472,6 +474,157 @@ func TestQuantLinearInt8TensorCoreMMQ(t *testing.T) {
 				relTol = 0.05
 			}
 			absTol := 0.03*maxRef + 0.05
+			for i := range ref {
+				diff := math.Abs(got[i] - ref[i])
+				tol := absTol + relTol*math.Abs(ref[i])
+				if math.IsNaN(got[i]) || math.IsInf(got[i], 0) || diff > tol {
+					t.Fatalf("%s idx %d: got=%v want=%v (diff=%v tol=%v)", tc.name, i, got[i], ref[i], diff, tol)
+				}
+			}
+		})
+	}
+}
+
+func TestGGMLMMQTinyAndSplitK(t *testing.T) {
+	bFast := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer bFast.Finalize()
+	if !bFast.devCtx.Info().SupportsInt8TensorCore() {
+		t.Skip("GPU does not support sm_80+ INT8 Tensor Cores")
+	}
+	bRef := newInternalBackendOrSkip(t, "streams=1,notf32,nograph")
+	defer bRef.Finalize()
+
+	// Verify Split-K selection triggers on small-M shapes with large K and stays disabled on large grids.
+	tile, _, _, _, _, _, splitK := chooseMMQTileAndSplitK(8, 2560, 2560, 170)
+	if tile != 0 || splitK < 2 {
+		t.Fatalf("chooseMMQTileAndSplitK(M=8,K=2560,N=2560,SM=170) = (tile=%d, splitK=%d), want tiny + splitK>=2", tile, splitK)
+	}
+	tile, _, _, _, _, _, splitK = chooseMMQTileAndSplitK(96, 9216, 2560, 170)
+	if tile != 2 || splitK < 2 {
+		t.Fatalf("chooseMMQTileAndSplitK(M=96,K=9216,N=2560,SM=170) = (tile=%d, splitK=%d), want large + splitK>=2", tile, splitK)
+	}
+	_, _, _, _, _, _, splitK = chooseMMQTileAndSplitK(1024, 2560, 18432, 170)
+	if splitK != 1 {
+		t.Fatalf("chooseMMQTileAndSplitK(M=1024,K=2560,N=18432,SM=170) splitK=%d, want 1", splitK)
+	}
+
+	type splitCase struct {
+		name     string
+		ggmlType compute.GGMLQuantType
+		M, K, N  int
+		dt       dtypes.DType
+		withBias bool
+		act      compute.ActivationType
+	}
+	cases := []splitCase{
+		{name: "Q4_K_tiny_M5_splitK_f32", ggmlType: compute.GGMLQ4_K, M: 5, K: 1024, N: 128, dt: dtypes.Float32, withBias: true, act: compute.ActivationSilu},
+		{name: "Q4_K_tiny_M16_splitK_oddN_bf16", ggmlType: compute.GGMLQ4_K, M: 16, K: 1024, N: 69, dt: dtypes.BFloat16, withBias: true, act: compute.ActivationRelu},
+		{name: "Q8_0_small_M48_splitK_f16", ggmlType: compute.GGMLQ8_0, M: 48, K: 1024, N: 128, dt: dtypes.Float16},
+		{name: "Q6_K_tiny_M9_splitK_f32", ggmlType: compute.GGMLQ6_K, M: 9, K: 1024, N: 64, dt: dtypes.Float32},
+		{name: "Q3_K_tiny_M12_splitK_oddN_f32", ggmlType: compute.GGMLQ3_K, M: 12, K: 1024, N: 67, dt: dtypes.Float32},
+		{name: "Q2_K_tiny_M7_splitK_f32", ggmlType: compute.GGMLQ2_K, M: 7, K: 1024, N: 64, dt: dtypes.Float32},
+		{name: "Q5_K_large_M80_splitK_bf16", ggmlType: compute.GGMLQ5_K, M: 80, K: 1024, N: 128, dt: dtypes.BFloat16},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			xF64 := make([]float64, tc.M*tc.K)
+			for i := range xF64 {
+				xF64[i] = float64((i*11+5)%19-9) * 0.04
+			}
+			wPacked := makeDeterministicGGMLWeights(tc.ggmlType, tc.N, tc.K)
+			bpr := (tc.K / tc.ggmlType.ValuesPerBlock()) * tc.ggmlType.BytesPerBlock()
+
+			var biasF64 []float64
+			if tc.withBias {
+				biasF64 = make([]float64, tc.N)
+				for i := range biasF64 {
+					biasF64[i] = float64((i%7)-3) * 0.1
+				}
+			}
+
+			run := func(b *Backend, dt dtypes.DType, quantMatmul bool) []float64 {
+				bld := b.Builder("mmq_splitk_" + tc.name)
+				fn := bld.Main()
+				px, err := fn.Parameter("x", shapes.Make(dt, tc.M, tc.K), nil)
+				if err != nil {
+					t.Fatalf("Parameter(x): %+v", err)
+				}
+				pw, err := fn.Parameter("w", shapes.Make(dtypes.Uint8, tc.N, bpr), nil)
+				if err != nil {
+					t.Fatalf("Parameter(w): %+v", err)
+				}
+				var pBias compute.Value
+				if tc.withBias {
+					pBias, err = fn.Parameter("bias", shapes.Make(dt, tc.N), nil)
+					if err != nil {
+						t.Fatalf("Parameter(bias): %+v", err)
+					}
+				}
+				cfg := compute.FusedQuantizedDenseConfig{
+					WeightQuantization: &compute.Quantization{
+						Scheme:   compute.QuantGGML,
+						GGMLType: tc.ggmlType,
+					},
+					WeightLayout:    compute.DenseLayoutOutputsInput,
+					QuantizedMatmul: quantMatmul,
+					Activation:      compute.ActivationConfig{Type: tc.act},
+				}
+				out, err := fn.FusedQuantizedDense(px, pw, pBias, cfg)
+				if err != nil {
+					t.Fatalf("FusedQuantizedDense: %+v", err)
+				}
+				if err := fn.Return([]compute.Value{out}, nil); err != nil {
+					t.Fatalf("Return: %+v", err)
+				}
+				exec, err := bld.Compile()
+				if err != nil {
+					t.Fatalf("Compile: %+v", err)
+				}
+				defer exec.Finalize()
+
+				bx := mmqBufFromFloat64s(t, b, dt, xF64, tc.M, tc.K)
+				defer bx.Finalize()
+				bw, err := b.BufferFromFlatData(0, wPacked, shapes.Make(dtypes.Uint8, tc.N, bpr))
+				if err != nil {
+					t.Fatalf("BufferFromFlatData(w): %+v", err)
+				}
+				defer bw.Finalize()
+				ins := []compute.Buffer{bx, bw}
+				if tc.withBias {
+					bb := mmqBufFromFloat64s(t, b, dt, biasF64, tc.N)
+					defer bb.Finalize()
+					ins = append(ins, bb)
+				}
+				var got []float64
+				iters := 1
+				if quantMatmul {
+					iters = 2 // exercise CUDA Graph capture + replay
+				}
+				for range iters {
+					outs, err := exec.Execute(ins, nil, 0)
+					if err != nil {
+						t.Fatalf("Execute: %+v", err)
+					}
+					got = bufferToFloat64s(t, outs[0])
+					_ = outs[0].Finalize()
+				}
+				return got
+			}
+
+			ref := run(bRef, dtypes.Float32, false)
+			got := run(bFast, tc.dt, true)
+			maxRef := 1.0
+			for _, v := range ref {
+				if a := math.Abs(v); a > maxRef {
+					maxRef = a
+				}
+			}
+			relTol := 0.04
+			if tc.dt == dtypes.BFloat16 {
+				relTol = 0.06
+			}
+			absTol := 0.04*maxRef + 0.08
 			for i := range ref {
 				diff := math.Abs(got[i] - ref[i])
 				tol := absTol + relTol*math.Abs(ref[i])

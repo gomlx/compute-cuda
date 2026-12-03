@@ -16,6 +16,8 @@ type dynamicDimSizeParams struct {
 	axis int
 }
 
+func (p dynamicDimSizeParams) GetAxis() int { return p.axis }
+
 type dynamicReshapeParams struct {
 	specs []compute.DynamicDimensionSpec
 }

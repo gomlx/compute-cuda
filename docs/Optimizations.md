@@ -919,3 +919,39 @@ Added a dedicated, lazy-loaded `compute_80` PTX module (`ptx.ModuleQuantMMQ` / `
 **Numerical Parity (`-limit 5 -test_backend=xla:cuda`, 50 MS MARCO passages):** mean cosine distance **`1.97e-04`** (`cos = 0.99980`, max `8.67e-04`).
 
 *(Unit tests in `quant_mmq_test.go` and `internal/ptx/ptx_test.go` verify all 12 GGML types across `small`/`large` odd-shaped tiles, `K % 64 == 32`, `Float32`/`Float16`/`BFloat16`, bias + activations, sibling `q8QuantCache` reuse, and `QuantLinear` `Int8`/`Uint8` across both layouts, zero-points, and K-groups with CUDA Graph capture/replay under both `CGO_ENABLED=0` and `-race`.)*
+
+---
+
+## Follow-Up 17: Small-`M` / Dynamic-Shape Prefill Optimizations (Split-K + `tiny` `16×64` MMQ & Dynamic-Mode Fusion / Sync Fixes) (2026-12-03)
+
+**Motivation & Baseline:** Profiling single-sentence prefill (`-bucket=0`, `batchSize=1`, `seqLen=8..256`, avg `76` non-pad tokens) on `ggml-org/Qwen3.5-4B-GGUF:Q4_K_M` (`-limit 200 -num_embedders=2 -warmup -mmap=false`, RTX 5090) exposed two major bottlenecks:
+- Baseline `-bucket=0 -dynamic=false`: **`86 items/s`** (`23.2 s`), with `FusedQuantizedDense` taking **`12.57 ms/passage` (51% of GPU time, avg `130.9 µs/call`)** because `BM=128, BN=128` (`M > 64`) launched only `gridM=1 × gridN=20 = 20` CTAs on 170 SMs (**88% of GPU idle**), `BM=64, BN=64` launched only `40` CTAs (**76% idle**), and `M < 16` fell back to `quant_dense_ggml_dp4a_q8_1` (re-reading compressed weights `M` times).
+- Baseline `-bucket=0 -dynamic=true`: **`63 items/s`** (`31.6 s`), with Go CPU profiling revealing **41.5% of total runtime** spent in `execDynamicPadInContext → readScalarIntInContext → cuStreamSynchronize` (**144 mid-graph GPU sync stalls per passage!**). Root cause: `FuseElementwiseSubgraphs` fused scalar `Rem(Sub(c, Rem(seqLenDyn, c)), c)` into a scalar `FusedElemVM` node, destroying `hasHostScalarInt`. In addition, `ScalarBroadcastFold` skipped `OpTypeDynamicBroadcastInDim`, `FuseDecomposedNorm` rejected `sqNode` because `graph.ReduceAndKeep` attached a `DynamicDimensionSize(sqNode, axis)` consumer (`useCount == 2`), and `FuseElementwiseSubgraphs` rejected all dynamic-shape nodes.
+
+### Optimizations Implemented
+
+1. **Dynamic-Mode Sync Stall Fix & Dynamic Compile-Time Fusions (`internal/passes/{elem_vm_ops,fuse_elem_vm,scalar_broadcast_fold,fuse_norm,passes}.go`, `builder.go`, `ops_dynamic.go`, `exec_dynamic.go`, `exec_elem_vm.go`, `executable.go`):**
+   - **Preserve Host-Scalar Propagation & Expand `hostOnly`:** Excluded scalar nodes (`IsScalar()`) from `elemVMNodeOp` so `FuseElementwiseSubgraphs` never destroys `hasHostScalarInt` / `hasHostScalarBool`; extended `builder.go` `hostOnly` analysis across scalar integer arithmetic (`Add`/`Sub`/`Mul`/`Div`/`Rem`/`Max`/`Min`) and `ConvertDType` derived from `DynamicDimensionSize` + host-cached scalar constants (including `sharedConstData`), eliminating all 144 mid-graph `DynamicPad` sync stalls.
+   - **Zero-Pad `DynamicPad` Alias:** Added a zero-copy alias fast path in `execDynamicPadInContext` when all runtime pad sizes are zero.
+   - **Dynamic `ScalarBroadcastFold` & `FuseDecomposedNorm`:** Extended `ScalarBroadcastFold` to fold `OpTypeDynamicBroadcastInDim` of size-1 scalars and taught `FuseDecomposedNorm` to rewire `OpTypeDynamicDimensionSize` consumers of absorbed intermediates (e.g. `Square(x)` from `graph.ReduceAndKeep`) onto `x`, fusing all **72/72** Qwen3.5-4B DeltaNet norms in `-dynamic=true` (`FusedLayerNorm` `81 → 153/run`, eliminating 72 `ReduceSum` + 72 `Rsqrt` + 24 `Div`).
+   - **Dynamic-Shape `FusedElemVM`:** Extended `FuseElementwiseSubgraphs` to cluster dynamic-shape elementwise subgraphs (matching named dynamic axes for sibling merges and direct edges for same-rank chains, folding `DynamicBroadcastInDim` whenever inner divisor/modulo runs are static, and deriving concrete output dimensions at runtime from a `ModeFull` input slot in `executable.go` + `execFusedElemVMInContext`).
+
+2. **Split-K & `tiny` (`16×64`) INT8 Tensor Core MMQ (`kernels/gomlx/quant_mmq.cu`, `internal/ptx/quant_specs.go`, `exec_quant.go`, `graph_arena.go`):**
+   - Added `tiny` (`BM=16, BN=64`, `WARPS_M=1, WARPS_N=4`, `WM=1, WN=2`, `ldmatrix.x2` for `BlockK=16`) tile kernels across all 5 GGML families and `QuantLinear` (`M >= 2`, replacing multi-pass DP4A for `M = 2..15`).
+   - Added deterministic Split-K (`gridDim.y = split_k`, balanced `K/64` partitioning writing FP32 partials via the `float2` fast epilogue + vectorized `float4` `quant_mmq_splitk_reduce` epilogue with fused bias, all 11 activations, and `Float32`/`Float16`/`BFloat16` output) across all 12 GGML formats and `QuantLinear`.
+   - Added `chooseMMQTileAndSplitK` in `exec_quant.go`: triggers Split-K only when `baseCTAs < 0.75 * numSMs` (`totalK64 >= 8`), targeting 1 full wave (`numSMs` CTAs) with `maxSplitK = 8`, `minK64PerSplit = 4` (`256` K-elements = 1 K-quant super-block), and a `16 MiB` scratch cap (zero overhead on large-`M` batches like `-bucket=1024`/`4192`).
+   - *Tuning note:* Targeting `2 * numSMs` (`maxSplitK = 16`, `32 MiB` cap) scored `122 items/s` on `-bucket=0 -dynamic=false`; tightening to `1 * numSMs` (`baseCTAs < 0.75 * numSMs`, `maxSplitK = 8`, `16 MiB` cap) eliminated excess partial-buffer write+read traffic on wide projections (`ffn_gate+up` `N=18432`) and improved `-bucket=0 -dynamic=false` to **`126 items/s`**.
+
+### Results (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, `-limit 200 -num_embedders=2 -warmup -mmap=false`, RTX 5090)
+
+| Mode | Before | After Follow-Up 17 | Speedup |
+|---|---:|---:|---:|
+| `-bucket=0 -dynamic=false` | `86 items/s` (`23.2 s`) | **`126 items/s`** (`15.9 s`, `11.5K tok/s`) | **`1.47×` (+46.5%)** |
+| `-bucket=0 -dynamic=true` | `63 items/s` (`31.6 s`) | **`112 items/s`** (`17.9 s`, `8.5K tok/s`) | **`1.78×` (+77.8%)** |
+| `-bucket=1024 -dynamic=false` | `211 items/s` (`9.5 s`) | **`209 items/s`** (`9.6 s`, `19.7K tok/s`) | neutral |
+
+- **Op Profile (`-bucket=0 -dynamic=false`, 1 embedder):** `FusedQuantizedDense` dropped **`12.57 → 4.43 ms/passage`** (**2.84× faster**, avg `130.9 → 46.1 µs/call`).
+- **Remaining Dominant Bottleneck:** Decomposed Gated DeltaNet now accounts for **~53% of remaining GPU time** (`~8.5 ms/passage` across 389 `DotGeneral`s, 342 `Slice`s, 267 `Concatenate`s, 144 `Transpose`s, and 932 `Reshape`s in `-dynamic=false`, and `~11.5 ms/passage` plus 24 `While` loops blocking CUDA Graph capture in `-dynamic=true`). Fusing Gated DeltaNet into a single register-resident recurrent kernel (analogous to `FusedScaledDotProductAttention` / `llama.cpp`'s `gated_delta_net.cu`) is the clear next lever to surpass `yzma`'s `169 items/s` on `-bucket=0` in both static and dynamic modes.
+- **Numerical Parity (`-bucket=0 -dynamic=false` vs `xla:cuda`, `-limit 5`, 50 passages):** Mean cosine distance **`1.92e-04`** (`cos = 0.99981`, max `6.15e-04`).
+
+*(Unit tests in `quant_mmq_test.go` (`TestGGMLMMQTinyAndSplitK`, `TestQuantLinearInt8TensorCoreMMQ`) and `compile_opt_test.go` (`TestDynamicModeFusionsAndHostOnlyScalarArith`) pass under both `CGO_ENABLED=0` and `-race`.)*

@@ -185,6 +185,14 @@ __device__ __forceinline__ void cp_async_wait_all() {
     asm volatile("cp.async.wait_group 0;\n" ::);
 }
 
+__device__ __forceinline__ void ldmatrix_x2(
+    uint32_t& r0, uint32_t& r1, const void* smem_ptr
+) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(r0), "=r"(r1) : "r"(addr));
+}
+
 __device__ __forceinline__ void ldmatrix_x4(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr
 ) {
@@ -700,14 +708,16 @@ __device__ __forceinline__ void mmq_mma_stage(
         const uint32_t q_hi = q_lo + 1U;
 
         if constexpr (BlockK == 32) {
-            // Load ALL WN=4 B tiles via ONLY TWO ldmatrix.x4 instructions.
+            // Load ALL WN B tiles via 1 (WN==2) or 2 (WN==4) ldmatrix.x4 instructions.
             uint32_t bf[WN][2];
             {
                 uint32_t q_sel = (m_idx & 1U) ? q_hi : q_lo;
                 uint32_t r0 = warp_n_base + (m_idx >> 1) * 8U + r_in;
-                uint32_t r1 = warp_n_base + 16U + (m_idx >> 1) * 8U + r_in;
                 ldmatrix_x4(bf[0][0], bf[0][1], bf[1][0], bf[1][1], &sB[r0 * 4U + swiz_q(r0, q_sel)]);
-                ldmatrix_x4(bf[2][0], bf[2][1], bf[3][0], bf[3][1], &sB[r1 * 4U + swiz_q(r1, q_sel)]);
+                if constexpr (WN >= 4) {
+                    uint32_t r1 = warp_n_base + 16U + (m_idx >> 1) * 8U + r_in;
+                    ldmatrix_x4(bf[2][0], bf[2][1], bf[3][0], bf[3][1], &sB[r1 * 4U + swiz_q(r1, q_sel)]);
+                }
             }
 
             #pragma unroll
@@ -760,41 +770,66 @@ __device__ __forceinline__ void mmq_mma_stage(
                 }
             }
         } else {
-            // BlockK == 16 (Q6_K, Q3_K): ONE ldmatrix.x4 loads ALL 4 B tiles; ONE ldmatrix.x4 loads TWO A tiles!
+            // BlockK == 16 (Q6_K, Q3_K): ldmatrix loads B tiles and A tiles cleanly for WM=1/2/4, WN=2/4.
             #pragma unroll 1
             for (int half = 0; half < 2; ++half) {
                 uint32_t q_half = (half == 0) ? q_lo : q_hi;
                 uint32_t bf[WN];
-                {
+                if constexpr (WN == 2) {
+                    uint32_t b_row = warp_n_base + (m_idx & 1U) * 8U + r_in;
+                    ldmatrix_x2(bf[0], bf[1], &sB[b_row * 4U + swiz_q(b_row, q_half)]);
+                } else {
                     uint32_t b_row = warp_n_base + m_idx * 8U + r_in;
                     ldmatrix_x4(bf[0], bf[1], bf[2], bf[3], &sB[b_row * 4U + swiz_q(b_row, q_half)]);
                 }
-                #pragma unroll
-                for (int mi_pair = 0; mi_pair < WM; mi_pair += 2) {
-                    uint32_t a0_0, a1_0, a0_1, a1_1;
-                    uint32_t a_row = warp_m_base + mi_pair * 16U + m_idx * 8U + r_in;
-                    ldmatrix_x4(a0_0, a1_0, a0_1, a1_1, &sA[a_row * 4U + swiz_q(a_row, q_half)]);
-
+                if constexpr (WM == 1) {
+                    uint32_t a0, a1;
+                    uint32_t a_row = warp_m_base + (m_idx & 1U) * 8U + r_in;
+                    ldmatrix_x2(a0, a1, &sA[a_row * 4U + swiz_q(a_row, q_half)]);
+                    uint32_t r0 = warp_m_base + gid;
+                    float xd0 = sA_meta[kb][r0].d;
+                    float xd1 = sA_meta[kb][r0 + 8U].d;
                     #pragma unroll
-                    for (int p = 0; p < 2; ++p) {
-                        const int mi = mi_pair + p;
-                        const uint32_t a0 = (p == 0) ? a0_0 : a0_1;
-                        const uint32_t a1 = (p == 0) ? a1_0 : a1_1;
-                        uint32_t r0 = warp_m_base + mi * 16U + gid;
-                        float xd0 = sA_meta[kb][r0].d;
-                        float xd1 = sA_meta[kb][r0 + 8U].d;
+                    for (int ni = 0; ni < WN; ++ni) {
+                        int32_t d0, d1, d2, d3;
+                        mma_m16n8k16_s8(d0, d1, d2, d3, a0, a1, bf[ni]);
+                        uint32_t c0 = warp_n_base + ni * 8U + tid_g * 2U;
+                        float4 bsv = *reinterpret_cast<const float4*>(&sB_scale[kb][c0]);
+                        float wd0 = (half == 0) ? bsv.x : bsv.y;
+                        float wd1 = (half == 0) ? bsv.z : bsv.w;
+                        acc[0][ni][0] = fmaf(xd0 * wd0, __int2float_rn(d0), acc[0][ni][0]);
+                        acc[0][ni][1] = fmaf(xd0 * wd1, __int2float_rn(d1), acc[0][ni][1]);
+                        acc[0][ni][2] = fmaf(xd1 * wd0, __int2float_rn(d2), acc[0][ni][2]);
+                        acc[0][ni][3] = fmaf(xd1 * wd1, __int2float_rn(d3), acc[0][ni][3]);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int mi_pair = 0; mi_pair < WM; mi_pair += 2) {
+                        uint32_t a0_0, a1_0, a0_1, a1_1;
+                        uint32_t a_row = warp_m_base + mi_pair * 16U + m_idx * 8U + r_in;
+                        ldmatrix_x4(a0_0, a1_0, a0_1, a1_1, &sA[a_row * 4U + swiz_q(a_row, q_half)]);
+
                         #pragma unroll
-                        for (int ni = 0; ni < WN; ++ni) {
-                            int32_t d0, d1, d2, d3;
-                            mma_m16n8k16_s8(d0, d1, d2, d3, a0, a1, bf[ni]);
-                            uint32_t c0 = warp_n_base + ni * 8U + tid_g * 2U;
-                            float4 bsv = *reinterpret_cast<const float4*>(&sB_scale[kb][c0]);
-                            float wd0 = (half == 0) ? bsv.x : bsv.y;
-                            float wd1 = (half == 0) ? bsv.z : bsv.w;
-                            acc[mi][ni][0] = fmaf(xd0 * wd0, __int2float_rn(d0), acc[mi][ni][0]);
-                            acc[mi][ni][1] = fmaf(xd0 * wd1, __int2float_rn(d1), acc[mi][ni][1]);
-                            acc[mi][ni][2] = fmaf(xd1 * wd0, __int2float_rn(d2), acc[mi][ni][2]);
-                            acc[mi][ni][3] = fmaf(xd1 * wd1, __int2float_rn(d3), acc[mi][ni][3]);
+                        for (int p = 0; p < 2; ++p) {
+                            const int mi = mi_pair + p;
+                            const uint32_t a0 = (p == 0) ? a0_0 : a0_1;
+                            const uint32_t a1 = (p == 0) ? a1_0 : a1_1;
+                            uint32_t r0 = warp_m_base + mi * 16U + gid;
+                            float xd0 = sA_meta[kb][r0].d;
+                            float xd1 = sA_meta[kb][r0 + 8U].d;
+                            #pragma unroll
+                            for (int ni = 0; ni < WN; ++ni) {
+                                int32_t d0, d1, d2, d3;
+                                mma_m16n8k16_s8(d0, d1, d2, d3, a0, a1, bf[ni]);
+                                uint32_t c0 = warp_n_base + ni * 8U + tid_g * 2U;
+                                float4 bsv = *reinterpret_cast<const float4*>(&sB_scale[kb][c0]);
+                                float wd0 = (half == 0) ? bsv.x : bsv.y;
+                                float wd1 = (half == 0) ? bsv.z : bsv.w;
+                                acc[mi][ni][0] = fmaf(xd0 * wd0, __int2float_rn(d0), acc[mi][ni][0]);
+                                acc[mi][ni][1] = fmaf(xd0 * wd1, __int2float_rn(d1), acc[mi][ni][1]);
+                                acc[mi][ni][2] = fmaf(xd1 * wd0, __int2float_rn(d2), acc[mi][ni][2]);
+                                acc[mi][ni][3] = fmaf(xd1 * wd1, __int2float_rn(d3), acc[mi][ni][3]);
+                            }
                         }
                     }
                 }
@@ -825,27 +860,31 @@ __device__ __forceinline__ void load_x_tile_async(
     #pragma unroll
     for (uint32_t r_base = 0U; r_base < BM; r_base += rows_per_iter) {
         uint32_t r = r_base + r_off;
-        uint64_t m_global = block_m + r;
-        uint4* dst = &smem_A[r * 4U + swiz_q(r, q)];
-        if (m_global < M && k_in) {
-            cp_async_cg_16(dst, x_qs + m_global * K + k_col);
-        } else {
-            *dst = make_uint4(0U, 0U, 0U, 0U);
+        if (r < BM) {
+            uint64_t m_global = block_m + r;
+            uint4* dst = &smem_A[r * 4U + swiz_q(r, q)];
+            if (m_global < M && k_in) {
+                cp_async_cg_16(dst, x_qs + m_global * K + k_col);
+            } else {
+                *dst = make_uint4(0U, 0U, 0U, 0U);
+            }
         }
     }
 
     const uint32_t m_local = tid >> 1;
-    const uint32_t kb = tid & 1U;
-    const uint64_t m_global = block_m + m_local;
-    const uint64_t kb_global = (k_base >> 5) + kb;
-    XQ8BlockMeta* dst_meta = &smem_A_meta[kb][m_local];
-    if (m_global < M && kb_global < k_blocks_per_row) {
-        cp_async_ca_8(dst_meta, &x_meta[m_global * k_blocks_per_row + kb_global]);
-    } else {
-        XQ8BlockMeta zero_meta;
-        zero_meta.d = 0.0f;
-        zero_meta.s = 0.0f;
-        *dst_meta = zero_meta;
+    if (m_local < BM) {
+        const uint32_t kb = tid & 1U;
+        const uint64_t m_global = block_m + m_local;
+        const uint64_t kb_global = (k_base >> 5) + kb;
+        XQ8BlockMeta* dst_meta = &smem_A_meta[kb][m_local];
+        if (m_global < M && kb_global < k_blocks_per_row) {
+            cp_async_ca_8(dst_meta, &x_meta[m_global * k_blocks_per_row + kb_global]);
+        } else {
+            XQ8BlockMeta zero_meta;
+            zero_meta.d = 0.0f;
+            zero_meta.s = 0.0f;
+            *dst_meta = zero_meta;
+        }
     }
     cp_async_commit();
 }
@@ -1013,38 +1052,57 @@ __device__ void mmq_ggml_family_impl(
     }
 
     const uint64_t k_blocks_per_row = spec.K >> 5;
-
-    load_x_tile_async<BM, NTHREADS>(x_qs, x_meta, spec.M, spec.K, k_blocks_per_row, block_m, 0ULL, tid, smem_A[0], smem_A_meta[0]);
-    load_ggml_w_tile<Family, BN>(w, spec.N, spec.K, spec.w_bytes_per_row, spec.ggml_type, block_n, 0ULL, tid,
-        smem_B[0], smem_B_scale[0], smem_B_s2[0]);
-    cp_async_wait_all();
-    __syncthreads();
-
-    int stage = 0;
-    for (uint64_t k_base = 0ULL; k_base < spec.K; k_base += 64ULL) {
-        const int next_stage = stage ^ 1;
-        const uint64_t next_k = k_base + 64ULL;
-
-        if (next_k < spec.K) {
-            load_x_tile_async<BM, NTHREADS>(x_qs, x_meta, spec.M, spec.K, k_blocks_per_row, block_m, next_k, tid, smem_A[next_stage], smem_A_meta[next_stage]);
-        }
-
-        mmq_mma_stage<BM, BN, WM, WN, HasOffset, IsQ2K, BlockK>(
-            smem_A[stage], smem_A_meta[stage], smem_B[stage], smem_B_scale[stage], smem_B_s2[stage],
-            warp_m_base, warp_n_base, lane, gid, tid_g, acc);
-
-        if (next_k < spec.K) {
-            load_ggml_w_tile<Family, BN>(w, spec.N, spec.K, spec.w_bytes_per_row, spec.ggml_type, block_n, next_k, tid,
-                smem_B[next_stage], smem_B_scale[next_stage], smem_B_s2[next_stage]);
-            cp_async_wait_all();
-            __syncthreads();
-        }
-        stage = next_stage;
+    uint64_t k_start = 0ULL;
+    uint64_t k_end = spec.K;
+    if (gridDim.y > 1U) {
+        const uint64_t total_k64 = (spec.K + 63ULL) >> 6;
+        const uint64_t k64_start = (static_cast<uint64_t>(blockIdx.y) * total_k64) / static_cast<uint64_t>(gridDim.y);
+        const uint64_t k64_end = (static_cast<uint64_t>(blockIdx.y + 1U) * total_k64) / static_cast<uint64_t>(gridDim.y);
+        k_start = k64_start << 6;
+        k_end = k64_end << 6;
+        if (k_end > spec.K) k_end = spec.K;
     }
 
-    mmq_store_epilogue<BM, BN, WARPS_M, WARPS_N, WM, WN>(
-        acc, reinterpret_cast<float*>(smem_A), bias, out, spec.M, spec.N, block_m, block_n,
-        warp_m, warp_m_base, warp_n_base, tid, gid, tid_g, spec.out_dt, spec.bias_dt, spec.has_bias, spec.act_type);
+    if (k_start < k_end) {
+        load_x_tile_async<BM, NTHREADS>(x_qs, x_meta, spec.M, spec.K, k_blocks_per_row, block_m, k_start, tid, smem_A[0], smem_A_meta[0]);
+        load_ggml_w_tile<Family, BN>(w, spec.N, spec.K, spec.w_bytes_per_row, spec.ggml_type, block_n, k_start, tid,
+            smem_B[0], smem_B_scale[0], smem_B_s2[0]);
+        cp_async_wait_all();
+        __syncthreads();
+
+        int stage = 0;
+        for (uint64_t k_base = k_start; k_base < k_end; k_base += 64ULL) {
+            const int next_stage = stage ^ 1;
+            const uint64_t next_k = k_base + 64ULL;
+
+            if (next_k < k_end) {
+                load_x_tile_async<BM, NTHREADS>(x_qs, x_meta, spec.M, spec.K, k_blocks_per_row, block_m, next_k, tid, smem_A[next_stage], smem_A_meta[next_stage]);
+            }
+
+            mmq_mma_stage<BM, BN, WM, WN, HasOffset, IsQ2K, BlockK>(
+                smem_A[stage], smem_A_meta[stage], smem_B[stage], smem_B_scale[stage], smem_B_s2[stage],
+                warp_m_base, warp_n_base, lane, gid, tid_g, acc);
+
+            if (next_k < k_end) {
+                load_ggml_w_tile<Family, BN>(w, spec.N, spec.K, spec.w_bytes_per_row, spec.ggml_type, block_n, next_k, tid,
+                    smem_B[next_stage], smem_B_scale[next_stage], smem_B_s2[next_stage]);
+                cp_async_wait_all();
+                __syncthreads();
+            }
+            stage = next_stage;
+        }
+    }
+
+    if (gridDim.y > 1U) {
+        uint8_t* partial_out = out + static_cast<uint64_t>(blockIdx.y) * spec.M * spec.N * sizeof(float);
+        mmq_store_epilogue<BM, BN, WARPS_M, WARPS_N, WM, WN>(
+            acc, reinterpret_cast<float*>(smem_B), nullptr, partial_out, spec.M, spec.N, block_m, block_n,
+            warp_m, warp_m_base, warp_n_base, tid, gid, tid_g, QDT_FLOAT32, QDT_FLOAT32, 0U, ACT_NONE);
+    } else {
+        mmq_store_epilogue<BM, BN, WARPS_M, WARPS_N, WM, WN>(
+            acc, reinterpret_cast<float*>(smem_B), bias, out, spec.M, spec.N, block_m, block_n,
+            warp_m, warp_m_base, warp_n_base, tid, gid, tid_g, spec.out_dt, spec.bias_dt, spec.has_bias, spec.act_type);
+    }
 }
 
 #define DEFINE_MMQ_FAMILY_KERNELS(NAME, FAMILY)                                                        \
@@ -1061,6 +1119,13 @@ extern "C" __global__ __launch_bounds__(128, 4) void quant_mmq_##NAME##_small(  
     uint8_t* __restrict__ out, QuantMMQSpec spec                                                       \
 ) {                                                                                                    \
     mmq_ggml_family_impl<FAMILY, 64, 64, 2, 2>(x_qs, x_meta, w, bias, out, spec);                      \
+}                                                                                                      \
+extern "C" __global__ __launch_bounds__(128, 4) void quant_mmq_##NAME##_tiny(                          \
+    const int8_t* __restrict__ x_qs, const XQ8BlockMeta* __restrict__ x_meta,                          \
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias,                                   \
+    uint8_t* __restrict__ out, QuantMMQSpec spec                                                       \
+) {                                                                                                    \
+    mmq_ggml_family_impl<FAMILY, 16, 64, 1, 4>(x_qs, x_meta, w, bias, out, spec);                      \
 }
 
 DEFINE_MMQ_FAMILY_KERNELS(ggml_sym, 0)
@@ -1193,36 +1258,55 @@ __device__ void mmq_linear_impl(
     }
 
     const uint64_t k_blocks_per_row = spec.K >> 5;
-
-    load_x_tile_async<BM, NTHREADS>(x_qs, x_meta, spec.M, spec.K, k_blocks_per_row, block_m, 0ULL, tid, smem_A[0], smem_A_meta[0]);
-    load_linear_w_tile<BN>(w, w_scale, w_zp, spec, block_n, 0ULL, tid, smem_B[0], smem_B_scale[0]);
-    cp_async_wait_all();
-    __syncthreads();
-
-    int stage = 0;
-    for (uint64_t k_base = 0ULL; k_base < spec.K; k_base += 64ULL) {
-        const int next_stage = stage ^ 1;
-        const uint64_t next_k = k_base + 64ULL;
-
-        if (next_k < spec.K) {
-            load_x_tile_async<BM, NTHREADS>(x_qs, x_meta, spec.M, spec.K, k_blocks_per_row, block_m, next_k, tid, smem_A[next_stage], smem_A_meta[next_stage]);
-        }
-
-        mmq_mma_stage<BM, BN, WM, WN, true, false, 32>(
-            smem_A[stage], smem_A_meta[stage], smem_B[stage], smem_B_scale[stage], smem_B_s2_unused[stage],
-            warp_m_base, warp_n_base, lane, gid, tid_g, acc);
-
-        if (next_k < spec.K) {
-            load_linear_w_tile<BN>(w, w_scale, w_zp, spec, block_n, next_k, tid, smem_B[next_stage], smem_B_scale[next_stage]);
-            cp_async_wait_all();
-            __syncthreads();
-        }
-        stage = next_stage;
+    uint64_t k_start = 0ULL;
+    uint64_t k_end = spec.K;
+    if (gridDim.y > 1U) {
+        const uint64_t total_k64 = (spec.K + 63ULL) >> 6;
+        const uint64_t k64_start = (static_cast<uint64_t>(blockIdx.y) * total_k64) / static_cast<uint64_t>(gridDim.y);
+        const uint64_t k64_end = (static_cast<uint64_t>(blockIdx.y + 1U) * total_k64) / static_cast<uint64_t>(gridDim.y);
+        k_start = k64_start << 6;
+        k_end = k64_end << 6;
+        if (k_end > spec.K) k_end = spec.K;
     }
 
-    mmq_store_epilogue<BM, BN, WARPS_M, WARPS_N, WM, WN>(
-        acc, reinterpret_cast<float*>(smem_A), bias, out, spec.M, spec.N, block_m, block_n,
-        warp_m, warp_m_base, warp_n_base, tid, gid, tid_g, spec.out_dt, spec.bias_dt, spec.has_bias, spec.act_type);
+    if (k_start < k_end) {
+        load_x_tile_async<BM, NTHREADS>(x_qs, x_meta, spec.M, spec.K, k_blocks_per_row, block_m, k_start, tid, smem_A[0], smem_A_meta[0]);
+        load_linear_w_tile<BN>(w, w_scale, w_zp, spec, block_n, k_start, tid, smem_B[0], smem_B_scale[0]);
+        cp_async_wait_all();
+        __syncthreads();
+
+        int stage = 0;
+        for (uint64_t k_base = k_start; k_base < k_end; k_base += 64ULL) {
+            const int next_stage = stage ^ 1;
+            const uint64_t next_k = k_base + 64ULL;
+
+            if (next_k < k_end) {
+                load_x_tile_async<BM, NTHREADS>(x_qs, x_meta, spec.M, spec.K, k_blocks_per_row, block_m, next_k, tid, smem_A[next_stage], smem_A_meta[next_stage]);
+            }
+
+            mmq_mma_stage<BM, BN, WM, WN, true, false, 32>(
+                smem_A[stage], smem_A_meta[stage], smem_B[stage], smem_B_scale[stage], smem_B_s2_unused[stage],
+                warp_m_base, warp_n_base, lane, gid, tid_g, acc);
+
+            if (next_k < k_end) {
+                load_linear_w_tile<BN>(w, w_scale, w_zp, spec, block_n, next_k, tid, smem_B[next_stage], smem_B_scale[next_stage]);
+                cp_async_wait_all();
+                __syncthreads();
+            }
+            stage = next_stage;
+        }
+    }
+
+    if (gridDim.y > 1U) {
+        uint8_t* partial_out = out + static_cast<uint64_t>(blockIdx.y) * spec.M * spec.N * sizeof(float);
+        mmq_store_epilogue<BM, BN, WARPS_M, WARPS_N, WM, WN>(
+            acc, reinterpret_cast<float*>(smem_B), nullptr, partial_out, spec.M, spec.N, block_m, block_n,
+            warp_m, warp_m_base, warp_n_base, tid, gid, tid_g, QDT_FLOAT32, QDT_FLOAT32, 0U, ACT_NONE);
+    } else {
+        mmq_store_epilogue<BM, BN, WARPS_M, WARPS_N, WM, WN>(
+            acc, reinterpret_cast<float*>(smem_B), bias, out, spec.M, spec.N, block_m, block_n,
+            warp_m, warp_m_base, warp_n_base, tid, gid, tid_g, spec.out_dt, spec.bias_dt, spec.has_bias, spec.act_type);
+    }
 }
 
 extern "C" __global__ __launch_bounds__(256, 2) void quant_mmq_linear_large(
@@ -1239,4 +1323,91 @@ extern "C" __global__ __launch_bounds__(128, 4) void quant_mmq_linear_small(
     const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, QuantMMQLinearSpec spec
 ) {
     mmq_linear_impl<64, 64, 2, 2>(x_qs, x_meta, w, w_scale, w_zp, bias, out, spec);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void quant_mmq_linear_tiny(
+    const int8_t* __restrict__ x_qs, const XQ8BlockMeta* __restrict__ x_meta,
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ w_scale, const uint8_t* __restrict__ w_zp,
+    const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, QuantMMQLinearSpec spec
+) {
+    mmq_linear_impl<16, 64, 1, 4>(x_qs, x_meta, w, w_scale, w_zp, bias, out, spec);
+}
+
+// ============================================================================
+// 9. Split-K Partial Reduction & Fused Bias/Activation Epilogue
+// ============================================================================
+
+extern "C" __global__ void quant_mmq_splitk_reduce(
+    const float* __restrict__ partials,
+    const uint8_t* __restrict__ bias,
+    uint8_t* __restrict__ out,
+    uint64_t M,
+    uint64_t N,
+    uint32_t split_k,
+    uint32_t out_dt,
+    uint32_t bias_dt,
+    uint32_t has_bias,
+    uint32_t act_type
+) {
+    const uint64_t total = M * N;
+    if ((N & 3ULL) == 0ULL) {
+        const uint64_t vec_total = total >> 2;
+        const uint64_t vec_idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (vec_idx >= vec_total) return;
+
+        const float4* p4 = reinterpret_cast<const float4*>(partials);
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (uint32_t s = 0U; s < split_k; ++s) {
+            float4 v = p4[static_cast<uint64_t>(s) * vec_total + vec_idx];
+            acc.x += v.x;
+            acc.y += v.y;
+            acc.z += v.z;
+            acc.w += v.w;
+        }
+        const uint64_t base_elem = vec_idx << 2;
+        if (has_bias) {
+            const uint64_t col = base_elem % N;
+            acc.x += mmq_load_float(bias, col, bias_dt);
+            acc.y += mmq_load_float(bias, col + 1ULL, bias_dt);
+            acc.z += mmq_load_float(bias, col + 2ULL, bias_dt);
+            acc.w += mmq_load_float(bias, col + 3ULL, bias_dt);
+        }
+        if (act_type != ACT_NONE) {
+            acc.x = mmq_apply_act(acc.x, act_type);
+            acc.y = mmq_apply_act(acc.y, act_type);
+            acc.z = mmq_apply_act(acc.z, act_type);
+            acc.w = mmq_apply_act(acc.w, act_type);
+        }
+        if (out_dt == QDT_FLOAT32 && (reinterpret_cast<uintptr_t>(out) & 15U) == 0U) {
+            reinterpret_cast<float4*>(out)[vec_idx] = acc;
+        } else if (out_dt == QDT_BFLOAT16 && (reinterpret_cast<uintptr_t>(out) & 7U) == 0U) {
+            uint32_t lo = static_cast<uint32_t>(f32_to_bf16(acc.x)) | (static_cast<uint32_t>(f32_to_bf16(acc.y)) << 16);
+            uint32_t hi = static_cast<uint32_t>(f32_to_bf16(acc.z)) | (static_cast<uint32_t>(f32_to_bf16(acc.w)) << 16);
+            reinterpret_cast<uint2*>(out)[vec_idx] = make_uint2(lo, hi);
+        } else if (out_dt == QDT_FLOAT16 && (reinterpret_cast<uintptr_t>(out) & 7U) == 0U) {
+            uint32_t lo = static_cast<uint32_t>(f32_to_f16(acc.x)) | (static_cast<uint32_t>(f32_to_f16(acc.y)) << 16);
+            uint32_t hi = static_cast<uint32_t>(f32_to_f16(acc.z)) | (static_cast<uint32_t>(f32_to_f16(acc.w)) << 16);
+            reinterpret_cast<uint2*>(out)[vec_idx] = make_uint2(lo, hi);
+        } else {
+            mmq_store_float(out, base_elem, out_dt, acc.x);
+            mmq_store_float(out, base_elem + 1ULL, out_dt, acc.y);
+            mmq_store_float(out, base_elem + 2ULL, out_dt, acc.z);
+            mmq_store_float(out, base_elem + 3ULL, out_dt, acc.w);
+        }
+        return;
+    }
+
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    float sum = 0.0f;
+    for (uint32_t s = 0U; s < split_k; ++s) {
+        sum += partials[static_cast<uint64_t>(s) * total + idx];
+    }
+    if (has_bias) {
+        sum += mmq_load_float(bias, idx % N, bias_dt);
+    }
+    if (act_type != ACT_NONE) {
+        sum = mmq_apply_act(sum, act_type);
+    }
+    mmq_store_float(out, idx, out_dt, sum);
 }

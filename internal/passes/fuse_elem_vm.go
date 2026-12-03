@@ -4,6 +4,8 @@ package passes
 
 import (
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute-cuda/internal/ptx"
@@ -408,20 +410,56 @@ func compileClusterToElemVM(
 		reusePrefs[outSlot] = append(paramPrefs, otherPrefs...)
 	}
 
+	fullShapeSlot := -1
+	if targetShape.IsDynamic() {
+		for slot := range inputIDs {
+			if prog.InModes[slot] == ptx.ElemVMModeFull {
+				fullShapeSlot = slot
+				break
+			}
+		}
+		if fullShapeSlot < 0 {
+			return FusedElemVMSpec{}, false, false
+		}
+	}
+
 	return FusedElemVMSpec{
-		Prog:       prog,
-		Shape:      targetShape.Clone(),
-		NumInputs:  len(inputIDs),
-		InputIDs:   inputIDs,
-		OutIDs:     outIDs,
-		OutShapes:  outShapes,
-		MemberIDs:  members,
-		ReusePrefs: reusePrefs,
+		Prog:               prog,
+		Shape:              targetShape.Clone(),
+		FullShapeInputSlot: fullShapeSlot,
+		NumInputs:          len(inputIDs),
+		InputIDs:           inputIDs,
+		OutIDs:             outIDs,
+		OutShapes:          outShapes,
+		MemberIDs:          members,
+		ReusePrefs:         reusePrefs,
 	}, foldedAnyBcast, true
 }
 
 func shapeDimsKey(s shapes.Shape) string {
-	return shapes.Make(dtypes.Float32, s.Dimensions...).String()
+	if !s.IsDynamic() {
+		return shapes.Make(dtypes.Float32, s.Dimensions...).String()
+	}
+	var sb strings.Builder
+	sb.WriteByte('[')
+	for i, d := range s.Dimensions {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		if d == shapes.DynamicDim {
+			name := s.AxisName(i)
+			if name == "" {
+				// Unnamed dynamic axis: disallow non-direct sibling merges.
+				return ""
+			}
+			sb.WriteByte('?')
+			sb.WriteString(name)
+		} else {
+			sb.WriteString(strconv.Itoa(d))
+		}
+	}
+	sb.WriteByte(']')
+	return sb.String()
 }
 
 func (*FuseElementwiseSubgraphs) Apply(g *Graph, state *State) bool {
@@ -513,8 +551,12 @@ func (*FuseElementwiseSubgraphs) Apply(g *Graph, state *State) bool {
 		return false
 	}
 
-	tryMerge := func(a, b *vmCluster) bool {
-		if a == nil || b == nil || a == b || a.dead || b.dead || a.dimKey != b.dimKey {
+	tryMerge := func(a, b *vmCluster, directEdge bool) bool {
+		if a == nil || b == nil || a == b || a.dead || b.dead {
+			return false
+		}
+		sameShape := (a.dimKey != "" && a.dimKey == b.dimKey) || (directEdge && a.shape.EqualDimensions(b.shape))
+		if !sameShape {
 			return false
 		}
 		mergedDom, domOK := mergeElemVMDomains(a.domain, b.domain)
@@ -580,7 +622,7 @@ func (*FuseElementwiseSubgraphs) Apply(g *Graph, state *State) bool {
 				for _, in := range g.Nodes[mID].Inputs {
 					prod := nodeToCluster[in.ID]
 					if prod != nil && prod != c && !prod.dead {
-						if tryMerge(c, prod) {
+						if tryMerge(c, prod, true) {
 							changed = true
 						}
 					}
@@ -594,7 +636,7 @@ func (*FuseElementwiseSubgraphs) Apply(g *Graph, state *State) bool {
 		byInput := make(map[sibKey][]*vmCluster)
 		var sibOrder []sibKey
 		for _, c := range clusters {
-			if c.dead {
+			if c.dead || c.dimKey == "" {
 				continue
 			}
 			seenIn := make(map[int]bool)
@@ -630,7 +672,7 @@ func (*FuseElementwiseSubgraphs) Apply(g *Graph, state *State) bool {
 					lead = other
 					continue
 				}
-				if tryMerge(lead, other) {
+				if tryMerge(lead, other, false) {
 					changed = true
 				}
 			}
@@ -674,6 +716,9 @@ func (*FuseElementwiseSubgraphs) Apply(g *Graph, state *State) bool {
 	var multiGroupOrder []multiGroupKey
 
 	for idx, spec := range compiledSpecs {
+		if spec.Shape.IsDynamic() {
+			continue
+		}
 		n := spec.Shape.Size()
 		if n <= 0 || n > maxMultiElemVMElements || len(spec.OutIDs) > ptx.ElemVMMultiMaxOut {
 			continue

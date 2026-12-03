@@ -256,24 +256,63 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		lastUse[outID] = len(fn.nodes)
 	}
 
-	// Identify DynamicDimensionSize nodes whose values are exclusively consumed on the host as
-	// dynamic dimension spec arguments (DynamicReshape, DynamicBroadcastInDim, DynamicIota,
-	// DynamicPad, RNGBitGenerator) and never escape as outputs or closure captures. Such nodes
-	// can skip VRAM allocation and GPU write_i64_inline launches entirely.
+	// Identify DynamicDimensionSize nodes (and scalar integer arithmetic / ConvertDType derived
+	// purely from them and host-cached scalar constants) whose values are exclusively consumed on
+	// the host as dynamic dimension spec arguments (DynamicReshape, DynamicBroadcastInDim,
+	// DynamicIota, DynamicPad, RNGBitGenerator) and never escape as outputs or closure captures.
+	// Such nodes skip VRAM allocation and GPU kernel launches completely.
+	isHostScalarConst := func(n *irNode) bool {
+		if n.opType != compute.OpTypeConstant || !n.shape.IsScalar() || !n.shape.DType.IsInt() {
+			return false
+		}
+		if len(n.constBytes) >= n.shape.DType.Size() {
+			return true
+		}
+		if n.sharedConst != nil && len(n.sharedConst.hostScalarBytes()) >= n.shape.DType.Size() {
+			return true
+		}
+		return n.constBuf != nil && n.constBuf.hasHostScalarInt
+	}
 	hostOnly := make([]bool, len(fn.nodes))
 	for id, node := range fn.nodes {
-		if live[id] && !isOutput[id] && node.opType == compute.OpTypeDynamicDimensionSize {
+		if !live[id] || isOutput[id] {
+			continue
+		}
+		if node.opType == compute.OpTypeDynamicDimensionSize {
 			hostOnly[id] = true
+			continue
+		}
+		if node.shape.IsScalar() && (node.shape.DType == dtypes.Int32 || node.shape.DType == dtypes.Int64) {
+			switch node.opType {
+			case compute.OpTypeAdd, compute.OpTypeSub, compute.OpTypeMul,
+				compute.OpTypeDiv, compute.OpTypeRem, compute.OpTypeMax, compute.OpTypeMin:
+				if len(node.inputs) == 2 &&
+					(hostOnly[node.inputs[0].id] || isHostScalarConst(node.inputs[0])) &&
+					(hostOnly[node.inputs[1].id] || isHostScalarConst(node.inputs[1])) &&
+					(hostOnly[node.inputs[0].id] || hostOnly[node.inputs[1].id]) {
+					hostOnly[id] = true
+				}
+			case compute.OpTypeConvertDType:
+				if len(node.inputs) == 1 && hostOnly[node.inputs[0].id] {
+					hostOnly[id] = true
+				}
+			}
 		}
 	}
-	for step, node := range fn.nodes {
+	// Propagate non-hostOnly requirements backward so any node consumed on GPU (or captured)
+	// materializes a device buffer.
+	for step := len(fn.nodes) - 1; step >= 0; step-- {
 		if !live[step] {
 			continue
 		}
+		node := fn.nodes[step]
 		for _, capList := range node.closureCaptures {
 			for _, capNode := range capList {
 				hostOnly[capNode.id] = false
 			}
+		}
+		if hostOnly[step] {
+			continue
 		}
 		minHostSpecArg := len(node.inputs) // default: no input is host-only
 		switch node.opType {

@@ -405,6 +405,10 @@ func (e *Executable) execFuncInContextWithProf(
 				}
 				inPtrs[i] = uint64(p)
 			}
+			var dynDims []int
+			if spec.Shape.IsDynamic() {
+				dynDims = nodeBufs[node.inputs[spec.FullShapeInputSlot].id].shape.Dimensions
+			}
 			outBufs := make([]*Buffer, len(spec.OutIDs))
 			for outSlot := range spec.OutIDs {
 				prefs := spec.ReusePrefs[outSlot]
@@ -415,7 +419,11 @@ func (e *Executable) execFuncInContextWithProf(
 						prefNodes[k] = node.inputs[inSlot]
 					}
 				}
-				ob, aErr := e.allocElemVMOutputLocked(step, spec.OutShapes[outSlot], prefNodes, tryReuseInputLocked, deviceNum, stream)
+				outShape := spec.OutShapes[outSlot]
+				if dynDims != nil {
+					outShape = shapes.Make(outShape.DType, dynDims...)
+				}
+				ob, aErr := e.allocElemVMOutputLocked(step, outShape, prefNodes, tryReuseInputLocked, deviceNum, stream)
 				if aErr != nil {
 					for j := range outSlot {
 						_ = outBufs[j].finalizeOnStreamInContextLocked(stream)
@@ -622,6 +630,17 @@ func (e *Executable) execFuncInContextWithProf(
 					hostScalarBoolVal, hasHostScalarBool = evalHostScalarBoolBinary(node.opType, inBufs[0].hostScalarBool, inBufs[1].hostScalarBool)
 				}
 			}
+			if hasHostScalar && cf.hostOnly != nil && cf.hostOnly[node.id] {
+				nodeBufs[node.id] = &Buffer{
+					backend:          b,
+					shape:            outShape,
+					deviceNum:        deviceNum,
+					hasHostScalarInt: true,
+					hostScalarInt:    hostScalarVal,
+				}
+				owned[node.id] = true
+				break
+			}
 			outBuf := tryReuseInputLocked(step, outShape, node.inputs[0], node.inputs[1])
 			lhsBuf := nodeBufs[node.inputs[0].id]
 			rhsBuf := nodeBufs[node.inputs[1].id]
@@ -732,6 +751,19 @@ func (e *Executable) execFuncInContextWithProf(
 			if sErr != nil {
 				cleanupOnErr()
 				return nil, sErr
+			}
+			if outShape.IsScalar() && outShape.DType.IsInt() && inBufs[0].hasHostScalarInt && cf.hostOnly != nil && cf.hostOnly[node.id] {
+				if v, ok := convertHostScalarInt(outShape.DType, inBufs[0].hostScalarInt); ok {
+					nodeBufs[node.id] = &Buffer{
+						backend:          b,
+						shape:            outShape,
+						deviceNum:        deviceNum,
+						hasHostScalarInt: true,
+						hostScalarInt:    v,
+					}
+					owned[node.id] = true
+					break
+				}
 			}
 			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {

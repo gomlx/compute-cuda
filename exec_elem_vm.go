@@ -26,7 +26,10 @@ func (e *Executable) execFusedElemVMInContext(
 	outBufs []*Buffer,
 	stream driver.Stream,
 ) error {
-	n := uint64(spec.Shape.Size())
+	if len(outBufs) == 0 {
+		return nil
+	}
+	n := uint64(outBufs[0].shape.Size())
 	if n == 0 {
 		return nil
 	}
