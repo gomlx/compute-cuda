@@ -27,7 +27,7 @@ echo "Building PTX with ${NVCC_BIN} (-arch=${ARCH})..."
 
 mkdir -p "${OUT_DIR}"
 
-MODULES=(bootstrap unary binary convert shape reduce dot conv_pool_bn fused quant elem_vm elem_vm_reduce)
+MODULES=(bootstrap unary binary convert shape reduce dot conv_pool_bn fused linear_attn quant elem_vm elem_vm_reduce)
 # Ampere+ (sm_80) modules lazy-loaded only when DeviceInfo.SupportsInt8TensorCore() is true.
 MODULES_SM80=(quant_mmq)
 

@@ -1778,6 +1778,19 @@ func (e *Executable) execFuncInContextWithProf(
 			}
 			e.assignMultiOutputs(cf, node, outs, nodeBufs, owned, stream)
 
+		case node.opType == compute.OpTypeFusedLinearAttention:
+			outs, err := e.execFusedLinearAttentionInContext(node, gatherInputs(node), deviceNum, stream)
+			if err != nil {
+				cleanupOnErr()
+				return nil, err
+			}
+			if len(node.multiOutputs) > 0 {
+				e.assignMultiOutputs(cf, node, outs, nodeBufs, owned, stream)
+			} else {
+				nodeBufs[node.id] = outs[0]
+				owned[node.id] = true
+			}
+
 		case node.opType == compute.OpTypeFusedTopK:
 			outs, err := e.execFusedTopKInContext(node, nodeBufs[node.inputs[0].id], deviceNum, stream)
 			if err != nil {
