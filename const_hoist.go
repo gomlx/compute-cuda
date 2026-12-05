@@ -29,10 +29,12 @@ type (
 )
 
 const (
-	layerNormResidualNone  = passes.LayerNormResidualNone
-	layerNormResidualPre   = passes.LayerNormResidualPre
-	layerNormResidualPost  = passes.LayerNormResidualPost
-	maxMergedDenseSiblings = passes.MaxMergedDenseSiblings
+	layerNormResidualNone         = passes.LayerNormResidualNone
+	layerNormResidualPre          = passes.LayerNormResidualPre
+	layerNormResidualPost         = passes.LayerNormResidualPost
+	layerNormResidualPreWriteSum  = passes.LayerNormResidualPreWriteSum
+	layerNormResidualPostSiLUGate = passes.LayerNormResidualPostSiLUGate
+	maxMergedDenseSiblings        = passes.MaxMergedDenseSiblings
 )
 
 func isFusedFloatDType(dt dtypes.DType) bool { return passes.IsFusedFloatDType(dt) }
@@ -171,6 +173,12 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 			continue
 		}
 		if _, isSkipped := cf.multiSliceSkipped[step]; isSkipped {
+			continue
+		}
+		if _, isSkipped := cf.layerNormSumSkipped[step]; isSkipped {
+			continue
+		}
+		if node.opType == compute.OpTypeFusedLayerNorm && node.data.(fusedLayerNormParams).ResidualMode == layerNormResidualPreWriteSum {
 			continue
 		}
 		if node.shape.ByteSize() > passes.MaxHoistSingleTensorBytes {
@@ -349,6 +357,9 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 			mark(leadID)
 		}
 		if leadID, ok := cf.multiSliceSkipped[id]; ok {
+			mark(leadID)
+		}
+		if leadID, ok := cf.layerNormSumSkipped[id]; ok {
 			mark(leadID)
 		}
 		for _, in := range node.inputs {

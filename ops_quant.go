@@ -20,23 +20,23 @@ type quantGatherParams struct {
 }
 
 type fusedQuantizedDenseParams struct {
-	info          shapeinference.QuantizedDenseInfo
-	wScheme       compute.QuantizationScheme
-	wGGMLType     compute.GGMLQuantType
-	xHasQuant     bool
-	xScheme       compute.QuantizationScheme
+	info            shapeinference.QuantizedDenseInfo
+	wScheme         compute.QuantizationScheme
+	wGGMLType       compute.GGMLQuantType
+	xHasQuant       bool
+	xScheme         compute.QuantizationScheme
 	xGGMLType       compute.GGMLQuantType
 	outHasQuant     bool
 	quantizedMatmul bool
 	weightLayout    compute.DenseLayout
-	activation    compute.ActivationConfig
-	wScaleIdx     int
-	wZPIdx        int
-	xScaleIdx     int
-	xZPIdx        int
-	biasIdx       int
-	outScaleIdx   int
-	outZPIdx      int
+	activation      compute.ActivationConfig
+	wScaleIdx       int
+	wZPIdx          int
+	xScaleIdx       int
+	xZPIdx          int
+	biasIdx         int
+	outScaleIdx     int
+	outZPIdx        int
 }
 
 // GGMLSiblingMergeInfo reports whether this FusedQuantizedDense node is a plain float-in/float-out
@@ -200,23 +200,26 @@ func (f *Function) FusedQuantizedDense(x, weight, bias compute.Value, options co
 	if err != nil {
 		return nil, err
 	}
+	if err := validateSupportedActivation("FusedQuantizedDense", options.Activation); err != nil {
+		return nil, err
+	}
 
 	p := fusedQuantizedDenseParams{
-		info:         info,
-		wScheme:      options.WeightQuantization.Scheme,
-		wGGMLType:    options.WeightQuantization.GGMLType,
+		info:            info,
+		wScheme:         options.WeightQuantization.Scheme,
+		wGGMLType:       options.WeightQuantization.GGMLType,
 		xHasQuant:       options.XQuantization != nil,
 		outHasQuant:     options.OutputQuantization != nil,
 		quantizedMatmul: options.QuantizedMatmul,
 		weightLayout:    options.WeightLayout,
-		activation:   options.Activation,
-		wScaleIdx:    wScaleIdx,
-		wZPIdx:       wZPIdx,
-		xScaleIdx:    xScaleIdx,
-		xZPIdx:       xZPIdx,
-		biasIdx:      biasIdx,
-		outScaleIdx:  outScaleIdx,
-		outZPIdx:     outZPIdx,
+		activation:      options.Activation,
+		wScaleIdx:       wScaleIdx,
+		wZPIdx:          wZPIdx,
+		xScaleIdx:       xScaleIdx,
+		xZPIdx:          xZPIdx,
+		biasIdx:         biasIdx,
+		outScaleIdx:     outScaleIdx,
+		outZPIdx:        outZPIdx,
 	}
 	if options.XQuantization != nil {
 		p.xScheme = options.XQuantization.Scheme
@@ -306,6 +309,9 @@ func (f *Function) FusedQuantizedDenseVJP(
 	}
 	dxShape, dBiasShape, err := shapeinference.FusedQuantizedDenseVJP(xShape, wn.shape, biasShape, yShape, dOutNode.shape, cfgShapes)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := validateSupportedActivation("FusedQuantizedDenseVJP", options.Activation); err != nil {
 		return nil, nil, err
 	}
 	// Derive resolved weight layout metadata via forward shape inference on effective dxShape.

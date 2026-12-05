@@ -30,8 +30,8 @@ type FusedElemVMSpec struct {
 	Shape              shapes.Shape // output dimensions (all outputs share these dimensions; may be dynamic)
 	FullShapeInputSlot int          // index in InputIDs with ModeFull used to resolve concrete dynamic shape at runtime (-1 if static)
 	NumInputs          int
-	InputIDs           []int   // external input node IDs, aligned 1:1 with lead.Inputs
-	OutIDs             []int   // escaping output node IDs (1..ElemVMMaxOutputs)
+	InputIDs           []int // external input node IDs, aligned 1:1 with lead.Inputs
+	OutIDs             []int // escaping output node IDs (1..ElemVMMaxOutputs)
 	OutShapes          []shapes.Shape
 	MemberIDs          []int   // all fused node IDs (sorted ascending)
 	ReusePrefs         [][]int // per output slot: preferred mode-0 input slot indices for in-place reuse
@@ -41,9 +41,9 @@ type FusedElemVMSpec struct {
 type FusedMultiElemVMItem struct {
 	Shape      shapes.Shape
 	N          uint32
-	VarInSlots []int   // indices into batch lead.Inputs corresponding to item.in_ptrs[0..len-1]
-	InFullIDs  []int   // node IDs of this item's mode-0 (full contiguous) inputs
-	OutIDs     []int   // escaping output node IDs for this item
+	VarInSlots []int // indices into batch lead.Inputs corresponding to item.in_ptrs[0..len-1]
+	InFullIDs  []int // node IDs of this item's mode-0 (full contiguous) inputs
+	OutIDs     []int // escaping output node IDs for this item
 	OutShapes  []shapes.Shape
 	ReusePrefs [][]int // per output slot: preferred node IDs (mode-0 inputs) for in-place reuse
 }
@@ -236,6 +236,11 @@ func elemVMNodeOp(node *Node) (op uint8, domain uint8, ok bool) {
 			return ptx.VMOpTanh, d, true
 		case compute.ActivationSilu:
 			return ptx.VMOpSilu, d, true
+		case compute.ActivationSoftplus:
+			if p.Cfg.Beta == 0 || p.Cfg.Beta == 1 {
+				return ptx.VMOpSoftplus, d, true
+			}
+			return 0, 0, false
 		default:
 			return 0, 0, false
 		}

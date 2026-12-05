@@ -372,3 +372,116 @@ func TestFuseSiblingGGMLGatedAndMultiDense(t *testing.T) {
 		})
 	}
 }
+
+func TestGGMLMMVQM1AllVariants(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer b.Finalize()
+
+	formats := []compute.GGMLQuantType{
+		compute.GGMLQ4_K,
+		compute.GGMLQ6_K,
+		compute.GGMLQ8_0,
+		compute.GGMLQ4_0,
+		compute.GGMLQ4_1,
+	}
+	const halfDim = 32
+	for _, K := range []int{512, 2048} {
+		// Use integer-scaled values in [-9, 9] scaled by 1/127 so Q8_1 quantization is exact,
+		// verifying mathematical correctness of all 1-warp, 4-warp (row4), and multi-output kernels.
+		xData := make([]float32, K)
+		for i := range xData {
+			xData[i] = float32((i*11+3)%19-9) / 127.0
+		}
+		for _, gt := range formats {
+			t.Run(fmt.Sprintf("%s_K%d", gt, K), func(t *testing.T) {
+				bpr := (K / gt.ValuesPerBlock()) * gt.BytesPerBlock()
+				wSingle := makeDeterministicGGMLWeights(gt, 24, K)
+				wGate := makeDeterministicGGMLWeights(gt, halfDim, K)
+				wUp := makeDeterministicGGMLWeights(gt, halfDim, K)
+				qDims := []int{16, 8, 12}
+				wMulti := make([][]uint8, len(qDims))
+				for i, d := range qDims {
+					wMulti[i] = makeDeterministicGGMLWeights(gt, d, K)
+				}
+
+				run := func(qmm bool) (single, gated []float64, multi [][]float64) {
+					bldr := b.Builder(fmt.Sprintf("mmvq_m1_%s_%v", gt, qmm))
+					fn := bldr.Main()
+					px, _ := fn.Parameter("x", shapes.Make(dtypes.Float32, 1, K), nil)
+					mk := func(w []uint8, rows int) compute.Value {
+						wc, _ := fn.Constant(w, rows, bpr)
+						y, err := fn.FusedQuantizedDense(px, wc, nil, compute.FusedQuantizedDenseConfig{
+							WeightLayout:       compute.DenseLayoutOutputsInput,
+							WeightQuantization: &compute.Quantization{Scheme: compute.QuantGGML, GGMLType: gt},
+							QuantizedMatmul:    qmm,
+						})
+						if err != nil {
+							t.Fatalf("FusedQuantizedDense: %+v", err)
+						}
+						return y
+					}
+					ySingle := mk(wSingle, 24)
+					yGate := mk(wGate, halfDim)
+					yUp := mk(wUp, halfDim)
+					yAct, _ := fn.FusedActivation(yGate, compute.ActivationConfig{Type: compute.ActivationSilu})
+					yGated, _ := fn.Mul(yAct, yUp)
+					ret := []compute.Value{ySingle, yGated}
+					for i, d := range qDims {
+						ret = append(ret, mk(wMulti[i], d))
+					}
+					if err := fn.Return(ret, nil); err != nil {
+						t.Fatal(err)
+					}
+					exec, err := bldr.Compile()
+					if err != nil {
+						t.Fatalf("Compile: %+v", err)
+					}
+					defer exec.Finalize()
+
+					bx, _ := b.BufferFromFlatData(0, xData, shapes.Make(dtypes.Float32, 1, K))
+					defer bx.Finalize()
+					for range 2 {
+						outs, err := exec.Execute([]compute.Buffer{bx}, []bool{false}, 0)
+						if err != nil {
+							t.Fatalf("Execute: %+v", err)
+						}
+						single = bufferToFloat64s(t, outs[0])
+						gated = bufferToFloat64s(t, outs[1])
+						multi = make([][]float64, len(qDims))
+						for i := range qDims {
+							multi[i] = bufferToFloat64s(t, outs[2+i])
+						}
+						for _, o := range outs {
+							_ = o.Finalize()
+						}
+					}
+					return single, gated, multi
+				}
+
+				refS, refG, refM := run(false)
+				gotS, gotG, gotM := run(true)
+				check := func(label string, got, ref []float64, relTol float64) {
+					maxMag := 1.0
+					for _, v := range ref {
+						if a := math.Abs(v); a > maxMag {
+							maxMag = a
+						}
+					}
+					for i := range ref {
+						diff := math.Abs(got[i] - ref[i])
+						limit := 5e-2 + relTol*math.Abs(ref[i]) + 1e-3*maxMag
+						if diff > limit || math.IsNaN(got[i]) {
+							t.Fatalf("%s[%d]: got %v, want %v (diff %v, maxMag %v)", label, i, got[i], ref[i], diff, maxMag)
+						}
+					}
+				}
+				check("single", gotS, refS, 3e-2)
+				// silu(gate)*up is quadratic in Q8_1 quantization error (~2x single-projection error).
+				check("gated", gotG, refG, 7e-2)
+				for i := range qDims {
+					check(fmt.Sprintf("multi[%d]", i), gotM[i], refM[i], 3e-2)
+				}
+			})
+		}
+	}
+}

@@ -322,6 +322,9 @@ func (*FuseElemVMReduce) Apply(g *Graph, state *State) bool {
 		if _, ok := state.MultiDenseSkipped[inID]; ok {
 			continue
 		}
+		if _, ok := state.LayerNormSumSkipped[inID]; ok {
+			continue
+		}
 		if _, ok := state.FusedMultiElemVM[inID]; ok {
 			continue
 		}
