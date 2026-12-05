@@ -521,6 +521,217 @@ DEFINE_ARGMINMAX_FLOAT(f32,  float,    float,  IDENTITY_CAST)
 DEFINE_ARGMINMAX_FLOAT(f64,  double,   double, IDENTITY_CAST)
 DEFINE_ARGMINMAX_FLOAT(f16,  uint16_t, float,  f16_to_f32)
 DEFINE_ARGMINMAX_FLOAT(bf16, uint16_t, float,  bf16_to_f32)
+
+// Warp + 8-warp block reduction for (F_T val, uint64_t idx) pairs with exact NaN-wins & smallest-index tie-breaking.
+template <typename F_T>
+__device__ __forceinline__ void argminmax_block_reduce_256(
+    F_T best_v, uint64_t best_i, uint64_t axis_dim, uint32_t is_min,
+    F_T* out_v, uint64_t* out_i) {
+    __shared__ F_T s_val[8];
+    __shared__ uint64_t s_idx[8];
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    for (int off = 16; off > 0; off >>= 1) {
+        F_T ov = __shfl_down_sync(0xFFFFFFFFU, best_v, off);
+        uint64_t oi = __shfl_down_sync(0xFFFFFFFFU, best_i, off);
+        if (oi < axis_dim && (best_i == axis_dim || argminmax_float_better(ov, oi, best_v, best_i, is_min))) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        s_val[warp] = best_v;
+        s_idx[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        best_v = (lane < 8) ? s_val[lane] : static_cast<F_T>(0);
+        best_i = (lane < 8) ? s_idx[lane] : axis_dim;
+        for (int off = 4; off > 0; off >>= 1) {
+            F_T ov = __shfl_down_sync(0xFFFFFFFFU, best_v, off);
+            uint64_t oi = __shfl_down_sync(0xFFFFFFFFU, best_i, off);
+            if (oi < axis_dim && (best_i == axis_dim || argminmax_float_better(ov, oi, best_v, best_i, is_min))) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) {
+            *out_v = best_v;
+            *out_i = best_i;
+        }
+    }
+}
+
+extern "C" __global__ void argminmax_split_stage1_f32(
+    const float* __restrict__ in, float* __restrict__ part_val, uint64_t* __restrict__ part_idx,
+    uint64_t axis_dim, uint64_t num_splits, uint32_t is_min) {
+    uint64_t s = blockIdx.y;
+    uint64_t split = blockIdx.x;
+    if (split >= num_splits || axis_dim == 0) return;
+    const float* row = in + s * axis_dim;
+    uint64_t chunk = (axis_dim + num_splits - 1ULL) / num_splits;
+    // Align chunk to 4 elements for coalesced float4 loads.
+    chunk = (chunk + 3ULL) & ~3ULL;
+    uint64_t start = split * chunk;
+    uint64_t end = start + chunk;
+    if (end > axis_dim) end = axis_dim;
+
+    uint64_t best_i = axis_dim;
+    float best_v = 0.0f;
+    if (start < end) {
+        if ((reinterpret_cast<uintptr_t>(row) & 15ULL) == 0ULL) {
+            uint64_t vec_start = start >> 2;
+            uint64_t vec_end = end >> 2;
+            const float4* row4 = reinterpret_cast<const float4*>(row);
+            for (uint64_t v = vec_start + threadIdx.x; v < vec_end; v += 256ULL) {
+                float4 vals = row4[v];
+                uint64_t base = v << 2;
+                if (best_i == axis_dim || argminmax_float_better(vals.x, base, best_v, best_i, is_min)) {
+                    best_v = vals.x; best_i = base;
+                }
+                if (argminmax_float_better(vals.y, base + 1ULL, best_v, best_i, is_min)) {
+                    best_v = vals.y; best_i = base + 1ULL;
+                }
+                if (argminmax_float_better(vals.z, base + 2ULL, best_v, best_i, is_min)) {
+                    best_v = vals.z; best_i = base + 2ULL;
+                }
+                if (argminmax_float_better(vals.w, base + 3ULL, best_v, best_i, is_min)) {
+                    best_v = vals.w; best_i = base + 3ULL;
+                }
+            }
+            uint64_t tail_start = vec_end << 2;
+            for (uint64_t k = tail_start + threadIdx.x; k < end; k += 256ULL) {
+                float val = row[k];
+                if (best_i == axis_dim || argminmax_float_better(val, k, best_v, best_i, is_min)) {
+                    best_v = val; best_i = k;
+                }
+            }
+        } else {
+            for (uint64_t k = start + threadIdx.x; k < end; k += 256ULL) {
+                float val = row[k];
+                if (best_i == axis_dim || argminmax_float_better(val, k, best_v, best_i, is_min)) {
+                    best_v = val; best_i = k;
+                }
+            }
+        }
+    }
+    uint64_t out_off = s * num_splits + split;
+    argminmax_block_reduce_256<float>(best_v, best_i, axis_dim, is_min, &part_val[out_off], &part_idx[out_off]);
+}
+
+#define DEFINE_ARGMINMAX_SPLIT_STAGE1_HALF(SUFFIX, LOAD_EXPR)                                                    \
+    extern "C" __global__ void argminmax_split_stage1_##SUFFIX(                                                  \
+        const uint16_t* __restrict__ in, float* __restrict__ part_val, uint64_t* __restrict__ part_idx,          \
+        uint64_t axis_dim, uint64_t num_splits, uint32_t is_min) {                                               \
+        uint64_t s = blockIdx.y;                                                                                 \
+        uint64_t split = blockIdx.x;                                                                             \
+        if (split >= num_splits || axis_dim == 0) return;                                                        \
+        const uint16_t* row = in + s * axis_dim;                                                                 \
+        uint64_t chunk = (axis_dim + num_splits - 1ULL) / num_splits;                                            \
+        chunk = (chunk + 7ULL) & ~7ULL;                                                                          \
+        uint64_t start = split * chunk;                                                                          \
+        uint64_t end = start + chunk;                                                                            \
+        if (end > axis_dim) end = axis_dim;                                                                      \
+        uint64_t best_i = axis_dim;                                                                              \
+        float best_v = 0.0f;                                                                                     \
+        if (start < end) {                                                                                       \
+            if ((reinterpret_cast<uintptr_t>(row) & 15ULL) == 0ULL) {                                            \
+                uint64_t vec_start = start >> 3;                                                                 \
+                uint64_t vec_end = end >> 3;                                                                     \
+                const uint4* row8 = reinterpret_cast<const uint4*>(row);                                         \
+                for (uint64_t v = vec_start + threadIdx.x; v < vec_end; v += 256ULL) {                           \
+                    uint4 raw = row8[v];                                                                         \
+                    uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};                                            \
+                    uint64_t base = v << 3;                                                                      \
+                    _Pragma("unroll")                                                                            \
+                    for (int w = 0; w < 4; ++w) {                                                                \
+                        float v0 = LOAD_EXPR(static_cast<uint16_t>(words[w] & 0xFFFFU));                         \
+                        float v1 = LOAD_EXPR(static_cast<uint16_t>(words[w] >> 16));                             \
+                        uint64_t i0 = base + static_cast<uint64_t>(w * 2);                                       \
+                        if (best_i == axis_dim || argminmax_float_better(v0, i0, best_v, best_i, is_min)) {      \
+                            best_v = v0; best_i = i0;                                                            \
+                        }                                                                                        \
+                        if (argminmax_float_better(v1, i0 + 1ULL, best_v, best_i, is_min)) {                     \
+                            best_v = v1; best_i = i0 + 1ULL;                                                     \
+                        }                                                                                        \
+                    }                                                                                            \
+                }                                                                                                \
+                uint64_t tail_start = vec_end << 3;                                                              \
+                for (uint64_t k = tail_start + threadIdx.x; k < end; k += 256ULL) {                              \
+                    float val = LOAD_EXPR(row[k]);                                                               \
+                    if (best_i == axis_dim || argminmax_float_better(val, k, best_v, best_i, is_min)) {          \
+                        best_v = val; best_i = k;                                                                \
+                    }                                                                                            \
+                }                                                                                                \
+            } else {                                                                                             \
+                for (uint64_t k = start + threadIdx.x; k < end; k += 256ULL) {                                   \
+                    float val = LOAD_EXPR(row[k]);                                                               \
+                    if (best_i == axis_dim || argminmax_float_better(val, k, best_v, best_i, is_min)) {          \
+                        best_v = val; best_i = k;                                                                \
+                    }                                                                                            \
+                }                                                                                                \
+            }                                                                                                    \
+        }                                                                                                        \
+        uint64_t out_off = s * num_splits + split;                                                               \
+        argminmax_block_reduce_256<float>(best_v, best_i, axis_dim, is_min, &part_val[out_off], &part_idx[out_off]); \
+    }
+
+DEFINE_ARGMINMAX_SPLIT_STAGE1_HALF(f16,  f16_to_f32)
+DEFINE_ARGMINMAX_SPLIT_STAGE1_HALF(bf16, bf16_to_f32)
+
+extern "C" __global__ void argminmax_split_stage1_f64(
+    const double* __restrict__ in, double* __restrict__ part_val, uint64_t* __restrict__ part_idx,
+    uint64_t axis_dim, uint64_t num_splits, uint32_t is_min) {
+    uint64_t s = blockIdx.y;
+    uint64_t split = blockIdx.x;
+    if (split >= num_splits || axis_dim == 0) return;
+    const double* row = in + s * axis_dim;
+    uint64_t chunk = (axis_dim + num_splits - 1ULL) / num_splits;
+    uint64_t start = split * chunk;
+    uint64_t end = start + chunk;
+    if (end > axis_dim) end = axis_dim;
+    uint64_t best_i = axis_dim;
+    double best_v = 0.0;
+    for (uint64_t k = start + threadIdx.x; k < end; k += 256ULL) {
+        double val = row[k];
+        if (best_i == axis_dim || argminmax_float_better(val, k, best_v, best_i, is_min)) {
+            best_v = val; best_i = k;
+        }
+    }
+    uint64_t out_off = s * num_splits + split;
+    argminmax_block_reduce_256<double>(best_v, best_i, axis_dim, is_min, &part_val[out_off], &part_idx[out_off]);
+}
+
+#define DEFINE_ARGMINMAX_SPLIT_STAGE2(SUFFIX, F_T)                                                               \
+    extern "C" __global__ void argminmax_split_stage2_##SUFFIX(                                                  \
+        const F_T* __restrict__ part_val, const uint64_t* __restrict__ part_idx, void* out,                      \
+        uint64_t num_splits, uint64_t axis_dim, uint32_t is_min, uint32_t out_dt) {                              \
+        uint64_t s = blockIdx.x;                                                                                 \
+        uint64_t best_i = axis_dim;                                                                              \
+        F_T best_v = static_cast<F_T>(0);                                                                        \
+        const F_T* pv = part_val + s * num_splits;                                                               \
+        const uint64_t* pi = part_idx + s * num_splits;                                                          \
+        for (uint64_t k = threadIdx.x; k < num_splits; k += 256ULL) {                                            \
+            uint64_t idx = pi[k];                                                                                \
+            if (idx < axis_dim) {                                                                                \
+                F_T val = pv[k];                                                                                 \
+                if (best_i == axis_dim || argminmax_float_better(val, idx, best_v, best_i, is_min)) {            \
+                    best_v = val; best_i = idx;                                                                  \
+                }                                                                                                \
+            }                                                                                                    \
+        }                                                                                                        \
+        F_T final_v = static_cast<F_T>(0);                                                                       \
+        uint64_t final_i = axis_dim;                                                                             \
+        argminmax_block_reduce_256<F_T>(best_v, best_i, axis_dim, is_min, &final_v, &final_i);                   \
+        if (threadIdx.x == 0) {                                                                                  \
+            store_index_at(out, s, final_i, out_dt);                                                             \
+        }                                                                                                        \
+    }
+
+DEFINE_ARGMINMAX_SPLIT_STAGE2(f32, float)
+DEFINE_ARGMINMAX_SPLIT_STAGE2(f64, double)
+
 DEFINE_ARGMINMAX_INT(bool, uint8_t)
 DEFINE_ARGMINMAX_INT(i8,   int8_t)
 DEFINE_ARGMINMAX_INT(i16,  int16_t)

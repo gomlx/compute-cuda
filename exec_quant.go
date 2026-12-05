@@ -170,6 +170,32 @@ func (e *Executable) execFusedQuantizedDenseInContext(
 		return nil
 	}
 	p := node.data.(fusedQuantizedDenseParams)
+	if p.activation.Type == compute.ActivationSoftplus && p.activation.EffectiveBeta() != 1.0 {
+		if p.outHasQuant {
+			return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedQuantizedDense with quantized output and ActivationSoftplus beta != 1.0", BackendName)
+		}
+		beta := p.activation.EffectiveBeta()
+		p.activation = compute.ActivationConfig{Type: compute.ActivationNone}
+		if err := e.execFusedQuantizedDenseCoreInContext(p, inBufs, out, xBF16Cached, xQ8Cached, keepXAux, xBF16Produced, xQ8Produced, deviceNum, stream); err != nil {
+			return err
+		}
+		return e.execFusedSoftplusInContext(out, out, beta, stream)
+	}
+	return e.execFusedQuantizedDenseCoreInContext(p, inBufs, out, xBF16Cached, xQ8Cached, keepXAux, xBF16Produced, xQ8Produced, deviceNum, stream)
+}
+
+func (e *Executable) execFusedQuantizedDenseCoreInContext(
+	p fusedQuantizedDenseParams,
+	inBufs []*Buffer,
+	out *Buffer,
+	xBF16Cached *Buffer,
+	xQ8Cached *Buffer,
+	keepXAux bool,
+	xBF16Produced **Buffer,
+	xQ8Produced **Buffer,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
 	xBuf := inBufs[0]
 	wBuf := inBufs[1]
 
@@ -360,6 +386,19 @@ func (e *Executable) execFusedQuantizedDenseInContext(
 			isFloatX &&
 			(xDTVal == outDTVal || (xDTVal == dtypes.Float32 && outDTVal == dtypes.BFloat16 && e.backend.devCtx.Info().SupportsNativeBF16())) {
 			return e.execGGMLDequantGemmInContext(p, xBuf, wBuf, inBufs, out, xBF16Cached, keepXAux, xBF16Produced, M, K, N, spec.VPB, spec.BPBW, spec.WBytesPerRow, deviceNum, stream)
+		}
+
+		// Specialized high-bandwidth M=1 DP4A MMVQ fast path (Q4_K, Q8_0, Q4_0, Q4_1):
+		// uses aligned 64-bit uint2/int2 and funnel-shifted 32-bit loads, and quantizes x -> BlockQ8_1
+		// directly inside CTA shared memory when K <= 12288 && N <= 24576 (eliminating the separate
+		// quant_x_to_q8_1 launch and q8 scratch buffer on every layer projection).
+		if !p.xHasQuant && !p.outHasQuant && p.quantizedMatmul && M == 1 &&
+			p.activation.Type != compute.ActivationSwiGLU &&
+			isFloatX && isFloatOut && isFloatBias &&
+			e.backend.devCtx.Info().SupportsDP4A() {
+			if mmvqSuffix, ok := ggmlMMVQM1Suffix(p.wGGMLType, wPtr, K); ok {
+				return e.execGGMLMMVQM1InContext(mmvqSuffix, xPtr, wPtr, biasPtr, outPtr, K, N, spec.WBytesPerRow, spec.XDT, spec.OutDT, spec.BiasDT, spec.HasBias, spec.ActType, deviceNum, stream)
+			}
 		}
 
 		// DP4A MMVQ fast path for M = 1..15 decode when QuantizedMatmul hint is enabled:
@@ -872,6 +911,150 @@ func (e *Executable) execGGMLDP4AMMVQInContext(
 	ka.PushUint64(uint64(outPtr))
 	arena.PushValue(ka, spec)
 	err = e.backend.api.LaunchKernel(fnMMVQ, outGrid, 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
+func ggmlMMVQM1Suffix(qt compute.GGMLQuantType, wPtr driver.DevicePtr, K uint64) (string, bool) {
+	switch qt {
+	case compute.GGMLQ4_K:
+		if K%256 == 0 && uint64(wPtr)%8 == 0 {
+			return "q4_k", true
+		}
+	case compute.GGMLQ6_K:
+		if K%256 == 0 && uint64(wPtr)%2 == 0 {
+			return "q6_k", true
+		}
+	case compute.GGMLQ8_0:
+		if K%32 == 0 && uint64(wPtr)%2 == 0 {
+			return "q8_0", true
+		}
+	case compute.GGMLQ4_0:
+		if K%32 == 0 && uint64(wPtr)%2 == 0 {
+			return "q4_0", true
+		}
+	case compute.GGMLQ4_1:
+		if K%32 == 0 && uint64(wPtr)%4 == 0 {
+			return "q4_1", true
+		}
+	}
+	return "", false
+}
+
+// quantizeXToQ8_1M1 quantizes a single-row activation x[1, K] into a stream-ordered BlockQ8_1 buffer.
+func (e *Executable) quantizeXToQ8_1M1(
+	xPtr driver.DevicePtr,
+	K uint64,
+	xDT uint32,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) (q8Ptr driver.DevicePtr, q8Buf *Buffer, err error) {
+	const blockQ8_1Bytes = 40
+	totalQ8Blocks := K / 32
+	q8Buf, err = e.backend.newExecBufferOnStreamInContextLocked(
+		deviceNum, shapes.Make(dtypes.Uint8, int(totalQ8Blocks*blockQ8_1Bytes)), stream,
+	)
+	if err != nil {
+		return 0, nil, err
+	}
+	q8Ptr, err = q8Buf.devicePtrLocked()
+	if err != nil {
+		_ = q8Buf.finalizeOnStreamInContextLocked(stream)
+		return 0, nil, err
+	}
+	fnQuant, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, "quant_x_to_q8_1")
+	if err != nil {
+		_ = q8Buf.finalizeOnStreamInContextLocked(stream)
+		return 0, nil, err
+	}
+	ka := arena.GetKernelArgs()
+	ka.PushUint64(uint64(xPtr))
+	ka.PushUint64(uint64(q8Ptr))
+	ka.PushUint64(totalQ8Blocks)
+	ka.PushUint32(xDT)
+	err = e.backend.api.LaunchKernel(fnQuant, warpGridForOutputs(totalQ8Blocks), 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	arena.PutKernelArgs(ka)
+	if err != nil {
+		_ = q8Buf.finalizeOnStreamInContextLocked(stream)
+		return 0, nil, err
+	}
+	return q8Ptr, q8Buf, nil
+}
+
+func (e *Executable) execGGMLMMVQM1InContext(
+	suffix string,
+	xPtr, wPtr, biasPtr, outPtr driver.DevicePtr,
+	K, N, wBytesPerRow uint64,
+	xDT, outDT, biasDT, hasBias, actType uint32,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
+	q8Ptr, q8Buf, err := e.quantizeXToQ8_1M1(xPtr, K, xDT, deviceNum, stream)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = q8Buf.finalizeOnStreamInContextLocked(stream) }()
+
+	kname := "quant_mmvq_m1_" + suffix
+	grid := warpGridForOutputs(N)
+	// For moderate-N, large-K projections (e.g. ffn_down N=2560 K=9216, attn_o/deltanet_out N=2560 K=4096),
+	// 1 warp/row under-populates high-SM GPUs; 4 warps/row (1 CTA/row) raises occupancy 4x with zero scratch.
+	if N <= 4096 && K >= 2048 {
+		kname = "quant_mmvq_m1_row4_" + suffix
+		grid = cappedGrid(N)
+	}
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, kname)
+	if err != nil {
+		return err
+	}
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(q8Ptr))
+	ka.PushUint64(uint64(wPtr))
+	ka.PushUint64(uint64(biasPtr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(K)
+	ka.PushUint64(N)
+	ka.PushUint64(wBytesPerRow)
+	ka.PushUint32(outDT)
+	ka.PushUint32(biasDT)
+	ka.PushUint32(hasBias)
+	ka.PushUint32(actType)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
+func (e *Executable) execGGMLMMVQM1MultiInContext(
+	suffix string,
+	xPtr, wPtr driver.DevicePtr,
+	mo ptx.QuantMMVQMultiOut,
+	K, totalOut, wBytesPerRow uint64,
+	xDT, outDT uint32,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
+	q8Ptr, q8Buf, err := e.quantizeXToQ8_1M1(xPtr, K, xDT, deviceNum, stream)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = q8Buf.finalizeOnStreamInContextLocked(stream) }()
+
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, "quant_mmvq_m1_multi_"+suffix)
+	if err != nil {
+		return err
+	}
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(q8Ptr))
+	ka.PushUint64(uint64(wPtr))
+	arena.PushValue(ka, mo)
+	ka.PushUint64(K)
+	ka.PushUint64(totalOut)
+	ka.PushUint64(wBytesPerRow)
+	ka.PushUint32(outDT)
+	err = e.backend.api.LaunchKernel(fn, warpGridForOutputs(totalOut), 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err
 }

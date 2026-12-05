@@ -31,7 +31,8 @@ func (*FuseActMul) Apply(g *Graph, state *State) bool {
 			return compute.ActivationNone, false
 		}
 		p := cand.Data.(FusedActivationParams)
-		if p.Cfg.Type == compute.ActivationSwiGLU {
+		if p.Cfg.Type == compute.ActivationSwiGLU ||
+			(p.Cfg.Type == compute.ActivationSoftplus && p.Cfg.EffectiveBeta() != 1.0) {
 			return compute.ActivationNone, false
 		}
 		gate := cand.Inputs[0]

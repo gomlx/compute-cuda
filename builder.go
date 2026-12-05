@@ -37,39 +37,40 @@ type irNode struct {
 	constBuf        *Buffer          // pre-uploaded GPU buffer (e.g., from ConstantFromBuffer)
 	sharedConst     *sharedConstData // cross-builder shared constant storage
 	data            any              // op-specific immutable parameter struct
-	isMultiOutput   bool      // true for parent node producing multiple outputs
-	multiOutputs    []*irNode // projection nodes referencing this parent node
-	parentNode      *irNode   // non-nil for projection nodes of a multi-output op
-	outputIdx       int       // output index within parentNode.multiOutputs
+	isMultiOutput   bool             // true for parent node producing multiple outputs
+	multiOutputs    []*irNode        // projection nodes referencing this parent node
+	parentNode      *irNode          // non-nil for projection nodes of a multi-output op
+	outputIdx       int              // output index within parentNode.multiOutputs
 }
 
 // compiledFunc holds compiled execution metadata and VRAM constants for one Function or closure.
 type compiledFunc struct {
-	fn             *Function
-	name           string
-	nodes          []*irNode
-	constBufs      map[int]*Buffer
-	inputNames     []string
-	inputShapes    []shapes.Shape
-	outputIDs      []int
-	outputShapes   []shapes.Shape
-	lastUse        []int
-	isOutput       []bool
-	nodeHasDynamic []bool
-	live           []bool
-	hostOnly       []bool
-	fusedActMul       map[int]compute.ActivationType
-	fusedGatedDense   map[int]fusedGatedDenseSpec
-	fusedMultiDense   map[int]fusedMultiDenseSpec
-	multiDenseSkipped map[int]int
-	fusedElemVM       map[int]fusedElemVMSpec
-	fusedMultiElemVM  map[int]fusedMultiElemVMSpec
-	fusedElemVMReduce map[int]fusedElemVMReduceSpec
-	elemVMSkipped     map[int]int
-	fusedMultiSlice   map[int]fusedMultiSliceSpec
-	multiSliceSkipped map[int]int
-	mergedWeights     map[int]*Buffer
-	constHoisted      []bool
+	fn                  *Function
+	name                string
+	nodes               []*irNode
+	constBufs           map[int]*Buffer
+	inputNames          []string
+	inputShapes         []shapes.Shape
+	outputIDs           []int
+	outputShapes        []shapes.Shape
+	lastUse             []int
+	isOutput            []bool
+	nodeHasDynamic      []bool
+	live                []bool
+	hostOnly            []bool
+	fusedActMul         map[int]compute.ActivationType
+	fusedGatedDense     map[int]fusedGatedDenseSpec
+	fusedMultiDense     map[int]fusedMultiDenseSpec
+	multiDenseSkipped   map[int]int
+	fusedElemVM         map[int]fusedElemVMSpec
+	fusedMultiElemVM    map[int]fusedMultiElemVMSpec
+	fusedElemVMReduce   map[int]fusedElemVMReduceSpec
+	elemVMSkipped       map[int]int
+	fusedMultiSlice     map[int]fusedMultiSliceSpec
+	multiSliceSkipped   map[int]int
+	layerNormSumSkipped map[int]int
+	mergedWeights       map[int]*Buffer
+	constHoisted        []bool
 
 	// Compile-time CUDA Graph capture metadata.
 	graphCapturable  bool
@@ -404,30 +405,31 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 	}
 
 	cf := &compiledFunc{
-		fn:                fn,
-		name:              fn.name,
-		nodes:             fn.nodes,
-		constBufs:         constBufs,
-		inputNames:        inputNames,
-		inputShapes:       inputShapes,
-		outputIDs:         outputIDs,
-		outputShapes:      outputShapes,
-		lastUse:           lastUse,
-		isOutput:          isOutput,
-		nodeHasDynamic:    nodeHasDynamic,
-		live:              live,
-		hostOnly:          hostOnly,
-		fusedActMul:       fusedActMul,
-		fusedGatedDense:   optState.FusedGatedDense,
-		fusedMultiDense:   optState.FusedMultiDense,
-		multiDenseSkipped: optState.MultiDenseSkipped,
-		fusedElemVM:       optState.FusedElemVM,
-		fusedMultiElemVM:  optState.FusedMultiElemVM,
-		fusedElemVMReduce: optState.FusedElemVMReduce,
-		elemVMSkipped:     optState.ElemVMSkipped,
-		fusedMultiSlice:   optState.FusedMultiSlice,
-		multiSliceSkipped: optState.MultiSliceSkipped,
-		constHoisted:      make([]bool, len(fn.nodes)),
+		fn:                  fn,
+		name:                fn.name,
+		nodes:               fn.nodes,
+		constBufs:           constBufs,
+		inputNames:          inputNames,
+		inputShapes:         inputShapes,
+		outputIDs:           outputIDs,
+		outputShapes:        outputShapes,
+		lastUse:             lastUse,
+		isOutput:            isOutput,
+		nodeHasDynamic:      nodeHasDynamic,
+		live:                live,
+		hostOnly:            hostOnly,
+		fusedActMul:         fusedActMul,
+		fusedGatedDense:     optState.FusedGatedDense,
+		fusedMultiDense:     optState.FusedMultiDense,
+		multiDenseSkipped:   optState.MultiDenseSkipped,
+		fusedElemVM:         optState.FusedElemVM,
+		fusedMultiElemVM:    optState.FusedMultiElemVM,
+		fusedElemVMReduce:   optState.FusedElemVMReduce,
+		elemVMSkipped:       optState.ElemVMSkipped,
+		fusedMultiSlice:     optState.FusedMultiSlice,
+		multiSliceSkipped:   optState.MultiSliceSkipped,
+		layerNormSumSkipped: optState.LayerNormSumSkipped,
+		constHoisted:        make([]bool, len(fn.nodes)),
 	}
 	if err := b.backend.prepareMergedWeightsLocked(cf, deviceNum); err != nil {
 		cleanupConsts()

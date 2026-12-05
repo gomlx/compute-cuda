@@ -16,14 +16,14 @@
 // dead-code elimination (`State.PruneDead`) automatically re-run after each pass
 // that modifies the graph:
 //   - 100: ScalarBroadcastFold
-//   -  90: FuseActMul
-//   -  88: FuseConvBiasAct
-//   -  85: FuseSiblingDense
-//   -  80: FuseLayerNormResidual
-//   -  75: FuseDecomposedNorm (fuses decomposed trailing-axis L2Norm / RMSNorm into FusedLayerNorm)
-//   -  60: FuseElementwiseSubgraphs (vertical/diamond/multi-output ElemVM + horizontal batching)
-//   -  58: FuseElemVMReduce (fuses ElemVM or standalone elementwise ops into downstream Reduce*)
-//   -  55: FuseSiblingSlices
+//   - 90: FuseActMul
+//   - 88: FuseConvBiasAct
+//   - 85: FuseSiblingDense
+//   - 80: FuseLayerNormResidual
+//   - 75: FuseDecomposedNorm (fuses decomposed trailing-axis L2Norm / RMSNorm into FusedLayerNorm)
+//   - 60: FuseElementwiseSubgraphs (vertical/diamond/multi-output ElemVM + horizontal batching)
+//   - 58: FuseElemVMReduce (fuses ElemVM or standalone elementwise ops into downstream Reduce*)
+//   - 55: FuseSiblingSlices
 package passes
 
 import (
@@ -44,11 +44,13 @@ const (
 	MaxHoistTotalBytes = 32 << 20 // 32 MiB
 )
 
-// LayerNormResidualMode selects whether FusedLayerNorm folds a pre-norm or post-norm residual Add.
+// LayerNormResidualMode selects whether FusedLayerNorm folds a pre-norm, post-norm, or gated op.
 const (
-	LayerNormResidualNone uint32 = 0
-	LayerNormResidualPre  uint32 = 1 // FusedLayerNorm(x + residual)
-	LayerNormResidualPost uint32 = 2 // FusedLayerNorm(x) + residual
+	LayerNormResidualNone         uint32 = 0
+	LayerNormResidualPre          uint32 = 1 // FusedLayerNorm(x + residual)
+	LayerNormResidualPost         uint32 = 2 // FusedLayerNorm(x) + residual
+	LayerNormResidualPreWriteSum  uint32 = 3 // sum = x + residual (written to sum_out) AND FusedLayerNorm(sum)
+	LayerNormResidualPostSiLUGate uint32 = 4 // FusedLayerNorm(x) * SiLU(gate)
 )
 
 // BroadcastInDimParams holds immutable parameters for OpTypeBroadcastInDim.
@@ -123,16 +125,17 @@ type FusedDenseParams struct {
 
 // FusedLayerNormParams holds immutable parameters (and pass-fused residual/norm modes) for OpTypeFusedLayerNorm.
 type FusedLayerNormParams struct {
-	Axes           []int
-	Epsilon        float64
-	HasGamma       bool
-	HasBeta        bool
-	IsRMSNorm      bool
-	IsL2Norm       bool    // when true, omits 1/N mean factor: x * rsqrt(sum(x^2) + eps)
-	HasOutputScale bool    // when true (and !HasGamma), scales normalized output by OutputScale
-	OutputScale    float64 // scalar output scale when HasOutputScale is true
-	GammaOffset    float64
-	ResidualMode   uint32 // LayerNormResidualNone, Pre, or Post; residual is last input when != 0
+	Axes             []int
+	Epsilon          float64
+	HasGamma         bool
+	HasBeta          bool
+	IsRMSNorm        bool
+	IsL2Norm         bool    // when true, omits 1/N mean factor: x * rsqrt(sum(x^2) + eps)
+	HasOutputScale   bool    // when true (and !HasGamma), scales normalized output by OutputScale
+	OutputScale      float64 // scalar output scale when HasOutputScale is true
+	GammaOffset      float64
+	ResidualMode     uint32 // LayerNormResidualNone, Pre, Post, PreWriteSum, or PostSiLUGate; residual/gate is last input when != 0
+	ResidualSumOutID int    // node ID receiving the residual sum when ResidualMode == LayerNormResidualPreWriteSum
 }
 
 // Node is the driver-free SSA IR node view operated on by compile-time passes.
@@ -160,18 +163,19 @@ type Graph struct {
 
 // State holds mutable compilation state and fusion metadata shared across registered passes.
 type State struct {
-	Live              []bool
-	IsOutput          []bool
-	FusedActMul       map[int]compute.ActivationType
-	FusedGatedDense   map[int]FusedGatedDenseSpec
-	FusedMultiDense   map[int]FusedMultiDenseSpec
-	MultiDenseSkipped map[int]int // skipped member node ID -> lead node ID
-	FusedElemVM       map[int]FusedElemVMSpec
-	FusedMultiElemVM  map[int]FusedMultiElemVMSpec
-	FusedElemVMReduce map[int]FusedElemVMReduceSpec
-	ElemVMSkipped     map[int]int // skipped member/reduce node ID -> lead node ID
-	FusedMultiSlice   map[int]FusedMultiSliceSpec
-	MultiSliceSkipped map[int]int // skipped member node ID -> lead node ID
+	Live                []bool
+	IsOutput            []bool
+	FusedActMul         map[int]compute.ActivationType
+	FusedGatedDense     map[int]FusedGatedDenseSpec
+	FusedMultiDense     map[int]FusedMultiDenseSpec
+	MultiDenseSkipped   map[int]int // skipped member node ID -> lead node ID
+	FusedElemVM         map[int]FusedElemVMSpec
+	FusedMultiElemVM    map[int]FusedMultiElemVMSpec
+	FusedElemVMReduce   map[int]FusedElemVMReduceSpec
+	ElemVMSkipped       map[int]int // skipped member/reduce node ID -> lead node ID
+	FusedMultiSlice     map[int]FusedMultiSliceSpec
+	MultiSliceSkipped   map[int]int // skipped member node ID -> lead node ID
+	LayerNormSumSkipped map[int]int // skipped multi-consumer Add node ID -> FusedLayerNorm lead node ID
 }
 
 // CountUses counts live consumers of each node (including closure captures and function outputs).
@@ -229,6 +233,9 @@ func (s *State) PruneDead(g *Graph) {
 			mark(leadID)
 		}
 		if leadID, ok := s.MultiSliceSkipped[id]; ok {
+			mark(leadID)
+		}
+		if leadID, ok := s.LayerNormSumSkipped[id]; ok {
 			mark(leadID)
 		}
 		for _, in := range node.Inputs {
@@ -406,18 +413,23 @@ func IsPureConstExprOp(op compute.OpType) bool {
 	return false
 }
 
-// ShapesMatchForBinaryFusion reports whether two operands of an already-validated elementwise
-// binary op (Add/Mul) have compatible shapes for fusion (i.e. neither was scalar-folded by
-// ScalarBroadcastFold, and all known dimensions match). Unnamed dynamic dimensions are allowed
-// because compute.StandardOps Add/Mul require identical runtime shapes.
+// ShapesMatchForBinaryFusion reports whether two operands of a binary op (Add/Mul) have
+// compatible non-broadcast shapes for fusion: identical rank, dtype, static dimensions,
+// and matching dynamic axes (never pairing a dynamic dimension with a static broadcast dim like 1).
 func ShapesMatchForBinaryFusion(a, b shapes.Shape) bool {
 	if a.DType != b.DType || a.Rank() != b.Rank() {
 		return false
 	}
 	for i, da := range a.Dimensions {
 		db := b.Dimensions[i]
-		if da >= 0 && db >= 0 && da != db {
+		if da != db {
 			return false
+		}
+		if da == shapes.DynamicDim {
+			na, nb := a.AxisName(i), b.AxisName(i)
+			if na != "" && nb != "" && na != nb {
+				return false
+			}
 		}
 	}
 	return true
@@ -502,6 +514,14 @@ func ComputeConstExprMask(g *Graph, state *State) []bool {
 		}
 		if _, ok := state.MultiSliceSkipped[step]; ok {
 			continue
+		}
+		if _, ok := state.LayerNormSumSkipped[step]; ok {
+			continue
+		}
+		if node.OpType == compute.OpTypeFusedLayerNorm {
+			if p, ok := node.Data.(FusedLayerNormParams); ok && p.ResidualMode == LayerNormResidualPreWriteSum {
+				continue
+			}
 		}
 		if node.Shape.ByteSize() > MaxHoistSingleTensorBytes {
 			continue

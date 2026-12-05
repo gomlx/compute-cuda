@@ -140,6 +140,9 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 		if _, skipped := cf.multiSliceSkipped[step]; skipped {
 			continue
 		}
+		if _, skipped := cf.layerNormSumSkipped[step]; skipped {
+			continue
+		}
 		if cf.hostOnly != nil && cf.hostOnly[step] {
 			continue
 		}
@@ -860,7 +863,7 @@ func (e *Executable) replayCUDAGraphInContext(
 					if err == nil {
 						consumedDonate[k] = true
 						adopted.hasHostScalarInt = false
-		adopted.hasHostScalarBool = false
+						adopted.hasHostScalarBool = false
 						dstBuf = adopted
 						break
 					}

@@ -337,6 +337,56 @@ func (e *Executable) execFusedMultiDenseInContext(
 	}
 
 	dt := xBuf.shape.DType
+
+	// Single-kernel M=1 fused Multi-Output GGML MMVQ fast path: writes directly into outBufs[0..count-1]
+	// with zero mergedBuf allocation and zero separate quant_x / fused_split_multi launches.
+	if spec.IsGGML && spec.QuantizedMatmul && M == 1 && count <= 4 &&
+		(dt == dtypes.Float32 || dt == dtypes.Float16 || dt == dtypes.BFloat16) &&
+		e.backend.devCtx.Info().SupportsDP4A() {
+		wPtr, wErr := mergedW.devicePtrLocked()
+		xPtr, xErr := xBuf.devicePtrLocked()
+		if wErr == nil && xErr == nil {
+			if mmvqSuffix, ok := ggmlMMVQM1Suffix(spec.GGMLType, wPtr, uint64(K)); ok {
+				xDT, okX := ptx.QuantDTypeCode(dt)
+				if okX {
+					var mo ptx.QuantMMVQMultiOut
+					mo.Count = uint32(count)
+					if spec.HasBias {
+						mo.HasBias = 1
+					}
+					offset := 0
+					allOK := true
+					for i := range count {
+						op, err := outBufs[i].devicePtrLocked()
+						if err != nil || outBufs[i].shape.DType != dt {
+							allOK = false
+							break
+						}
+						mo.OutPtrs[i] = uint64(op)
+						mo.Offsets[i] = uint64(offset)
+						mo.Dims[i] = uint64(spec.MemberDims[i])
+						if spec.HasBias && biasBufs[i] != nil {
+							bp, err := biasBufs[i].devicePtrLocked()
+							if err != nil || biasBufs[i].shape.DType != dt {
+								allOK = false
+								break
+							}
+							mo.BiasPtrs[i] = uint64(bp)
+						}
+						offset += spec.MemberDims[i]
+					}
+					if allOK {
+						return e.execGGMLMMVQM1MultiInContext(
+							mmvqSuffix, xPtr, wPtr, mo,
+							uint64(K), uint64(spec.TotalOut), uint64(spec.WBytesPerRow),
+							xDT, xDT, deviceNum, stream,
+						)
+					}
+				}
+			}
+		}
+	}
+
 	useBF16Merged := spec.IsGGML && !spec.HasBias && dt == dtypes.Float32 && M >= 32 &&
 		spec.TotalOut%8 == 0 && e.backend.cfg.tf32 && e.backend.devCtx.Info().SupportsNativeBF16()
 	if useBF16Merged {

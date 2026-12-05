@@ -481,6 +481,9 @@ func (*FuseElementwiseSubgraphs) Apply(g *Graph, state *State) bool {
 		if _, skipped := state.MultiDenseSkipped[step]; skipped {
 			continue
 		}
+		if _, skipped := state.LayerNormSumSkipped[step]; skipped {
+			continue
+		}
 		for _, in := range node.Inputs {
 			consumers[in.ID] = append(consumers[in.ID], step)
 		}
@@ -520,6 +523,9 @@ func (*FuseElementwiseSubgraphs) Apply(g *Graph, state *State) bool {
 			continue
 		}
 		if _, ok := state.MultiDenseSkipped[step]; ok {
+			continue
+		}
+		if _, ok := state.LayerNormSumSkipped[step]; ok {
 			continue
 		}
 		_, nodeDom, opOK := elemVMNodeOp(node)

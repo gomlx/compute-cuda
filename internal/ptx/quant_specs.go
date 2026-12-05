@@ -51,6 +51,16 @@ func QuantMMQGGMLKernelName(ggmlType compute.GGMLQuantType, tile MMQTileVariant)
 	}
 }
 
+// QuantMMVQMultiOut matches struct QuantMMVQMultiOut in kernels/gomlx/quant.cu (136 bytes, 8-byte aligned).
+type QuantMMVQMultiOut struct {
+	OutPtrs  [4]uint64
+	BiasPtrs [4]uint64
+	Offsets  [4]uint64
+	Dims     [4]uint64
+	Count    uint32
+	HasBias  uint32
+}
+
 // QuantMMQSpec matches struct QuantMMQSpec in kernels/gomlx/quant_mmq.cu (64 bytes, 8-byte aligned).
 type QuantMMQSpec struct {
 	M            uint64

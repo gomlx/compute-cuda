@@ -60,6 +60,7 @@
 #define ACT_TANH         8U
 #define ACT_GELU         9U
 #define ACT_GELU_APPROX  10U
+#define ACT_SOFTPLUS     12U
 
 // ActivationParamKind matching shapeinference.ActivationParamKind.
 #define ACT_PARAM_NONE          0U
@@ -201,6 +202,7 @@ __device__ __forceinline__ float q_apply_act(float x, uint32_t act) {
             float inner = SQRT_2_OVER_PI_F32 * (x + 0.044715f * x * x * x);
             return 0.5f * x * (1.0f + tanhf(inner));
         }
+        case ACT_SOFTPLUS:     return (x > 0.0f ? x : 0.0f) + log1pf(expf(-fabsf(x)));
         default: return x;
     }
 }
@@ -1210,8 +1212,9 @@ extern "C" __global__ void quant_dense_ggml_float(
     }
 }
 
-// Q8_1 block (40 bytes, 4-byte aligned): dynamic 8-bit activation quantization for DP4A MMVQ.
-struct __align__(4) BlockQ8_1 {
+// Q8_1 block (40 bytes, 8-byte aligned): dynamic 8-bit activation quantization for DP4A MMVQ.
+// Keeping 8-byte alignment ensures qs[0..31] (at offset 8) supports aligned 64-bit int2 loads.
+struct __align__(8) BlockQ8_1 {
     float d;
     float s; // d * sum(qs[0..31])
     int8_t qs[32];
@@ -1325,7 +1328,8 @@ extern "C" __global__ void quant_dense_ggml_dp4a_q8_1(
                 // 8 lanes per Q8_0 block -> 4 blocks processed in parallel per warp.
                 uint32_t sub = lane & 7U;
                 uint32_t blk_off = lane >> 3;
-                for (uint64_t blk = blk_off; blk < num_blocks; blk += 4ULL) {
+                #pragma unroll 2
+    for (uint64_t blk = blk_off; blk < num_blocks; blk += 4ULL) {
                     const uint8_t* w_blk = w_row + blk * 34ULL;
                     float dw = f16_to_f32(read_u16_le(w_blk));
                     int32_t w4 = static_cast<int32_t>(read_u32_le(w_blk + 2U + sub * 4U));
@@ -1373,6 +1377,334 @@ extern "C" __global__ void quant_dense_ggml_dp4a_q8_1(
     }
 }
 
+// ============================================================================
+// 5b. High-Bandwidth M=1 Specialized DP4A MMVQ Kernels (Q4_K, Q8_0, Q4_0, Q4_1)
+//     - Aligned 64-bit uint2/int2 (Q4_K) and branch-free 2-byte/4-byte aligned loads
+//     - Direct Multi-Output (FusedMultiDense) variant avoiding split kernel launches
+// ============================================================================
+
+struct __align__(8) QuantMMVQMultiOut {
+    uint64_t out_ptrs[4];
+    uint64_t bias_ptrs[4];
+    uint64_t offsets[4];
+    uint64_t dims[4];
+    uint32_t count;
+    uint32_t has_bias;
+};
+
+__device__ __forceinline__ uint32_t mmvq_load_u32_align2(const uint8_t* p) {
+    // Branch-free 2-byte aligned 32-bit load (zero warp divergence on odd/even 34B Q8_0 / 18B Q4_0 blocks).
+    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+    return static_cast<uint32_t>(p16[0]) | (static_cast<uint32_t>(p16[1]) << 16);
+}
+
+__device__ __forceinline__ void mmvq_q4k_scales_aligned(
+    const uint8_t* w_blk, uint32_t c,
+    uint32_t& sc0, uint32_t& mn0, uint32_t& sc1, uint32_t& mn1
+) {
+    const uint32_t* sc32 = reinterpret_cast<const uint32_t*>(w_blk + 4U);
+    uint32_t u0 = sc32[0];
+    uint32_t u1 = sc32[1];
+    if (c < 2U) {
+        uint32_t sh = c * 16U;
+        sc0 = (u0 >> sh) & 63U;
+        sc1 = (u0 >> (sh + 8U)) & 63U;
+        mn0 = (u1 >> sh) & 63U;
+        mn1 = (u1 >> (sh + 8U)) & 63U;
+    } else {
+        uint32_t u2 = sc32[2];
+        uint32_t sh = (c - 2U) * 16U;
+        uint32_t b8 = (u2 >> sh) & 0xFFU;
+        uint32_t b9 = (u2 >> (sh + 8U)) & 0xFFU;
+        sc0 = (b8 & 0x0FU) | (((u0 >> sh) & 0xC0U) >> 2);
+        mn0 = (b8 >> 4)    | (((u1 >> sh) & 0xC0U) >> 2);
+        sc1 = (b9 & 0x0FU) | (((u0 >> (sh + 8U)) & 0xC0U) >> 2);
+        mn1 = (b9 >> 4)    | (((u1 >> (sh + 8U)) & 0xC0U) >> 2);
+    }
+}
+
+template <uint32_t GGMLType>
+__device__ __forceinline__ float mmvq_dot_row(
+    const BlockQ8_1* __restrict__ x_row,
+    const uint8_t* __restrict__ w_row,
+    uint64_t num_blocks,
+    uint32_t lane,
+    uint32_t wid = 0U,
+    uint32_t row_warps = 1U
+);
+
+template <>
+__device__ __forceinline__ float mmvq_dot_row<GGML_Q4_K>(
+    const BlockQ8_1* __restrict__ x_row,
+    const uint8_t* __restrict__ w_row,
+    uint64_t num_blocks,
+    uint32_t lane,
+    uint32_t wid,
+    uint32_t row_warps
+) {
+    // 16 lanes per 256-elem Q4_K superblock (4 chunks x 4 lanes, 8B uint2 loads) -> 2 superblocks/warp.
+    uint32_t blk_off = wid * 2U + (lane >> 4);
+    uint64_t blk_stride = static_cast<uint64_t>(row_warps) * 2ULL;
+    uint32_t c = (lane >> 2) & 3U;
+    uint32_t l = lane & 3U;
+    float acc = 0.0f;
+    for (uint64_t blk = blk_off; blk < num_blocks; blk += blk_stride) {
+        const uint8_t* w_blk = w_row + blk * 144ULL;
+        uint32_t dm = *reinterpret_cast<const uint32_t*>(w_blk);
+        float d = f16_to_f32(static_cast<uint16_t>(dm & 0xFFFFU));
+        float dmin = f16_to_f32(static_cast<uint16_t>(dm >> 16));
+        uint32_t sc0, mn0, sc1, mn1;
+        mmvq_q4k_scales_aligned(w_blk, c, sc0, mn0, sc1, mn1);
+        uint2 q8 = *reinterpret_cast<const uint2*>(w_blk + 16U + c * 32U + l * 8U);
+        const BlockQ8_1& xb0 = x_row[blk * 8ULL + c * 2U];
+        const BlockQ8_1& xb1 = x_row[blk * 8ULL + c * 2U + 1U];
+        int2 x0 = *reinterpret_cast<const int2*>(xb0.qs + l * 8U);
+        int2 x1 = *reinterpret_cast<const int2*>(xb1.qs + l * 8U);
+        int32_t dot0 = __dp4a(static_cast<int32_t>(q8.x & 0x0F0F0F0FU), x0.x,
+                              __dp4a(static_cast<int32_t>(q8.y & 0x0F0F0F0FU), x0.y, 0));
+        int32_t dot1 = __dp4a(static_cast<int32_t>((q8.x >> 4) & 0x0F0F0F0FU), x1.x,
+                              __dp4a(static_cast<int32_t>((q8.y >> 4) & 0x0F0F0F0FU), x1.y, 0));
+        acc += d * (static_cast<float>(sc0) * xb0.d * static_cast<float>(dot0) +
+                    static_cast<float>(sc1) * xb1.d * static_cast<float>(dot1));
+        if (l == 0U) {
+            acc -= dmin * (static_cast<float>(mn0) * xb0.s + static_cast<float>(mn1) * xb1.s);
+        }
+    }
+    return warp_sum_f32(acc);
+}
+
+template <>
+__device__ __forceinline__ float mmvq_dot_row<GGML_Q8_0>(
+    const BlockQ8_1* __restrict__ x_row,
+    const uint8_t* __restrict__ w_row,
+    uint64_t num_blocks,
+    uint32_t lane,
+    uint32_t wid,
+    uint32_t row_warps
+) {
+    // 8 lanes per 32-elem Q8_0 block (branch-free 2x uint16_t loads, 100% coalesced 136B/warp) -> 4 blocks/warp.
+    uint32_t sub = lane & 7U;
+    uint32_t blk_off = wid * 4U + (lane >> 3);
+    uint64_t blk_stride = static_cast<uint64_t>(row_warps) * 4ULL;
+    float acc = 0.0f;
+    #pragma unroll 2
+    for (uint64_t blk = blk_off; blk < num_blocks; blk += blk_stride) {
+        const uint8_t* w_blk = w_row + blk * 34ULL;
+        float dw = f16_to_f32(*reinterpret_cast<const uint16_t*>(w_blk));
+        int32_t w4 = static_cast<int32_t>(mmvq_load_u32_align2(w_blk + 2U + sub * 4U));
+        const BlockQ8_1& xb = x_row[blk];
+        int32_t x4 = *reinterpret_cast<const int32_t*>(xb.qs + sub * 4U);
+        acc += dw * xb.d * static_cast<float>(__dp4a(w4, x4, 0));
+    }
+    return warp_sum_f32(acc);
+}
+
+template <>
+__device__ __forceinline__ float mmvq_dot_row<GGML_Q4_0>(
+    const BlockQ8_1* __restrict__ x_row,
+    const uint8_t* __restrict__ w_row,
+    uint64_t num_blocks,
+    uint32_t lane,
+    uint32_t wid,
+    uint32_t row_warps
+) {
+    // 4 lanes per 32-elem Q4_0 block -> 8 blocks/warp.
+    uint32_t sub = lane & 3U;
+    uint32_t blk_off = wid * 8U + (lane >> 2);
+    uint64_t blk_stride = static_cast<uint64_t>(row_warps) * 8ULL;
+    float acc = 0.0f;
+    #pragma unroll 2
+    for (uint64_t blk = blk_off; blk < num_blocks; blk += blk_stride) {
+        const uint8_t* w_blk = w_row + blk * 18ULL;
+        float dw = f16_to_f32(*reinterpret_cast<const uint16_t*>(w_blk));
+        uint32_t q4 = mmvq_load_u32_align2(w_blk + 2U + sub * 4U);
+        int32_t v_lo = static_cast<int32_t>(q4 & 0x0F0F0F0FU);
+        int32_t v_hi = static_cast<int32_t>((q4 >> 4) & 0x0F0F0F0FU);
+        const BlockQ8_1& xb = x_row[blk];
+        int32_t x_lo = *reinterpret_cast<const int32_t*>(xb.qs + sub * 4U);
+        int32_t x_hi = *reinterpret_cast<const int32_t*>(xb.qs + 16U + sub * 4U);
+        int32_t dot = __dp4a(v_lo, x_lo, __dp4a(v_hi, x_hi, 0));
+        float contrib = dw * xb.d * static_cast<float>(dot);
+        if (sub == 0U) {
+            contrib -= 8.0f * dw * xb.s;
+        }
+        acc += contrib;
+    }
+    return warp_sum_f32(acc);
+}
+
+template <>
+__device__ __forceinline__ float mmvq_dot_row<GGML_Q4_1>(
+    const BlockQ8_1* __restrict__ x_row,
+    const uint8_t* __restrict__ w_row,
+    uint64_t num_blocks,
+    uint32_t lane,
+    uint32_t wid,
+    uint32_t row_warps
+) {
+    // 4 lanes per 32-elem Q4_1 block (20 bytes, 4-byte aligned) -> 8 blocks/warp.
+    uint32_t sub = lane & 3U;
+    uint32_t blk_off = wid * 8U + (lane >> 2);
+    uint64_t blk_stride = static_cast<uint64_t>(row_warps) * 8ULL;
+    float acc = 0.0f;
+    #pragma unroll 2
+    for (uint64_t blk = blk_off; blk < num_blocks; blk += blk_stride) {
+        const uint8_t* w_blk = w_row + blk * 20ULL;
+        uint32_t dm = *reinterpret_cast<const uint32_t*>(w_blk);
+        float dw = f16_to_f32(static_cast<uint16_t>(dm & 0xFFFFU));
+        float mw = f16_to_f32(static_cast<uint16_t>(dm >> 16));
+        uint32_t q4 = *reinterpret_cast<const uint32_t*>(w_blk + 4U + sub * 4U);
+        int32_t v_lo = static_cast<int32_t>(q4 & 0x0F0F0F0FU);
+        int32_t v_hi = static_cast<int32_t>((q4 >> 4) & 0x0F0F0F0FU);
+        const BlockQ8_1& xb = x_row[blk];
+        int32_t x_lo = *reinterpret_cast<const int32_t*>(xb.qs + sub * 4U);
+        int32_t x_hi = *reinterpret_cast<const int32_t*>(xb.qs + 16U + sub * 4U);
+        int32_t dot = __dp4a(v_lo, x_lo, __dp4a(v_hi, x_hi, 0));
+        float contrib = dw * xb.d * static_cast<float>(dot);
+        if (sub == 0U) {
+            contrib += mw * xb.s;
+        }
+        acc += contrib;
+    }
+    return warp_sum_f32(acc);
+}
+
+template <>
+__device__ __forceinline__ float mmvq_dot_row<GGML_Q6_K>(
+    const BlockQ8_1* __restrict__ x_row,
+    const uint8_t* __restrict__ w_row,
+    uint64_t num_blocks,
+    uint32_t lane,
+    uint32_t wid,
+    uint32_t row_warps
+) {
+    // 16 lanes per 256-elem Q6_K superblock (210B, 2-byte aligned):
+    // 2 halves x 8 lanes/half, each lane processes 4 consecutive elems across 4 groups = 16 elems -> 2 superblocks/warp.
+    uint32_t blk_off = wid * 2U + (lane >> 4);
+    uint64_t blk_stride = static_cast<uint64_t>(row_warps) * 2ULL;
+    uint32_t half = (lane >> 3) & 1U;
+    uint32_t sub = lane & 7U;
+    uint32_t is_base = half * 8U + (sub >> 2);
+    float acc = 0.0f;
+    #pragma unroll 1
+    for (uint64_t blk = blk_off; blk < num_blocks; blk += blk_stride) {
+        const uint8_t* w_blk = w_row + blk * 210ULL;
+        float d = f16_to_f32(*reinterpret_cast<const uint16_t*>(w_blk + 208U));
+        uint32_t ql0 = mmvq_load_u32_align2(w_blk + half * 64U + sub * 4U);
+        uint32_t ql1 = mmvq_load_u32_align2(w_blk + half * 64U + 32U + sub * 4U);
+        uint32_t qh  = mmvq_load_u32_align2(w_blk + 128U + half * 32U + sub * 4U);
+        const int8_t* sc = reinterpret_cast<const int8_t*>(w_blk + 192U);
+        int32_t q0 = static_cast<int32_t>((ql0 & 0x0F0F0F0FU) | ((qh & 0x03030303U) << 4));
+        int32_t q1 = static_cast<int32_t>((ql1 & 0x0F0F0F0FU) | (((qh >> 2) & 0x03030303U) << 4));
+        int32_t q2 = static_cast<int32_t>(((ql0 >> 4) & 0x0F0F0F0FU) | (((qh >> 4) & 0x03030303U) << 4));
+        int32_t q3 = static_cast<int32_t>(((ql1 >> 4) & 0x0F0F0F0FU) | (((qh >> 6) & 0x03030303U) << 4));
+        const BlockQ8_1& xb0 = x_row[blk * 8ULL + half * 4U + 0U];
+        const BlockQ8_1& xb1 = x_row[blk * 8ULL + half * 4U + 1U];
+        const BlockQ8_1& xb2 = x_row[blk * 8ULL + half * 4U + 2U];
+        const BlockQ8_1& xb3 = x_row[blk * 8ULL + half * 4U + 3U];
+        int32_t x0 = *reinterpret_cast<const int32_t*>(xb0.qs + sub * 4U);
+        int32_t x1 = *reinterpret_cast<const int32_t*>(xb1.qs + sub * 4U);
+        int32_t x2 = *reinterpret_cast<const int32_t*>(xb2.qs + sub * 4U);
+        int32_t x3 = *reinterpret_cast<const int32_t*>(xb3.qs + sub * 4U);
+        int32_t d0 = __dp4a(q0, x0, 0) - 32 * __dp4a(0x01010101, x0, 0);
+        int32_t d1 = __dp4a(q1, x1, 0) - 32 * __dp4a(0x01010101, x1, 0);
+        int32_t d2 = __dp4a(q2, x2, 0) - 32 * __dp4a(0x01010101, x2, 0);
+        int32_t d3 = __dp4a(q3, x3, 0) - 32 * __dp4a(0x01010101, x3, 0);
+        acc += d * (
+            xb0.d * static_cast<float>(static_cast<int32_t>(sc[is_base]) * d0) +
+            xb1.d * static_cast<float>(static_cast<int32_t>(sc[is_base + 2U]) * d1) +
+            xb2.d * static_cast<float>(static_cast<int32_t>(sc[is_base + 4U]) * d2) +
+            xb3.d * static_cast<float>(static_cast<int32_t>(sc[is_base + 6U]) * d3)
+        );
+    }
+    return warp_sum_f32(acc);
+}
+
+#define DEFINE_QUANT_MMVQ_M1(SUFFIX, GGML_CONST, VPB_VAL)                                                           \
+extern "C" __global__ void quant_mmvq_m1_##SUFFIX(                                                                  \
+    const BlockQ8_1* __restrict__ x_row,                                                                            \
+    const uint8_t* __restrict__ w,                                                                                  \
+    const uint8_t* __restrict__ bias,                                                                               \
+    uint8_t* __restrict__ out,                                                                                      \
+    uint64_t K, uint64_t N, uint64_t w_bytes_per_row,                                                               \
+    uint32_t out_dt, uint32_t bias_dt,                                                                              \
+    uint32_t has_bias, uint32_t act_type                                                                            \
+) {                                                                                                                 \
+    uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;                         \
+    uint32_t lane = threadIdx.x & 31U;                                                                              \
+    uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;                                      \
+    uint64_t num_blocks = K / VPB_VAL;                                                                              \
+    for (uint64_t n = warp_id; n < N; n += num_warps) {                                                             \
+        float acc = mmvq_dot_row<GGML_CONST>(x_row, w + n * w_bytes_per_row, num_blocks, lane);                     \
+        if (lane == 0U) {                                                                                           \
+            if (has_bias) acc += load_any_f32(bias, n, bias_dt);                                                    \
+            if (act_type != ACT_NONE) acc = q_apply_act(acc, act_type);                                           \
+            store_float_elem(out, n, out_dt, acc);                                                                  \
+        }                                                                                                           \
+    }                                                                                                               \
+}                                                                                                                   \
+extern "C" __global__ void quant_mmvq_m1_row4_##SUFFIX(                                                             \
+    const BlockQ8_1* __restrict__ x_row,                                                                            \
+    const uint8_t* __restrict__ w,                                                                                  \
+    const uint8_t* __restrict__ bias,                                                                               \
+    uint8_t* __restrict__ out,                                                                                      \
+    uint64_t K, uint64_t N, uint64_t w_bytes_per_row,                                                               \
+    uint32_t out_dt, uint32_t bias_dt,                                                                              \
+    uint32_t has_bias, uint32_t act_type                                                                            \
+) {                                                                                                                 \
+    __shared__ float s_warp[4];                                                                                     \
+    uint32_t wid = threadIdx.x >> 5;                                                                                \
+    uint32_t lane = threadIdx.x & 31U;                                                                              \
+    uint64_t num_blocks = K / VPB_VAL;                                                                              \
+    for (uint64_t n = blockIdx.x; n < N; n += gridDim.x) {                                                          \
+        float acc = mmvq_dot_row<GGML_CONST>(x_row, w + n * w_bytes_per_row, num_blocks, lane, wid, 4U);            \
+        if (lane == 0U) s_warp[wid] = acc;                                                                          \
+        __syncthreads();                                                                                            \
+        if (threadIdx.x == 0U) {                                                                                    \
+            float total = s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3];                                            \
+            if (has_bias) total += load_any_f32(bias, n, bias_dt);                                                  \
+            if (act_type != ACT_NONE) total = q_apply_act(total, act_type);                                         \
+            store_float_elem(out, n, out_dt, total);                                                                \
+        }                                                                                                           \
+        __syncthreads();                                                                                            \
+    }                                                                                                               \
+}                                                                                                                   \
+extern "C" __global__ void quant_mmvq_m1_multi_##SUFFIX(                                                            \
+    const BlockQ8_1* __restrict__ x_row,                                                                            \
+    const uint8_t* __restrict__ w,                                                                                  \
+    QuantMMVQMultiOut mo,                                                                                           \
+    uint64_t K, uint64_t total_out, uint64_t w_bytes_per_row,                                                       \
+    uint32_t out_dt                                                                                                 \
+) {                                                                                                                 \
+    uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;                         \
+    uint32_t lane = threadIdx.x & 31U;                                                                              \
+    uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;                                      \
+    uint64_t num_blocks = K / VPB_VAL;                                                                              \
+    for (uint64_t n = warp_id; n < total_out; n += num_warps) {                                                     \
+        float acc = mmvq_dot_row<GGML_CONST>(x_row, w + n * w_bytes_per_row, num_blocks, lane);                     \
+        if (lane == 0U) {                                                                                           \
+            for (uint32_t seg = 0U; seg < mo.count; ++seg) {                                                        \
+                uint64_t off = mo.offsets[seg];                                                                     \
+                uint64_t dim = mo.dims[seg];                                                                        \
+                if (n >= off && n < off + dim) {                                                                    \
+                    uint64_t local_n = n - off;                                                                     \
+                    if (mo.has_bias && mo.bias_ptrs[seg] != 0ULL) {                                                 \
+                        acc += load_any_f32(reinterpret_cast<const uint8_t*>(mo.bias_ptrs[seg]), local_n, out_dt);  \
+                    }                                                                                               \
+                    store_float_elem(reinterpret_cast<uint8_t*>(mo.out_ptrs[seg]), local_n, out_dt, acc);           \
+                    break;                                                                                          \
+                }                                                                                                   \
+            }                                                                                                       \
+        }                                                                                                           \
+    }                                                                                                               \
+}
+
+DEFINE_QUANT_MMVQ_M1(q4_k, GGML_Q4_K, 256ULL)
+DEFINE_QUANT_MMVQ_M1(q6_k, GGML_Q6_K, 256ULL)
+DEFINE_QUANT_MMVQ_M1(q8_0, GGML_Q8_0, 32ULL)
+DEFINE_QUANT_MMVQ_M1(q4_0, GGML_Q4_0, 32ULL)
+DEFINE_QUANT_MMVQ_M1(q4_1, GGML_Q4_1, 32ULL)
+
 extern "C" __global__ void quant_dense_ggml_q8(
     const uint8_t* x, const uint8_t* w,
     const uint8_t* bias,
@@ -1412,7 +1744,8 @@ extern "C" __global__ void quant_dense_ggml_q8(
         } else if (spec.ggml_x_type == GGML_Q8_0 && spec.ggml_w_type == GGML_Q8_0) {
             uint32_t sub = lane & 7U;
             uint32_t blk_off = lane >> 3;
-            for (uint64_t blk = blk_off; blk < num_blocks; blk += 4ULL) {
+            #pragma unroll 2
+    for (uint64_t blk = blk_off; blk < num_blocks; blk += 4ULL) {
                 const uint8_t* x_blk = x_row + blk * 34ULL;
                 const uint8_t* w_blk = w_row + blk * 34ULL;
                 float dx = f16_to_f32(read_u16_le(x_blk));

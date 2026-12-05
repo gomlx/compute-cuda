@@ -357,6 +357,9 @@ func (e *Executable) execFuncInContextWithProf(
 		if _, skipped := cf.multiSliceSkipped[node.id]; skipped {
 			continue
 		}
+		if _, skipped := cf.layerNormSumSkipped[node.id]; skipped {
+			continue
+		}
 		if node.isCaptured {
 			nodeBufs[node.id] = capturedBufs[node.captureIdx]
 			owned[node.id] = false
@@ -657,8 +660,26 @@ func (e *Executable) execFuncInContextWithProf(
 			if rhsBuf == nil {
 				rhsBuf = outBuf
 			}
-			if actType, isFusedActMul := cf.fusedActMul[node.id]; isFusedActMul && lhsBuf.shape.EqualDimensions(rhsBuf.shape) {
-				err = e.execFusedActMulInContext(actType, lhsBuf, rhsBuf, outBuf, stream)
+			if actType, isFusedActMul := cf.fusedActMul[node.id]; isFusedActMul {
+				if lhsBuf.shape.EqualDimensions(rhsBuf.shape) {
+					err = e.execFusedActMulInContext(actType, lhsBuf, rhsBuf, outBuf, stream)
+				} else {
+					// Defensive fallback if unnamed dynamic axes broadcast at runtime: never drop activation.
+					actBuf, aErr := b.newExecBufferOnStreamInContextLocked(deviceNum, lhsBuf.shape, stream)
+					if aErr != nil {
+						err = aErr
+					} else {
+						actNode := &irNode{
+							opType: compute.OpTypeFusedActivation,
+							shape:  lhsBuf.shape,
+							data:   fusedActivationParams{Cfg: compute.ActivationConfig{Type: actType}},
+						}
+						if err = e.execFusedActivationInContext(actNode, lhsBuf, actBuf, stream); err == nil {
+							err = e.execBinaryInContext(node.opType, actBuf, rhsBuf, outBuf, stream)
+						}
+						_ = actBuf.finalizeOnStreamInContextLocked(stream)
+					}
+				}
 			} else {
 				err = e.execBinaryInContext(node.opType, lhsBuf, rhsBuf, outBuf, stream)
 			}
@@ -1615,18 +1636,33 @@ func (e *Executable) execFuncInContextWithProf(
 				return nil, sErr
 			}
 			lnParams := node.data.(fusedLayerNormParams)
-			var outBuf *Buffer
+			var outBuf, sumBuf *Buffer
 			if lnParams.ResidualMode != layerNormResidualNone {
 				resIdx := len(node.inputs) - 1
 				outBuf = tryReuseInputLocked(step, outShape, node.inputs[0], node.inputs[resIdx])
-				inBufs[0] = nodeBufs[node.inputs[0].id]
-				inBufs[resIdx] = nodeBufs[node.inputs[resIdx].id]
-				if outBuf != nil {
-					if inBufs[0] == nil {
-						inBufs[0] = outBuf
-					}
-					if inBufs[resIdx] == nil {
-						inBufs[resIdx] = outBuf
+				if nodeBufs[node.inputs[0].id] == nil {
+					inBufs[0] = outBuf
+				} else {
+					inBufs[0] = nodeBufs[node.inputs[0].id]
+				}
+				if nodeBufs[node.inputs[resIdx].id] == nil {
+					inBufs[resIdx] = outBuf
+				} else {
+					inBufs[resIdx] = nodeBufs[node.inputs[resIdx].id]
+				}
+				if lnParams.ResidualMode == layerNormResidualPreWriteSum {
+					sumBuf = tryReuseInputLocked(step, outShape, node.inputs[0], node.inputs[resIdx])
+					if sumBuf != nil {
+						if nodeBufs[node.inputs[0].id] == nil && inBufs[0] != outBuf {
+							inBufs[0] = sumBuf
+						} else if nodeBufs[node.inputs[0].id] != nil {
+							inBufs[0] = nodeBufs[node.inputs[0].id]
+						}
+						if nodeBufs[node.inputs[resIdx].id] == nil && inBufs[resIdx] != outBuf {
+							inBufs[resIdx] = sumBuf
+						} else if nodeBufs[node.inputs[resIdx].id] != nil {
+							inBufs[resIdx] = nodeBufs[node.inputs[resIdx].id]
+						}
 					}
 				}
 			} else {
@@ -1639,17 +1675,35 @@ func (e *Executable) execFuncInContextWithProf(
 			if outBuf == nil {
 				outBuf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 				if err != nil {
+					if sumBuf != nil {
+						_ = sumBuf.finalizeOnStreamInContextLocked(stream)
+					}
 					cleanupOnErr()
 					return nil, err
 				}
 			}
-			if err = e.execFusedLayerNormInContext(node, inBufs, outBuf, deviceNum, stream); err != nil {
+			if lnParams.ResidualMode == layerNormResidualPreWriteSum && sumBuf == nil {
+				sumBuf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				if err != nil {
+					_ = outBuf.finalizeOnStreamInContextLocked(stream)
+					cleanupOnErr()
+					return nil, err
+				}
+			}
+			if err = e.execFusedLayerNormInContext(node, inBufs, outBuf, sumBuf, deviceNum, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
+				if sumBuf != nil {
+					_ = sumBuf.finalizeOnStreamInContextLocked(stream)
+				}
 				cleanupOnErr()
 				return nil, err
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
+			if lnParams.ResidualMode == layerNormResidualPreWriteSum {
+				nodeBufs[lnParams.ResidualSumOutID] = sumBuf
+				owned[lnParams.ResidualSumOutID] = true
+			}
 
 		case node.opType == compute.OpTypeFusedLayerNormVJP:
 			outs, err := e.execFusedLayerNormVJPInContext(node, gatherInputs(node), deviceNum, stream)

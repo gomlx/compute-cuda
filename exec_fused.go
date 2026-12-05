@@ -126,6 +126,10 @@ func (e *Executable) execFusedActivationInContext(node *irNode, in, out *Buffer,
 		return err
 	}
 
+	if p.Cfg.Type == compute.ActivationSoftplus && p.Cfg.EffectiveBeta() != 1.0 {
+		return e.execFusedSoftplusInContext(in, out, p.Cfg.EffectiveBeta(), stream)
+	}
+
 	n := uint64(out.shape.Size())
 	var vecElems uint64
 	switch out.shape.DType {
@@ -158,6 +162,70 @@ func (e *Executable) execFusedActivationInContext(node *irNode, in, out *Buffer,
 	ka.PushUint64(uint64(outPtr))
 	ka.PushUint64(n)
 	ka.PushUint32(uint32(p.Cfg.Type))
+	grid := ptx.Grid1D(n, ptx.DefaultBlockSize)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
+func (e *Executable) execFusedSoftplusInContext(in, out *Buffer, beta float64, stream driver.Stream) error {
+	if out.shape.IsZeroSize() {
+		return nil
+	}
+	inPtr, err := in.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	outPtr, err := out.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	suffix, ok := ptx.DTypeSuffix(out.shape.DType)
+	if !ok {
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedActivation(Softplus) dtype %s", BackendName, out.shape.DType)
+	}
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+
+	n := uint64(out.shape.Size())
+	var vecElems uint64
+	switch out.shape.DType {
+	case dtypes.Float32:
+		vecElems = 4
+	case dtypes.Float16, dtypes.BFloat16:
+		vecElems = 8
+	}
+	if vecElems > 0 && n%vecElems == 0 && uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_softplus_vec_"+suffix)
+		if err != nil {
+			return err
+		}
+		nVecs := n / vecElems
+		ka.PushUint64(uint64(inPtr))
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(nVecs)
+		ka.PushFloat32(float32(beta))
+		ka.PushFloat32(float32(1.0 / beta))
+		grid := ptx.Grid1D(nVecs, ptx.DefaultBlockSize)
+		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
+
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_softplus_"+suffix)
+	if err != nil {
+		return err
+	}
+	ka.PushUint64(uint64(inPtr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(n)
+	if out.shape.DType == dtypes.Float64 {
+		ka.PushFloat64(beta)
+		ka.PushFloat64(1.0 / beta)
+	} else {
+		ka.PushFloat32(float32(beta))
+		ka.PushFloat32(float32(1.0 / beta))
+	}
 	grid := ptx.Grid1D(n, ptx.DefaultBlockSize)
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
@@ -281,6 +349,32 @@ func (e *Executable) execFusedActivationVJPInContext(node *irNode, inBufs []*Buf
 		ka.PushUint64(numRows)
 		ka.PushUint64(halfDim)
 		grid := ptx.Grid1D(uint64(dOutBuf.shape.Size()), ptx.DefaultBlockSize)
+		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
+
+	if p.Cfg.Type == compute.ActivationSoftplus && p.Cfg.EffectiveBeta() != 1.0 {
+		xPtr, err := xBuf.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_softplus_vjp_"+suffix)
+		if err != nil {
+			return err
+		}
+		n := uint64(out.shape.Size())
+		beta := p.Cfg.EffectiveBeta()
+		ka.PushUint64(uint64(xPtr))
+		ka.PushUint64(uint64(dOutPtr))
+		ka.PushUint64(uint64(dxPtr))
+		ka.PushUint64(n)
+		if out.shape.DType == dtypes.Float64 {
+			ka.PushFloat64(beta)
+		} else {
+			ka.PushFloat32(float32(beta))
+		}
+		grid := ptx.Grid1D(n, ptx.DefaultBlockSize)
 		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 		runtime.KeepAlive(ka)
 		return err
@@ -425,11 +519,14 @@ func layerNormMidAxes(dims []int, axes []int) (outer, normSize, inner uint64, ok
 	return outer, normSize, inner, inner > 1 && normSize > 0 && outer > 0
 }
 
-func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer, out *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) error {
+func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer, out, sumOut *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) error {
 	if out.shape.IsZeroSize() {
 		return nil
 	}
 	p := node.data.(fusedLayerNormParams)
+	if p.ResidualMode == layerNormResidualPreWriteSum && sumOut == nil {
+		return errors.Errorf("backend %q: FusedLayerNorm ResidualPreWriteSum requires non-nil sumOut", BackendName)
+	}
 	xBuf := inBufs[0]
 	var gammaBuf, betaBuf, resBuf *Buffer
 	idx := 1
@@ -452,8 +549,11 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	defer func() { e.freeTempsInContext(temps, stream) }()
 
 	isTrailing, perm, invPerm := layerNormAxisPlan(xBuf.shape.Rank(), p.Axes)
+	if !isTrailing && sumOut != nil {
+		return errors.Errorf("backend %q: FusedLayerNorm ResidualPreWriteSum requires trailing normalization axis", BackendName)
+	}
 	// Fast zero-transpose direct split-S FP32 kernel for contiguous middle axes (e.g., NHWC spatial axes=[1,2]).
-	if !isTrailing && !p.IsL2Norm && !p.HasOutputScale && (out.shape.DType == dtypes.Float32 || out.shape.DType == dtypes.Float16 || out.shape.DType == dtypes.BFloat16) {
+	if !isTrailing && !p.IsL2Norm && !p.HasOutputScale && p.ResidualMode <= layerNormResidualPost && (out.shape.DType == dtypes.Float32 || out.shape.DType == dtypes.Float16 || out.shape.DType == dtypes.BFloat16) {
 		if midOuter, midNorm, midInner, ok := layerNormMidAxes(xBuf.shape.Dimensions, p.Axes); ok {
 			inPtr, err := xBuf.devicePtrLocked()
 			if err != nil {
@@ -632,7 +732,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	if err != nil {
 		return err
 	}
-	var gammaPtr, betaPtr, resPtr driver.DevicePtr
+	var gammaPtr, betaPtr, resPtr, sumOutPtr driver.DevicePtr
 	var hasGamma, hasBeta uint32
 	if gammaBuf != nil {
 		gammaPtr, err = gammaBuf.devicePtrLocked()
@@ -650,6 +750,12 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	}
 	if workRes != nil {
 		resPtr, err = workRes.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+	}
+	if sumOut != nil {
+		sumOutPtr, err = sumOut.devicePtrLocked()
 		if err != nil {
 			return err
 		}
@@ -683,10 +789,11 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	aligned := uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 &&
 		(hasGamma != 1 || uint64(gammaPtr)%16 == 0) &&
 		(hasBeta == 0 || uint64(betaPtr)%16 == 0) &&
-		(p.ResidualMode == layerNormResidualNone || uint64(resPtr)%16 == 0)
+		(p.ResidualMode == layerNormResidualNone || uint64(resPtr)%16 == 0) &&
+		(sumOut == nil || uint64(sumOutPtr)%16 == 0)
 	if vecElems > 0 && aligned && normSize > 0 && normSize%vecElems == 0 {
 		nVecs := normSize / vecElems
-		if nVecs <= 512 {
+		if nVecs <= 1024 {
 			var kname string
 			var grid, block uint32
 			if nVecs <= 64 {
@@ -696,7 +803,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			} else {
 				kname = "fused_layernorm_block_" + suffix
 				grid = cappedGrid(outer)
-				// Pick smallest multiple of 32 threads covering nVecs (up to 256, max 2 vecs/thread).
+				// Pick smallest multiple of 32 threads covering nVecs (up to 256, max 4 vecs/thread).
 				bt := ((nVecs + 31) / 32) * 32
 				if bt > 256 {
 					bt = 256
@@ -714,6 +821,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			ka.PushUint64(uint64(betaPtr))
 			ka.PushUint64(uint64(resPtr))
 			ka.PushUint64(uint64(outPtr))
+			ka.PushUint64(uint64(sumOutPtr))
 			ka.PushUint64(outer)
 			ka.PushUint64(nVecs)
 			ka.PushFloat64(p.Epsilon)
@@ -753,6 +861,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	ka.PushUint64(uint64(betaPtr))
 	ka.PushUint64(uint64(resPtr))
 	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(uint64(sumOutPtr))
 	ka.PushUint64(outer)
 	ka.PushUint64(normSize)
 	ka.PushFloat64(p.Epsilon)
@@ -1369,6 +1478,15 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, out
 		return nil
 	}
 
+	customSoftplus := p.Options.Activation.Type == compute.ActivationSoftplus && p.Options.Activation.EffectiveBeta() != 1.0
+	if !p.HasBias && customSoftplus {
+		return e.execFusedSoftplusInContext(out, out, p.Options.Activation.EffectiveBeta(), stream)
+	}
+	epilogueAct := p.Options.Activation.Type
+	if customSoftplus {
+		epilogueAct = compute.ActivationNone
+	}
+
 	outPtr, err := out.devicePtrLocked()
 	if err != nil {
 		return err
@@ -1397,11 +1515,17 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, out
 	ka.PushUint64(uint64(M))
 	ka.PushUint64(uint64(N))
 	ka.PushUint32(hasBias)
-	ka.PushUint32(uint32(p.Options.Activation.Type))
+	ka.PushUint32(uint32(epilogueAct))
 	grid := ptx.Grid1D(uint64(M)*uint64(N), ptx.DefaultBlockSize)
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
-	return err
+	if err != nil {
+		return err
+	}
+	if customSoftplus {
+		return e.execFusedSoftplusInContext(out, out, p.Options.Activation.EffectiveBeta(), stream)
+	}
+	return nil
 }
 
 func (e *Executable) execFusedDenseVJPInContext(node *irNode, inBufs []*Buffer, deviceNum compute.DeviceNum, stream driver.Stream, forkSched *graphForkScheduler) ([]*Buffer, error) {
@@ -1834,6 +1958,31 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 	if !ok {
 		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedScaledDotProductAttention dtype %s", BackendName, outDT)
 	}
+
+	totalRows := batchSize * numHeads * seqLen
+
+	// Fast Split-KV FlashDecoding path for low-row autoregressive decode (seqLen <= 4, headDim <= 256):
+	// splits kvLen across up to 32 CTAs per head to saturate SMs, skips masked-out KV chunks early,
+	// and keeps Q and O 100% register-resident with zero inner-loop barriers.
+	if seqLen <= 4 && totalRows <= 64 && kvLen >= 64 && headDim > 0 && headDim <= 256 &&
+		(outDT == dtypes.Float32 || outDT == dtypes.Float16 || outDT == dtypes.BFloat16) {
+		numSMs := uint64(max(1, e.backend.devCtx.Info().MultiprocessorCount))
+		numSplits := (numSMs*2 + totalRows - 1) / totalRows
+		maxByKV := kvLen / 32
+		if numSplits > maxByKV {
+			numSplits = maxByKV
+		}
+		if numSplits > 32 {
+			numSplits = 32
+		}
+		if numSplits >= 2 {
+			return e.execFusedSDPASplitKVInContext(
+				suffix, qPtr, kPtr, vPtr, maskPtr, biasPtr, qLenPtr, kvLenPtr, outPtr,
+				totalRows, numSplits, headDim, spec, deviceNum, stream,
+			)
+		}
+	}
+
 	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_sdpa_"+suffix)
 	if err != nil {
 		return err
@@ -1851,8 +2000,93 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 	ka.PushUint64(uint64(outPtr))
 	arena.PushValue(ka, spec)
 
-	totalRows := batchSize * numHeads * seqLen
 	err = e.backend.api.LaunchKernel(fn, cappedGrid(totalRows), 1, 1, ptx.SDPABlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
+func (e *Executable) execFusedSDPASplitKVInContext(
+	suffix string,
+	qPtr, kPtr, vPtr, maskPtr, biasPtr, qLenPtr, kvLenPtr, outPtr driver.DevicePtr,
+	totalRows, numSplits, headDim uint64,
+	spec ptx.SDPASpec,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
+	partOutBuf, err := e.backend.newExecBufferOnStreamInContextLocked(
+		deviceNum, shapes.Make(dtypes.Float32, int(totalRows*numSplits*headDim)), stream,
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = partOutBuf.finalizeOnStreamInContextLocked(stream) }()
+
+	partMaxBuf, err := e.backend.newExecBufferOnStreamInContextLocked(
+		deviceNum, shapes.Make(dtypes.Float32, int(totalRows*numSplits)), stream,
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = partMaxBuf.finalizeOnStreamInContextLocked(stream) }()
+
+	partSumBuf, err := e.backend.newExecBufferOnStreamInContextLocked(
+		deviceNum, shapes.Make(dtypes.Float32, int(totalRows*numSplits)), stream,
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = partSumBuf.finalizeOnStreamInContextLocked(stream) }()
+
+	partOutPtr, err := partOutBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	partMaxPtr, err := partMaxBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	partSumPtr, err := partSumBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+
+	fn1, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_sdpa_splitkv_stage1_"+suffix)
+	if err != nil {
+		return err
+	}
+	fn2, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_sdpa_splitkv_reduce_"+suffix)
+	if err != nil {
+		return err
+	}
+
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(qPtr))
+	ka.PushUint64(uint64(kPtr))
+	ka.PushUint64(uint64(vPtr))
+	ka.PushUint64(uint64(maskPtr))
+	ka.PushUint64(uint64(biasPtr))
+	ka.PushUint64(uint64(qLenPtr))
+	ka.PushUint64(uint64(kvLenPtr))
+	ka.PushUint64(uint64(partOutPtr))
+	ka.PushUint64(uint64(partMaxPtr))
+	ka.PushUint64(uint64(partSumPtr))
+	ka.PushUint32(uint32(numSplits))
+	arena.PushValue(ka, spec)
+	if err = e.backend.api.LaunchKernel(fn1, uint32(numSplits), uint32(totalRows), 1, ptx.SDPABlockSize, 1, 1, 0, stream, ka.ParamsPtr()); err != nil {
+		runtime.KeepAlive(ka)
+		return err
+	}
+	runtime.KeepAlive(ka)
+
+	ka.Reset()
+	ka.PushUint64(uint64(partOutPtr))
+	ka.PushUint64(uint64(partMaxPtr))
+	ka.PushUint64(uint64(partSumPtr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint32(uint32(numSplits))
+	arena.PushValue(ka, spec)
+	err = e.backend.api.LaunchKernel(fn2, uint32(totalRows), 1, 1, ptx.SDPABlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err
 }

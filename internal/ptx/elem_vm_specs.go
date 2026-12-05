@@ -216,6 +216,7 @@ const (
 	VMOpBitNot     uint8 = 33
 	VMOpBitCount   uint8 = 34
 	VMOpClz        uint8 = 35
+	VMOpSoftplus   uint8 = 36
 
 	VMOpAdd   uint8 = 40
 	VMOpSub   uint8 = 41

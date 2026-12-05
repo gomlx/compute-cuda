@@ -990,3 +990,80 @@ Added a dedicated, lazy-loaded `compute_80` PTX module (`ptx.ModuleQuantMMQ` / `
 - **Numerical Parity (`-bucket=0 -dynamic=false` vs `xla:cuda`, `-limit 5`, 50 passages):** Mean cosine distance **`1.9334e-04`** (`cos = 0.99981`, max `8.04e-04`).
 - **Unit & Compliance Tests:** All 11 `backendtest` `FusedLinearAttention` compliance tests, `TestFusedLinearAttentionAllDimsAndCUDAGraph`, `gomlx/ml/layers/attention/linear/...`, and `go-huggingface/models/transformer` (`TestQwen35*`) pass under both `CGO_ENABLED=0` and `-race`.
 
+---
+
+## Follow-Up 19: Text Generation Correctness Fixes & Autoregressive Decode Optimizations (`Qwen3.5-4B-GGUF:Q4_K_M`, RTX 5090) (`2026-12-05`)
+
+**Benchmark Command (11 Dolly examples, 10 warm, `1526` prompt tokens / `2527` generated tokens, RTX 5090 `sm_120`, 170 SMs):**
+```bash
+GOMLX_BACKEND=cuda go run github.com/gomlx/go-huggingface/examples/dolly/benchmark_generate/ \
+  -n=11 -model="ggml-org/Qwen3.5-4B-GGUF:Q4_K_M" -prompt_tokens=1024 -gen_tokens=512 -quiet \
+  -teacher_forced=./examples/dolly/benchmark_generate/saved/ollama-gpu-qwen3.5-4b-Q4_K_M.json
+```
+Saved Ollama GPU (`llama.cpp`) reference on the same GPU: `Prefill: 250.2ms (6258.94 tok/s)`, `Decode: 9.1s (278.76 tok/s)`, `Wall: 9.6s`.
+
+### 1. Root-Cause Analysis & Correctness Fixes (`0/2616 → 2119/2616` = `81.00%` Token Parity)
+
+Before this fix, the `"cuda"` backend produced `0/2616` matching tokens (emitting token `id=0` / `"!"` at every step due to `NaN` logits starting at DeltaNet layer 1). Two independent bugs combined to cause this:
+
+1. **Missing `ActivationSoftplus` & Unvalidated Activation Enum (`kernels/gomlx/{fused,quant,quant_mmq}.cu`, `ops_{fused,quant}.go`, `exec_{fused,quant}.go`, `internal/passes/fuse_act_mul.go`):**
+   - `compute` and `gomlx` added `ActivationSoftplus` (with optional `Beta`) and wired `Softplus(a + dt_bias)` into `linear.Builder`'s DeltaNet decay chain (`logDecay = -exp(A_log) * softplus(a + dt_bias)`).
+   - `compute-cuda` had no `ACT_SOFTPLUS` case in its CUDA kernels and did not validate `ActivationConfig.Type` in `ops_fused.go`/`ops_quant.go`, so `ActivationSoftplus` (`12`) silently fell through `default: return x`, turning negative `a + dt_bias` values into positive `logDecay` (`exp(g) → +Inf → NaN`).
+   - **Fix:** Implemented numerically stable `ACT_SOFTPLUS` (`12U`, `x > 0 ? x + log1p(exp(-x)) : log1p(exp(x))`) forward & VJP across `fused.cu`, `quant.cu`, and `quant_mmq.cu` (plus parameterized `fused_softplus[_vec|_vjp]_{f32,f64,f16,bf16}` for `Beta != 1.0`), and added `validateSupportedActivation` returning `compute.ErrNotImplemented` for any future unrecognized activation type.
+2. **Dynamic-Shape `ShapesMatchForBinaryFusion` Bug & Silent `fusedActMul` Drop (`internal/passes/passes.go`, `executable.go`):**
+   - Under `WithDynamicAxes([]string{"", "seq_len"})`, `Mul(negExpA [1, 1, 32], Softplus(Add(a [1, ?seq_len, 32], dt_bias [1, 1, 32])))` falsely matched `ShapesMatchForBinaryFusion`, which only rejected `da >= 0 && db >= 0 && da != db` (incorrectly pairing `DynamicDim (-1)` with static `1`).
+   - `FuseActMul` absorbed `Softplus` into `Mul` (`fusedActMul`), and at runtime `executable.go` saw `lhsBuf.shape ([1,15,32]) != rhsBuf.shape ([1,1,32])` and fell through to plain `execBinaryInContext(OpTypeMul)` — **silently dropping `Softplus`**.
+   - **Fix:** Tightened `ShapesMatchForBinaryFusion` to require `da == db` on every axis and matching non-empty dynamic axis names, and updated `executable.go`'s `fusedActMul` fallback to materialize `execFusedActivationInContext` into a temp buffer before `execBinaryInContext` so an activation can never be dropped.
+
+With both fixes applied, post-bugfix baseline parity reached **`2119/2616 (81.00%)`** (matching the `"go"` backend's `~78–81%`; Ollama uses a slightly different thinking prompt prefix of +4 tok/ex), with `Prefill: 220.3ms (6927.28 tok/s)` (already +10.7% faster than Ollama GPU) and `Decode: 14.3s (175.69 tok/s)`.
+
+### 2. Step-by-Step Decode Optimizations
+
+Ordered by highest reward and lowest complexity, verifying each step on `-n=11`:
+
+1. **Step 1 — Multi-Block Vectorized `ArgMinMax` (`kernels/gomlx/reduce.cu`, `exec_reduce.go`):**
+   - *Bottleneck:* `argminmax_f32` launched 1 block of 256 threads for `[1, 248320]` (`321 µs/tok` = 5.7% of decode).
+   - *Fix:* Added 2-stage split reduction `argminmax_split_stage1_{f32,f16,bf16,f64}` (128-bit `float4`/`uint4` loads + warp-shuffle block reduce, up to 128 splits/slice) and `argminmax_split_stage2_{f32,f64}` for contiguous `innerStride == 1 && axisDim >= 8192 && numSlices <= 64`, preserving NaN-wins and first-index tie-breaking.
+   - *Impact:* `ArgMinMax` dropped **`321 µs → 9.0 µs` (`35.7×` faster)**; decode **`175.69 → 185.73 tok/s` (`+5.7%`)**.
+2. **Step 2 — Split-KV FlashDecoding for `FusedScaledDotProductAttention` (`kernels/gomlx/fused.cu`, `exec_fused.go`):**
+   - *Bottleneck:* Decode SDPA (`B=1, H=16, KVH=4, S=1, KV=1536, D=256`) launched only `16` blocks on 170 SMs (91% idle), scanning 12 tiles of 128 KV entries sequentially with 14 `__syncthreads()` per tile and no early-skip for masked KV slots.
+   - *Fix:* Added 2-stage Split-KV FlashDecoding (`fused_sdpa_splitkv_stage1_{f32,f16,bf16}` + `fused_sdpa_splitkv_reduce_{f32,f16,bf16}`) for `seqLen <= 4 && totalRows <= 64 && kvLen >= 64 && headDim <= 256`: up to 32 KV splits/head (`grid = (totalRows, numSplits)`), `__syncthreads_or` early-skip on all-masked bool chunks, 100% register-resident `q_reg[8]`/`o_reg[8]`, zero inner-loop barriers, and online log-sum-exp combine.
+   - *Impact:* Decode **`185.73 → 230.04 tok/s` (`+23.9%`, `-1.04 ms/tok`)**.
+3. **Step 3 — Specialized Aligned `M=1` DP4A MMVQ & Direct `FusedMultiDense` (`kernels/gomlx/quant.cu`, `internal/ptx/quant_specs.go`, `exec_quant.go`, `exec_multidense.go`):**
+   - *Bottleneck:* `quant_dense_ggml_dp4a_q8_1` used byte-by-byte `read_u32_le`/`read_u16_le` loads, runtime format switch, and `FusedMultiDense` launched 32 extra `fused_split_multi` kernels/token.
+   - *Fix:* Made `BlockQ8_1` 8-byte aligned and added specialized `quant_mmvq_m1_{q4_k,q6_k,q8_0,q4_0,q4_1}` and direct multi-output `quant_mmvq_m1_multi_*` kernels (aligned 64-bit `uint2`/`int2` + aligned `uint32_t` scale unpack for `Q4_K`; branch-free 2-byte-aligned `uint16_t` loads for `Q8_0`/`Q4_0`/`Q6_K`; aligned `uint32_t` for `Q4_1`; `#pragma unroll 2` capping all variants at `<= 40` registers for 100% SM occupancy).
+   - *Cold-DRAM Micro-Benchmark (`bench_mmvq.go`, RTX 5090):* `lm_head` (`Q4_K`, 357.6 MB) `1,372 → 1,591 GB/s` (`260 → 224 µs`, `+16.0%`); `ffn_gate_up` (`Q4_K`) `1,287 → 1,463 GB/s` (`+13.7%`); `deltanet_in` (`Q8_0`) `1,430 → 1,506 GB/s`; `deltanet_out` (`Q8_0`) `1,225 → 1,336 GB/s`; `Q4_0` `1,498 GB/s`.
+   - *Impact:* Decode **`230.04 → 266.98 tok/s` (`+16.1%`, `-0.60 ms/tok`)**, tying Ollama GPU's `9.6s` total wall time.
+4. **Step 4 — `FusedLayerNorm` `nVecs <= 1024`, Dual-Output Pre-Norm `Add+RMSNorm`, Post-Norm SiLU Gate (`RMSNormGated`) & `VMOpSoftplus` (`kernels/gomlx/{fused.cu,elem_vm_core.cuh}`, `internal/ptx/elem_vm_specs.go`, `internal/passes/{passes,fuse_layernorm_residual,elem_vm_ops,fuse_elem_vm,fuse_elem_vm_reduce}.go`, `exec_fused.go`, `executable.go`, `builder.go`, `const_hoist.go`, `graph_arena.go`, `exec_cudagraph.go`, `exec_graph_fork.go`):**
+   - *Bottleneck:* `exec_fused.go` capped 1-pass `float4` `fused_layernorm_block_f32` at `nVecs <= 512` (`normSize <= 2048` in F32), sending all 65 `normSize = 2560` RMSNorms to the 3-pass scalar kernel; all 64 multi-consumer Pre-Norm residual `Add`s and 24 DeltaNet `RMSNormGated` (`FusedActMul(Silu)`) ran as separate kernels (**88 extra launches/tok**).
+   - *Fix:* Raised `layernorm_fwd_block_vec_impl` register cache to `reg[4][8]` (`nVecs <= 1024`, `normSize <= 4096` F32 / `<= 8192` F16/BF16); added `LayerNormResidualPreWriteSum` (fusing multi-consumer/output Pre-Norm `Add` into trailing-axis `FusedLayerNorm` with dual outputs `out` + `sum_out`, skipping the standalone `Add` node) and `LayerNormResidualPostSiLUGate` (fusing `Mul(Silu(z), RMSNorm(x))` directly into `FusedLayerNorm`); added `VMOpSoftplus` to `ElemVM` (fusing `Add(a, dt_bias) → Softplus → Mul(negExpA)` in dynamic prefill).
+   - *Impact:* `FusedLayerNorm` avg latency dropped `7.2 → 5.2 µs` and `-88` kernel launches/token were eliminated; Decode **`266.98 → 284.50 tok/s` (`+6.6%`, surpassing Ollama GPU's `278.76 tok/s`)** and Prefill improved **`215.2ms → 207.7ms` (`7090 → 7346 tok/s`)**.
+5. **Step 5 — 4-Warp-Per-Row (`quant_mmvq_m1_row4_*`) `M=1` MMVQ for Moderate-`N`, Large-`K` Projections (`kernels/gomlx/quant.cu`, `exec_quant.go`):**
+   - *Bottleneck:* `ffn_down` (`N=2560, K=9216`, 32 layers), `deltanet_out` (`N=2560, K=4096`, 24 layers), and `attn_o` (`N=2560, K=4096`, 8 layers) launched only `2560 / 4 = 640` CTAs on 170 SMs (`3.76` CTAs/SM = 31% occupancy + wave tail on critical dependency paths).
+   - *Fix:* Added `quant_mmvq_m1_row4_{q4_k,q6_k,q8_0,q4_0,q4_1}` (1 CTA of 4 warps = 128 threads per output row, 16-byte `__shared__ float s_warp[4]` reduction, `39–40` regs, zero VRAM scratch) dispatched when `N <= 4096 && K >= 2048` (`2560` CTAs = `15` CTAs/SM = 100% SM occupancy and 4× fewer serial K-loop iterations per warp).
+   - *Impact:* Decode **`280.73 → 293.37 tok/s` (`+4.5%`, `-153 µs/tok`)**, reaching **`+5.2%` faster decode** and **`+17.0%` faster prefill** than Ollama GPU!
+
+### 3. Discarded Experiments
+
+- **In-CTA shared-memory `x → BlockQ8_1` quantization (`mmvq_quant_x_to_smem`):** Tested eliminating the `quant_x_to_q8_1` launch by quantizing `x` into dynamic `__shared__` inside each MMVQ CTA. Hurt occupancy and caused redundant L2 reads at `K=4096`/`9216` (`ffn_down` dropped `1,097 → 550 GB/s`, `deltanet_out` `1,225 → 797 GB/s`) and was still slightly slower at `K=2560` (`deltanet_in` `270 µs` vs `264 µs` pre-quantized). Discarded.
+- **Dual-row `mmvq_dot_pair` fused GLU MMVQ (`quant_mmvq_m1_gated_q4_k`):** Tested reading `w_gate` and `w_up` rows together in one warp to skip `fused_glu_act`. Regressed `FusedGatedDense` by `+22%` (`92.5 → 114.5 ms`) because `w_gate[n]` and `w_up[n]` are `13.25 MB` apart (thrashing DRAM row buffers / L2 prefetchers while doubling register pressure and halving CTA count). Kept merged `quant_mmvq_m1_*` + `fused_glu_act`.
+- **Branched `addr & 2` 4-lanes/block `Q8_0` MMVQ:** Caused 50/50 warp divergence between odd and even 34-byte `Q8_0` blocks (`deltanet_out` `1,225 → 1,186 GB/s`); replaced with branch-free 8-lanes/block `2 × uint16_t` loads (`1,336 GB/s`).
+- **Unbounded compiler loop unrolling on `Q8_0` MMVQ:** Removing `extern __shared__` let `nvcc` unroll `Q8_0` to `48` registers (dropping occupancy from 12 → 10 blocks/SM and regressing `deltanet_out` `1,336 → 1,252 GB/s`, decode `-4 tok/s`); explicit `#pragma unroll 2` locked all MMVQ kernels to `<= 40` registers.
+- **Excluding `ActivationSoftplus` from `FuseActMul` in static `S=1` decode:** Although it fused `Add(a, dt_bias) → Softplus → Mul(negExpA)` into 1 `ElemVM` kernel for `[1, 1, 32]`, the 536-byte `ElemVMProgram` argument + interpreter loop was `~1 tok/s` slower on 32-element tensors than `Add` + `FusedActMul(Softplus)` (`276.4` vs `277.3 tok/s`). Kept `FuseActMul` enabled for static `[1, 1, 32]` while keeping `VMOpSoftplus` in `ElemVM` for dynamic prefill (`214.7 → 208.5 ms`).
+
+### 4. Summary Progression (`Qwen3.5-4B-GGUF:Q4_K_M`, `-n=11`, RTX 5090)
+
+| Step | Prefill | Decode | Total Wall | Parity (`matched/2616`) |
+|---|---:|---:|---:|---:|
+| Initial (broken `Softplus` + dynamic `FuseActMul`) | — | — | — | `0/2616` (`0.00%`) |
+| Post-Bugfix Baseline | `220.3 ms` (`6927 tok/s`) | `14.3 s` (`175.69 tok/s`) | `14.5 s` | `2119/2616` (`81.00%`) |
+| + Step 1: Multi-block vectorized `ArgMinMax` | `216.8 ms` (`7038 tok/s`) | `13.6 s` (`185.73 tok/s`, `+5.7%`) | `13.8 s` | `2119/2616` (`81.00%`) |
+| + Step 2: Split-KV FlashDecoding SDPA | `216.7 ms` (`7043 tok/s`) | `10.9 s` (`230.04 tok/s`, `+23.9%`) | `11.1 s` | `2116/2616` (`80.89%`) |
+| + Step 3: Specialized `M=1` DP4A MMVQ + Direct Multi | `215.2 ms` (`7090 tok/s`) | `9.4 s` (`266.98 tok/s`, `+16.1%`) | `9.6 s` | `2123/2616` (`81.15%`) |
+| + Step 4: `FusedLayerNorm` (`<=4096` 1-pass + PreWriteSum + SiLUGate) + `VMOpSoftplus` | `207.7 ms` (`7346 tok/s`) | `8.8–9.0 s` (`280.7–284.5 tok/s`) | `9.1–9.2 s` | `2119/2616` (`81.00%`) |
+| **+ Step 5: 4-warp/row `quant_mmvq_m1_row4_*` (+ `Q6_K`)** | **`208.5 ms` (`7320.17 tok/s`)** | **`8.6 s` (`293.37 tok/s`, `+67.0%`)** | **`8.8 s`** | **`2121/2616` (`81.08%`)** |
+| *Reference: Ollama GPU (`llama.cpp` saved)* | *`250.2 ms` (`6258.94 tok/s`)* | *`9.1 s` (`278.76 tok/s`)* | *`9.6 s`* | *reference* |
+
+*(Unit tests in `decode_opt_test.go` and `quant_opt_test.go` cover `ActivationSoftplus` forward/VJP, dynamic broadcast `FuseActMul` regression, multi-block `ArgMinMax`, Split-KV FlashDecoding SDPA, `LayerNormResidualPreWriteSum` / `LayerNormResidualPostSiLUGate` up to `normSize=4096`, and all 5 `M=1` GGML MMVQ formats (`Q4_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q4_1`) across 1-warp, 4-warp `row4`, and direct multi-output variants under both `CGO_ENABLED=0` and `-race`.)*
+
+

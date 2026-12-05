@@ -242,6 +242,9 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		if _, skipped := cf.multiSliceSkipped[step]; skipped {
 			continue
 		}
+		if _, skipped := cf.layerNormSumSkipped[step]; skipped {
+			continue
+		}
 		switch node.opType {
 		case compute.OpTypeParameter, compute.OpTypeConstant, compute.OpTypeBitcast,
 			compute.OpTypeIdentity, compute.OpTypeReshape, compute.OpTypeDynamicReshape,
@@ -337,6 +340,12 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 				sumOut += b
 			}
 			live += sumOut - nodeBytes[step]
+		} else if node.opType == compute.OpTypeFusedLayerNorm {
+			if p, ok := node.data.(fusedLayerNormParams); ok && p.ResidualMode == layerNormResidualPreWriteSum {
+				sb := resolveBytes(cf.nodes[p.ResidualSumOutID].shape)
+				nodeBytes[p.ResidualSumOutID] = sb
+				live += sb
+			}
 		} else if node.opType == compute.OpTypeFusedQuantizedDense && len(node.inputs) >= 2 {
 			// BF16/FP32 dequantized weight scratch [N, K] + Split-K partial buffer (up to 32 MiB) + x aux.
 			wShape := node.inputs[1].shape

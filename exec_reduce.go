@@ -238,13 +238,82 @@ func (e *Executable) execArgMinMaxInContext(node *irNode, in, out *Buffer, strea
 		return err
 	}
 
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleReduce, "argminmax_"+suffix)
-	if err != nil {
-		return err
-	}
 	var isMin uint32
 	if p.isMin {
 		isMin = 1
+	}
+
+	// Two-stage multi-block vectorized ArgMinMax for large contiguous trailing-axis float
+	// reductions (e.g., LLM greedy sampling over vocab_size = 32K–256K), saturating all SMs
+	// instead of scanning the entire vocabulary with a single 256-thread block.
+	inDT := in.shape.DType
+	if innerStride == 1 && axisDim >= 8192 && numSlices <= 64 &&
+		(inDT == dtypes.Float32 || inDT == dtypes.Float16 || inDT == dtypes.BFloat16 || inDT == dtypes.Float64) {
+		numSplits := min(uint64(128), (axisDim+2047)/2048)
+		partDT := dtypes.Float32
+		stage2Suffix := "f32"
+		if inDT == dtypes.Float64 {
+			partDT = dtypes.Float64
+			stage2Suffix = "f64"
+		}
+		partCount := int(numSlices * numSplits)
+		partValBuf, err := e.backend.newExecBufferOnStreamInContextLocked(out.deviceNum, shapes.Make(partDT, partCount), stream)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = partValBuf.finalizeOnStreamInContextLocked(stream) }()
+		partIdxBuf, err := e.backend.newExecBufferOnStreamInContextLocked(out.deviceNum, shapes.Make(dtypes.Uint64, partCount), stream)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = partIdxBuf.finalizeOnStreamInContextLocked(stream) }()
+
+		partValPtr, err := partValBuf.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+		partIdxPtr, err := partIdxBuf.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+		fn1, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleReduce, "argminmax_split_stage1_"+suffix)
+		if err != nil {
+			return err
+		}
+		fn2, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleReduce, "argminmax_split_stage2_"+stage2Suffix)
+		if err != nil {
+			return err
+		}
+		ka := arena.GetKernelArgs()
+		defer arena.PutKernelArgs(ka)
+		ka.PushUint64(uint64(inPtr))
+		ka.PushUint64(uint64(partValPtr))
+		ka.PushUint64(uint64(partIdxPtr))
+		ka.PushUint64(axisDim)
+		ka.PushUint64(numSplits)
+		ka.PushUint32(isMin)
+		if err = e.backend.api.LaunchKernel(fn1, uint32(numSplits), uint32(numSlices), 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr()); err != nil {
+			runtime.KeepAlive(ka)
+			return err
+		}
+		runtime.KeepAlive(ka)
+
+		ka.Reset()
+		ka.PushUint64(uint64(partValPtr))
+		ka.PushUint64(uint64(partIdxPtr))
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(numSplits)
+		ka.PushUint64(axisDim)
+		ka.PushUint32(isMin)
+		ka.PushUint32(outDT)
+		err = e.backend.api.LaunchKernel(fn2, uint32(numSlices), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
+
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleReduce, "argminmax_"+suffix)
+	if err != nil {
+		return err
 	}
 
 	ka := arena.GetKernelArgs()

@@ -80,6 +80,7 @@ enum ElemVMOp : uint8_t {
     VM_OP_BIT_NOT      = 33, // ~x                  (int/uint domains)
     VM_OP_BIT_COUNT    = 34, // popcount(x)         (int/uint domains)
     VM_OP_CLZ          = 35, // clz(x)              (int/uint domains)
+    VM_OP_SOFTPLUS     = 36, // log(1 + exp(x))     (float domains, beta=1)
 
     // Binary arithmetic ops: r[dst] = f(r[src0], r[src1])
     VM_OP_ADD          = 40,
@@ -309,6 +310,11 @@ __device__ __forceinline__ float elem_vm_exec_f32(
                 r[dst] = x / (1.0f + expf(-x));
                 break;
             }
+            case VM_OP_SOFTPLUS: {
+                float x = r[src0];
+                r[dst] = (x > 0.0f) ? (x + log1pf(expf(-x))) : log1pf(expf(x));
+                break;
+            }
             case VM_OP_FLOOR:       r[dst] = floorf(r[src0]); break;
             case VM_OP_CEIL:        r[dst] = ceilf(r[src0]); break;
             case VM_OP_ROUND:       r[dst] = roundf(r[src0]); break;
@@ -447,6 +453,11 @@ __device__ __forceinline__ double elem_vm_exec_f64(
             case VM_OP_SILU: {
                 double x = r[src0];
                 r[dst] = x / (1.0 + exp(-x));
+                break;
+            }
+            case VM_OP_SOFTPLUS: {
+                double x = r[src0];
+                r[dst] = (x > 0.0) ? (x + log1p(exp(-x))) : log1p(exp(x));
                 break;
             }
             case VM_OP_FLOOR:       r[dst] = floor(r[src0]); break;
@@ -958,6 +969,16 @@ __device__ __forceinline__ ElemVMVec<float, 4> elem_vm_exec_f32_vec4(
                 r[dst] = o;
                 break;
             }
+            case VM_OP_SOFTPLUS: {
+                ElemVMVec<float, 4> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float x = a.v[k];
+                    o.v[k] = (x > 0.0f) ? (x + log1pf(expf(-x))) : log1pf(expf(x));
+                }
+                r[dst] = o;
+                break;
+            }
             case VM_OP_FLOOR: {
                 ElemVMVec<float, 4> a = r[src0], o;
                 #pragma unroll
@@ -1358,6 +1379,16 @@ __device__ __forceinline__ ElemVMVec<double, 2> elem_vm_exec_f64_vec2(
                 for (int k = 0; k < 2; ++k) {
                     double x = a.v[k];
                     o.v[k] = x / (1.0 + exp(-x));
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_SOFTPLUS: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    double x = a.v[k];
+                    o.v[k] = (x > 0.0) ? (x + log1p(exp(-x))) : log1p(exp(x));
                 }
                 r[dst] = o;
                 break;

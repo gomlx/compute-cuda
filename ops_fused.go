@@ -67,6 +67,27 @@ type fusedRoPEParams struct {
 	inverse     bool
 }
 
+func validateSupportedActivation(opName string, cfg compute.ActivationConfig) error {
+	switch cfg.Type {
+	case compute.ActivationNone,
+		compute.ActivationRelu,
+		compute.ActivationSigmoid,
+		compute.ActivationHardSigmoid,
+		compute.ActivationLeakyRelu,
+		compute.ActivationSelu,
+		compute.ActivationSilu,
+		compute.ActivationHardSwish,
+		compute.ActivationTanh,
+		compute.ActivationGelu,
+		compute.ActivationGeluApproximate,
+		compute.ActivationSwiGLU,
+		compute.ActivationSoftplus:
+		return nil
+	default:
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: %s unsupported activation %s", BackendName, opName, cfg.Type)
+	}
+}
+
 // FusedActivation applies the configured activation function (including SwiGLU).
 func (f *Function) FusedActivation(x compute.Value, cfg compute.ActivationConfig) (compute.Value, error) {
 	if err := f.checkWritable("FusedActivation"); err != nil {
@@ -81,6 +102,9 @@ func (f *Function) FusedActivation(x compute.Value, cfg compute.ActivationConfig
 	}
 	outShape, err := shapeinference.FusedActivation(xn.shape, cfg)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateSupportedActivation("FusedActivation", cfg); err != nil {
 		return nil, err
 	}
 	return f.addNode(&irNode{
@@ -122,6 +146,9 @@ func (f *Function) FusedActivationVJP(y, x, dOutput compute.Value, cfg compute.A
 	}
 	outShape, err := shapeinference.FusedActivationVJP(yShape, xShape, dOutNode.shape, cfg)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateSupportedActivation("FusedActivationVJP", cfg); err != nil {
 		return nil, err
 	}
 	inputs := make([]*irNode, 0, 3)
@@ -393,6 +420,9 @@ func (f *Function) FusedDense(x, weight, bias compute.Value, options compute.Den
 	if err != nil {
 		return nil, err
 	}
+	if err := validateSupportedActivation("FusedDense", options.Activation); err != nil {
+		return nil, err
+	}
 	return f.addNode(&irNode{
 		opType: compute.OpTypeFusedDense,
 		shape:  outShape,
@@ -442,6 +472,9 @@ func (f *Function) FusedDenseVJP(x, weight, bias, y, dOutput compute.Value, opti
 
 	dxShape, dWShape, dBShape, err := shapeinference.FusedDenseVJP(xn.shape, wn.shape, biasShape, yn.shape, dOutNode.shape, options)
 	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := validateSupportedActivation("FusedDenseVJP", options.Activation); err != nil {
 		return nil, nil, nil, err
 	}
 	outShapes := []shapes.Shape{dxShape, dWShape}
