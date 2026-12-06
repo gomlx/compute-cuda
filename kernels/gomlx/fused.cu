@@ -1120,8 +1120,7 @@ extern "C" __global__ void fused_layernorm_bf16(
 // Fast 128-bit vectorized register-cached LayerNorm / RMSNorm kernels.
 // Mode: 0 = f32 (float4, 4 elems/vec), 1 = f16 (uint4, 8 elems/vec), 2 = bf16 (uint4, 8 elems/vec).
 template <int Mode>
-__device__ __forceinline__ void ln_load_vec(const uint4* ptr, uint64_t idx, float vals[8]) {
-    uint4 raw = ptr[idx];
+__device__ __forceinline__ void ln_unpack_vec(uint4 raw, float vals[8]) {
     if constexpr (Mode == 0) {
         const float4* f = reinterpret_cast<const float4*>(&raw);
         vals[0] = f->x; vals[1] = f->y; vals[2] = f->z; vals[3] = f->w;
@@ -1130,6 +1129,11 @@ __device__ __forceinline__ void ln_load_vec(const uint4* ptr, uint64_t idx, floa
     } else {
         unpack_bf16x8(raw, vals);
     }
+}
+
+template <int Mode>
+__device__ __forceinline__ void ln_load_vec(const uint4* ptr, uint64_t idx, float vals[8]) {
+    ln_unpack_vec<Mode>(ptr[idx], vals);
 }
 
 template <int Mode>
@@ -2669,14 +2673,16 @@ __device__ void sdpa_splitkv_reduce_impl(
         float m = (static_cast<uint32_t>(tid) < num_splits) ? part_max[p_base + tid] : -INFINITY;
         float s = (static_cast<uint32_t>(tid) < num_splits) ? part_sum[p_base + tid] : 0.0f;
         float g_max = m;
+        #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             float om = __shfl_xor_sync(0xFFFFFFFFU, g_max, off);
             if (om > g_max || isnan(om)) g_max = om;
         }
         float sc = (static_cast<uint32_t>(tid) < num_splits && m != -INFINITY && g_max != -INFINITY)
-            ? expf(m - g_max) : 0.0f;
+            ? __expf(m - g_max) : 0.0f;
         float contrib = sc * s;
         float g_sum = contrib;
+        #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             g_sum += __shfl_xor_sync(0xFFFFFFFFU, g_sum, off);
         }
@@ -2753,6 +2759,386 @@ extern "C" __global__ void fused_sdpa_splitkv_reduce_bf16(
 ) {
     sdpa_splitkv_reduce_impl<uint16_t, false, true>(part_out, part_max, part_sum, out, num_splits, spec);
 }
+
+// GQA-grouped, 128-bit vectorized Split-KV FlashDecoding stage 1:
+// - 1 CTA of 256 threads (8 warps) per (batch, kv_head, g_tile of <= 4 Q heads, seq_pos, kv_split)
+//   so K and V are loaded ONCE and shared across up to 4 query heads in registers (4x less KV
+//   bandwidth for GQA) with high warp occupancy to hide DRAM latency.
+// - 128-bit uint4/float4 loads with concurrent K+V prefetching:
+//   - SubLanes=16 (16 sub-warps/CTA -> 16 KV tokens in parallel) for head_dim <= 128 (F16/BF16)
+//     or <= 64 (F32); pairs of sub-warps merge in-warp via shuffle, then all 4 heads reduce in
+//     parallel in shared memory with a single barrier.
+//   - SubLanes=32 (8 warps/CTA -> 8 KV tokens in parallel) for head_dim <= 256 (F16/BF16) or <= 128 (F32).
+// - Bank-conflict-free transposed shared Q cache smem.q[4][VEC][SubLanes].
+// - Single __expf per KV token and 1-FMA online softmax update.
+// Mode: 0 = f32 (VEC=4), 1 = f16 (VEC=8), 2 = bf16 (VEC=8).
+template <int Mode, int SubLanes>
+__device__ void sdpa_splitkv_gqa_vec_impl(
+    const uint4* __restrict__ q_vec,
+    const uint4* __restrict__ k_vec,
+    const uint4* __restrict__ v_vec,
+    const uint8_t* __restrict__ mask_raw,
+    const int32_t* __restrict__ q_lens,
+    const int32_t* __restrict__ kv_lens,
+    float* __restrict__ part_out,
+    float* __restrict__ part_max,
+    float* __restrict__ part_sum,
+    uint32_t num_splits,
+    SDPASpec spec
+) {
+    constexpr int BLOCK_SIZE = 256;
+    constexpr int VEC = (Mode == 0) ? 4 : 8;
+    constexpr int NUM_SUB = BLOCK_SIZE / SubLanes;
+    constexpr int NUM_WARPS = BLOCK_SIZE / 32;
+    constexpr int MAX_D = SubLanes * VEC;
+    constexpr int WOUT_HEADS = (SubLanes == 16) ? 4 : 1;
+
+    const uint32_t split = blockIdx.x;
+    const uint64_t grp_idx = blockIdx.y;
+    const uint64_t group_size = spec.num_heads / spec.num_kv_heads;
+    const uint64_t g_tiles = (group_size + 3ULL) >> 2;
+    const uint64_t total_groups = spec.batch_size * spec.num_kv_heads * g_tiles * spec.seq_len;
+    if (split >= num_splits || grp_idx >= total_groups) return;
+
+    const uint64_t q_pos = grp_idx % spec.seq_len;
+    const uint64_t tmp1 = grp_idx / spec.seq_len;
+    const uint64_t g_tile = tmp1 % g_tiles;
+    const uint64_t tmp2 = tmp1 / g_tiles;
+    const uint64_t kv_h = tmp2 % spec.num_kv_heads;
+    const uint64_t b = tmp2 / spec.num_kv_heads;
+    const uint64_t h_base = kv_h * group_size + g_tile * 4ULL;
+    const uint64_t h_end = (kv_h + 1ULL) * group_size;
+    const uint32_t g_cnt = static_cast<uint32_t>((h_base + 4ULL <= h_end) ? 4ULL : (h_end - h_base));
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int sub_id = tid / SubLanes;
+    const int sub_in_warp = (tid >> 4) & 1;
+    const int sub_lane = tid & (SubLanes - 1);
+    const uint32_t sub_mask = (SubLanes == 32) ? 0xFFFFFFFFU : (sub_in_warp ? 0xFFFF0000U : 0x0000FFFFU);
+
+    bool padded_q = false;
+    uint64_t kv_limit = spec.kv_len;
+    if (spec.has_seqlens) {
+        int32_t ql = q_lens[b];
+        int32_t kvl = kv_lens[b];
+        if (ql <= 0 || q_pos >= static_cast<uint64_t>(ql)) padded_q = true;
+        if (kvl <= 0) kv_limit = 0;
+        else if (static_cast<uint64_t>(kvl) < kv_limit) kv_limit = static_cast<uint64_t>(kvl);
+    }
+    if (spec.causal && (q_pos + 1ULL) < kv_limit) {
+        kv_limit = q_pos + 1ULL;
+    }
+
+    uint64_t chunk = (kv_limit + static_cast<uint64_t>(num_splits) - 1ULL) / static_cast<uint64_t>(num_splits);
+    if (chunk > 0ULL && chunk < static_cast<uint64_t>(NUM_SUB)) {
+        chunk = static_cast<uint64_t>(NUM_SUB);
+    }
+    const uint64_t start = static_cast<uint64_t>(split) * chunk;
+    uint64_t end = start + chunk;
+    if (end > kv_limit) end = kv_limit;
+
+    if (padded_q || start >= end) {
+        if (static_cast<uint32_t>(tid) < g_cnt) {
+            const uint64_t row = (b * spec.num_heads + h_base + static_cast<uint64_t>(tid)) * spec.seq_len + q_pos;
+            const uint64_t part_idx = row * static_cast<uint64_t>(num_splits) + static_cast<uint64_t>(split);
+            part_max[part_idx] = -INFINITY;
+            part_sum[part_idx] = 0.0f;
+        }
+        return;
+    }
+
+    const uint64_t mask_row_base = b * spec.mask_batch_stride + q_pos * spec.mask_seq_stride;
+    if (spec.mask_mode == 1U) {
+        int local_valid = 0;
+        for (uint64_t kp = start + static_cast<uint64_t>(tid); kp < end; kp += static_cast<uint64_t>(BLOCK_SIZE)) {
+            if (mask_raw[mask_row_base + kp * spec.mask_kv_stride] != 0) {
+                local_valid = 1;
+                break;
+            }
+        }
+        if (!__syncthreads_or(local_valid)) {
+            if (static_cast<uint32_t>(tid) < g_cnt) {
+                const uint64_t row = (b * spec.num_heads + h_base + static_cast<uint64_t>(tid)) * spec.seq_len + q_pos;
+                const uint64_t part_idx = row * static_cast<uint64_t>(num_splits) + static_cast<uint64_t>(split);
+                part_max[part_idx] = -INFINITY;
+                part_sum[part_idx] = 0.0f;
+            }
+            return;
+        }
+    }
+
+    const uint64_t head_dim = spec.head_dim;
+    const uint64_t n_vecs = head_dim / static_cast<uint64_t>(VEC);
+    const float scale = static_cast<float>(spec.scale);
+
+    // Collaboratively load Q[0..g_cnt-1] into bank-conflict-free transposed shared memory.
+    // Reuse the same shared memory buffer for the post-loop warp reduction.
+    __shared__ union {
+        float q[4][VEC][SubLanes];
+        float wout[WOUT_HEADS * NUM_WARPS * MAX_D];
+    } smem;
+    if (sub_id < static_cast<int>(g_cnt) && static_cast<uint64_t>(sub_lane) < n_vecs) {
+        const uint64_t q_base = b * spec.q_batch_stride + (h_base + static_cast<uint64_t>(sub_id)) * spec.q_head_stride + q_pos * spec.q_seq_stride;
+        float qv[8];
+        ln_load_vec<Mode>(q_vec, q_base / static_cast<uint64_t>(VEC) + static_cast<uint64_t>(sub_lane), qv);
+        #pragma unroll
+        for (int j = 0; j < VEC; ++j) {
+            smem.q[sub_id][j][sub_lane] = qv[j];
+        }
+    }
+    __syncthreads();
+
+    float o_reg[4][VEC];
+    float w_max[4];
+    float w_sum[4];
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        w_max[g] = -INFINITY;
+        w_sum[g] = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < VEC; ++j) {
+            o_reg[g][j] = 0.0f;
+        }
+    }
+
+    const uint64_t kv_base_vec = (b * spec.kv_batch_stride + kv_h * spec.kv_head_stride) / static_cast<uint64_t>(VEC);
+    const uint64_t kv_seq_stride_vec = spec.kv_seq_stride / static_cast<uint64_t>(VEC);
+    const bool lane_active = (static_cast<uint64_t>(sub_lane) < n_vecs);
+
+    for (uint64_t k_pos = start + static_cast<uint64_t>(sub_id); k_pos < end; k_pos += static_cast<uint64_t>(NUM_SUB)) {
+        if (spec.mask_mode == 1U) {
+            if (mask_raw[mask_row_base + k_pos * spec.mask_kv_stride] == 0) {
+                continue;
+            }
+        }
+        const uint64_t kv_off_vec = kv_base_vec + k_pos * kv_seq_stride_vec;
+        uint4 k_raw = make_uint4(0, 0, 0, 0);
+        uint4 v_raw = make_uint4(0, 0, 0, 0);
+        if (lane_active) {
+            k_raw = k_vec[kv_off_vec + static_cast<uint64_t>(sub_lane)];
+            v_raw = v_vec[kv_off_vec + static_cast<uint64_t>(sub_lane)];
+        }
+        float kv[8];
+        if (lane_active) {
+            ln_unpack_vec<Mode>(k_raw, kv);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < VEC; ++j) kv[j] = 0.0f;
+        }
+
+        float dots[4];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            if (g >= static_cast<int>(g_cnt)) break;
+            float d = 0.0f;
+            if (lane_active) {
+                #pragma unroll
+                for (int j = 0; j < VEC; ++j) {
+                    d = __fmaf_rn(smem.q[g][j][sub_lane], kv[j], d);
+                }
+            }
+            #pragma unroll
+            for (int off = SubLanes >> 1; off > 0; off >>= 1) {
+                d += __shfl_xor_sync(sub_mask, d, off, SubLanes);
+            }
+            dots[g] = d;
+        }
+
+        if (lane_active) {
+            ln_unpack_vec<Mode>(v_raw, kv);
+        }
+
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            if (g >= static_cast<int>(g_cnt)) break;
+            float score = dots[g] * scale;
+            if (score == -INFINITY) continue;
+            if (score > w_max[g] || isnan(score)) {
+                float alpha = (w_max[g] == -INFINITY) ? 0.0f : __expf(w_max[g] - score);
+                w_sum[g] = w_sum[g] * alpha + 1.0f;
+                w_max[g] = score;
+                #pragma unroll
+                for (int j = 0; j < VEC; ++j) {
+                    o_reg[g][j] = __fmaf_rn(alpha, o_reg[g][j], kv[j]);
+                }
+            } else {
+                float p = __expf(score - w_max[g]);
+                w_sum[g] += p;
+                #pragma unroll
+                for (int j = 0; j < VEC; ++j) {
+                    o_reg[g][j] = __fmaf_rn(p, kv[j], o_reg[g][j]);
+                }
+            }
+        }
+    }
+
+    __shared__ float s_wmax[WOUT_HEADS][NUM_WARPS];
+    __shared__ float s_wsum[WOUT_HEADS][NUM_WARPS];
+    __syncthreads();
+
+    if constexpr (SubLanes == 16) {
+        // Merge the 2 sub-warps inside each 32-lane warp in registers, then write all g_cnt heads
+        // to smem.wout and reduce all heads in parallel after a single __syncthreads().
+        const uint64_t base_d = static_cast<uint64_t>(sub_lane) * static_cast<uint64_t>(VEC);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            if (g >= static_cast<int>(g_cnt)) break;
+            float m_other = __shfl_xor_sync(0xFFFFFFFFU, w_max[g], 16);
+            float s_other = __shfl_xor_sync(0xFFFFFFFFU, w_sum[g], 16);
+            float m_new = (m_other > w_max[g] || isnan(m_other)) ? m_other : w_max[g];
+            float sc_self  = (w_max[g] == -INFINITY || m_new == -INFINITY) ? 0.0f : __expf(w_max[g] - m_new);
+            float sc_other = (m_other == -INFINITY  || m_new == -INFINITY) ? 0.0f : __expf(m_other - m_new);
+            if (sub_in_warp == 0 && sub_lane == 0) {
+                s_wmax[g][warp_id] = m_new;
+                s_wsum[g][warp_id] = w_sum[g] * sc_self + s_other * sc_other;
+            }
+            const int wout_off = (g * NUM_WARPS + warp_id) * MAX_D + static_cast<int>(base_d);
+            #pragma unroll
+            for (int j = 0; j < VEC; ++j) {
+                float o_other = __shfl_xor_sync(0xFFFFFFFFU, o_reg[g][j], 16);
+                if (sub_in_warp == 0 && lane_active) {
+                    float o_m = 0.0f;
+                    if (sc_self != 0.0f || isnan(sc_self)) o_m = __fmaf_rn(o_reg[g][j], sc_self, o_m);
+                    if (sc_other != 0.0f || isnan(sc_other)) o_m = __fmaf_rn(o_other, sc_other, o_m);
+                    smem.wout[wout_off + j] = o_m;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Partition the 256 threads into 4 groups of 64 threads, one group per head g in [0..3].
+        const int g = tid >> 6;
+        const int g_tid = tid & 63;
+        if (g < static_cast<int>(g_cnt)) {
+            const uint64_t row = (b * spec.num_heads + h_base + static_cast<uint64_t>(g)) * spec.seq_len + q_pos;
+            const uint64_t part_idx = row * static_cast<uint64_t>(num_splits) + static_cast<uint64_t>(split);
+
+            float g_max = s_wmax[g][0];
+            #pragma unroll
+            for (int w = 1; w < NUM_WARPS; ++w) {
+                float m = s_wmax[g][w];
+                if (m > g_max || isnan(m)) g_max = m;
+            }
+
+            if (g_max == -INFINITY) {
+                if (g_tid == 0) {
+                    part_max[part_idx] = -INFINITY;
+                    part_sum[part_idx] = 0.0f;
+                }
+            } else {
+                float scales[NUM_WARPS];
+                float g_sum = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < NUM_WARPS; ++w) {
+                    if (s_wmax[g][w] == -INFINITY) {
+                        scales[w] = 0.0f;
+                    } else {
+                        scales[w] = __expf(s_wmax[g][w] - g_max);
+                        g_sum += s_wsum[g][w] * scales[w];
+                    }
+                }
+                if (g_tid == 0) {
+                    part_max[part_idx] = g_max;
+                    part_sum[part_idx] = g_sum;
+                }
+                float* out_dst = part_out + part_idx * head_dim;
+                const float* wout_g = smem.wout + g * NUM_WARPS * MAX_D;
+                for (uint64_t d = static_cast<uint64_t>(g_tid); d < head_dim; d += 64ULL) {
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < NUM_WARPS; ++w) {
+                        if (scales[w] != 0.0f || isnan(scales[w])) {
+                            acc += wout_g[w * MAX_D + d] * scales[w];
+                        }
+                    }
+                    out_dst[d] = acc;
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            if (g >= static_cast<int>(g_cnt)) break;
+            if (sub_lane == 0) {
+                s_wmax[0][warp_id] = w_max[g];
+                s_wsum[0][warp_id] = w_sum[g];
+            }
+            if (lane_active) {
+                const uint64_t base_d = static_cast<uint64_t>(sub_lane) * static_cast<uint64_t>(VEC);
+                #pragma unroll
+                for (int j = 0; j < VEC; ++j) {
+                    smem.wout[warp_id * MAX_D + base_d + j] = o_reg[g][j];
+                }
+            }
+            __syncthreads();
+
+            const uint64_t row = (b * spec.num_heads + h_base + static_cast<uint64_t>(g)) * spec.seq_len + q_pos;
+            const uint64_t part_idx = row * static_cast<uint64_t>(num_splits) + static_cast<uint64_t>(split);
+
+            float g_max = s_wmax[0][0];
+            #pragma unroll
+            for (int w = 1; w < NUM_WARPS; ++w) {
+                float m = s_wmax[0][w];
+                if (m > g_max || isnan(m)) g_max = m;
+            }
+
+            if (g_max == -INFINITY) {
+                if (tid == 0) {
+                    part_max[part_idx] = -INFINITY;
+                    part_sum[part_idx] = 0.0f;
+                }
+            } else {
+                float scales[NUM_WARPS];
+                float g_sum = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < NUM_WARPS; ++w) {
+                    if (s_wmax[0][w] == -INFINITY) {
+                        scales[w] = 0.0f;
+                    } else {
+                        scales[w] = __expf(s_wmax[0][w] - g_max);
+                        g_sum += s_wsum[0][w] * scales[w];
+                    }
+                }
+                if (tid == 0) {
+                    part_max[part_idx] = g_max;
+                    part_sum[part_idx] = g_sum;
+                }
+                float* out_dst = part_out + part_idx * head_dim;
+                for (uint64_t d = static_cast<uint64_t>(tid); d < head_dim; d += static_cast<uint64_t>(BLOCK_SIZE)) {
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < NUM_WARPS; ++w) {
+                        if (scales[w] != 0.0f || isnan(scales[w])) {
+                            acc += smem.wout[w * MAX_D + d] * scales[w];
+                        }
+                    }
+                    out_dst[d] = acc;
+                }
+            }
+            if (g + 1 < static_cast<int>(g_cnt)) __syncthreads();
+        }
+    }
+}
+
+#define DEFINE_SDPA_SPLITKV_GQA_VEC(NAME, MODE, SUBLANES)                                           \
+extern "C" __global__ __launch_bounds__(256, 2) void fused_sdpa_splitkv_gqa_##NAME(                 \
+    const uint4* q_vec, const uint4* k_vec, const uint4* v_vec,                                     \
+    const uint8_t* mask_raw, const int32_t* q_lens, const int32_t* kv_lens,                         \
+    float* part_out, float* part_max, float* part_sum,                                              \
+    uint32_t num_splits, SDPASpec spec                                                              \
+) {                                                                                                 \
+    sdpa_splitkv_gqa_vec_impl<MODE, SUBLANES>(                                                      \
+        q_vec, k_vec, v_vec, mask_raw, q_lens, kv_lens,                                             \
+        part_out, part_max, part_sum, num_splits, spec);                                            \
+}
+
+DEFINE_SDPA_SPLITKV_GQA_VEC(vec16_f32,  0, 16)
+DEFINE_SDPA_SPLITKV_GQA_VEC(vec16_f16,  1, 16)
+DEFINE_SDPA_SPLITKV_GQA_VEC(vec16_bf16, 2, 16)
+DEFINE_SDPA_SPLITKV_GQA_VEC(vec32_f32,  0, 32)
+DEFINE_SDPA_SPLITKV_GQA_VEC(vec32_f16,  1, 32)
+DEFINE_SDPA_SPLITKV_GQA_VEC(vec32_bf16, 2, 32)
 
 // Fast coalesced [B, S, H, D] <-> [B, H, S, D] layout transpose (1 thread per element).
 // dir == 0: BSHD -> BHSD; dir == 1: BHSD -> BSHD.

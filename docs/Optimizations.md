@@ -1119,5 +1119,53 @@ Idle-GPU ONNX Runtime CUDA 1.31.1 reference (`ort-gpu-qwen3-4b-int4.json`, 10 wa
 
 *(Unit tests `TestQuantLinear4BitM1`, `TestQuantLinear4BitM1MultiAndSelfSilu`, and `BenchmarkQuantLinear4BitM1` in `quant_mmq_test.go` verify `Uint4`/`Int4`, `Float16`/`BFloat16`/`Float32` activations and scales, all zero-point modes, bias/activations, zero-copy `Bitcast` folding, zero `mergedWeights` allocation, `FuseActMul` self-gated SiLU collapsing, and `M=1`/`M=8` CUDA Graph capture/replay under both `CGO_ENABLED=0` and `-race`.)*
 
+---
+
+## Follow-Up 21: GQA-Grouped, 128-Bit Vectorized Split-KV FlashDecoding (`264.95 → 288.32 tok/s`, KV Slope `1.09 → 0.19 µs/kv_tok`)
+
+Per-example decode profiling on `KnightsAnalytics/qwen3-4B-int4` (`-n=11 -prompt_tokens=1024 -gen_tokens=512`, RTX 5090) against ORT CUDA 1.31.1 revealed a sharp linear scaling gap with active KV cache length (`avg_kv = prompt + gen/2`):
+- **Post-FU20 GoMLX CUDA:** `3.37 ms + 1.09 µs × avg_kv` (`ex=8` `avg_kv=153`: `3.53 ms` vs ORT `3.05 ms`; `ex=10` `avg_kv=696`: `4.13 ms` vs ORT `3.10 ms`, `+1.03 ms`).
+- **ORT CUDA 1.31.1:** `3.04 ms + 0.08 µs × avg_kv`.
+- **Root cause (`GOMLX_OP_PROFILE=50`):** `fused_sdpa_splitkv_stage1_f16` launched 1 CTA per query head (loading K and V `4×` redundantly for GQA `H=32, KVH=8`) using scalar element-by-element loads (`load_norm_val`) with `expf()` and 3 separate scratch allocations per call (`22.6 µs/layer` = `0.81 ms/tok` at `kv_len ~ 470`).
+
+### 1. Kernel & Host Changes (`kernels/gomlx/fused.cu`, `internal/ptx/gen_fused.ptx`, `exec_fused.go`, `decode_opt_test.go`)
+
+1. **GQA-Grouped, 128-Bit Vectorized Split-KV Stage 1 (`fused_sdpa_splitkv_gqa_{vec16,vec32}_{f32,f16,bf16}`):**
+   - **GQA tile sharing (`≤ 4` query heads per CTA):** 1 CTA of 256 threads (8 warps, `__launch_bounds__(256, 2)`) per `(batch, kv_head, g_tile, seq_pos, kv_split)` loads K and V **once** and updates up to 4 query heads simultaneously (`4×` less KV DRAM traffic for `GQA=4`), handling arbitrary `group_size` via `g_tiles = ceil(group_size / 4)` and `g_cnt = min(4, remaining)`.
+   - **128-bit `uint4`/`float4` loads + concurrent K/V prefetching:** Extracted `ln_unpack_vec<Mode>` so each sub-warp issues both `k_vec[...]` and `v_vec[...]` 128-bit global loads before the 4 Q·K dot products + sub-warp `__shfl_xor_sync` reductions, overlapping `V`'s DRAM latency with K-dot compute.
+   - **Sub-warp geometry (`vec16` vs `vec32`):**
+     - `SubLanes=16` (`16` sub-warps/CTA → 16 KV tokens in parallel) for `head_dim <= 128` (`F16`/`BF16`) or `<= 64` (`F32`); pairs of 16-lane sub-warps merge in registers via `__shfl_xor_sync(..., 16)` and all `≤ 4` heads reduce in parallel across 4×64 thread groups in `16.6 KB` shared memory after a single `__syncthreads()`.
+     - `SubLanes=32` (`8` warps/CTA) for `head_dim <= 256` (`F16`/`BF16`) or `<= 128` (`F32`) in `8.2 KB` shared memory.
+   - **Zero spills & fast math:** Unrolling the epilogue `g ∈ [0..3]` kept `o_reg[4][VEC]`, `w_max[4]`, `w_sum[4]` 100% register-resident (**`0` bytes stack frame, `0` spills** across all 6 kernels; `92` regs for `vec16_f16/bf16`, `70` regs for `vec16_f32`, `95` regs for `vec32_f16/bf16`, `71` regs for `vec32_f32`), reused shared memory via a `union` (`smem.q` / `smem.wout`), switched `expf` → `__expf` in both stage 1 and `sdpa_splitkv_reduce_impl`, and clamped `chunk >= NUM_SUB` so short `kv_limit` steps dynamically exit unused splits early (and stage 2 skips their `part_out` loads via `sc != 0.0f`).
+2. **Single Merged Split-KV Scratch Allocation (`allocSDPASplitKVScratchInContext` in `exec_fused.go`):**
+   - Packed `partOut`, `partMax`, and `partSum` into a single 256-byte-aligned scratch buffer (cutting 6 alloc/free calls to 2 per SDPA op) and dispatched `fused_sdpa_splitkv_gqa_{vec16,vec32}_{f32,f16,bf16}` for `seqLen <= 4, totalRows <= 64, kvLen >= 64, headDim <= 256`, 16-byte aligned pointers, no bias, and `MaskMode == 0 || (MaskMode == 1 && MaskHeadStride == 0)`.
+
+### 2. Cold-DRAM Micro-Benchmark Tuning (`BenchmarkSDPASplitKVGQA/ColdDRAM`, 36 Distinct KV Buffers = 226 MB, RTX 5090)
+
+| Variant (`F16, H=32, KVH=8, D=128, kvCap=1536`) | `kv=150` | `kv=470` | `kv=700` | `kv=1024` | `kv=1536` | `kv=1536` BW |
+|---|---:|---:|---:|---:|---:|---:|
+| `128` thr, `32` splits, sequential K→V load | `7.82 µs` | `9.33 µs` | `11.72 µs` | `13.55 µs` | `16.73 µs` | `376 GB/s` |
+| `128` thr, `32` splits, + concurrent K+V prefetch | `7.70 µs` | `8.99 µs` | `10.81 µs` | `12.31 µs` | `14.86 µs` | `423 GB/s` |
+| `256` thr, `32` splits, + K+V prefetch, unclamped `chunk` | `8.62 µs` | `8.95 µs` | `10.73 µs` | `11.48 µs` | `13.03 µs` | `483 GB/s` |
+| `256` thr, `21` splits (1 CTA/SM) *(discarded)* | `7.70 µs` | `9.02 µs` | `10.91 µs` | `12.60 µs` | `14.02 µs` | `449 GB/s` |
+| `256` thr, `42` splits + `s_scales[64]` *(discarded)* | `8.43 µs` | `9.28 µs` | `11.62 µs` | `12.56 µs` | `14.28 µs` | `441 GB/s` |
+| **`256` thr, `32` splits + K+V prefetch + `chunk >= NUM_SUB` (kept)** | **`8.14 µs`** | **`8.99 µs`** | **`10.77 µs`** | **`11.54 µs`** | **`13.13 µs`** | **`479 GB/s`** |
+
+- *Discarded:* Raising `numSplits` to `42` (2 CTAs/SM with `s_scales[64]`) expanded `part_out` (`512 → 672 KB`) and stage-2 loop overhead (`42` vs `32`), regressing all lengths (`14.28 vs 13.13 µs` at `kv=1536`); dropping to `21` splits (`1` CTA/SM) under-saturated DRAM latency at `kv >= 1024` (`14.02 vs 13.13 µs`).
+
+### 3. End-to-End Impact (`KnightsAnalytics/qwen3-4B-int4`, `-n=11 -prompt_tokens=1024 -gen_tokens=512`, RTX 5090)
+
+| Metric (10 warm examples, 1,511 prompt / 4,010 gen tok) | Post-FU20 | Post-FU21 (GQA Vec Split-KV) | ORT CUDA 1.31.1 |
+|---|---:|---:|---:|
+| Prefill | `523.2 ms` (`2887.8 tok/s`) | **`523.4 ms` (`2887.1 tok/s`)** | `6.7 s` (`227.1 tok/s`) |
+| Decode | `15.1 s` (`264.95 tok/s`, `3.77 ms/tok`) | **`13.9 s` (`288.32 tok/s`, `3.47 ms/tok`, `+8.8%`)** | `12.3 s` (`325.02 tok/s`, `3.08 ms/tok`) |
+| Total Wall | `15.6 s` | **`14.4 s` (`32%` faster than ORT)** | `19.0 s` |
+| Decode KV-Length Fit | `3.37 ms + 1.09 µs/kv_tok` | **`3.39 ms + 0.19 µs/kv_tok` (`5.7×` lower slope)** | `3.04 ms + 0.08 µs/kv_tok` |
+| `ex=10` (`avg_kv=696`) Decode | `4.13 ms/tok` (`+1.03 ms` vs ORT) | **`3.52 ms/tok` (`+0.42 ms` vs ORT, `-0.61 ms/tok`)** | `3.10 ms/tok` |
+| Parity vs ORT | `4466/4522` (`98.76%`) | **`4468/4522` (`98.81%`, `2/11` exact)** | reference |
+
+*(Unit tests `TestSDPASplitKVGQAVec` covering `BHSD`/`BSHD`, `Float16`/`BFloat16`/`Float32`, `vec16`/`vec32`, partial-lane `D=80`, GQA group sizes `1/2/4/6/8`, `QuerySeqLen`/`KeyValueSeqLen` including zero/padded/mixed batch lengths, bool masks, causal, and CUDA Graph capture/replay, plus `BenchmarkSDPASplitKVGQA` in `decode_opt_test.go`, all pass under `CGO_ENABLED=0` and `-race`.)*
+
+
 
 
