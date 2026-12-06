@@ -1203,6 +1203,50 @@ After Follow-Up 21 eliminated the SDPA KV-length scaling gap (`1.09 → 0.19 µs
 
 *(Unit test `TestFuseAttentionQKVPrep` in `decode_opt_test.go` verifies Qwen3-style `F16 BHSD` `S=1`/`S=5` donated & non-donated KV caches with out-of-range `pos` clamping, Llama-style `F32 BSHD` no-norm `S=4`, Qwen3.5/Gemma-style `BF16` partial RoPE `D=256, halfD=32` with `F32` `cos`/`sin` and `GammaOffset=1.0`, and 2-layer shared `cos`/`sin` non-interference; `sizeof(QKVPrepSpec) == 216` is checked in `internal/ptx/ptx_test.go`; all pass under `CGO_ENABLED=0` and `-race`.)*
 
+---
+
+## Follow-Up 23: High-Bandwidth `group_size=32` 4-Bit `QuantLinear` `M=1` Kernels (`306.60 → 419.19 tok/s`, `+29%` Faster Decode & `1.88×` Faster End-to-End vs ORT CUDA)
+
+After Follow-Up 22, `FusedQuantizedDense` accounted for **`71.6%`** of total GPU time on `KnightsAnalytics/qwen3-4B-int4`. Adding a 36-layer cold-DRAM microbenchmark (`BenchmarkQuantLinear4BitM1ColdDRAM`, streaming all 2.26 GB of layer weights out of L2 cache) exposed why the 4 per-layer projections were lagging `lm_head` (`1,473 GB/s`):
+- `linear_4bit_dot_row` ran a generic per-iteration inner loop with `switch (spec.ws_dt)`, `if (block_wz)`, `if (eff_zp != 0.0f)`, `if (block_ws)`, runtime shifts `blk >> shift`, 32-bit (`uint32_t`) weight loads (`4` bytes/lane), 8 `I2F` conversions + 7 `FADD`s (`sx`) per 8 nibbles, and `61` registers on `multi` (`8` CTAs/SM → wave-2 tail on `QKV_multi`'s `1,536` CTAs) while `row4` launched `2,560` CTAs on `o_proj`/`down_proj` (`1.50` waves on 170 SMs).
+
+### 1. Kernel & Dispatch Optimizations (`kernels/gomlx/quant.cu`, `internal/ptx/gen_quant.ptx`, `exec_quant.go`, `quant_mmq_test.go`)
+
+1. **Zero-Branch `group_size=32`, `Float16`-Scale Fast Path (`linear_4bit_dot_row_g32_f16s` + `dot8_q4_h2magic_f32`):**
+   - **64-bit coalesced `uint2` weight loads:** `2` lanes per 32-element block load `8` bytes = `16` packed 4-bit weights (`256 B/warp`, `512` elements/warp/iteration — exact divisor of `K = 2560, 4096, 9728`), halving weight load instructions, `w_scale` loads, and loop iterations.
+   - **IEEE FP16 `0x64006400` magic nibble unpack with folded integer zero-point & FP32 accumulation:** Maps each 4-bit nibble pair `(n_i, n_{i+4})` via `((q4 >> shift) & 0x000F000F) | 0x64006400` → `__hsub2(..., __float2half2_rn(1024.0f + zp))` → `__half22float2` → 4-way ILP FP32 FMA (`__fmaf_rn`), eliminating all 8 `I2F` instructions, all 7 `sx` `FADD`s, and every inner-loop branch/switch while preserving 100% FP32 accumulation (zero FP16 overflow risk) and keeping packed 4-bit weights unchanged in VRAM.
+2. **2-Warp/Row (`row2`) & Low-Register Multi-Output Specialized Kernels (`__launch_bounds__(128, 6)`):**
+   - Added `quant_linear_4bit_m1_g32_f16s_{f16,bf16,f32}` (`55` regs, `0` spills), `quant_linear_4bit_m1_row2_g32_f16s_{f16,bf16,f32}` (`2` warps/row, `2` rows/CTA with CTA-uniform loop for arbitrary odd/even `N`, `56` regs, `0` spills — launching `1,280` CTAs for `N = 2560` to fit in 1 single wave on RTX 5090), and `quant_linear_4bit_m1_multi_g32_f16s_{f16,bf16,f32}` (`54` regs vs `61`, `0` spills, eliminating the local `QuantLinear4BitM1Spec` copy and using a tight `if/else if` segment resolver).
+   - Dispatched automatically in `exec_quant.go` whenever `wsMode == 2 && wsBlkShift == 0 && wsDT == Float16 && (wzMode == 0 || (wzMode == 1 && wzDT in {Int8, Uint8}))` and 8-byte aligned `wPtr` (`row2` for `N <= 4096 && K >= 1024`, `1-warp` for larger `N`, `multi_g32_f16s` for sibling groups).
+
+### 2. Cold-DRAM Micro-Benchmark (`BenchmarkQuantLinear4BitM1ColdDRAM`, RTX 5090 = 1,792 GB/s Peak)
+
+| Qwen3-4B Shape (36-layer cold DRAM) | Pre-FU23 | `#pragma unroll 1` *(discarded)* | **`#pragma unroll 2` (kept)** | Speedup |
+|---|---:|---:|---:|---:|
+| `QKV_multi` `(4096+1024+1024)×2560` | `14.43 µs` (`613 GB/s`) | `9.09 µs` (`973 GB/s`) | **`8.18 µs` (`1,081 GB/s`)** | **`1.76×`** |
+| `o_proj` `2560×4096` | `8.80 µs` (`670 GB/s`) | `5.82 µs` (`1,013 GB/s`) | **`5.88 µs` (`1,003 GB/s`)** | **`1.50×`** |
+| `gate_up_multi` `(9728+9728)×2560` | `27.85 µs` (`1,006 GB/s`) | `19.69 µs` (`1,423 GB/s`) | **`19.23 µs` (`1,457 GB/s`)** | **`1.45×`** |
+| `down_proj` `2560×9728` | `17.47 µs` (`802 GB/s`) | `11.37 µs` (`1,232 GB/s`) | **`11.08 µs` (`1,264 GB/s`)** | **`1.58×`** |
+| `lm_head` `151936×2560` | `148.6 µs` (`1,473 GB/s`) | `136.3 µs` (`1,605 GB/s`) | **`136.1 µs` (`1,607 GB/s`, `89.7%` peak)** | **`1.09×`** |
+| **36-layer GEMV Sum (`2.26 GB`)** | **`2.617 ms` (`864 GB/s`)** | `1.797 ms` (`1,259 GB/s`) | **`1.733 ms` (`1,305 GB/s`, `-0.884 ms/tok`)** | **`1.51×`** |
+
+- *Discarded:* `#pragma unroll 1` lowered register count from `54–56 → 42–47`, but regressed `QKV_multi` (`1,081 → 973 GB/s`), `gate_up_multi` (`1,457 → 1,423 GB/s`), and `down_proj` (`1,264 → 1,232 GB/s`) because keeping 2 `uint2` loads (`16 B/thread`) in flight via `#pragma unroll 2` hid DRAM latency better than the extra occupancy.
+
+### 3. End-to-End Progression (`KnightsAnalytics/qwen3-4B-int4`, `-n=11 -prompt_tokens=1024 -gen_tokens=512`, RTX 5090)
+
+| Stage (10 warm examples, 1,511 prompt / 4,010 gen tok) | Prefill | Decode | Total Wall | Decode KV-Length Fit | Parity vs ORT |
+|---|---:|---:|---:|---:|---:|
+| Baseline (`quant_dense_linear_nf4_float` `M=1`) | `536 ms` (`2819 tok/s`) | `144.7 s` (`27.71 tok/s`) | `145.2 s` | — | — |
+| Follow-Up 20 (Packed 4-bit `M=1` + Multi + GQA dedup) | `523.2 ms` (`2888 tok/s`) | `15.1 s` (`264.95 tok/s`, `3.77 ms/tok`) | `15.6 s` | `3.37 ms + 1.09 µs/kv_tok` | `4466/4522` (`98.76%`) |
+| Follow-Up 21 (GQA Vec Split-KV FlashDecoding) | `523.4 ms` (`2887 tok/s`) | `13.9 s` (`288.32 tok/s`, `3.47 ms/tok`) | `14.4 s` | `3.39 ms + 0.19 µs/kv_tok` | `4468/4522` (`98.81%`) |
+| Follow-Up 22 (6-in-1 `FuseAttentionQKVPrep`) | `523.9 ms` (`2884 tok/s`) | `13.0 s` (`306.60 tok/s`, `3.26 ms/tok`) | `13.6 s` | `3.19 ms + 0.17 µs/kv_tok` | `4465/4522` (`98.74%`) |
+| **Follow-Up 23 (`g32_f16s` `uint2` + `h2magic` + `row2`)** | **`523.0 ms` (`2889 tok/s`)** | **`9.5 s` (`419.19 tok/s`, `2.38 ms/tok`)** | **`10.1 s`** | **`2.31 ms + 0.18 µs/kv_tok`** | **`4466/4522` (`98.76%`)** |
+| *Reference: ORT CUDA 1.31.1 (`ort-gpu-qwen3-4b-int4.json`)* | *`6.7 s` (`227.1 tok/s`)* | *`12.3 s` (`325.02 tok/s`, `3.08 ms/tok`)* | *`19.0 s`* | *`3.04 ms + 0.08 µs/kv_tok`* | *reference* |
+
+- **vs ORT CUDA 1.31.1:** **`12.7×`** faster prefill, **`+29.0%`** faster decode (`1.27×–1.31×` faster on every single example), and **`1.88×`** faster end-to-end (`10.1s` vs `19.0s`), with packed 4-bit weights preserved in VRAM.
+- *(Verified with `TestQuantLinear4BitM1` including odd-`N` `row2` `N=255`/`129` and large-`N` `1-warp` `N=4097`, `TestQuantLinear4BitM1MultiAndSelfSilu`, and `BenchmarkQuantLinear4BitM1ColdDRAM` under both `CGO_ENABLED=0` and `-race`.)*
+
+
 
 
 

@@ -663,6 +663,9 @@ func TestQuantLinear4BitM1(t *testing.T) {
 		{name: "Int4_f16_grp32_noZP_row4", wDT: dtypes.Int4, xDT: dtypes.Float16, sDT: dtypes.Float16, K: 1024, N: 64, groupK: 32, zpMode: "none", siblings: 2},
 		{name: "Int4_bf16_perRow_rowZP", wDT: dtypes.Int4, xDT: dtypes.BFloat16, sDT: dtypes.Float32, K: 256, N: 64, groupK: 0, zpMode: "row"},
 		{name: "Int4_f32_perTensor_scalarZP", wDT: dtypes.Int4, xDT: dtypes.Float32, sDT: dtypes.Float32, K: 256, N: 48, groupK: -1, zpMode: "scalar"},
+		{name: "Uint4_f16_grp32_oddN255_row2", wDT: dtypes.Uint4, xDT: dtypes.Float16, sDT: dtypes.Float16, K: 1024, N: 255, groupK: 32, zpMode: "scalar", withBias: true},
+		{name: "Uint4_f16_grp32_largeN4097_1warp", wDT: dtypes.Uint4, xDT: dtypes.Float16, sDT: dtypes.Float16, K: 512, N: 4097, groupK: 32, zpMode: "scalar"},
+		{name: "Uint4_bf16_grp32_f16scale_row2", wDT: dtypes.Uint4, xDT: dtypes.BFloat16, sDT: dtypes.Float16, K: 1024, N: 129, groupK: 32, zpMode: "scalar", act: compute.ActivationSilu},
 	}
 
 	for _, tc := range cases {
@@ -1270,5 +1273,154 @@ func BenchmarkQuantLinear4BitM1(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func BenchmarkQuantLinear4BitM1ColdDRAM(b *testing.B) {
+	bk := newInternalBackendOrSkip(b, "streams=1,graph=true")
+	defer bk.Finalize()
+
+	type coldCase struct {
+		name   string
+		K      int
+		Ns     []int // >1 triggers FusedMultiDense (quant_linear_4bit_m1_multi)
+		layers int
+	}
+	cases := []coldCase{
+		{"QKV_multi_4096_1024_1024x2560", 2560, []int{4096, 1024, 1024}, 36},
+		{"o_proj_2560x4096", 4096, []int{2560}, 36},
+		{"gate_up_multi_9728_9728x2560", 2560, []int{9728, 9728}, 24},
+		{"down_proj_2560x9728", 9728, []int{2560}, 36},
+		{"lm_head_151936x2560", 2560, []int{151936}, 2},
+	}
+
+	syncGPU := func() {
+		if err := bk.devCtx.WithContext(func() error { return bk.api.CtxSynchronize() }); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			bld := bk.Builder("cold_" + tc.name)
+			fn := bld.Main()
+			pxAll, err := fn.Parameter("x_all", shapes.Make(dtypes.Float16, tc.layers, tc.K), nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			czp, err := fn.Constant([]uint8{8})
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			var totalBytes int64
+			var scalars []compute.Value
+			for l := range tc.layers {
+				// Zero-copy axis-0 slice gives each layer a distinct input node ID (preventing
+				// cross-layer FuseSiblingDense grouping) with only 1 graph input parameter.
+				pxL, err := fn.Slice(pxAll, []int{l, 0}, []int{l + 1, tc.K}, []int{1, 1})
+				if err != nil {
+					b.Fatal(err)
+				}
+				for _, N := range tc.Ns {
+					wBytes := make([]uint8, (N*tc.K)/2)
+					cwRaw, err := fn.Constant(wBytes, len(wBytes))
+					if err != nil {
+						b.Fatal(err)
+					}
+					cwBit, err := fn.Bitcast(cwRaw, dtypes.Uint4)
+					if err != nil {
+						b.Fatal(err)
+					}
+					cw, err := fn.Reshape(cwBit, N, tc.K)
+					if err != nil {
+						b.Fatal(err)
+					}
+					sF64 := make([]float64, N*(tc.K/32))
+					for i := range sF64 {
+						sF64[i] = 0.01
+					}
+					cs, err := fn.Constant(floatSliceForDType(dtypes.Float16, sF64), N, tc.K/32)
+					if err != nil {
+						b.Fatal(err)
+					}
+					out, err := fn.FusedQuantizedDense(pxL, cw, nil, compute.FusedQuantizedDenseConfig{
+						WeightQuantization: &compute.Quantization{
+							Scheme:    compute.QuantLinear,
+							Scale:     cs,
+							ZeroPoint: czp,
+							BlockAxis: 1,
+							BlockSize: 32,
+						},
+						WeightLayout:    compute.DenseLayoutOutputsInput,
+						QuantizedMatmul: true,
+					})
+					if err != nil {
+						b.Fatal(err)
+					}
+					// Keep every output live via a zero-copy [1,1] slice concatenated once at the end,
+					// so Execute returns 1 small buffer instead of 108 buffers.
+					s0, err := fn.Slice(out, []int{0, 0}, []int{1, 1}, []int{1, 1})
+					if err != nil {
+						b.Fatal(err)
+					}
+					scalars = append(scalars, s0)
+					totalBytes += int64((N*tc.K)/2 + N*(tc.K/32)*2)
+				}
+			}
+			finalOut, err := fn.Concatenate(1, scalars...)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := fn.Return([]compute.Value{finalOut}, nil); err != nil {
+				b.Fatal(err)
+			}
+			execIface, err := bld.Compile()
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer execIface.Finalize()
+			exec := execIface.(*Executable)
+			if len(tc.Ns) > 1 && len(exec.mainFn.fusedMultiDense) != tc.layers {
+				b.Fatalf("expected %d fusedMultiDense groups, got %d", tc.layers, len(exec.mainFn.fusedMultiDense))
+			}
+
+			xF64 := make([]float64, tc.layers*tc.K)
+			for i := range xF64 {
+				xF64[i] = 0.01 * float64((i%13)-6)
+			}
+			ins := []compute.Buffer{mmqBufFromFloat64s(b, bk, dtypes.Float16, xF64, tc.layers, tc.K)}
+			defer ins[0].Finalize()
+
+			// Warm up CUDA Graph capture.
+			for range 3 {
+				outs, err := exec.Execute(ins, nil, 0)
+				if err != nil {
+					b.Fatal(err)
+				}
+				for _, o := range outs {
+					_ = o.Finalize()
+				}
+			}
+			syncGPU()
+
+			b.ResetTimer()
+			for range b.N {
+				outs, err := exec.Execute(ins, nil, 0)
+				if err != nil {
+					b.Fatal(err)
+				}
+				for _, o := range outs {
+					_ = o.Finalize()
+				}
+			}
+			syncGPU()
+			elapsed := b.Elapsed()
+			b.StopTimer()
+			perLayerUs := float64(elapsed.Nanoseconds()) / (float64(b.N) * float64(tc.layers) * 1000.0)
+			gbps := (float64(totalBytes) * float64(b.N)) / float64(elapsed.Nanoseconds())
+			b.ReportMetric(perLayerUs, "µs/layer")
+			b.ReportMetric(gbps, "GB/s")
+		})
 	}
 }

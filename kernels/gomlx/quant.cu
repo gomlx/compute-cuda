@@ -1844,6 +1844,70 @@ __device__ __forceinline__ float linear_4bit_dot_row(
     return warp_sum_f32(acc);
 }
 
+// Fast 4-bit nibble dot product using IEEE FP16 magic exponent (0x6400 -> 1024.0 + u)
+// so zero-point subtraction folds into a single __hsub2 (zero I2F, zero sx sum),
+// while accumulating in full FP32 (zero FP16 overflow risk).
+template <uint32_t XDT>
+__device__ __forceinline__ float dot8_q4_h2magic_f32(
+    uint32_t q4,
+    const uint8_t* __restrict__ x,
+    uint64_t k_base,
+    __half2 h2_bias
+) {
+    float xv[8];
+    load_x8_f32<XDT>(x, k_base, xv);
+    __half2 h04, h15, h26, h37;
+    uint32_t u04 = ( q4        & 0x000F000FU) | 0x64006400U;
+    uint32_t u15 = ((q4 >>  4) & 0x000F000FU) | 0x64006400U;
+    uint32_t u26 = ((q4 >>  8) & 0x000F000FU) | 0x64006400U;
+    uint32_t u37 = ((q4 >> 12) & 0x000F000FU) | 0x64006400U;
+    *reinterpret_cast<uint32_t*>(&h04) = u04;
+    *reinterpret_cast<uint32_t*>(&h15) = u15;
+    *reinterpret_cast<uint32_t*>(&h26) = u26;
+    *reinterpret_cast<uint32_t*>(&h37) = u37;
+    float2 f04 = __half22float2(__hsub2(h04, h2_bias));
+    float2 f15 = __half22float2(__hsub2(h15, h2_bias));
+    float2 f26 = __half22float2(__hsub2(h26, h2_bias));
+    float2 f37 = __half22float2(__hsub2(h37, h2_bias));
+    float d0 = __fmaf_rn(f04.x, xv[0], f04.y * xv[4]);
+    float d1 = __fmaf_rn(f15.x, xv[1], f15.y * xv[5]);
+    float d2 = __fmaf_rn(f26.x, xv[2], f26.y * xv[6]);
+    float d3 = __fmaf_rn(f37.x, xv[3], f37.y * xv[7]);
+    return (d0 + d1) + (d2 + d3);
+}
+
+// Specialized zero-branch inner loop for group_size=32, Float16 per-block scales, and
+// constant integer zero-point (wz_mode in {0, 1} with integer wz_dt).
+// Uses 64-bit coalesced uint2 weight loads (2 lanes per 32-element block, 512 elements/warp/iter).
+template <uint32_t XDT>
+__device__ __forceinline__ float linear_4bit_dot_row_g32_f16s(
+    const uint8_t* __restrict__ x,
+    const uint8_t* __restrict__ w_row,
+    const uint16_t* __restrict__ ws_row,
+    uint64_t num_sub,
+    uint32_t xor_mask,
+    __half2 h2_bias,
+    uint32_t lane,
+    uint32_t wid = 0U,
+    uint32_t row_warps = 1U
+) {
+    const uint32_t sub = lane & 1U;
+    const uint32_t blk_off = wid * 16U + (lane >> 1);
+    const uint64_t blk_stride = static_cast<uint64_t>(row_warps) * 16ULL;
+
+    float acc = 0.0f;
+    #pragma unroll 2
+    for (uint64_t blk = blk_off; blk < num_sub; blk += blk_stride) {
+        uint2 q8 = *reinterpret_cast<const uint2*>(w_row + (blk << 4) + (sub << 3));
+        float ws = f16_to_f32(ws_row[blk]);
+        uint64_t k_base = (blk << 5) + (sub << 4);
+        float d = dot8_q4_h2magic_f32<XDT>(q8.x ^ xor_mask, x, k_base, h2_bias) +
+                  dot8_q4_h2magic_f32<XDT>(q8.y ^ xor_mask, x, k_base + 8ULL, h2_bias);
+        acc = __fmaf_rn(ws, d, acc);
+    }
+    return warp_sum_f32(acc);
+}
+
 struct __align__(8) QuantLinear4BitM1MultiSpec {
     uint64_t w_ptrs[4];
     uint64_t ws_ptrs[4];
@@ -1980,6 +2044,111 @@ extern "C" __global__ __launch_bounds__(128, 4) void quant_linear_4bit_m1_multi_
     QuantLinear4BitM1MultiSpec ms                                                                           \
 ) {                                                                                                         \
     quant_linear_4bit_m1_multi_impl<XDT_CONST>(x, ms);                                                      \
+}                                                                                                           \
+extern "C" __global__ __launch_bounds__(128, 6) void quant_linear_4bit_m1_g32_f16s_##SUFFIX(                \
+    const uint8_t* __restrict__ x,                                                                          \
+    const uint8_t* __restrict__ w,                                                                          \
+    const uint16_t* __restrict__ w_scale,                                                                   \
+    const uint8_t* __restrict__ w_zp,                                                                       \
+    const uint8_t* __restrict__ bias,                                                                       \
+    uint8_t* __restrict__ out,                                                                              \
+    QuantLinear4BitM1Spec spec                                                                              \
+) {                                                                                                         \
+    const uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;           \
+    const uint32_t lane = threadIdx.x & 31U;                                                                \
+    const uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;                        \
+    const uint64_t num_sub = spec.K >> 5;                                                                   \
+    const uint64_t w_row_bytes = spec.K >> 1;                                                               \
+    const uint32_t xor_mask = spec.is_signed ? 0x88888888U : 0U;                                            \
+    float zp = spec.is_signed ? 8.0f : 0.0f;                                                                \
+    if (spec.wz_mode == 1U) zp += load_any_f32(w_zp, 0ULL, spec.wz_dt);                                     \
+    const __half2 h2_bias = __float2half2_rn(1024.0f + zp);                                                 \
+    for (uint64_t n = warp_id; n < spec.N; n += num_warps) {                                                \
+        float acc = linear_4bit_dot_row_g32_f16s<XDT_CONST>(                                                \
+            x, w + n * w_row_bytes, w_scale + n * num_sub, num_sub, xor_mask, h2_bias, lane);               \
+        if (lane == 0U) {                                                                                   \
+            if (spec.has_bias) acc += load_any_f32(bias, n, spec.bias_dt);                                  \
+            if (spec.act_type != ACT_NONE) acc = q_apply_act(acc, spec.act_type);                           \
+            store_float_elem(out, n, spec.out_dt, acc);                                                     \
+        }                                                                                                   \
+    }                                                                                                       \
+}                                                                                                           \
+extern "C" __global__ __launch_bounds__(128, 6) void quant_linear_4bit_m1_row2_g32_f16s_##SUFFIX(           \
+    const uint8_t* __restrict__ x,                                                                          \
+    const uint8_t* __restrict__ w,                                                                          \
+    const uint16_t* __restrict__ w_scale,                                                                   \
+    const uint8_t* __restrict__ w_zp,                                                                       \
+    const uint8_t* __restrict__ bias,                                                                       \
+    uint8_t* __restrict__ out,                                                                              \
+    QuantLinear4BitM1Spec spec                                                                              \
+) {                                                                                                         \
+    __shared__ float s_warp[4];                                                                             \
+    const uint32_t wid = threadIdx.x >> 5;                                                                  \
+    const uint32_t row_in_cta = wid >> 1;                                                                   \
+    const uint32_t sub_wid = wid & 1U;                                                                      \
+    const uint32_t lane = threadIdx.x & 31U;                                                                \
+    const uint64_t num_sub = spec.K >> 5;                                                                   \
+    const uint64_t w_row_bytes = spec.K >> 1;                                                               \
+    const uint32_t xor_mask = spec.is_signed ? 0x88888888U : 0U;                                            \
+    float zp = spec.is_signed ? 8.0f : 0.0f;                                                                \
+    if (spec.wz_mode == 1U) zp += load_any_f32(w_zp, 0ULL, spec.wz_dt);                                     \
+    const __half2 h2_bias = __float2half2_rn(1024.0f + zp);                                                 \
+    const uint64_t n_stride = static_cast<uint64_t>(gridDim.x) << 1;                                        \
+    for (uint64_t n_base = static_cast<uint64_t>(blockIdx.x) << 1; n_base < spec.N; n_base += n_stride) {   \
+        const uint64_t n = n_base + row_in_cta;                                                             \
+        if (n < spec.N) {                                                                                   \
+            float acc = linear_4bit_dot_row_g32_f16s<XDT_CONST>(                                            \
+                x, w + n * w_row_bytes, w_scale + n * num_sub, num_sub, xor_mask, h2_bias, lane, sub_wid, 2U); \
+            if (lane == 0U) s_warp[wid] = acc;                                                              \
+        }                                                                                                   \
+        __syncthreads();                                                                                    \
+        if (n < spec.N && sub_wid == 0U && lane == 0U) {                                                    \
+            float total = s_warp[row_in_cta * 2U] + s_warp[row_in_cta * 2U + 1U];                           \
+            if (spec.has_bias) total += load_any_f32(bias, n, spec.bias_dt);                                \
+            if (spec.act_type != ACT_NONE) total = q_apply_act(total, spec.act_type);                       \
+            store_float_elem(out, n, spec.out_dt, total);                                                   \
+        }                                                                                                   \
+        if (n_base + n_stride < spec.N) __syncthreads();                                                    \
+    }                                                                                                       \
+}                                                                                                           \
+extern "C" __global__ __launch_bounds__(128, 6) void quant_linear_4bit_m1_multi_g32_f16s_##SUFFIX(          \
+    const uint8_t* __restrict__ x,                                                                          \
+    QuantLinear4BitM1MultiSpec ms                                                                           \
+) {                                                                                                         \
+    const uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;           \
+    const uint32_t lane = threadIdx.x & 31U;                                                                \
+    const uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;                        \
+    const uint64_t num_sub = ms.K >> 5;                                                                     \
+    const uint64_t w_row_bytes = ms.K >> 1;                                                                 \
+    const uint32_t xor_mask = ms.is_signed ? 0x88888888U : 0U;                                              \
+    const float signed_bias = ms.is_signed ? 8.0f : 0.0f;                                                   \
+    for (uint64_t n = warp_id; n < ms.total_out; n += num_warps) {                                          \
+        uint32_t seg = 0U;                                                                                  \
+        uint64_t local_n = n;                                                                               \
+        if (ms.count > 1U && n >= ms.offsets[1]) {                                                          \
+            seg = 1U; local_n = n - ms.offsets[1];                                                          \
+            if (ms.count > 2U && n >= ms.offsets[2]) {                                                      \
+                seg = 2U; local_n = n - ms.offsets[2];                                                      \
+                if (ms.count > 3U && n >= ms.offsets[3]) {                                                  \
+                    seg = 3U; local_n = n - ms.offsets[3];                                                  \
+                }                                                                                           \
+            }                                                                                               \
+        }                                                                                                   \
+        float zp = signed_bias;                                                                             \
+        if (ms.wz_mode == 1U) zp += load_any_f32(reinterpret_cast<const uint8_t*>(ms.wz_ptrs[seg]), 0ULL, ms.wz_dt); \
+        const __half2 h2_bias = __float2half2_rn(1024.0f + zp);                                             \
+        const uint8_t* w_row = reinterpret_cast<const uint8_t*>(ms.w_ptrs[seg]) + local_n * w_row_bytes;    \
+        const uint16_t* ws_row = reinterpret_cast<const uint16_t*>(ms.ws_ptrs[seg]) + local_n * num_sub;    \
+        float acc = linear_4bit_dot_row_g32_f16s<XDT_CONST>(                                                \
+            x, w_row, ws_row, num_sub, xor_mask, h2_bias, lane);                                            \
+        if (lane == 0U) {                                                                                   \
+            if (ms.has_bias && ms.bias_ptrs[seg] != 0ULL) {                                                 \
+                acc += load_any_f32(reinterpret_cast<const uint8_t*>(ms.bias_ptrs[seg]), local_n, ms.bias_dt); \
+            }                                                                                               \
+            if (ms.act_type != ACT_NONE) acc = q_apply_act(acc, ms.act_type);                               \
+            store_float_elem(reinterpret_cast<uint8_t*>(ms.out_ptrs[seg]), local_n, ms.out_dt, acc);        \
+        }                                                                                                   \
+    }                                                                                                       \
 }
 
 DEFINE_QUANT_LINEAR_4BIT_M1(f16, QDT_FLOAT16)

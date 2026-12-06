@@ -631,11 +631,25 @@ func (e *Executable) tryExecLinear4BitM1InContext(
 	if uint64(xPtr)%16 != 0 {
 		return false, nil
 	}
-	kname := "quant_linear_4bit_m1_" + suffix
-	grid := warpGridForOutputs(N)
-	if N <= 4096 && K >= 1024 {
-		kname = "quant_linear_4bit_m1_row4_" + suffix
-		grid = cappedGrid(N)
+	fastG32F16S := wsMode == 2 && wsBlkShift == 0 && spec.WSDT == 1 &&
+		(wzMode == 0 || (wzMode == 1 && (spec.WZDT == 3 || spec.WZDT == 4))) &&
+		uint64(wPtr)%8 == 0
+	var kname string
+	var grid uint32
+	if fastG32F16S {
+		kname = "quant_linear_4bit_m1_g32_f16s_" + suffix
+		grid = warpGridForOutputs(N)
+		if N <= 4096 && K >= 1024 {
+			kname = "quant_linear_4bit_m1_row2_g32_f16s_" + suffix
+			grid = cappedGrid((N + 1) / 2)
+		}
+	} else {
+		kname = "quant_linear_4bit_m1_" + suffix
+		grid = warpGridForOutputs(N)
+		if N <= 4096 && K >= 1024 {
+			kname = "quant_linear_4bit_m1_row4_" + suffix
+			grid = cappedGrid(N)
+		}
 	}
 	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, kname)
 	if err != nil {
@@ -807,7 +821,21 @@ func (e *Executable) execFusedMultiLinear4BitInContext(
 				off += dim
 			}
 			if okLayout {
-				fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, "quant_linear_4bit_m1_multi_"+suffix)
+				fastG32F16S := ms.WSMode == 2 && ms.WSBlkShift == 0 && ms.WSDT == 1 &&
+					(ms.WZMode == 0 || (ms.WZMode == 1 && (ms.WZDT == 3 || ms.WZDT == 4)))
+				if fastG32F16S {
+					for i := range count {
+						if ms.WPtrs[i]%8 != 0 {
+							fastG32F16S = false
+							break
+						}
+					}
+				}
+				kname := "quant_linear_4bit_m1_multi_" + suffix
+				if fastG32F16S {
+					kname = "quant_linear_4bit_m1_multi_g32_f16s_" + suffix
+				}
+				fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, kname)
 				if err != nil {
 					return err
 				}
