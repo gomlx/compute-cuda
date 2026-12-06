@@ -294,6 +294,8 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 				if len(node.inputs) > 0 {
 					scratch += alignUp256(resolveBytes(node.inputs[0].shape))
 				}
+			} else if spec.IsLinear4Bit && len(node.inputs) > 0 {
+				scratch += alignUp256(resolveBytes(node.inputs[0].shape) * 2)
 			}
 		} else if spec, ok := cf.fusedElemVM[step]; ok {
 			var sumOut uintptr

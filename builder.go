@@ -215,6 +215,95 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		isOutput[outID] = true
 	}
 
+	// Fold zero-copy Reshape/Bitcast chains over static Constants directly into aliased
+	// OpTypeConstant nodes before running fusion passes. This eliminates runtime Reshape/Bitcast
+	// overhead on packed sub-byte weights (e.g., Uint8 -> Uint4 MatMulNBits constants) with zero
+	// extra VRAM and exposes them as Constants to FuseSiblingDense.
+	{
+		constUseCount := make([]int, len(fn.nodes))
+		for id, n := range fn.nodes {
+			if !live[id] {
+				continue
+			}
+			for _, in := range n.inputs {
+				constUseCount[in.id]++
+			}
+			for _, capList := range n.closureCaptures {
+				for _, cn := range capList {
+					constUseCount[cn.id]++
+				}
+			}
+		}
+		foldedAny := false
+		for _, node := range fn.nodes {
+			if !live[node.id] || isOutput[node.id] || len(node.inputs) != 1 || node.shape.IsDynamic() {
+				continue
+			}
+			if node.opType != compute.OpTypeReshape && node.opType != compute.OpTypeBitcast {
+				continue
+			}
+			in := node.inputs[0]
+			if in.opType != compute.OpTypeConstant || in.shape.IsDynamic() || in.shape.ByteSize() != node.shape.ByteSize() {
+				continue
+			}
+			switch {
+			case in.sharedConst != nil:
+				node.opType = compute.OpTypeConstant
+				node.sharedConst = in.sharedConst
+				node.inputs = nil
+				node.data = nil
+				foldedAny = true
+			case in.constBuf != nil:
+				aliased, aErr := in.constBuf.aliasWithShapeLocked(node.shape)
+				if aErr == nil {
+					if !in.shape.Equal(node.shape) {
+						aliased.hasHostScalarInt = false
+						aliased.hasHostScalarBool = false
+					}
+					node.opType = compute.OpTypeConstant
+					node.constBuf = aliased
+					node.inputs = nil
+					node.data = nil
+					foldedAny = true
+				}
+			case in.constBytes != nil && constUseCount[in.id] == 1 && !isOutput[in.id]:
+				node.opType = compute.OpTypeConstant
+				node.constBytes = in.constBytes
+				in.constBytes = nil
+				node.inputs = nil
+				node.data = nil
+				foldedAny = true
+			}
+		}
+		if foldedAny {
+			// Re-run DCE so folded source constants with no remaining consumers aren't uploaded.
+			clear(live)
+			queue = queue[:0]
+			for _, outID := range outputIDs {
+				markLive(outID)
+			}
+			for _, p := range fn.params {
+				markLive(p.id)
+			}
+			for len(queue) > 0 {
+				id := queue[len(queue)-1]
+				queue = queue[:len(queue)-1]
+				node := fn.nodes[id]
+				if node.parentNode != nil {
+					markLive(node.parentNode.id)
+				}
+				for _, in := range node.inputs {
+					markLive(in.id)
+				}
+				for _, capList := range node.closureCaptures {
+					for _, capNode := range capList {
+						markLive(capNode.id)
+					}
+				}
+			}
+		}
+	}
+
 	// Run registered compile-time IR pattern-matching / fusion passes in priority order.
 	optState := &passes.State{
 		Live:     live,
@@ -355,6 +444,21 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 			if err != nil {
 				cleanupConsts()
 				return nil, errors.Wrapf(err, "backend %q: Compile(%q): shared constant %s", BackendName, b.name, node.shape)
+			}
+			if !cb.shape.Equal(node.shape) {
+				aliased, aErr := cb.aliasWithShapeLocked(node.shape)
+				_ = cb.finalizeLocked()
+				if aErr != nil {
+					cleanupConsts()
+					return nil, errors.Wrapf(aErr, "backend %q: Compile(%q): alias shared constant %s", BackendName, b.name, node.shape)
+				}
+				aliased.hasHostScalarInt = false
+				aliased.hasHostScalarBool = false
+				if scalarInt, ok := decodeScalarIntBytes(node.shape, node.sharedConst.hostScalarBytes()); ok {
+					aliased.hasHostScalarInt = true
+					aliased.hostScalarInt = scalarInt
+				}
+				cb = aliased
 			}
 			constBufs[node.id] = cb
 			continue

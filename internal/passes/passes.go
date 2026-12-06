@@ -79,6 +79,20 @@ type QuantizedDenseGGMLInfo interface {
 	GGMLSiblingMergeInfo() (ggmlType compute.GGMLQuantType, layout compute.DenseLayout, quantizedMatmul bool, ok bool)
 }
 
+// QuantizedDenseLinear4BitInfo is implemented by cudabackend's fusedQuantizedDenseParams so
+// FuseSiblingDense can group sibling packed 4-bit QuantLinear projections into a zero-copy
+// multi-output launch (no weight copying or extra VRAM).
+type QuantizedDenseLinear4BitInfo interface {
+	Linear4BitSiblingMergeInfo() (
+		wsRowBlk, wsColBlk, wsNumColBlks int,
+		wzRowBlk, wzColBlk, wzNumColBlks int,
+		wScaleIdx, wZPIdx, biasIdx int,
+		act compute.ActivationType,
+		quantizedMatmul bool,
+		ok bool,
+	)
+}
+
 // SliceParams holds immutable parameters for OpTypeSlice.
 type SliceParams struct {
 	Starts  []int

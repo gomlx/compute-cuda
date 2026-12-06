@@ -1890,7 +1890,52 @@ func (e *Executable) execFuncInContextWithProf(
 					}
 					outBufs[i] = ob
 				}
-				if err = e.execFusedMultiDenseInContext(mdSpec, xBuf, cf.mergedWeights[node.id], nil, outBufs, deviceNum, stream); err != nil {
+				if mdSpec.IsLinear4Bit {
+					inBufs := make([]*Buffer, len(node.inputs))
+					for i, in := range node.inputs {
+						if buf := nodeBufs[in.id]; buf != nil {
+							inBufs[i] = buf
+						} else if cb, ok := cf.constBufs[in.id]; ok && cb != nil {
+							inBufs[i] = cb
+						} else if in.opType == compute.OpTypeParameter {
+							inBufs[i] = paramBufs[in.paramIdx]
+						}
+					}
+					xNodeID := node.inputs[0].id
+					var xBF16Cached, xQ8Cached *Buffer
+					if bf16CastCache != nil {
+						xBF16Cached = bf16CastCache[xNodeID]
+					}
+					if q8QuantCache != nil {
+						xQ8Cached = q8QuantCache[xNodeID]
+					}
+					var xBF16Produced, xQ8Produced *Buffer
+					if err = e.execFusedMultiLinear4BitInContext(cf, node, mdSpec, inBufs, outBufs, xBF16Cached, xQ8Cached, cf.lastUse[xNodeID] > step, &xBF16Produced, &xQ8Produced, deviceNum, stream); err != nil {
+						if xBF16Produced != nil {
+							_ = xBF16Produced.finalizeOnStreamInContextLocked(stream)
+						}
+						if xQ8Produced != nil {
+							_ = xQ8Produced.finalizeOnStreamInContextLocked(stream)
+						}
+						for _, ob := range outBufs {
+							_ = ob.finalizeOnStreamInContextLocked(stream)
+						}
+						cleanupOnErr()
+						return nil, err
+					}
+					if xBF16Produced != nil {
+						if bf16CastCache == nil {
+							bf16CastCache = make(map[int]*Buffer)
+						}
+						bf16CastCache[xNodeID] = xBF16Produced
+					}
+					if xQ8Produced != nil {
+						if q8QuantCache == nil {
+							q8QuantCache = make(map[int]*Buffer)
+						}
+						q8QuantCache[xNodeID] = xQ8Produced
+					}
+				} else if err = e.execFusedMultiDenseInContext(mdSpec, xBuf, cf.mergedWeights[node.id], nil, outBufs, deviceNum, stream); err != nil {
 					for _, ob := range outBufs {
 						_ = ob.finalizeOnStreamInContextLocked(stream)
 					}

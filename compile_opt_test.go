@@ -16,7 +16,7 @@ import (
 	"github.com/gomlx/compute/shapes"
 )
 
-func newInternalBackendOrSkip(t *testing.T, cfg string) *Backend {
+func newInternalBackendOrSkip(t testing.TB, cfg string) *Backend {
 	t.Helper()
 	raw, err := New(cfg)
 	if err != nil {

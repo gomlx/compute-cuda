@@ -12,7 +12,7 @@ import (
 	"github.com/gomlx/compute/shapes"
 )
 
-func mmqBufFromFloat64s(t *testing.T, b *Backend, dt dtypes.DType, vals []float64, dims ...int) compute.Buffer {
+func mmqBufFromFloat64s(t testing.TB, b *Backend, dt dtypes.DType, vals []float64, dims ...int) compute.Buffer {
 	t.Helper()
 	buf, err := b.BufferFromFlatData(0, floatSliceForDType(dt, vals), shapes.Make(dt, dims...))
 	if err != nil {
@@ -634,5 +634,641 @@ func TestGGMLMMQTinyAndSplitK(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestQuantLinear4BitM1(t *testing.T) {
+	bFast := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer bFast.Finalize()
+	bRef := newInternalBackendOrSkip(t, "streams=1,notf32,nograph")
+	defer bRef.Finalize()
+
+	type m1Case struct {
+		name      string
+		wDT       dtypes.DType
+		xDT       dtypes.DType
+		sDT       dtypes.DType
+		K, N      int
+		groupK    int    // 0 = per-row, -1 = per-tensor
+		zpMode    string // "none", "scalar", "row", "block"
+		withBias  bool
+		act       compute.ActivationType
+		siblings  int // >1 exercises q8QuantCache reuse across sibling projections
+	}
+	cases := []m1Case{
+		{name: "Uint4_f16_grp32_scalarZP_row4", wDT: dtypes.Uint4, xDT: dtypes.Float16, sDT: dtypes.Float16, K: 2560, N: 128, groupK: 32, zpMode: "scalar", siblings: 3},
+		{name: "Uint4_f16_grp32_blockZP_1warp", wDT: dtypes.Uint4, xDT: dtypes.Float16, sDT: dtypes.Float16, K: 256, N: 96, groupK: 32, zpMode: "block", withBias: true, act: compute.ActivationSilu},
+		{name: "Uint4_bf16_grp64_blockZP", wDT: dtypes.Uint4, xDT: dtypes.BFloat16, sDT: dtypes.BFloat16, K: 1024, N: 64, groupK: 64, zpMode: "block", withBias: true, act: compute.ActivationRelu},
+		{name: "Uint4_f32_grp128_noZP", wDT: dtypes.Uint4, xDT: dtypes.Float32, sDT: dtypes.Float32, K: 512, N: 80, groupK: 128, zpMode: "none"},
+		{name: "Int4_f16_grp32_noZP_row4", wDT: dtypes.Int4, xDT: dtypes.Float16, sDT: dtypes.Float16, K: 1024, N: 64, groupK: 32, zpMode: "none", siblings: 2},
+		{name: "Int4_bf16_perRow_rowZP", wDT: dtypes.Int4, xDT: dtypes.BFloat16, sDT: dtypes.Float32, K: 256, N: 64, groupK: 0, zpMode: "row"},
+		{name: "Int4_f32_perTensor_scalarZP", wDT: dtypes.Int4, xDT: dtypes.Float32, sDT: dtypes.Float32, K: 256, N: 48, groupK: -1, zpMode: "scalar"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			xF64 := make([]float64, tc.K)
+			for i := range xF64 {
+				xF64[i] = float64((i*7+3)%17-8) * 0.05
+			}
+			wBytes := make([]uint8, (tc.N*tc.K)/2)
+			for i := range wBytes {
+				wBytes[i] = uint8(((i*7 + 3) & 0x0F) | (((i*13 + 5) & 0x0F) << 4))
+			}
+
+			var sShape shapes.Shape
+			var blockSize int
+			switch {
+			case tc.groupK == -1:
+				sShape = shapes.Make(tc.sDT, 1, 1)
+				blockSize = 0
+			case tc.groupK == 0:
+				sShape = shapes.Make(tc.sDT, tc.N, 1)
+				blockSize = tc.K
+			default:
+				sShape = shapes.Make(tc.sDT, tc.N, tc.K/tc.groupK)
+				blockSize = tc.groupK
+			}
+			sF64 := make([]float64, sShape.Size())
+			for i := range sF64 {
+				sF64[i] = 0.02 + float64(i%7)*0.005
+			}
+
+			var zpShape shapes.Shape
+			var zpData []uint8
+			switch tc.zpMode {
+			case "scalar":
+				zpShape = shapes.Make(dtypes.Uint8)
+				zpData = []uint8{8}
+			case "row":
+				zpShape = shapes.Make(dtypes.Uint8, tc.N, 1)
+				zpData = make([]uint8, tc.N)
+				for i := range zpData {
+					zpData[i] = uint8(6 + i%4)
+				}
+			case "block":
+				blk := tc.groupK
+				if blk <= 0 {
+					blk = 32
+				}
+				zpShape = shapes.Make(dtypes.Uint8, tc.N, tc.K/blk)
+				zpData = make([]uint8, zpShape.Size())
+				for i := range zpData {
+					zpData[i] = uint8(5 + i%5)
+				}
+			}
+
+			var biasF64 []float64
+			if tc.withBias {
+				biasF64 = make([]float64, tc.N)
+				for i := range biasF64 {
+					biasF64[i] = float64((i*3)%9-4) * 0.05
+				}
+			}
+
+			// Compute exact CPU float64 reference.
+			ref := make([]float64, tc.N)
+			for n := 0; n < tc.N; n++ {
+				var sum float64
+				for k := 0; k < tc.K; k++ {
+					b := wBytes[(n*tc.K+k)/2]
+					var q int
+					if k&1 == 0 {
+						q = int(b & 0x0F)
+					} else {
+						q = int(b >> 4)
+					}
+					if tc.wDT == dtypes.Int4 && q >= 8 {
+						q -= 16
+					}
+					var ws float64
+					switch {
+					case tc.groupK == -1:
+						ws = sF64[0]
+					case tc.groupK == 0:
+						ws = sF64[n]
+					default:
+						ws = sF64[n*(tc.K/tc.groupK)+k/tc.groupK]
+					}
+					var wz float64
+					switch tc.zpMode {
+					case "scalar":
+						wz = float64(zpData[0])
+					case "row":
+						wz = float64(zpData[n])
+					case "block":
+						blk := tc.groupK
+						if blk <= 0 {
+							blk = 32
+						}
+						wz = float64(zpData[n*(tc.K/blk)+k/blk])
+					}
+					sum += xF64[k] * (float64(q) - wz) * ws
+				}
+				if tc.withBias {
+					sum += biasF64[n]
+				}
+				switch tc.act {
+				case compute.ActivationRelu:
+					if sum < 0 {
+						sum = 0
+					}
+				case compute.ActivationSilu:
+					sum = sum / (1.0 + math.Exp(-sum))
+				}
+				ref[n] = sum
+			}
+
+			sibs := max(1, tc.siblings)
+			run := func(b *Backend, quantMatmul bool) [][]float64 {
+				bld := b.Builder("lin4_m1_" + tc.name)
+				fn := bld.Main()
+				px, err := fn.Parameter("x", shapes.Make(tc.xDT, 1, tc.K), nil)
+				if err != nil {
+					t.Fatalf("Parameter(x): %+v", err)
+				}
+				pwRaw, err := fn.Parameter("w", shapes.Make(dtypes.Uint8, len(wBytes)), nil)
+				if err != nil {
+					t.Fatalf("Parameter(w): %+v", err)
+				}
+				pwBit, err := fn.Bitcast(pwRaw, tc.wDT)
+				if err != nil {
+					t.Fatalf("Bitcast(w): %+v", err)
+				}
+				pw, err := fn.Reshape(pwBit, tc.N, tc.K)
+				if err != nil {
+					t.Fatalf("Reshape(w): %+v", err)
+				}
+				ps, err := fn.Parameter("s", sShape, nil)
+				if err != nil {
+					t.Fatalf("Parameter(s): %+v", err)
+				}
+				var pzp, pbias compute.Value
+				if tc.zpMode != "none" {
+					pzp, err = fn.Parameter("zp", zpShape, nil)
+					if err != nil {
+						t.Fatalf("Parameter(zp): %+v", err)
+					}
+				}
+				if tc.withBias {
+					pbias, err = fn.Parameter("bias", shapes.Make(tc.xDT, tc.N), nil)
+					if err != nil {
+						t.Fatalf("Parameter(bias): %+v", err)
+					}
+				}
+				wq := &compute.Quantization{
+					Scheme:    compute.QuantLinear,
+					Scale:     ps,
+					ZeroPoint: pzp,
+					BlockAxis: 1,
+					BlockSize: blockSize,
+				}
+				if tc.groupK == -1 && tc.zpMode == "block" {
+					wq.BlockSize = 32
+				}
+				cfg := compute.FusedQuantizedDenseConfig{
+					WeightQuantization: wq,
+					WeightLayout:       compute.DenseLayoutOutputsInput,
+					QuantizedMatmul:    quantMatmul,
+					Activation:         compute.ActivationConfig{Type: tc.act},
+				}
+				outsVals := make([]compute.Value, sibs)
+				for s := range sibs {
+					outsVals[s], err = fn.FusedQuantizedDense(px, pw, pbias, cfg)
+					if err != nil {
+						t.Fatalf("FusedQuantizedDense[%d]: %+v", s, err)
+					}
+				}
+				if err := fn.Return(outsVals, nil); err != nil {
+					t.Fatalf("Return: %+v", err)
+				}
+				exec, err := bld.Compile()
+				if err != nil {
+					t.Fatalf("Compile: %+v", err)
+				}
+				defer exec.Finalize()
+
+				bx := mmqBufFromFloat64s(t, b, tc.xDT, xF64, 1, tc.K)
+				defer bx.Finalize()
+				bw, err := b.BufferFromFlatData(0, wBytes, shapes.Make(dtypes.Uint8, len(wBytes)))
+				if err != nil {
+					t.Fatalf("BufferFromFlatData(w): %+v", err)
+				}
+				defer bw.Finalize()
+				bs := mmqBufFromFloat64s(t, b, tc.sDT, sF64, sShape.Dimensions...)
+				defer bs.Finalize()
+				ins := []compute.Buffer{bx, bw, bs}
+				if tc.zpMode != "none" {
+					bzp, err := b.BufferFromFlatData(0, zpData, zpShape)
+					if err != nil {
+						t.Fatalf("BufferFromFlatData(zp): %+v", err)
+					}
+					defer bzp.Finalize()
+					ins = append(ins, bzp)
+				}
+				if tc.withBias {
+					bb := mmqBufFromFloat64s(t, b, tc.xDT, biasF64, tc.N)
+					defer bb.Finalize()
+					ins = append(ins, bb)
+				}
+
+				var res [][]float64
+				for range 2 {
+					outs, err := exec.Execute(ins, nil, 0)
+					if err != nil {
+						t.Fatalf("Execute: %+v", err)
+					}
+					res = make([][]float64, len(outs))
+					for i, ob := range outs {
+						res[i] = bufferToFloat64s(t, ob)
+						_ = ob.Finalize()
+					}
+				}
+				return res
+			}
+
+			for _, quantMatmul := range []bool{false, true} {
+				b := bFast
+				if !quantMatmul {
+					b = bRef
+				}
+				outs := run(b, quantMatmul)
+				maxRef := 1.0
+				for _, v := range ref {
+					if a := math.Abs(v); a > maxRef {
+						maxRef = a
+					}
+				}
+				tol := 0.01*maxRef + 0.02
+				if quantMatmul {
+					tol = 0.03*maxRef + 0.05
+				}
+				for s, got := range outs {
+					for i := range ref {
+						diff := math.Abs(got[i] - ref[i])
+						if math.IsNaN(got[i]) || math.IsInf(got[i], 0) || diff > tol {
+							t.Fatalf("quantMatmul=%v sib=%d idx=%d: got=%v want=%v (diff=%v tol=%v)", quantMatmul, s, i, got[i], ref[i], diff, tol)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestQuantLinear4BitM1MultiAndSelfSilu(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer b.Finalize()
+
+	const K = 128
+	const nQ, nK, nV = 64, 32, 32
+	const nGate = 48
+	const grp = 32
+	numBlks := K / grp
+
+	makeW := func(n, seed int) ([]uint8, []float64) {
+		wb := make([]uint8, (n*K)/2)
+		for i := range wb {
+			wb[i] = uint8(((i*7 + seed) & 0x0F) | (((i*13 + seed + 1) & 0x0F) << 4))
+		}
+		sc := make([]float64, n*numBlks)
+		for i := range sc {
+			sc[i] = 0.02 + float64((i+seed)%7)*0.004
+		}
+		return wb, sc
+	}
+	wQ, sQ := makeW(nQ, 1)
+	wK, sK := makeW(nK, 3)
+	wV, sV := makeW(nV, 5)
+	wGate, sGate := makeW(nGate, 7)
+	wUp, sUp := makeW(nGate, 11)
+
+	cpuLinear4 := func(x []float64, M, N int, wb []uint8, sc []float64) []float64 {
+		out := make([]float64, M*N)
+		for m := 0; m < M; m++ {
+			for n := 0; n < N; n++ {
+				var sum float64
+				for k := 0; k < K; k++ {
+					by := wb[(n*K+k)/2]
+					var q int
+					if k&1 == 0 {
+						q = int(by & 0x0F)
+					} else {
+						q = int(by >> 4)
+					}
+					sum += x[m*K+k] * (float64(q) - 8.0) * sc[n*numBlks+k/grp]
+				}
+				out[m*N+n] = sum
+			}
+		}
+		return out
+	}
+
+	// Upload weights/scales as GPU buffers and bind via ConstantFromBuffer (zero-copy shared constant path).
+	newBufU8 := func(data []uint8, dims ...int) compute.Buffer {
+		buf, err := b.BufferFromFlatData(0, data, shapes.Make(dtypes.Uint8, dims...))
+		if err != nil {
+			t.Fatalf("BufferFromFlatData(u8): %+v", err)
+		}
+		t.Cleanup(func() { _ = buf.Finalize() })
+		return buf
+	}
+	newBufF16 := func(data []float64, dims ...int) compute.Buffer {
+		buf := mmqBufFromFloat64s(t, b, dtypes.Float16, data, dims...)
+		t.Cleanup(func() { _ = buf.Finalize() })
+		return buf
+	}
+	cvWQ, cvSQ := newBufU8(wQ, nQ, numBlks, grp/2), newBufF16(sQ, nQ*numBlks)
+	cvWK, cvSK := newBufU8(wK, nK, numBlks, grp/2), newBufF16(sK, nK*numBlks)
+	cvWV, cvSV := newBufU8(wV, nV, numBlks, grp/2), newBufF16(sV, nV*numBlks)
+	cvWG, cvSG := newBufU8(wGate, nGate, numBlks, grp/2), newBufF16(sGate, nGate*numBlks)
+	cvWU, cvSU := newBufU8(wUp, nGate, numBlks, grp/2), newBufF16(sUp, nGate*numBlks)
+	cvZP := newBufU8([]uint8{8})
+
+	for _, M := range []int{1, 8} {
+		t.Run(fmt.Sprintf("M=%d", M), func(t *testing.T) {
+			bld := b.Builder(fmt.Sprintf("lin4_multi_silu_M%d", M))
+			fn := bld.Main()
+			px, err := fn.Parameter("x", shapes.Make(dtypes.Float16, M, K), nil)
+			if err != nil {
+				t.Fatalf("Parameter(x): %+v", err)
+			}
+			pxMLP, err := fn.Parameter("x_mlp", shapes.Make(dtypes.Float16, M, K), nil)
+			if err != nil {
+				t.Fatalf("Parameter(x_mlp): %+v", err)
+			}
+			zpVal, err := fn.ConstantFromBuffer(cvZP, false)
+			if err != nil {
+				t.Fatalf("ConstantFromBuffer(zp): %+v", err)
+			}
+			buildProj := func(x compute.Value, wBuf, sBuf compute.Buffer, N int) compute.Value {
+				wRaw, err := fn.ConstantFromBuffer(wBuf, false)
+				if err != nil {
+					t.Fatalf("ConstantFromBuffer(w): %+v", err)
+				}
+				wFlat, err := fn.Reshape(wRaw, N, K/2)
+				if err != nil {
+					t.Fatalf("Reshape(wFlat): %+v", err)
+				}
+				wBit, err := fn.Bitcast(wFlat, dtypes.Uint4)
+				if err != nil {
+					t.Fatalf("Bitcast(w): %+v", err)
+				}
+				w2D, err := fn.Reshape(wBit, N, K)
+				if err != nil {
+					t.Fatalf("Reshape(w2D): %+v", err)
+				}
+				sRaw, err := fn.ConstantFromBuffer(sBuf, false)
+				if err != nil {
+					t.Fatalf("ConstantFromBuffer(s): %+v", err)
+				}
+				s2D, err := fn.Reshape(sRaw, N, numBlks)
+				if err != nil {
+					t.Fatalf("Reshape(s2D): %+v", err)
+				}
+				out, err := fn.FusedQuantizedDense(x, w2D, nil, compute.FusedQuantizedDenseConfig{
+					WeightQuantization: &compute.Quantization{
+						Scheme:    compute.QuantLinear,
+						Scale:     s2D,
+						ZeroPoint: zpVal,
+						BlockAxis: 1,
+						BlockSize: grp,
+					},
+					WeightLayout:    compute.DenseLayoutOutputsInput,
+					QuantizedMatmul: true,
+				})
+				if err != nil {
+					t.Fatalf("FusedQuantizedDense: %+v", err)
+				}
+				return out
+			}
+
+			outQ := buildProj(px, cvWQ, cvSQ, nQ)
+			outK := buildProj(px, cvWK, cvSK, nK)
+			outV := buildProj(px, cvWV, cvSV, nV)
+			outGate := buildProj(pxMLP, cvWG, cvSG, nGate)
+			outUp := buildProj(pxMLP, cvWU, cvSU, nGate)
+			// Emit ONNX-style SiLU(gate)*up: Mul(Mul(gate, Sigmoid(gate)), up).
+			sigGate, err := fn.FusedActivation(outGate, compute.ActivationConfig{Type: compute.ActivationSigmoid})
+			if err != nil {
+				t.Fatalf("FusedActivation(Sigmoid): %+v", err)
+			}
+			siluGate, err := fn.Mul(outGate, sigGate)
+			if err != nil {
+				t.Fatalf("Mul(gate, sig): %+v", err)
+			}
+			mlpOut, err := fn.Mul(siluGate, outUp)
+			if err != nil {
+				t.Fatalf("Mul(silu, up): %+v", err)
+			}
+			if err := fn.Return([]compute.Value{outQ, outK, outV, mlpOut}, nil); err != nil {
+				t.Fatalf("Return: %+v", err)
+			}
+			rawExec, err := bld.Compile()
+			if err != nil {
+				t.Fatalf("Compile: %+v", err)
+			}
+			defer rawExec.Finalize()
+			ce := rawExec.(*Executable)
+
+			// Verify compile-time optimizations:
+			// 1. Zero live Bitcast nodes (all folded zero-copy into aliased Constants).
+			for id, n := range ce.mainFn.nodes {
+				if ce.mainFn.live[id] && n.opType == compute.OpTypeBitcast {
+					t.Fatalf("expected Bitcast on constant weight to be folded, found live node %d", id)
+				}
+			}
+			// 2. Two zero-copy IsLinear4Bit FusedMultiDense groups (QKV + gate/up) with zero mergedWeights allocated.
+			if len(ce.mainFn.fusedMultiDense) != 2 {
+				t.Fatalf("expected 2 FusedMultiDense groups (QKV + gate/up), got %d", len(ce.mainFn.fusedMultiDense))
+			}
+			for id, spec := range ce.mainFn.fusedMultiDense {
+				if !spec.IsLinear4Bit {
+					t.Fatalf("FusedMultiDense node %d: expected IsLinear4Bit=true", id)
+				}
+			}
+			if len(ce.mainFn.mergedWeights) != 0 {
+				t.Fatalf("expected 0 mergedWeights allocations (zero-copy 4-bit), got %d", len(ce.mainFn.mergedWeights))
+			}
+			// 3. Self-gated Sigmoid*gate*up collapsed into a single FusedActMul(ActivationSilu).
+			siluCount := 0
+			for id, act := range ce.mainFn.fusedActMul {
+				if ce.mainFn.live[id] && act == compute.ActivationSilu {
+					siluCount++
+				}
+			}
+			if siluCount != 1 {
+				t.Fatalf("expected 1 collapsed FusedActMul(ActivationSilu), got %d", siluCount)
+			}
+
+			x1 := make([]float64, M*K)
+			x2 := make([]float64, M*K)
+			for i := range x1 {
+				x1[i] = float64((i*7+3)%17-8) * 0.05
+				x2[i] = float64((i*11+5)%15-7) * 0.05
+			}
+			bx1 := mmqBufFromFloat64s(t, b, dtypes.Float16, x1, M, K)
+			defer bx1.Finalize()
+			bx2 := mmqBufFromFloat64s(t, b, dtypes.Float16, x2, M, K)
+			defer bx2.Finalize()
+
+			wantQ := cpuLinear4(x1, M, nQ, wQ, sQ)
+			wantK := cpuLinear4(x1, M, nK, wK, sK)
+			wantV := cpuLinear4(x1, M, nV, wV, sV)
+			refGate := cpuLinear4(x2, M, nGate, wGate, sGate)
+			refUp := cpuLinear4(x2, M, nGate, wUp, sUp)
+			wantMLP := make([]float64, len(refGate))
+			for i := range refGate {
+				g := refGate[i]
+				wantMLP[i] = (g / (1.0 + math.Exp(-g))) * refUp[i]
+			}
+			wants := [][]float64{wantQ, wantK, wantV, wantMLP}
+
+			for iter := range 2 {
+				outs, err := rawExec.Execute([]compute.Buffer{bx1, bx2}, nil, 0)
+				if err != nil {
+					t.Fatalf("Execute iter %d: %+v", iter, err)
+				}
+				for oi, ob := range outs {
+					got := bufferToFloat64s(t, ob)
+					_ = ob.Finalize()
+					want := wants[oi]
+					maxRef := 1.0
+					for _, v := range want {
+						if a := math.Abs(v); a > maxRef {
+							maxRef = a
+						}
+					}
+					tol := 0.04*maxRef + 0.05
+					for i := range want {
+						if diff := math.Abs(got[i] - want[i]); math.IsNaN(got[i]) || diff > tol {
+							t.Fatalf("iter=%d out=%d idx=%d: got=%v want=%v (diff=%v tol=%v)", iter, oi, i, got[i], want[i], diff, tol)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkQuantLinear4BitM1(b *testing.B) {
+	bk := newInternalBackendOrSkip(b, "streams=1,graph=true")
+	defer bk.Finalize()
+
+	type shapeCase struct {
+		name string
+		K, N int
+	}
+	shapesList := []shapeCase{
+		{"k_proj_1024x2560", 2560, 1024},
+		{"q_proj_4096x2560", 2560, 4096},
+		{"o_proj_2560x4096", 4096, 2560},
+		{"gate_9728x2560", 2560, 9728},
+		{"down_2560x9728", 9728, 2560},
+		{"lm_head_151936x2560", 2560, 151936},
+	}
+
+	for _, sc := range shapesList {
+		for _, quantMatmul := range []bool{true, false} {
+			mode := "dp4a"
+			if !quantMatmul {
+				mode = "fp32"
+			}
+			b.Run(fmt.Sprintf("%s_%s", sc.name, mode), func(b *testing.B) {
+				bld := bk.Builder("bench_" + sc.name)
+				fn := bld.Main()
+				px, err := fn.Parameter("x", shapes.Make(dtypes.Float16, 1, sc.K), nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				pwRaw, err := fn.Parameter("w", shapes.Make(dtypes.Uint8, (sc.N*sc.K)/2), nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				pwBit, err := fn.Bitcast(pwRaw, dtypes.Uint4)
+				if err != nil {
+					b.Fatal(err)
+				}
+				pw, err := fn.Reshape(pwBit, sc.N, sc.K)
+				if err != nil {
+					b.Fatal(err)
+				}
+				ps, err := fn.Parameter("s", shapes.Make(dtypes.Float16, sc.N, sc.K/32), nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				pzp, err := fn.Parameter("zp", shapes.Make(dtypes.Uint8), nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				out, err := fn.FusedQuantizedDense(px, pw, nil, compute.FusedQuantizedDenseConfig{
+					WeightQuantization: &compute.Quantization{
+						Scheme:    compute.QuantLinear,
+						Scale:     ps,
+						ZeroPoint: pzp,
+						BlockAxis: 1,
+						BlockSize: 32,
+					},
+					WeightLayout:    compute.DenseLayoutOutputsInput,
+					QuantizedMatmul: quantMatmul,
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := fn.Return([]compute.Value{out}, nil); err != nil {
+					b.Fatal(err)
+				}
+				exec, err := bld.Compile()
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer exec.Finalize()
+
+				xF64 := make([]float64, sc.K)
+				for i := range xF64 {
+					xF64[i] = 0.01 * float64((i%13)-6)
+				}
+				bx := mmqBufFromFloat64s(b, bk, dtypes.Float16, xF64, 1, sc.K)
+				defer bx.Finalize()
+				wBytes := make([]uint8, (sc.N*sc.K)/2)
+				bw, err := bk.BufferFromFlatData(0, wBytes, shapes.Make(dtypes.Uint8, len(wBytes)))
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer bw.Finalize()
+				sF64 := make([]float64, sc.N*(sc.K/32))
+				for i := range sF64 {
+					sF64[i] = 0.01
+				}
+				bs := mmqBufFromFloat64s(b, bk, dtypes.Float16, sF64, sc.N, sc.K/32)
+				defer bs.Finalize()
+				bzp, err := bk.BufferFromFlatData(0, []uint8{8}, shapes.Make(dtypes.Uint8))
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer bzp.Finalize()
+
+				ins := []compute.Buffer{bx, bw, bs, bzp}
+				// Warmup + graph capture
+				for range 5 {
+					outs, err := exec.Execute(ins, nil, 0)
+					if err != nil {
+						b.Fatal(err)
+					}
+					_ = outs[0].Finalize()
+				}
+
+				bytesPerOp := int64((sc.N*sc.K)/2 + sc.N*(sc.K/32)*2)
+				b.SetBytes(bytesPerOp)
+				b.ResetTimer()
+				for range b.N {
+					outs, err := exec.Execute(ins, nil, 0)
+					if err != nil {
+						b.Fatal(err)
+					}
+					_ = outs[0].Finalize()
+				}
+			})
+		}
 	}
 }

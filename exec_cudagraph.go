@@ -174,9 +174,11 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			continue
 		}
 		if mdSpec, isMulti := cf.fusedMultiDense[step]; isMulti {
-			cf.usesCuBLAS = true
+			if !mdSpec.IsLinear4Bit {
+				cf.usesCuBLAS = true
+			}
 			addMod(ptx.ModuleFused)
-			if mdSpec.IsGGML {
+			if mdSpec.IsGGML || mdSpec.IsLinear4Bit {
 				addMod(ptx.ModuleQuant)
 				addMod(ptx.ModuleConvert)
 				if mdSpec.QuantizedMatmul {

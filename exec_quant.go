@@ -3,6 +3,7 @@
 package cudabackend
 
 import (
+	"math/bits"
 	"runtime"
 	"slices"
 
@@ -397,7 +398,7 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 			isFloatX && isFloatOut && isFloatBias &&
 			e.backend.devCtx.Info().SupportsDP4A() {
 			if mmvqSuffix, ok := ggmlMMVQM1Suffix(p.wGGMLType, wPtr, K); ok {
-				return e.execGGMLMMVQM1InContext(mmvqSuffix, xPtr, wPtr, biasPtr, outPtr, K, N, spec.WBytesPerRow, spec.XDT, spec.OutDT, spec.BiasDT, spec.HasBias, spec.ActType, deviceNum, stream)
+				return e.execGGMLMMVQM1InContext(mmvqSuffix, xPtr, wPtr, biasPtr, outPtr, K, N, spec.WBytesPerRow, spec.XDT, spec.OutDT, spec.BiasDT, spec.HasBias, spec.ActType, xQ8Cached, keepXAux, xQ8Produced, deviceNum, stream)
 			}
 		}
 
@@ -462,6 +463,14 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 	}
 
 	// Path 3: QuantLinear & QuantNF4 with floating-point X
+	if p.wScheme == compute.QuantLinear && !p.outHasQuant && M == 1 &&
+		K >= 32 && K%32 == 0 && spec.WeightLayout == 1 &&
+		(wBuf.shape.DType == dtypes.Uint4 || wBuf.shape.DType == dtypes.Int4) &&
+		p.activation.Type != compute.ActivationSwiGLU {
+		if handled, err := e.tryExecLinear4BitM1InContext(xBuf, wBuf, inBufs, p, spec, xPtr, wPtr, wScalePtr, wZPPtr, biasPtr, outPtr, out, xQ8Cached, keepXAux, xQ8Produced, K, N, deviceNum, stream); handled || err != nil {
+			return err
+		}
+	}
 	if p.wScheme == compute.QuantLinear && !p.outHasQuant && p.quantizedMatmul &&
 		M >= 2 && K >= 32 && K%32 == 0 &&
 		p.activation.Type != compute.ActivationSwiGLU &&
@@ -521,6 +530,342 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err
+}
+
+func (e *Executable) tryExecLinear4BitM1InContext(
+	xBuf, wBuf *Buffer,
+	inBufs []*Buffer,
+	p fusedQuantizedDenseParams,
+	spec ptx.QuantDenseSpec,
+	xPtr, wPtr, wScalePtr, wZPPtr, biasPtr, outPtr driver.DevicePtr,
+	out *Buffer,
+	xQ8Cached *Buffer,
+	keepXAux bool,
+	xQ8Produced **Buffer,
+	K, N uint64,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) (bool, error) {
+	if uint64(wPtr)%4 != 0 {
+		return false, nil
+	}
+	var suffix string
+	switch xBuf.shape.DType {
+	case dtypes.Float16:
+		suffix = "f16"
+	case dtypes.BFloat16:
+		suffix = "bf16"
+	case dtypes.Float32:
+		suffix = "f32"
+	default:
+		return false, nil
+	}
+	switch out.shape.DType {
+	case dtypes.Float16, dtypes.BFloat16, dtypes.Float32:
+	default:
+		return false, nil
+	}
+	if p.wScaleIdx < 0 {
+		return false, nil
+	}
+	switch inBufs[p.wScaleIdx].shape.DType {
+	case dtypes.Float16, dtypes.BFloat16, dtypes.Float32:
+	default:
+		return false, nil
+	}
+
+	var wsMode, wsBlkShift uint32
+	switch {
+	case spec.WSRowBlk >= N && spec.WSColBlk >= K:
+		wsMode = 0
+	case spec.WSRowBlk == 1 && spec.WSColBlk >= K:
+		wsMode = 1
+	case spec.WSRowBlk == 1 && spec.WSColBlk >= 32 && (spec.WSColBlk&(spec.WSColBlk-1)) == 0:
+		wsMode = 2
+		wsBlkShift = uint32(bits.TrailingZeros64(spec.WSColBlk >> 5))
+	default:
+		return false, nil
+	}
+
+	var wzMode, wzBlkShift uint32
+	if spec.HasWZP != 0 {
+		switch {
+		case spec.WZRowBlk >= N && spec.WZColBlk >= K:
+			wzMode = 1
+		case spec.WZRowBlk == 1 && spec.WZColBlk >= K:
+			wzMode = 2
+		case spec.WZRowBlk == 1 && spec.WZColBlk >= 32 && (spec.WZColBlk&(spec.WZColBlk-1)) == 0:
+			wzMode = 3
+			wzBlkShift = uint32(bits.TrailingZeros64(spec.WZColBlk >> 5))
+		default:
+			return false, nil
+		}
+	}
+
+	var isSigned uint32
+	if wBuf.shape.DType == dtypes.Int4 {
+		isSigned = 1
+	}
+
+	m1Spec := ptx.QuantLinear4BitM1Spec{
+		K:            K,
+		N:            N,
+		WSNumColBlks: spec.WSNumColBlks,
+		WZNumColBlks: spec.WZNumColBlks,
+		WSBlkShift:   wsBlkShift,
+		WZBlkShift:   wzBlkShift,
+		WSMode:       wsMode,
+		WZMode:       wzMode,
+		IsSigned:     isSigned,
+		WSDT:         spec.WSDT,
+		WZDT:         spec.WZDT,
+		OutDT:        spec.OutDT,
+		BiasDT:       spec.BiasDT,
+		HasBias:      spec.HasBias,
+		ActType:      spec.ActType,
+	}
+
+	// Direct L1-cached vectorized FP32-accumulate kernel on packed 4-bit weights (N x K/2 bytes,
+	// zero weight expansion, zero x quantization launch/error): achieves ~1,390-1,540 GB/s on
+	// Blackwell/Ampere with lower launch latency than 2-step Q8_1+DP4A.
+	if uint64(xPtr)%16 != 0 {
+		return false, nil
+	}
+	kname := "quant_linear_4bit_m1_" + suffix
+	grid := warpGridForOutputs(N)
+	if N <= 4096 && K >= 1024 {
+		kname = "quant_linear_4bit_m1_row4_" + suffix
+		grid = cappedGrid(N)
+	}
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, kname)
+	if err != nil {
+		return false, err
+	}
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(xPtr))
+	ka.PushUint64(uint64(wPtr))
+	ka.PushUint64(uint64(wScalePtr))
+	ka.PushUint64(uint64(wZPPtr))
+	ka.PushUint64(uint64(biasPtr))
+	ka.PushUint64(uint64(outPtr))
+	arena.PushValue(ka, m1Spec)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return true, err
+}
+
+// execFusedMultiLinear4BitInContext executes 2..4 sibling packed 4-bit QuantLinear projections
+// sharing input x without copying or expanding weights in VRAM.
+// For M == 1 decode, launches a single multi-pointer quant_linear_4bit_m1_multi_<dtype> kernel
+// writing each sibling directly to its output buffer.
+// For M >= 2 prefill, delegates to execFusedQuantizedDenseInContext per member while sharing
+// a single SoA Q8_1 quantization of x across all siblings.
+func (e *Executable) execFusedMultiLinear4BitInContext(
+	cf *compiledFunc,
+	leadNode *irNode,
+	mdSpec fusedMultiDenseSpec,
+	inBufs []*Buffer,
+	outBufs []*Buffer,
+	xBF16Cached, xQ8Cached *Buffer,
+	keepXAux bool,
+	xBF16Produced, xQ8Produced **Buffer,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
+	xBuf := inBufs[0]
+	K := uint64(mdSpec.InDim)
+	if xBuf.shape.IsZeroSize() || K == 0 {
+		return nil
+	}
+	M := uint64(xBuf.shape.Size()) / K
+	count := len(mdSpec.MemberIDs)
+	perMember := mdSpec.Linear4BitPerMemberArgs
+
+	if M == 1 && count >= 2 && count <= 4 && K >= 32 && K%32 == 0 {
+		xPtr, err := xBuf.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+		var suffix string
+		switch xBuf.shape.DType {
+		case dtypes.Float16:
+			suffix = "f16"
+		case dtypes.BFloat16:
+			suffix = "bf16"
+		case dtypes.Float32:
+			suffix = "f32"
+		}
+		if suffix != "" && uint64(xPtr)%16 == 0 {
+			p0 := leadNode.data.(fusedQuantizedDenseParams)
+			ms := ptx.QuantLinear4BitM1MultiSpec{
+				K:            K,
+				TotalOut:     uint64(mdSpec.TotalOut),
+				WSNumColBlks: uint64(max(1, p0.info.WeightScaleLayout.NumColBlocks)),
+				WZNumColBlks: uint64(max(1, p0.info.WeightZeroPointLayout.NumColBlocks)),
+				Count:        uint32(count),
+				ActType:      uint32(p0.activation.Type),
+			}
+			firstW := inBufs[1]
+			if firstW.shape.DType == dtypes.Int4 {
+				ms.IsSigned = 1
+			}
+			outDT, err := mustQuantDTypeCode("FusedMultiLinear4Bit(out)", outBufs[0].shape.DType)
+			if err != nil {
+				return err
+			}
+			ms.OutDT = outDT
+			wsBuf0 := inBufs[p0.wScaleIdx]
+			wsDT, err := mustQuantDTypeCode("FusedMultiLinear4Bit(wScale)", wsBuf0.shape.DType)
+			if err != nil {
+				return err
+			}
+			ms.WSDT = wsDT
+			n0 := uint64(mdSpec.MemberDims[0])
+			wsRowBlk := uint64(max(1, p0.info.WeightScaleLayout.RowBlockSize))
+			wsColBlk := uint64(max(1, p0.info.WeightScaleLayout.ColBlockSize))
+			okLayout := true
+			switch {
+			case wsRowBlk >= n0 && wsColBlk >= K:
+				ms.WSMode = 0
+			case wsRowBlk == 1 && wsColBlk >= K:
+				ms.WSMode = 1
+			case wsRowBlk == 1 && wsColBlk >= 32 && (wsColBlk&(wsColBlk-1)) == 0:
+				ms.WSMode = 2
+				ms.WSBlkShift = uint32(bits.TrailingZeros64(wsColBlk >> 5))
+			default:
+				okLayout = false
+			}
+			if p0.wZPIdx >= 0 {
+				wzDT, err := mustQuantDTypeCode("FusedMultiLinear4Bit(wZP)", inBufs[p0.wZPIdx].shape.DType)
+				if err != nil {
+					return err
+				}
+				ms.WZDT = wzDT
+				wzRowBlk := uint64(max(1, p0.info.WeightZeroPointLayout.RowBlockSize))
+				wzColBlk := uint64(max(1, p0.info.WeightZeroPointLayout.ColBlockSize))
+				switch {
+				case wzRowBlk >= n0 && wzColBlk >= K:
+					ms.WZMode = 1
+				case wzRowBlk == 1 && wzColBlk >= K:
+					ms.WZMode = 2
+				case wzRowBlk == 1 && wzColBlk >= 32 && (wzColBlk&(wzColBlk-1)) == 0:
+					ms.WZMode = 3
+					ms.WZBlkShift = uint32(bits.TrailingZeros64(wzColBlk >> 5))
+				default:
+					okLayout = false
+				}
+			}
+			if p0.biasIdx >= 0 {
+				biasDT, err := mustQuantDTypeCode("FusedMultiLinear4Bit(bias)", inBufs[p0.biasIdx].shape.DType)
+				if err != nil {
+					return err
+				}
+				ms.BiasDT = biasDT
+				ms.HasBias = 1
+			}
+			var off uint64
+			for i := range count {
+				base := 1 + i*perMember
+				wPtr, err := inBufs[base].devicePtrLocked()
+				if err != nil {
+					return err
+				}
+				if uint64(wPtr)%4 != 0 {
+					okLayout = false
+					break
+				}
+				wsPtr, err := inBufs[base+p0.wScaleIdx-1].devicePtrLocked()
+				if err != nil {
+					return err
+				}
+				var wzPtr, biasPtr driver.DevicePtr
+				if p0.wZPIdx >= 0 {
+					wzPtr, err = inBufs[base+p0.wZPIdx-1].devicePtrLocked()
+					if err != nil {
+						return err
+					}
+				}
+				if p0.biasIdx >= 0 {
+					biasPtr, err = inBufs[base+p0.biasIdx-1].devicePtrLocked()
+					if err != nil {
+						return err
+					}
+				}
+				outPtr, err := outBufs[i].devicePtrLocked()
+				if err != nil {
+					return err
+				}
+				dim := uint64(mdSpec.MemberDims[i])
+				ms.WPtrs[i] = uint64(wPtr)
+				ms.WSPtrs[i] = uint64(wsPtr)
+				ms.WZPtrs[i] = uint64(wzPtr)
+				ms.BiasPtrs[i] = uint64(biasPtr)
+				ms.OutPtrs[i] = uint64(outPtr)
+				ms.Offsets[i] = off
+				ms.Dims[i] = dim
+				off += dim
+			}
+			if okLayout {
+				fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, "quant_linear_4bit_m1_multi_"+suffix)
+				if err != nil {
+					return err
+				}
+				ka := arena.GetKernelArgs()
+				defer arena.PutKernelArgs(ka)
+				ka.PushUint64(uint64(xPtr))
+				arena.PushValue(ka, ms)
+				err = e.backend.api.LaunchKernel(fn, warpGridForOutputs(ms.TotalOut), 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				return err
+			}
+		}
+	}
+
+	// M >= 2 prefill (or unaligned fallback): execute each member while sharing one Q8_1 quantization of x.
+	curBF16, curQ8 := xBF16Cached, xQ8Cached
+	var ownedBF16, ownedQ8 *Buffer
+	defer func() {
+		if ownedBF16 != nil {
+			_ = ownedBF16.finalizeOnStreamInContextLocked(stream)
+		}
+		if ownedQ8 != nil {
+			_ = ownedQ8.finalizeOnStreamInContextLocked(stream)
+		}
+	}()
+	memInBufs := make([]*Buffer, 1+perMember)
+	memInBufs[0] = xBuf
+	for i, memID := range mdSpec.MemberIDs {
+		copy(memInBufs[1:], inBufs[1+i*perMember:1+(i+1)*perMember])
+		var prodBF16, prodQ8 *Buffer
+		wantKeep := keepXAux || i+1 < count
+		if err := e.execFusedQuantizedDenseInContext(cf.nodes[memID], memInBufs, outBufs[i], curBF16, curQ8, wantKeep, &prodBF16, &prodQ8, deviceNum, stream); err != nil {
+			if prodBF16 != nil {
+				_ = prodBF16.finalizeOnStreamInContextLocked(stream)
+			}
+			if prodQ8 != nil {
+				_ = prodQ8.finalizeOnStreamInContextLocked(stream)
+			}
+			return err
+		}
+		if prodBF16 != nil {
+			curBF16 = prodBF16
+			if keepXAux && xBF16Produced != nil && *xBF16Produced == nil {
+				*xBF16Produced = prodBF16
+			} else {
+				ownedBF16 = prodBF16
+			}
+		}
+		if prodQ8 != nil {
+			curQ8 = prodQ8
+			if keepXAux && xQ8Produced != nil && *xQ8Produced == nil {
+				*xQ8Produced = prodQ8
+			} else {
+				ownedQ8 = prodQ8
+			}
+		}
+	}
+	return nil
 }
 
 // getOrQuantizeXQ8InContext returns an SoA Q8_1 quantized view of xBuf[M, K] (K % 32 == 0):
@@ -982,19 +1327,57 @@ func (e *Executable) quantizeXToQ8_1M1(
 	return q8Ptr, q8Buf, nil
 }
 
+// getOrQuantizeXQ8M1InContext returns an AoS BlockQ8_1 view of x[1, K] (K % 32 == 0, 40 bytes / 32 elems),
+// reusing xQ8Cached when present and exporting newly quantized blocks via xQ8Produced when keepXAux is true
+// so sibling M=1 projections (Q/K/V, gate/up) share a single quant_x_to_q8_1 launch.
+func (e *Executable) getOrQuantizeXQ8M1InContext(
+	xPtr driver.DevicePtr,
+	K uint64,
+	xDT uint32,
+	xQ8Cached *Buffer,
+	keepXAux bool,
+	xQ8Produced **Buffer,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) (q8Ptr driver.DevicePtr, q8Buf *Buffer, owned bool, err error) {
+	const blockQ8_1Bytes uint64 = 40
+	totalBytes := (K / 32) * blockQ8_1Bytes
+	if xQ8Cached != nil && uint64(xQ8Cached.shape.ByteSize()) == totalBytes {
+		ptr, ptrErr := xQ8Cached.devicePtrLocked()
+		if ptrErr != nil {
+			return 0, nil, false, ptrErr
+		}
+		return ptr, xQ8Cached, false, nil
+	}
+	q8Ptr, q8Buf, err = e.quantizeXToQ8_1M1(xPtr, K, xDT, deviceNum, stream)
+	if err != nil {
+		return 0, nil, false, err
+	}
+	if keepXAux && xQ8Produced != nil {
+		*xQ8Produced = q8Buf
+		return q8Ptr, q8Buf, false, nil
+	}
+	return q8Ptr, q8Buf, true, nil
+}
+
 func (e *Executable) execGGMLMMVQM1InContext(
 	suffix string,
 	xPtr, wPtr, biasPtr, outPtr driver.DevicePtr,
 	K, N, wBytesPerRow uint64,
 	xDT, outDT, biasDT, hasBias, actType uint32,
+	xQ8Cached *Buffer,
+	keepXAux bool,
+	xQ8Produced **Buffer,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) error {
-	q8Ptr, q8Buf, err := e.quantizeXToQ8_1M1(xPtr, K, xDT, deviceNum, stream)
+	q8Ptr, q8Buf, qOwned, err := e.getOrQuantizeXQ8M1InContext(xPtr, K, xDT, xQ8Cached, keepXAux, xQ8Produced, deviceNum, stream)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = q8Buf.finalizeOnStreamInContextLocked(stream) }()
+	if qOwned {
+		defer func() { _ = q8Buf.finalizeOnStreamInContextLocked(stream) }()
+	}
 
 	kname := "quant_mmvq_m1_" + suffix
 	grid := warpGridForOutputs(N)

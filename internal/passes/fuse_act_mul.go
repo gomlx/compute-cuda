@@ -42,6 +42,28 @@ func (*FuseActMul) Apply(g *Graph, state *State) bool {
 		return p.Cfg.Type, true
 	}
 
+	// Recognize self-gated SiLU (Mul(g, Sigmoid(g)) already rewritten to FusedActMul(g, g, Sigmoid))
+	// feeding a single-consumer Mul(silu, other), and collapse both into FusedActMul(g, other, SiLU).
+	canFuseSelfSilu := func(cand, other *Node) (*Node, bool) {
+		if !state.Live[cand.ID] || cand.OpType != compute.OpTypeMul || len(cand.Inputs) != 2 {
+			return nil, false
+		}
+		if useCount[cand.ID] != 1 || state.IsOutput[cand.ID] {
+			return nil, false
+		}
+		if state.FusedActMul[cand.ID] != compute.ActivationSigmoid {
+			return nil, false
+		}
+		if cand.Inputs[0].ID != cand.Inputs[1].ID {
+			return nil, false
+		}
+		gate := cand.Inputs[0]
+		if !ShapesMatchForBinaryFusion(gate.Shape, other.Shape) {
+			return nil, false
+		}
+		return gate, true
+	}
+
 	for step, node := range g.Nodes {
 		if !state.Live[step] || node.OpType != compute.OpTypeMul || len(node.Inputs) != 2 {
 			continue
@@ -67,6 +89,22 @@ func (*FuseActMul) Apply(g *Graph, state *State) bool {
 			state.FusedActMul[node.ID] = actType
 			state.Live[b.ID] = false
 			node.Inputs = []*Node{b.Inputs[0], a}
+			modified = true
+			continue
+		}
+		if gate, ok := canFuseSelfSilu(a, b); ok {
+			state.FusedActMul[node.ID] = compute.ActivationSilu
+			delete(state.FusedActMul, a.ID)
+			state.Live[a.ID] = false
+			node.Inputs = []*Node{gate, b}
+			modified = true
+			continue
+		}
+		if gate, ok := canFuseSelfSilu(b, a); ok {
+			state.FusedActMul[node.ID] = compute.ActivationSilu
+			delete(state.FusedActMul, b.ID)
+			state.Live[b.ID] = false
+			node.Inputs = []*Node{gate, a}
 			modified = true
 		}
 	}

@@ -49,6 +49,31 @@ func (p fusedQuantizedDenseParams) GGMLSiblingMergeInfo() (compute.GGMLQuantType
 	return p.wGGMLType, p.weightLayout, p.quantizedMatmul, true
 }
 
+// Linear4BitSiblingMergeInfo reports whether this FusedQuantizedDense node is a packed 4-bit
+// QuantLinear projection eligible for zero-copy sibling multi-output grouping in FuseSiblingDense.
+func (p fusedQuantizedDenseParams) Linear4BitSiblingMergeInfo() (
+	wsRowBlk, wsColBlk, wsNumColBlks int,
+	wzRowBlk, wzColBlk, wzNumColBlks int,
+	wScaleIdx, wZPIdx, biasIdx int,
+	act compute.ActivationType,
+	quantizedMatmul bool,
+	ok bool,
+) {
+	if p.wScheme != compute.QuantLinear || p.xHasQuant || p.outHasQuant ||
+		p.weightLayout != compute.DenseLayoutOutputsInput ||
+		p.wScaleIdx < 0 || p.activation.Type == compute.ActivationSwiGLU {
+		return 0, 0, 0, 0, 0, 0, -1, -1, -1, 0, false, false
+	}
+	return max(1, p.info.WeightScaleLayout.RowBlockSize),
+		max(1, p.info.WeightScaleLayout.ColBlockSize),
+		max(1, p.info.WeightScaleLayout.NumColBlocks),
+		max(1, p.info.WeightZeroPointLayout.RowBlockSize),
+		max(1, p.info.WeightZeroPointLayout.ColBlockSize),
+		max(1, p.info.WeightZeroPointLayout.NumColBlocks),
+		p.wScaleIdx, p.wZPIdx, p.biasIdx,
+		p.activation.Type, p.quantizedMatmul, true
+}
+
 type fusedQuantizedDenseVJPParams struct {
 	info         shapeinference.QuantizedDenseInfo
 	wScheme      compute.QuantizationScheme
