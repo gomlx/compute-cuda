@@ -140,6 +140,9 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 		if _, skipped := cf.multiSliceSkipped[step]; skipped {
 			continue
 		}
+		if _, skipped := cf.qkvPrepSkipped[step]; skipped {
+			continue
+		}
 		if _, skipped := cf.layerNormSumSkipped[step]; skipped {
 			continue
 		}
@@ -208,6 +211,10 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 		}
 		if _, isMS := cf.fusedMultiSlice[step]; isMS {
 			addMod(ptx.ModuleShape)
+			continue
+		}
+		if _, isQP := cf.fusedQKVPrep[step]; isQP {
+			addMod(ptx.ModuleFused)
 			continue
 		}
 

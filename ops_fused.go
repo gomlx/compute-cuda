@@ -67,6 +67,11 @@ type fusedRoPEParams struct {
 	inverse     bool
 }
 
+// RoPEParams returns the RoPE configuration (implements passes.RoPEParamsInfo).
+func (p fusedRoPEParams) RoPEParams() (seqAxis, dimStart int, interleaved, inverse bool) {
+	return p.seqAxis, p.dimStart, p.interleaved, p.inverse
+}
+
 func validateSupportedActivation(opName string, cfg compute.ActivationConfig) error {
 	switch cfg.Type {
 	case compute.ActivationNone,

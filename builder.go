@@ -68,6 +68,8 @@ type compiledFunc struct {
 	elemVMSkipped       map[int]int
 	fusedMultiSlice     map[int]fusedMultiSliceSpec
 	multiSliceSkipped   map[int]int
+	fusedQKVPrep        map[int]fusedQKVPrepSpec
+	qkvPrepSkipped      map[int]int
 	layerNormSumSkipped map[int]int
 	mergedWeights       map[int]*Buffer
 	constHoisted        []bool
@@ -532,6 +534,8 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		elemVMSkipped:       optState.ElemVMSkipped,
 		fusedMultiSlice:     optState.FusedMultiSlice,
 		multiSliceSkipped:   optState.MultiSliceSkipped,
+		fusedQKVPrep:        optState.FusedQKVPrep,
+		qkvPrepSkipped:      optState.QKVPrepSkipped,
 		layerNormSumSkipped: optState.LayerNormSumSkipped,
 		constHoisted:        make([]bool, len(fn.nodes)),
 	}

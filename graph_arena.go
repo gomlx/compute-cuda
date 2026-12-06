@@ -242,6 +242,9 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		if _, skipped := cf.multiSliceSkipped[step]; skipped {
 			continue
 		}
+		if _, skipped := cf.qkvPrepSkipped[step]; skipped {
+			continue
+		}
 		if _, skipped := cf.layerNormSumSkipped[step]; skipped {
 			continue
 		}
@@ -337,6 +340,14 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		} else if msSpec, ok := cf.fusedMultiSlice[step]; ok {
 			var sumOut uintptr
 			for _, id := range msSpec.OutIDs {
+				b := resolveBytes(cf.nodes[id].shape)
+				nodeBytes[id] = b
+				sumOut += b
+			}
+			live += sumOut - nodeBytes[step]
+		} else if qpSpec, ok := cf.fusedQKVPrep[step]; ok {
+			var sumOut uintptr
+			for _, id := range qpSpec.OutIDs() {
 				b := resolveBytes(cf.nodes[id].shape)
 				nodeBytes[id] = b
 				sumOut += b

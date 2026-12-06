@@ -65,3 +65,48 @@ type SplitMultiSpec struct {
 	Count    uint32
 	_        uint32
 }
+
+// QKVPrepFlag bits for QKVPrepSpec.Flags (matching fused.cu).
+const (
+	QKVPrepFlagHasQNorm  uint32 = 1 << 0
+	QKVPrepFlagHasQGamma uint32 = 1 << 1
+	QKVPrepFlagHasKNorm  uint32 = 1 << 2
+	QKVPrepFlagHasKGamma uint32 = 1 << 3
+	QKVPrepFlagHasKCache uint32 = 1 << 4
+	QKVPrepFlagHasVCache uint32 = 1 << 5
+	QKVPrepFlagCosIsF32  uint32 = 1 << 6
+)
+
+// QKVPrepSpec matches struct QKVPrepSpec in kernels/gomlx/fused.cu (216 bytes, 8-byte aligned).
+type QKVPrepSpec struct {
+	BatchSize       uint64
+	SeqLen          uint64
+	NumQHeads       uint64
+	NumKVHeads      uint64
+	HeadDim         uint64
+	RotaryHalfDim   uint64
+	KVCap           uint64
+	QInBatchStride  uint64
+	QInHeadStride   uint64
+	QInSeqStride    uint64
+	QOutBatchStride uint64
+	QOutHeadStride  uint64
+	QOutSeqStride   uint64
+	KInBatchStride  uint64
+	KInHeadStride   uint64
+	KInSeqStride    uint64
+	KOutBatchStride uint64
+	KOutHeadStride  uint64
+	KOutSeqStride   uint64
+	VInBatchStride  uint64
+	VInHeadStride   uint64
+	VInSeqStride    uint64
+	CosBatchStride  uint64
+	CosSeqStride    uint64
+	QEps            float32
+	QGammaOffset    float32
+	KEps            float32
+	KGammaOffset    float32
+	Flags           uint32
+	PosDType        uint32
+}

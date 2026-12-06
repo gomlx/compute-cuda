@@ -1166,6 +1166,44 @@ Per-example decode profiling on `KnightsAnalytics/qwen3-4B-int4` (`-n=11 -prompt
 
 *(Unit tests `TestSDPASplitKVGQAVec` covering `BHSD`/`BSHD`, `Float16`/`BFloat16`/`Float32`, `vec16`/`vec32`, partial-lane `D=80`, GQA group sizes `1/2/4/6/8`, `QuerySeqLen`/`KeyValueSeqLen` including zero/padded/mixed batch lengths, bool masks, causal, and CUDA Graph capture/replay, plus `BenchmarkSDPASplitKVGQA` in `decode_opt_test.go`, all pass under `CGO_ENABLED=0` and `-race`.)*
 
+---
+
+## Follow-Up 22: 6-in-1 `FuseAttentionQKVPrep` Pass & Kernel (`288.32 → 306.60 tok/s`, `-180` Launches/Token)
+
+After Follow-Up 21 eliminated the SDPA KV-length scaling gap (`1.09 → 0.19 µs/kv_tok`), the remaining gap vs ORT CUDA 1.31.1 on `KnightsAnalytics/qwen3-4B-int4` was dominated by the constant per-token intercept (`3.39 ms` vs ORT `3.04 ms`, `+0.35 ms/tok`): every attention layer executed **6 tiny sequential kernels** (`q_norm`, `k_norm`, `q_rope`, `k_rope`, `k_dus`, `v_dus` — touching only `12 KB` total per layer, `216` launches/token across 36 layers) plus `Reshape`/`Transpose([0,2,1,3])` views between `QKV FusedMultiDense` and `FusedScaledDotProductAttention`.
+
+### 1. Compile-Time Pass & Kernel (`internal/passes/fuse_qkv_prep.go`, `kernels/gomlx/fused.cu`, `internal/ptx/{fused_specs.go,gen_fused.ptx}`, `exec_rope.go`, `executable.go`)
+
+1. **`FuseAttentionQKVPrep` Compile-Time IR Pass (priority `70`, after `FuseSiblingDense` and `FuseDecomposedNorm`):**
+   - Groups eligible 4D split-half (full or partial, `dimStart == 0`, `headDim <= 256`) `FusedRoPE` pairs sharing `(cos, sin, dtype, seqAxis, B, S, headDim, rotaryHalfDim)` within non-overlapping consumer windows (preventing cross-layer mis-pairing when `cos`/`sin` are shared across all 36 layers).
+   - Walks backwards through single-use `Reshape` (any layout-preserving reshape of `B*H*S*D` elements, such as Qwen3's `[B, S, H*D] → [B*S*H, D]`) and `Transpose([0,2,1,3])` view chains to absorb optional upstream `q_norm`/`k_norm` (`FusedLayerNorm` with `IsRMSNorm && !IsL2Norm && !HasBeta && ResidualMode == None`, supporting arbitrary `Epsilon` and `GammaOffset`).
+   - Looks forward from `kRope` to absorb a sole-consumer 4D KV-cache `DynamicUpdateSlice` along `seqAxis` (requiring compile-time constant `0` starts on the other 3 axes) plus a sibling `vDUS` sharing the same `(seqAxis, posScalar)` and cache/update shape (peeling `V`'s `Reshape`/`Transpose` views too).
+   - Anchors at `leadID = max(qOut, kOut, vOut)` with deduplicated external inputs on `g.Nodes[leadID].Inputs` so `builder.go`'s `lastUse` and `tryReuseInputLocked` preserve **zero-copy in-place KV cache donation** (`past_present_share_buffer`) under both eager execution and CUDA Graphs, while disconnecting absorbed intermediates for `PruneDead`.
+2. **Zero-Spill 6-in-1 Kernel (`fused_qkv_prep_{f32,f16,bf16}`, `47–48` regs, `0` bytes stack / `0` spills, `0` smem):**
+   - 1 warp (`32` lanes, `4` warps/CTA = `128` threads, `__launch_bounds__(128, 4)`) per `(b, head, s)` vector across `rows_q + rows_k + rows_v` (`48` warps = `12` CTAs for Qwen3-4B decode).
+   - Applies optional RMSNorm (`warp_reduce_sum_f32` + `rsqrtf` + `gamma + gamma_offset`), full or partial split-half RoPE (supporting `F32` `cos`/`sin` on `F16`/`BF16` activations), `BSHD↔BHSD` strided layout conversion, and clamped device-scalar KV-cache scatter for K and V in a single launch.
+
+### 2. Profile & End-to-End Impact (`KnightsAnalytics/qwen3-4B-int4`, `-n=11 -prompt_tokens=1024 -gen_tokens=512`, RTX 5090)
+
+- **Op-Count Reduction (`GOMLX_OP_PROFILE=50`, 100 decode steps):**
+  - `FusedLayerNorm`: **`145 → 73` / tok** (all 72 `q_norm + k_norm` absorbed)
+  - `FusedRoPE`: **`72 → 0` / decode tok** (all 72 decode RoPE launches absorbed)
+  - `DynamicUpdateSlice`: **`72 → 36` / tok** (all 6 prep ops per layer run as 1 single `5.4 µs` `FusedQKVPrep` launch)
+  - `Reshape`: **`188 → 45` / tok** (`-143`/tok); `Transpose`: **`144 → 37` / tok** (`-107`/tok); `FusedQuantizedDense` now accounts for **`71.6%`** of total GPU time.
+
+| Metric (10 warm examples, 1,511 prompt / 4,010 gen tok) | Post-FU21 (Step #1) | Post-FU22 (Step #2) | ORT CUDA 1.31.1 |
+|---|---:|---:|---:|
+| Prefill | `523.4 ms` (`2887.1 tok/s`) | **`523.9 ms` (`2884.4 tok/s`)** | `6.7 s` (`227.1 tok/s`) |
+| Decode | `13.9 s` (`288.32 tok/s`, `3.47 ms/tok`) | **`13.0 s` (`306.60 tok/s`, `3.26 ms/tok`, `+6.3%`)** | `12.3 s` (`325.02 tok/s`, `3.08 ms/tok`) |
+| Total Wall | `14.4 s` (`32%` faster than ORT) | **`13.6 s` (`40%` faster than ORT)** | `19.0 s` |
+| Decode KV-Length Fit | `3.39 ms + 0.19 µs/kv_tok` | **`3.19 ms + 0.17 µs/kv_tok` (`-0.20 ms` intercept)** | `3.04 ms + 0.08 µs/kv_tok` |
+| `ex=8` (`avg_kv=153`) | `3.41 ms/tok` (`+0.37 ms` vs ORT) | **`3.21 ms/tok` (`+0.16 ms` vs ORT)** | `3.05 ms/tok` |
+| `ex=10` (`avg_kv=696`) | `3.52 ms/tok` (`+0.42 ms` vs ORT) | **`3.31 ms/tok` (`+0.21 ms` vs ORT)** | `3.10 ms/tok` |
+| Parity vs ORT | `4468/4522` (`98.81%`) | **`4465/4522` (`98.74%`)** | reference |
+
+*(Unit test `TestFuseAttentionQKVPrep` in `decode_opt_test.go` verifies Qwen3-style `F16 BHSD` `S=1`/`S=5` donated & non-donated KV caches with out-of-range `pos` clamping, Llama-style `F32 BSHD` no-norm `S=4`, Qwen3.5/Gemma-style `BF16` partial RoPE `D=256, halfD=32` with `F32` `cos`/`sin` and `GammaOffset=1.0`, and 2-layer shared `cos`/`sin` non-interference; `sizeof(QKVPrepSpec) == 216` is checked in `internal/ptx/ptx_test.go`; all pass under `CGO_ENABLED=0` and `-race`.)*
+
+
 
 
 

@@ -970,3 +970,466 @@ func BenchmarkSDPASplitKVGQA(b *testing.B) {
 		})
 	}
 }
+
+func TestFuseAttentionQKVPrep(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer b.Finalize()
+
+	refQKVPrep := func(
+		qIn, kIn, vIn []float32,
+		qGamma, kGamma []float32,
+		cosData, sinData []float32,
+		kCacheInit, vCacheInit []float32,
+		B, numQH, numKVH, S, kvCap, D, halfD int,
+		seqAxis int,
+		qInBHSD, kInBHSD, vInBHSD bool,
+		hasQNorm, hasKNorm bool,
+		qEps, qGOff, kEps, kGOff float64,
+		hasKCache, hasVCache bool,
+		pos int,
+	) (wantQ, wantK, wantV []float64) {
+		outBHSD := seqAxis == 2
+		idx4 := func(bi, hi, si, di, H, Slen int, bhsd bool) int {
+			if bhsd {
+				return ((bi*H+hi)*Slen+si)*D + di
+			}
+			return ((bi*Slen+si)*H+hi)*D + di
+		}
+		applyNormRoPE := func(in []float32, gamma []float32, H int, inBHSD, hasNorm bool, eps, gOff float64, dst []float64, dstSlen, dstPos int) {
+			for bi := range B {
+				for hi := range H {
+					for si := range S {
+						vec := make([]float64, D)
+						sumSq := 0.0
+						for di := range D {
+							v := float64(in[idx4(bi, hi, si, di, H, S, inBHSD)])
+							vec[di] = v
+							sumSq += v * v
+						}
+						if hasNorm {
+							invRMS := 1.0 / math.Sqrt(sumSq/float64(D)+eps)
+							for di := range D {
+								g := 1.0
+								if gamma != nil {
+									g = float64(gamma[di]) + gOff
+								}
+								vec[di] *= invRMS * g
+							}
+						}
+						cBase := (bi*S + si) * halfD
+						for di := range halfD {
+							a := vec[di]
+							bv := vec[di+halfD]
+							c := float64(cosData[cBase+di])
+							sn := float64(sinData[cBase+di])
+							dst[idx4(bi, hi, dstPos+si, di, H, dstSlen, outBHSD)] = a*c - bv*sn
+							dst[idx4(bi, hi, dstPos+si, di+halfD, H, dstSlen, outBHSD)] = bv*c + a*sn
+						}
+						for di := 2 * halfD; di < D; di++ {
+							dst[idx4(bi, hi, dstPos+si, di, H, dstSlen, outBHSD)] = vec[di]
+						}
+					}
+				}
+			}
+		}
+
+		wantQ = make([]float64, B*numQH*S*D)
+		applyNormRoPE(qIn, qGamma, numQH, qInBHSD, hasQNorm, qEps, qGOff, wantQ, S, 0)
+
+		clampedPos := pos
+		if hasKCache {
+			if clampedPos < 0 {
+				clampedPos = 0
+			}
+			if clampedPos > kvCap-S {
+				clampedPos = kvCap - S
+			}
+			wantK = make([]float64, len(kCacheInit))
+			for i, v := range kCacheInit {
+				wantK[i] = float64(v)
+			}
+			applyNormRoPE(kIn, kGamma, numKVH, kInBHSD, hasKNorm, kEps, kGOff, wantK, kvCap, clampedPos)
+		} else {
+			wantK = make([]float64, B*numKVH*S*D)
+			applyNormRoPE(kIn, kGamma, numKVH, kInBHSD, hasKNorm, kEps, kGOff, wantK, S, 0)
+		}
+
+		if hasVCache {
+			wantV = make([]float64, len(vCacheInit))
+			for i, v := range vCacheInit {
+				wantV[i] = float64(v)
+			}
+			for bi := range B {
+				for hi := range numKVH {
+					for si := range S {
+						for di := range D {
+							wantV[idx4(bi, hi, clampedPos+si, di, numKVH, kvCap, outBHSD)] = float64(vIn[idx4(bi, hi, si, di, numKVH, S, vInBHSD)])
+						}
+					}
+				}
+			}
+		}
+		return wantQ, wantK, wantV
+	}
+
+	cases := []struct {
+		name      string
+		dt        dtypes.DType
+		cosDT     dtypes.DType
+		B         int
+		numQH     int
+		numKVH    int
+		S         int
+		kvCap     int
+		D         int
+		halfD     int
+		seqAxis   int
+		qkvProj3D bool // Qwen3 ONNX style: [B, S, H*D] -> Reshape [B*S*H, D] -> RMSNorm -> Reshape -> Transpose([0,2,1,3])
+		hasNorm   bool
+		gammaOff  float64
+		hasCache  bool
+		donateKV  bool
+		positions []int32
+	}{
+		{"Qwen3_F16_BHSD_S1_Donated", dtypes.Float16, dtypes.Float16, 1, 32, 8, 1, 64, 128, 64, 2, true, true, 0.0, true, true, []int32{0, 5, 19, -3, 999}},
+		{"Qwen3_F16_BHSD_S5_Prefill_Donated", dtypes.Float16, dtypes.Float16, 1, 16, 4, 5, 64, 128, 64, 2, true, true, 0.0, true, true, []int32{0, 12}},
+		{"Qwen3_F16_BHSD_S1_NonDonated", dtypes.Float16, dtypes.Float16, 1, 8, 2, 1, 32, 128, 64, 2, true, true, 0.0, true, false, []int32{3, 10}},
+		{"Llama_F32_BSHD_NoNorm_S4", dtypes.Float32, dtypes.Float32, 2, 8, 4, 4, 32, 128, 64, 1, false, false, 0.0, true, true, []int32{0, 7, 100}},
+		{"Qwen35_BF16_PartialRoPE_F32Cos_GammaOff1_NoCache", dtypes.BFloat16, dtypes.Float32, 2, 8, 2, 3, 0, 256, 32, 1, false, true, 1.0, false, false, []int32{0}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const eps = 1e-6
+			outBHSD := tc.seqAxis == 2
+			make4D := func(H, Slen int) shapes.Shape {
+				if outBHSD {
+					return shapes.Make(tc.dt, tc.B, H, Slen, tc.D)
+				}
+				return shapes.Make(tc.dt, tc.B, Slen, H, tc.D)
+			}
+
+			var qInShape, kInShape, vInShape shapes.Shape
+			if tc.qkvProj3D {
+				qInShape = shapes.Make(tc.dt, tc.B, tc.S, tc.numQH*tc.D)
+				kInShape = shapes.Make(tc.dt, tc.B, tc.S, tc.numKVH*tc.D)
+				vInShape = shapes.Make(tc.dt, tc.B, tc.S, tc.numKVH*tc.D)
+			} else {
+				qInShape = make4D(tc.numQH, tc.S)
+				kInShape = make4D(tc.numKVH, tc.S)
+				vInShape = make4D(tc.numKVH, tc.S)
+			}
+			var cosShape shapes.Shape
+			if outBHSD {
+				cosShape = shapes.Make(tc.cosDT, tc.B, 1, tc.S, tc.halfD)
+			} else {
+				cosShape = shapes.Make(tc.cosDT, tc.B, tc.S, 1, tc.halfD)
+			}
+			gammaShape := shapes.Make(tc.dt, tc.D)
+
+			bldr := b.Builder("qkv_prep_" + tc.name)
+			fn := bldr.Main()
+			pq, _ := fn.Parameter("q", qInShape, nil)
+			pk, _ := fn.Parameter("k", kInShape, nil)
+			pcos, _ := fn.Parameter("cos", cosShape, nil)
+			psin, _ := fn.Parameter("sin", cosShape, nil)
+
+			qGammaData := make([]float32, tc.D)
+			kGammaData := make([]float32, tc.D)
+			for i := range tc.D {
+				qGammaData[i] = 0.8 + float32(i%7)*0.05
+				kGammaData[i] = 0.9 + float32(i%5)*0.04
+			}
+
+			var qCur, kCur compute.Value = pq, pk
+			if tc.qkvProj3D {
+				if tc.hasNorm {
+					qg, _ := fn.Constant(float32ToTypedSlice(tc.dt, qGammaData), tc.D)
+					kg, _ := fn.Constant(float32ToTypedSlice(tc.dt, kGammaData), tc.D)
+					q2, _ := fn.Reshape(qCur, tc.B*tc.S*tc.numQH, tc.D)
+					q2, _ = fn.FusedLayerNorm(q2, qg, nil, compute.FusedLayerNormConfig{Axes: []int{1}, Epsilon: eps, RMSNorm: true, GammaOffset: tc.gammaOff})
+					q2, _ = fn.Reshape(q2, tc.B, tc.S, tc.numQH*tc.D)
+					qCur = q2
+					k2, _ := fn.Reshape(kCur, tc.B*tc.S*tc.numKVH, tc.D)
+					k2, _ = fn.FusedLayerNorm(k2, kg, nil, compute.FusedLayerNormConfig{Axes: []int{1}, Epsilon: eps, RMSNorm: true, GammaOffset: tc.gammaOff})
+					k2, _ = fn.Reshape(k2, tc.B, tc.S, tc.numKVH*tc.D)
+					kCur = k2
+				}
+				qCur, _ = fn.Reshape(qCur, tc.B, tc.S, tc.numQH, tc.D)
+				qCur, _ = fn.Transpose(qCur, 0, 2, 1, 3)
+				kCur, _ = fn.Reshape(kCur, tc.B, tc.S, tc.numKVH, tc.D)
+				kCur, _ = fn.Transpose(kCur, 0, 2, 1, 3)
+			} else if tc.hasNorm {
+				qg, _ := fn.Constant(float32ToTypedSlice(tc.dt, qGammaData), tc.D)
+				kg, _ := fn.Constant(float32ToTypedSlice(tc.dt, kGammaData), tc.D)
+				qCur, _ = fn.FusedLayerNorm(qCur, qg, nil, compute.FusedLayerNormConfig{Axes: []int{3}, Epsilon: eps, RMSNorm: true, GammaOffset: tc.gammaOff})
+				kCur, _ = fn.FusedLayerNorm(kCur, kg, nil, compute.FusedLayerNormConfig{Axes: []int{3}, Epsilon: eps, RMSNorm: true, GammaOffset: tc.gammaOff})
+			}
+
+			qOut, err := fn.FusedRoPE(qCur, pcos, psin, compute.FusedRoPEConfig{SeqAxis: tc.seqAxis})
+			if err != nil {
+				t.Fatal(err)
+			}
+			kOut, err := fn.FusedRoPE(kCur, pcos, psin, compute.FusedRoPEConfig{SeqAxis: tc.seqAxis})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var outsVals []compute.Value
+			var kvCacheShape shapes.Shape
+			if tc.hasCache {
+				kvCacheShape = make4D(tc.numKVH, tc.kvCap)
+				pv, _ := fn.Parameter("v", vInShape, nil)
+				pkCache, _ := fn.Parameter("k_cache", kvCacheShape, nil)
+				pvCache, _ := fn.Parameter("v_cache", kvCacheShape, nil)
+				ppos, _ := fn.Parameter("pos", shapes.Make(dtypes.Int32), nil)
+				zero, _ := fn.Constant([]int32{0})
+				starts := []compute.Value{zero, zero, zero, zero}
+				starts[tc.seqAxis] = ppos
+				kOut, err = fn.DynamicUpdateSlice(pkCache, kOut, starts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				vCur := pv
+				if tc.qkvProj3D {
+					vCur, _ = fn.Reshape(vCur, tc.B, tc.S, tc.numKVH, tc.D)
+					vCur, _ = fn.Transpose(vCur, 0, 2, 1, 3)
+				}
+				vOut, err := fn.DynamicUpdateSlice(pvCache, vCur, starts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				outsVals = []compute.Value{qOut, kOut, vOut}
+			} else {
+				outsVals = []compute.Value{qOut, kOut}
+			}
+			_ = gammaShape
+			_ = fn.Return(outsVals, nil)
+
+			execIface, err := bldr.Compile()
+			if err != nil {
+				t.Fatalf("Compile: %+v", err)
+			}
+			defer execIface.Finalize()
+			exec := execIface.(*Executable)
+
+			if len(exec.mainFn.fusedQKVPrep) != 1 {
+				t.Fatalf("expected 1 fusedQKVPrep entry, got %d", len(exec.mainFn.fusedQKVPrep))
+			}
+			for _, sp := range exec.mainFn.fusedQKVPrep {
+				if sp.HasQNorm != tc.hasNorm || sp.HasKNorm != tc.hasNorm {
+					t.Fatalf("HasQNorm=%v HasKNorm=%v want %v", sp.HasQNorm, sp.HasKNorm, tc.hasNorm)
+				}
+				if sp.HasKCache != tc.hasCache || sp.HasVCache != tc.hasCache {
+					t.Fatalf("HasKCache=%v HasVCache=%v want %v", sp.HasKCache, sp.HasVCache, tc.hasCache)
+				}
+			}
+
+			qF32 := make([]float32, qInShape.Size())
+			kF32 := make([]float32, kInShape.Size())
+			vF32 := make([]float32, vInShape.Size())
+			for i := range qF32 {
+				qF32[i] = float32((i*7+3)%19-9) * 0.1
+			}
+			for i := range kF32 {
+				kF32[i] = float32((i*11+5)%17-8) * 0.1
+			}
+			for i := range vF32 {
+				vF32[i] = float32((i*13+2)%15-7) * 0.1
+			}
+			cosF32 := make([]float32, cosShape.Size())
+			sinF32 := make([]float32, cosShape.Size())
+			for i := range cosF32 {
+				ang := float64(i%31) * 0.17
+				cosF32[i] = float32(math.Cos(ang))
+				sinF32[i] = float32(math.Sin(ang))
+			}
+
+			var kCacheF32, vCacheF32 []float32
+			if tc.hasCache {
+				kCacheF32 = make([]float32, kvCacheShape.Size())
+				vCacheF32 = make([]float32, kvCacheShape.Size())
+				for i := range kCacheF32 {
+					kCacheF32[i] = float32((i*5+1)%13-6) * 0.05
+					vCacheF32[i] = float32((i*3+4)%11-5) * 0.05
+				}
+			}
+
+			tol := 1e-3
+			if tc.dt == dtypes.Float16 {
+				tol = 5e-3
+			} else if tc.dt == dtypes.BFloat16 {
+				tol = 2.5e-2
+			}
+
+			var kCacheBuf, vCacheBuf compute.Buffer
+			if tc.hasCache {
+				kCacheBuf = makeTypedBuf(t, b, tc.dt, kCacheF32, kvCacheShape)
+				vCacheBuf = makeTypedBuf(t, b, tc.dt, vCacheF32, kvCacheShape)
+				defer func() {
+					if kCacheBuf != nil {
+						_ = kCacheBuf.Finalize()
+					}
+					if vCacheBuf != nil {
+						_ = vCacheBuf.Finalize()
+					}
+				}()
+			}
+
+			qb := makeTypedBuf(t, b, tc.dt, qF32, qInShape)
+			kb := makeTypedBuf(t, b, tc.dt, kF32, kInShape)
+			cosb := makeTypedBuf(t, b, tc.cosDT, cosF32, cosShape)
+			sinb := makeTypedBuf(t, b, tc.cosDT, sinF32, cosShape)
+			var vb compute.Buffer
+			if tc.hasCache {
+				vb = makeTypedBuf(t, b, tc.dt, vF32, vInShape)
+				defer vb.Finalize()
+			}
+			defer func() {
+				_ = qb.Finalize()
+				_ = kb.Finalize()
+				_ = cosb.Finalize()
+				_ = sinb.Finalize()
+			}()
+
+			// Keep running CPU reference cache state when donating in-place across steps.
+			curKCache := append([]float32(nil), kCacheF32...)
+			curVCache := append([]float32(nil), vCacheF32...)
+
+			for stepIdx, posVal := range tc.positions {
+				var params []compute.Buffer
+				var donate []bool
+				var posBuf compute.Buffer
+				if tc.hasCache {
+					var err error
+					posBuf, err = b.BufferFromFlatData(0, []int32{posVal}, shapes.Make(dtypes.Int32))
+					if err != nil {
+						t.Fatal(err)
+					}
+					params = []compute.Buffer{qb, kb, cosb, sinb, vb, kCacheBuf, vCacheBuf, posBuf}
+					donate = []bool{false, false, false, false, false, tc.donateKV, tc.donateKV, false}
+				} else {
+					params = []compute.Buffer{qb, kb, cosb, sinb}
+					donate = []bool{false, false, false, false}
+				}
+
+				outs, err := exec.Execute(params, donate, 0)
+				if posBuf != nil {
+					_ = posBuf.Finalize()
+				}
+				if err != nil {
+					t.Fatalf("step %d pos=%d Execute: %+v", stepIdx, posVal, err)
+				}
+
+				wantQ, wantK, wantV := refQKVPrep(
+					qF32, kF32, vF32, qGammaData, kGammaData, cosF32, sinF32, curKCache, curVCache,
+					tc.B, tc.numQH, tc.numKVH, tc.S, tc.kvCap, tc.D, tc.halfD,
+					tc.seqAxis, !tc.qkvProj3D && outBHSD, !tc.qkvProj3D && outBHSD, !tc.qkvProj3D && outBHSD,
+					tc.hasNorm, tc.hasNorm, eps, tc.gammaOff, eps, tc.gammaOff,
+					tc.hasCache, tc.hasCache, int(posVal),
+				)
+
+				gotQ := bufferToFloat64s(t, outs[0])
+				gotK := bufferToFloat64s(t, outs[1])
+				_ = outs[0].Finalize()
+				for i := range wantQ {
+					if diff := math.Abs(gotQ[i] - wantQ[i]); diff > tol || math.IsNaN(gotQ[i]) {
+						t.Fatalf("step %d pos=%d Q[%d]: got %v want %v (diff %v > %v)", stepIdx, posVal, i, gotQ[i], wantQ[i], diff, tol)
+					}
+				}
+				for i := range wantK {
+					if diff := math.Abs(gotK[i] - wantK[i]); diff > tol || math.IsNaN(gotK[i]) {
+						t.Fatalf("step %d pos=%d K[%d]: got %v want %v (diff %v > %v)", stepIdx, posVal, i, gotK[i], wantK[i], diff, tol)
+					}
+				}
+				if tc.hasCache {
+					gotV := bufferToFloat64s(t, outs[2])
+					for i := range wantV {
+						if diff := math.Abs(gotV[i] - wantV[i]); diff > tol || math.IsNaN(gotV[i]) {
+							t.Fatalf("step %d pos=%d V[%d]: got %v want %v (diff %v > %v)", stepIdx, posVal, i, gotV[i], wantV[i], diff, tol)
+						}
+					}
+					if tc.donateKV {
+						// Next step receives the updated donated caches in-place.
+						kCacheBuf = outs[1]
+						vCacheBuf = outs[2]
+						for i := range wantK {
+							curKCache[i] = float32(wantK[i])
+							curVCache[i] = float32(wantV[i])
+						}
+					} else {
+						_ = outs[1].Finalize()
+						_ = outs[2].Finalize()
+					}
+				} else {
+					_ = outs[1].Finalize()
+				}
+			}
+		})
+	}
+
+	// Cross-layer shared cos/sin safety test: 2 consecutive layers sharing the exact same cos/sin
+	// must form 2 independent layer-local fusedQKVPrep entries (never pairing Layer 0 with Layer 1).
+	t.Run("TwoLayersSharedCosSin", func(t *testing.T) {
+		const (
+			B, H, KVH, S, D = 1, 8, 2, 1, 64
+			halfD           = D / 2
+		)
+		qShape := shapes.Make(dtypes.Float16, B, H, S, D)
+		kvShape := shapes.Make(dtypes.Float16, B, KVH, S, D)
+		cShape := shapes.Make(dtypes.Float16, B, 1, S, halfD)
+
+		bldr := b.Builder("qkv_prep_two_layers")
+		fn := bldr.Main()
+		pq0, _ := fn.Parameter("q0", qShape, nil)
+		pk0, _ := fn.Parameter("k0", kvShape, nil)
+		pv0, _ := fn.Parameter("v0", kvShape, nil)
+		pq1, _ := fn.Parameter("q1", qShape, nil)
+		pk1, _ := fn.Parameter("k1", kvShape, nil)
+		pv1, _ := fn.Parameter("v1", kvShape, nil)
+		pcos, _ := fn.Parameter("cos", cShape, nil)
+		psin, _ := fn.Parameter("sin", cShape, nil)
+
+		rq0, _ := fn.FusedRoPE(pq0, pcos, psin, compute.FusedRoPEConfig{SeqAxis: 2})
+		rk0, _ := fn.FusedRoPE(pk0, pcos, psin, compute.FusedRoPEConfig{SeqAxis: 2})
+		att0, _, _ := fn.FusedScaledDotProductAttention(rq0, rk0, pv0, compute.AttentionAxesLayoutBHSD, &compute.ScaledDotProductAttentionConfig{Scale: 0.125})
+
+		rq1, _ := fn.FusedRoPE(pq1, pcos, psin, compute.FusedRoPEConfig{SeqAxis: 2})
+		rk1, _ := fn.FusedRoPE(pk1, pcos, psin, compute.FusedRoPEConfig{SeqAxis: 2})
+		att1, _, _ := fn.FusedScaledDotProductAttention(rq1, rk1, pv1, compute.AttentionAxesLayoutBHSD, &compute.ScaledDotProductAttentionConfig{Scale: 0.125})
+
+		sum, _ := fn.Add(att0, att1)
+		_ = fn.Return([]compute.Value{sum}, nil)
+
+		execIface, err := bldr.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		defer execIface.Finalize()
+		exec := execIface.(*Executable)
+		if len(exec.mainFn.fusedQKVPrep) != 2 {
+			t.Fatalf("expected 2 layer-local fusedQKVPrep entries, got %d", len(exec.mainFn.fusedQKVPrep))
+		}
+	})
+}
+
+func float32ToTypedSlice(dt dtypes.DType, src []float32) any {
+	switch dt {
+	case dtypes.Float32:
+		return src
+	case dtypes.Float16:
+		out := make([]float16.Float16, len(src))
+		for i, v := range src {
+			out[i] = float16.FromFloat32(v)
+		}
+		return out
+	case dtypes.BFloat16:
+		out := make([]bfloat16.BFloat16, len(src))
+		for i, v := range src {
+			out[i] = bfloat16.FromFloat32(v)
+		}
+		return out
+	default:
+		panic(fmt.Sprintf("unsupported dtype %s", dt))
+	}
+}

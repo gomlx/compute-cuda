@@ -230,3 +230,241 @@ func (e *Executable) execFusedRoPEInContext(
 	runtime.KeepAlive(ka)
 	return err
 }
+
+func qkvLayoutStrides(h, s, d uint64, isBHSD bool) (batchStride, headStride, seqStride uint64) {
+	if isBHSD {
+		return h * s * d, s * d, d
+	}
+	return s * h * d, d, h * d
+}
+
+func (e *Executable) execFusedQKVPrepInContext(
+	spec fusedQKVPrepSpec,
+	qInBuf, kInBuf, vInBuf, qGammaBuf, kGammaBuf, cosBuf, sinBuf, posBuf *Buffer,
+	qOutBuf, kOutBuf, vOutBuf *Buffer,
+	kCacheCopySrc, vCacheCopySrc *Buffer,
+	stream driver.Stream,
+) error {
+	if kCacheCopySrc != nil {
+		if err := e.execCopyBytesInContext(kCacheCopySrc, kOutBuf, stream); err != nil {
+			return err
+		}
+	}
+	if vCacheCopySrc != nil {
+		if err := e.execCopyBytesInContext(vCacheCopySrc, vOutBuf, stream); err != nil {
+			return err
+		}
+	}
+	if qOutBuf.shape.IsZeroSize() {
+		return nil
+	}
+
+	outIsBHSD := spec.SeqAxis == 2
+	headAxis := 3 - spec.SeqAxis
+	batchSize := uint64(qOutBuf.shape.Dimensions[0])
+	seqLen := uint64(qOutBuf.shape.Dimensions[spec.SeqAxis])
+	numQHeads := uint64(qOutBuf.shape.Dimensions[headAxis])
+	headDim := uint64(qOutBuf.shape.Dimensions[3])
+	numKVHeads := uint64(kOutBuf.shape.Dimensions[headAxis])
+	kvCap := uint64(0)
+	if spec.HasKCache {
+		kvCap = uint64(kOutBuf.shape.Dimensions[spec.SeqAxis])
+	}
+
+	cosRank := cosBuf.shape.Rank()
+	halfDim := uint64(cosBuf.shape.Dimensions[cosRank-1])
+	var cosBatchStride, cosSeqStride uint64
+	switch cosRank {
+	case 2:
+		if cosBuf.shape.Dimensions[0] > 1 {
+			cosSeqStride = 1
+		}
+	case 3:
+		sDim := cosBuf.shape.Dimensions[1]
+		if sDim > 1 {
+			cosSeqStride = 1
+		}
+		if cosBuf.shape.Dimensions[0] > 1 {
+			cosBatchStride = uint64(sDim)
+		}
+	case 4:
+		sDim := cosBuf.shape.Dimensions[spec.SeqAxis]
+		if sDim > 1 {
+			cosSeqStride = 1
+		}
+		if cosBuf.shape.Dimensions[0] > 1 {
+			cosBatchStride = uint64(sDim)
+		}
+	default:
+		return errors.Errorf("backend %q: FusedQKVPrep unsupported cos rank %d", BackendName, cosRank)
+	}
+
+	var flags uint32
+	if spec.HasQNorm {
+		flags |= ptx.QKVPrepFlagHasQNorm
+	}
+	if spec.HasQGamma {
+		flags |= ptx.QKVPrepFlagHasQGamma
+	}
+	if spec.HasKNorm {
+		flags |= ptx.QKVPrepFlagHasKNorm
+	}
+	if spec.HasKGamma {
+		flags |= ptx.QKVPrepFlagHasKGamma
+	}
+	if spec.HasKCache {
+		flags |= ptx.QKVPrepFlagHasKCache
+	}
+	if spec.HasVCache {
+		flags |= ptx.QKVPrepFlagHasVCache
+	}
+	dt := qOutBuf.shape.DType
+	if cosBuf.shape.DType == dtypes.Float32 && (dt == dtypes.Float16 || dt == dtypes.BFloat16) {
+		flags |= ptx.QKVPrepFlagCosIsF32
+	}
+
+	var posDType uint32
+	if spec.HasKCache {
+		var ok bool
+		posDType, ok = ptx.DTypeCode(posBuf.shape.DType)
+		if !ok {
+			return errors.Errorf("backend %q: FusedQKVPrep unsupported pos dtype %s", BackendName, posBuf.shape.DType)
+		}
+	}
+
+	qInBS, qInHS, qInSS := qkvLayoutStrides(numQHeads, seqLen, headDim, spec.QInIsBHSD)
+	qOutBS, qOutHS, qOutSS := qkvLayoutStrides(numQHeads, seqLen, headDim, outIsBHSD)
+	kInBS, kInHS, kInSS := qkvLayoutStrides(numKVHeads, seqLen, headDim, spec.KInIsBHSD)
+	kOutSeq := seqLen
+	if spec.HasKCache {
+		kOutSeq = kvCap
+	}
+	kOutBS, kOutHS, kOutSS := qkvLayoutStrides(numKVHeads, kOutSeq, headDim, outIsBHSD)
+	var vInBS, vInHS, vInSS uint64
+	if spec.HasVCache {
+		vInBS, vInHS, vInSS = qkvLayoutStrides(numKVHeads, seqLen, headDim, spec.VInIsBHSD)
+	}
+
+	kSpec := ptx.QKVPrepSpec{
+		BatchSize:       batchSize,
+		SeqLen:          seqLen,
+		NumQHeads:       numQHeads,
+		NumKVHeads:      numKVHeads,
+		HeadDim:         headDim,
+		RotaryHalfDim:   halfDim,
+		KVCap:           kvCap,
+		QInBatchStride:  qInBS,
+		QInHeadStride:   qInHS,
+		QInSeqStride:    qInSS,
+		QOutBatchStride: qOutBS,
+		QOutHeadStride:  qOutHS,
+		QOutSeqStride:   qOutSS,
+		KInBatchStride:  kInBS,
+		KInHeadStride:   kInHS,
+		KInSeqStride:    kInSS,
+		KOutBatchStride: kOutBS,
+		KOutHeadStride:  kOutHS,
+		KOutSeqStride:   kOutSS,
+		VInBatchStride:  vInBS,
+		VInHeadStride:   vInHS,
+		VInSeqStride:    vInSS,
+		CosBatchStride:  cosBatchStride,
+		CosSeqStride:    cosSeqStride,
+		QEps:            spec.QEps,
+		QGammaOffset:    spec.QGammaOff,
+		KEps:            spec.KEps,
+		KGammaOffset:    spec.KGammaOff,
+		Flags:           flags,
+		PosDType:        posDType,
+	}
+
+	optPtr := func(b *Buffer) (driver.DevicePtr, error) {
+		if b == nil {
+			return 0, nil
+		}
+		return b.devicePtrLocked()
+	}
+	qInPtr, err := qInBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	kInPtr, err := kInBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	vInPtr, err := optPtr(vInBuf)
+	if err != nil {
+		return err
+	}
+	qGammaPtr, err := optPtr(qGammaBuf)
+	if err != nil {
+		return err
+	}
+	kGammaPtr, err := optPtr(kGammaBuf)
+	if err != nil {
+		return err
+	}
+	cosPtr, err := cosBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	sinPtr, err := sinBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	posPtr, err := optPtr(posBuf)
+	if err != nil {
+		return err
+	}
+	qOutPtr, err := qOutBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	kOutPtr, err := kOutBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	vOutPtr, err := optPtr(vOutBuf)
+	if err != nil {
+		return err
+	}
+
+	suffix, ok := ptx.DTypeSuffix(dt)
+	if !ok {
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedQKVPrep unsupported dtype %s", BackendName, dt)
+	}
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_qkv_prep_"+suffix)
+	if err != nil {
+		return err
+	}
+
+	rowsQ := batchSize * numQHeads * seqLen
+	rowsK := batchSize * numKVHeads * seqLen
+	rowsV := uint64(0)
+	if spec.HasVCache {
+		rowsV = rowsK
+	}
+	totalWarps := rowsQ + rowsK + rowsV
+	if totalWarps == 0 {
+		return nil
+	}
+	grid := uint32((totalWarps + 3) / 4)
+
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(qInPtr))
+	ka.PushUint64(uint64(kInPtr))
+	ka.PushUint64(uint64(vInPtr))
+	ka.PushUint64(uint64(qGammaPtr))
+	ka.PushUint64(uint64(kGammaPtr))
+	ka.PushUint64(uint64(cosPtr))
+	ka.PushUint64(uint64(sinPtr))
+	ka.PushUint64(uint64(posPtr))
+	ka.PushUint64(uint64(qOutPtr))
+	ka.PushUint64(uint64(kOutPtr))
+	ka.PushUint64(uint64(vOutPtr))
+	arena.PushValue(ka, kSpec)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 128, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}

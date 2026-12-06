@@ -4034,3 +4034,252 @@ extern "C" __global__ void fused_split_multi_bias_f16(const uint16_t* merged, Sp
 extern "C" __global__ void fused_split_multi_bias_bf16(const uint16_t* merged, SplitMultiSpec spec) {
     split_multi_bias_impl<uint16_t, float, false, true>(merged, spec);
 }
+
+// ============================================================================
+// Fused Attention Q/K/V Prep (Optional Q/K RMSNorm + Split-Half RoPE + Layout
+// Transpose + Optional In-Place K/V Cache DynamicUpdateSlice)
+// ============================================================================
+
+struct QKVPrepSpec {
+    uint64_t batch_size;
+    uint64_t seq_len;
+    uint64_t num_q_heads;
+    uint64_t num_kv_heads;
+    uint64_t head_dim;
+    uint64_t rotary_half_dim;
+    uint64_t kv_cap;
+    uint64_t q_in_batch_stride;
+    uint64_t q_in_head_stride;
+    uint64_t q_in_seq_stride;
+    uint64_t q_out_batch_stride;
+    uint64_t q_out_head_stride;
+    uint64_t q_out_seq_stride;
+    uint64_t k_in_batch_stride;
+    uint64_t k_in_head_stride;
+    uint64_t k_in_seq_stride;
+    uint64_t k_out_batch_stride;
+    uint64_t k_out_head_stride;
+    uint64_t k_out_seq_stride;
+    uint64_t v_in_batch_stride;
+    uint64_t v_in_head_stride;
+    uint64_t v_in_seq_stride;
+    uint64_t cos_batch_stride;
+    uint64_t cos_seq_stride;
+    float q_eps;
+    float q_gamma_offset;
+    float k_eps;
+    float k_gamma_offset;
+    uint32_t flags;
+    uint32_t pos_dtype;
+};
+
+static_assert(sizeof(QKVPrepSpec) == 216, "QKVPrepSpec size mismatch");
+
+__device__ __forceinline__ int64_t qkv_read_pos_scalar(const void* base, uint32_t idx_dt) {
+    switch (idx_dt) {
+        case 1U: return static_cast<int64_t>(*reinterpret_cast<const int8_t*>(base));
+        case 2U: return static_cast<int64_t>(*reinterpret_cast<const int16_t*>(base));
+        case 3U: return static_cast<int64_t>(*reinterpret_cast<const int32_t*>(base));
+        case 4U: return *reinterpret_cast<const int64_t*>(base);
+        case 5U: return static_cast<int64_t>(*reinterpret_cast<const uint8_t*>(base));
+        case 6U: return static_cast<int64_t>(*reinterpret_cast<const uint16_t*>(base));
+        case 7U: return static_cast<int64_t>(*reinterpret_cast<const uint32_t*>(base));
+        case 8U: return static_cast<int64_t>(*reinterpret_cast<const uint64_t*>(base));
+        default: return 0;
+    }
+}
+
+template <typename T, bool IsF16, bool IsBF16>
+__device__ void qkv_prep_impl(
+    const T* __restrict__ q_in,
+    const T* __restrict__ k_in,
+    const T* __restrict__ v_in,
+    const T* __restrict__ q_gamma,
+    const T* __restrict__ k_gamma,
+    const void* __restrict__ cos_raw,
+    const void* __restrict__ sin_raw,
+    const void* __restrict__ pos_raw,
+    T* __restrict__ q_out,
+    T* __restrict__ k_out,
+    T* __restrict__ v_out,
+    QKVPrepSpec spec
+) {
+    const uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) << 2) + static_cast<uint64_t>(threadIdx.x >> 5);
+    const uint64_t lane = static_cast<uint64_t>(threadIdx.x & 31);
+
+    const uint64_t rows_q = spec.batch_size * spec.num_q_heads * spec.seq_len;
+    const uint64_t rows_k = spec.batch_size * spec.num_kv_heads * spec.seq_len;
+    const bool has_k_cache = (spec.flags & (1U << 4)) != 0U;
+    const bool has_v_cache = (spec.flags & (1U << 5)) != 0U;
+    const uint64_t rows_v = has_v_cache ? rows_k : 0ULL;
+
+    if (warp_id >= rows_q + rows_k + rows_v) return;
+
+    const uint64_t head_dim = spec.head_dim;
+
+    // V cache copy branch (handles optional BSHD -> BHSD layout transposition on the fly).
+    if (warp_id >= rows_q + rows_k) {
+        const uint64_t idx = warp_id - (rows_q + rows_k);
+        const uint64_t s = idx % spec.seq_len;
+        const uint64_t tmp = idx / spec.seq_len;
+        const uint64_t h = tmp % spec.num_kv_heads;
+        const uint64_t b = tmp / spec.num_kv_heads;
+
+        int64_t pos = qkv_read_pos_scalar(pos_raw, spec.pos_dtype);
+        const int64_t max_pos = static_cast<int64_t>(spec.kv_cap - spec.seq_len);
+        if (pos < 0) pos = 0;
+        else if (pos > max_pos) pos = max_pos;
+        const uint64_t dst_seq = static_cast<uint64_t>(pos) + s;
+
+        const uint64_t src_base = b * spec.v_in_batch_stride + h * spec.v_in_head_stride + s * spec.v_in_seq_stride;
+        const uint64_t dst_base = b * spec.k_out_batch_stride + h * spec.k_out_head_stride + dst_seq * spec.k_out_seq_stride;
+        for (uint64_t d = lane; d < head_dim; d += 32ULL) {
+            v_out[dst_base + d] = v_in[src_base + d];
+        }
+        return;
+    }
+
+    // Q or K branch: optional RMSNorm + split-half (full or partial) RoPE + optional KV cache scatter.
+    const bool is_k = (warp_id >= rows_q);
+    const uint64_t idx = is_k ? (warp_id - rows_q) : warp_id;
+    const uint64_t n_heads = is_k ? spec.num_kv_heads : spec.num_q_heads;
+    const uint64_t s = idx % spec.seq_len;
+    const uint64_t tmp = idx / spec.seq_len;
+    const uint64_t h = tmp % n_heads;
+    const uint64_t b = tmp / n_heads;
+
+    const T* in_ptr = is_k ? k_in : q_in;
+    T* out_ptr = is_k ? k_out : q_out;
+    const T* gamma_ptr = is_k ? k_gamma : q_gamma;
+    const bool has_norm = is_k ? ((spec.flags & (1U << 2)) != 0U) : ((spec.flags & (1U << 0)) != 0U);
+    const bool has_gamma = is_k ? ((spec.flags & (1U << 3)) != 0U) : ((spec.flags & (1U << 1)) != 0U);
+    const float eps = is_k ? spec.k_eps : spec.q_eps;
+    const float gamma_off = is_k ? spec.k_gamma_offset : spec.q_gamma_offset;
+
+    const uint64_t src_base = is_k
+        ? (b * spec.k_in_batch_stride + h * spec.k_in_head_stride + s * spec.k_in_seq_stride)
+        : (b * spec.q_in_batch_stride + h * spec.q_in_head_stride + s * spec.q_in_seq_stride);
+
+    uint64_t dst_seq = s;
+    if (is_k && has_k_cache) {
+        int64_t pos = qkv_read_pos_scalar(pos_raw, spec.pos_dtype);
+        const int64_t max_pos = static_cast<int64_t>(spec.kv_cap - spec.seq_len);
+        if (pos < 0) pos = 0;
+        else if (pos > max_pos) pos = max_pos;
+        dst_seq = static_cast<uint64_t>(pos) + s;
+    }
+    const uint64_t dst_base = is_k
+        ? (b * spec.k_out_batch_stride + h * spec.k_out_head_stride + dst_seq * spec.k_out_seq_stride)
+        : (b * spec.q_out_batch_stride + h * spec.q_out_head_stride + dst_seq * spec.q_out_seq_stride);
+
+    const uint64_t half_dim = spec.rotary_half_dim;
+    const uint64_t rot_end = half_dim << 1;
+
+    float lo[4];
+    float hi[4];
+    float tail[8];
+    float sum_sq = 0.0f;
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint64_t d = lane + static_cast<uint64_t>(k) * 32ULL;
+        if (d < half_dim) {
+            const float a = load_norm_val<T, float, IsF16, IsBF16>(in_ptr, src_base + d);
+            const float bv = load_norm_val<T, float, IsF16, IsBF16>(in_ptr, src_base + d + half_dim);
+            lo[k] = a;
+            hi[k] = bv;
+            if (has_norm) {
+                sum_sq = __fmaf_rn(a, a, __fmaf_rn(bv, bv, sum_sq));
+            }
+        }
+    }
+    if (rot_end < head_dim) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint64_t d = rot_end + lane + static_cast<uint64_t>(k) * 32ULL;
+            if (d < head_dim) {
+                const float v = load_norm_val<T, float, IsF16, IsBF16>(in_ptr, src_base + d);
+                tail[k] = v;
+                if (has_norm) {
+                    sum_sq = __fmaf_rn(v, v, sum_sq);
+                }
+            }
+        }
+    }
+
+    float inv_rms = 1.0f;
+    if (has_norm) {
+        sum_sq = warp_reduce_sum_f32(sum_sq);
+        inv_rms = rsqrtf(sum_sq / static_cast<float>(head_dim) + eps);
+    }
+
+    const bool cos_is_f32 = (spec.flags & (1U << 6)) != 0U;
+    const float* cos_f32 = reinterpret_cast<const float*>(cos_raw);
+    const float* sin_f32 = reinterpret_cast<const float*>(sin_raw);
+    const T* cos_t = reinterpret_cast<const T*>(cos_raw);
+    const T* sin_t = reinterpret_cast<const T*>(sin_raw);
+    const uint64_t cos_base = (b * spec.cos_batch_stride + s * spec.cos_seq_stride) * half_dim;
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint64_t d = lane + static_cast<uint64_t>(k) * 32ULL;
+        if (d < half_dim) {
+            float a = lo[k];
+            float bv = hi[k];
+            if (has_norm) {
+                const float ga = has_gamma ? (load_norm_val<T, float, IsF16, IsBF16>(gamma_ptr, d) + gamma_off) : 1.0f;
+                const float gb = has_gamma ? (load_norm_val<T, float, IsF16, IsBF16>(gamma_ptr, d + half_dim) + gamma_off) : 1.0f;
+                a *= inv_rms * ga;
+                bv *= inv_rms * gb;
+            }
+            const float c = cos_is_f32 ? cos_f32[cos_base + d] : load_norm_val<T, float, IsF16, IsBF16>(cos_t, cos_base + d);
+            const float sn = cos_is_f32 ? sin_f32[cos_base + d] : load_norm_val<T, float, IsF16, IsBF16>(sin_t, cos_base + d);
+            store_norm_val<T, float, IsF16, IsBF16>(out_ptr, dst_base + d, a * c - bv * sn);
+            store_norm_val<T, float, IsF16, IsBF16>(out_ptr, dst_base + d + half_dim, bv * c + a * sn);
+        }
+    }
+    if (rot_end < head_dim) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint64_t d = rot_end + lane + static_cast<uint64_t>(k) * 32ULL;
+            if (d < head_dim) {
+                float v = tail[k];
+                if (has_norm) {
+                    const float gv = has_gamma ? (load_norm_val<T, float, IsF16, IsBF16>(gamma_ptr, d) + gamma_off) : 1.0f;
+                    v *= inv_rms * gv;
+                }
+                store_norm_val<T, float, IsF16, IsBF16>(out_ptr, dst_base + d, v);
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_qkv_prep_f32(
+    const float* q_in, const float* k_in, const float* v_in,
+    const float* q_gamma, const float* k_gamma,
+    const void* cos_raw, const void* sin_raw, const void* pos_raw,
+    float* q_out, float* k_out, float* v_out,
+    QKVPrepSpec spec
+) {
+    qkv_prep_impl<float, false, false>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, pos_raw, q_out, k_out, v_out, spec);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_qkv_prep_f16(
+    const uint16_t* q_in, const uint16_t* k_in, const uint16_t* v_in,
+    const uint16_t* q_gamma, const uint16_t* k_gamma,
+    const void* cos_raw, const void* sin_raw, const void* pos_raw,
+    uint16_t* q_out, uint16_t* k_out, uint16_t* v_out,
+    QKVPrepSpec spec
+) {
+    qkv_prep_impl<uint16_t, true, false>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, pos_raw, q_out, k_out, v_out, spec);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_qkv_prep_bf16(
+    const uint16_t* q_in, const uint16_t* k_in, const uint16_t* v_in,
+    const uint16_t* q_gamma, const uint16_t* k_gamma,
+    const void* cos_raw, const void* sin_raw, const void* pos_raw,
+    uint16_t* q_out, uint16_t* k_out, uint16_t* v_out,
+    QKVPrepSpec spec
+) {
+    qkv_prep_impl<uint16_t, false, true>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, pos_raw, q_out, k_out, v_out, spec);
+}
