@@ -26,6 +26,7 @@ type (
 	fusedMultiElemVMSpec  = passes.FusedMultiElemVMSpec
 	fusedElemVMReduceSpec = passes.FusedElemVMReduceSpec
 	fusedMultiSliceSpec   = passes.FusedMultiSliceSpec
+	fusedQKVPrepSpec      = passes.FusedQKVPrepSpec
 )
 
 const (
@@ -173,6 +174,12 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 			continue
 		}
 		if _, isSkipped := cf.multiSliceSkipped[step]; isSkipped {
+			continue
+		}
+		if _, isQP := cf.fusedQKVPrep[step]; isQP {
+			continue
+		}
+		if _, isSkipped := cf.qkvPrepSkipped[step]; isSkipped {
 			continue
 		}
 		if _, isSkipped := cf.layerNormSumSkipped[step]; isSkipped {
@@ -357,6 +364,9 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 			mark(leadID)
 		}
 		if leadID, ok := cf.multiSliceSkipped[id]; ok {
+			mark(leadID)
+		}
+		if leadID, ok := cf.qkvPrepSkipped[id]; ok {
 			mark(leadID)
 		}
 		if leadID, ok := cf.layerNormSumSkipped[id]; ok {

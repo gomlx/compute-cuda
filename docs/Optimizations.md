@@ -1066,4 +1066,188 @@ Ordered by highest reward and lowest complexity, verifying each step on `-n=11`:
 
 *(Unit tests in `decode_opt_test.go` and `quant_opt_test.go` cover `ActivationSoftplus` forward/VJP, dynamic broadcast `FuseActMul` regression, multi-block `ArgMinMax`, Split-KV FlashDecoding SDPA, `LayerNormResidualPreWriteSum` / `LayerNormResidualPostSiLUGate` up to `normSize=4096`, and all 5 `M=1` GGML MMVQ formats (`Q4_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q4_1`) across 1-warp, 4-warp `row4`, and direct multi-output variants under both `CGO_ENABLED=0` and `-race`.)*
 
+---
+
+## Follow-Up 20: Packed 4-bit `QuantLinear` `M=1` Kernels, Zero-Copy Sibling Multi-Output Fusion & ONNX GenAI Decode Optimizations (`KnightsAnalytics/qwen3-4B-int4`, RTX 5090) (`2026-12-06`)
+
+**Goal & Workload:** Optimize 4-bit `QuantLinear` autoregressive decode on ONNX GenAI models (`KnightsAnalytics/qwen3-4B-int4`, 36 layers, `H=2560`, `Q=32`, `KV=8`, `D=128`, `FFN=9728`, `V=151936`, `MatMulNBits` 4-bit `group_size=32`, `Float16` scales/KV, scalar `uint8(8)` zero-point) while keeping all 4-bit weights stored in their **packed 4-bit format in VRAM** (`N × K/2` bytes, zero unpacking or weight duplication), benchmarked via:
+```bash
+GOMLX_BACKEND=cuda go run ./benchmarks/generate/ -n=11 -model="KnightsAnalytics/qwen3-4B-int4" \
+  -prompt_tokens=1024 -gen_tokens=512 -quiet \
+  -teacher_forced=./benchmarks/generate/saved/ort-gpu-qwen3-4b-int4.json
+```
+Idle-GPU ONNX Runtime CUDA 1.31.1 reference (`ort-gpu-qwen3-4b-int4.json`, 10 warm examples, 1,511 prompt / 4,010 gen tok): `Prefill: 6.7s (227.07 tok/s), Decode: 12.3s (325.02 tok/s, 3.1ms/tok), Wall: 19.0s, MaxRSS: 2.1 GiB`.
+
+### 1. Initial Bottlenecks (`27.71 tok/s` decode, `145.2s` wall)
+
+- **Baseline `QuantLinear` `M=1` path:** With `M >= 2` already using INT8 Tensor Core MMQ (`quant_mmq_linear_*`, giving **`2,819 tok/s`** prefill — **12.5× faster** than ORT CUDA), `M == 1` decode fell back to generic scalar `quant_dense_linear_nf4_float` (nibble-by-nibble loads + runtime integer divisions per element), taking `144.7s` (`27.71 tok/s`).
+- **253 unmerged `MatMulNBits` projections & 759 runtime `Reshape`/`Bitcast` views:** Every `MatMulNBits` weight came through `Reshape(Bitcast(Reshape(const_u8), Uint4), N, K)`, blocking `FuseSiblingDense` from seeing `OpTypeConstant` weights and leaving `Q/K/V` (108 launches) and `gate/up` (72 launches) separate.
+- **Uncollapsed ONNX-style `SiLU(gate) * up`:** Emitted as `Mul(Mul(gate, Sigmoid(gate)), up)` → 72 `Mul` launches/token instead of 36 `FusedActMul(SiLU)`.
+- **Redundant GQA helpers & full-`kvCap` boolean mask (`onnx-gomlx` + `gomlx`):** Each of the 36 `GroupQueryAttention` layers emitted duplicate `Sub`/`Add` position IDs, 72 `Gather(cos_cache/sin_cache)`, and 36 `[1, 1, 1, kvCap]` boolean masks (forcing Split-KV FlashDecoding to split across the full `kvCap=1536` instead of only the active `seqlens_k + 1` tokens, `44.9 µs/layer` = `1.62 ms/tok`).
+
+### 2. Step-by-Step Optimizations
+
+1. **Step 1 — Packed 4-bit `M=1` Vectorized `QuantLinear` Kernels (`kernels/gomlx/quant.cu`, `internal/ptx/quant_specs.go`, `exec_quant.go`):**
+   - Added `quant_linear_4bit_m1_{f16,bf16,f32}` (`1` warp/row, `43–44` regs, `0` spills) and `quant_linear_4bit_m1_row4_{f16,bf16,f32}` (`4` warps/row = 1 CTA/row for `N <= 4096 && K >= 1024`, `46–47` regs, `0` spills, `__launch_bounds__(128, 4)`).
+   - Operates directly on packed 4-bit `Uint4`/`Int4` weights (`N × K/2` bytes): 4 lanes per 32-element sub-block issue 100% coalesced `128B/warp` `uint32_t` weight loads (`xor_mask = 0x88888888U` for branch-free `Int4` shift), 128-bit L1-cached `uint4`/`float4` activation loads, and shift-based scale/zero-point indexing (zero integer divisions in the inner loop).
+   - *Micro-Benchmark (`BenchmarkQuantLinear4BitM1`, RTX 5090):* `lm_head` (`151936×2560`, 209 MB) **`1,387 GB/s`** (`157.7 µs`); `gate`/`down` (`9728×2560` / `2560×9728`) **`~1,425–1,540 GB/s`** pure GPU.
+   - *Impact:* Decode jumped **`27.71 → 179.78 tok/s` (`6.5×` faster, `144.7s → 22.2s`)**.
+2. **Step 2 — GQA Layer Deduplication & `LayoutBHSD` `QuerySeqLen`/`KVSeqLen` FlashDecoding (`onnx-gomlx/internal/onnxgomlx/microsoft/attention.go`, `gomlx/ml/{nn/sdpa.go,layers/attention/{attention,masks,multiheadattention}.go}`):**
+   - Cached per-graph `startPos`, `posIDs`, RoPE `cos`/`sin` `Gather`s (`73 → 3`/tok), `startPosScalar`, and causal masks across all 36 GQA layers in `ctx.ConvertedOutputs`.
+   - Enabled `QuerySeqLen`/`KVSeqLen` for `LayoutBHSD` in `gomlx` (`nn.FusedScaledDotProductAttention` and `attention.Core`) and passed `QuerySeqLen=[1]` + `KVSeqLen=seqlens_k+1` directly on single-token decode (`qSeqLen == 1`, `local_window_size <= 0`), eliminating all 36 `GreaterOrEqual` mask kernels and letting `fused_sdpa_splitkv_stage1` partition only the active `[0..seqlens_k]` tokens.
+   - *Impact:* `FusedScaledDotProductAttention` dropped **`44.9 → 13.5 µs` (`3.3×` faster)**; `-n=3` warm decode jumped **`186.9 → 250.4 tok/s`** (`-1.4 ms/tok`).
+3. **Step 3 — Zero-Copy Constant `Reshape`/`Bitcast` Folding, Zero-Copy Multi-Pointer `FusedMultiDense` (`IsLinear4Bit`) & Self-Gated `SiLU` Collapsing (`builder.go`, `ops_quant.go`, `internal/passes/{passes,fuse_act_mul,fuse_sibling_dense}.go`, `kernels/gomlx/quant.cu`, `internal/ptx/quant_specs.go`, `exec_quant.go`, `exec_multidense.go`, `executable.go`, `exec_cudagraph.go`, `graph_arena.go`):**
+   - Folded static `Reshape`/`Bitcast` chains over `Constant`s (`SharedConstants`, `constBuf`, single-use `constBytes`) into zero-copy aliased `OpTypeConstant`s before fusion passes (**`253 → 0` `Bitcast`s**, **`975 → 297` `Reshape`s** per token, **0 extra VRAM**).
+   - Extended `FuseActMul` to collapse self-gated `Mul(FusedActMul(g, g, Sigmoid), up)` into a single `FusedActMul(g, up, ActivationSilu)` (**`72 → 36` `Mul`s/token**).
+   - Extended `FuseSiblingDense` with zero-copy `IsLinear4Bit` multi-pointer `FusedMultiDense` grouping (skipping `prepareMergedWeightsLocked` so **0 bytes of merged weights are allocated**): merges `Q+K+V` (3→1) and `gate+up` (2→1) into `quant_linear_4bit_m1_multi_{f16,bf16,f32}` (`61–62` regs, `0` spills) on `M=1` and `q8QuantCache`-sharing MMQ loops on `M >= 2`, cutting `FusedQuantizedDense` launches **`253 → 145` per token** and wiring `getOrQuantizeXQ8M1InContext` into `execGGMLMMVQM1InContext` as well.
+   - *Impact:* `-n=3` warm decode jumped **`250.4 → 296.4 tok/s`**; full `-n=11` warm decode reached **`262.04 tok/s` (`15.3s`)**, bringing **Total Wall time to `15.8s` vs ORT CUDA `19.0s` (`20%` faster end-to-end)**!
+
+### 3. Discarded Experiments
+
+- **2-step `BlockQ8_1` + `__byte_perm(0x6420/0x7531)` + `__dp4a` `M=1` `QuantLinear` (`quant_mmvq_m1[_row4]_linear_4bit`):** Benchmarked head-to-head against direct FP32 `quant_linear_4bit_m1_f16` on RTX 5090 (`BenchmarkQuantLinear4BitM1`): on Blackwell's FP32 ALU throughput, unpacking 8 nibbles in FP32 is already 100% hidden behind DRAM latency (`lm_head` `1,387 GB/s` vs DP4A `1,395 GB/s`), while DP4A's extra `quant_x_to_q8_1` launch added **`+2.3–2.5 µs`** on every projection (`gate` `18.5 vs 16.2 µs`, `down` `19.4 vs 17.0 µs`, `o_proj` `14.9 vs 12.6 µs`, `q_proj` `15.3 vs 12.9 µs`, `k_proj` `12.7 vs 10.2 µs`) and lowered `-n=3` decode (`238.3 vs 250.4 tok/s`) and parity (`99.19% vs 99.33%`). Discarded in favor of the faster, exact direct FP32 kernel.
+- **Dual-row per warp (`linear_4bit_dot_row2`):** Processing 2 adjacent rows per warp in `quant_linear_4bit_m1_multi` raised register usage from `61 → 72` with `12B` register spills and halved CTA count on `QKV`, regressing `-n=3` decode **`296.4 → 272.5 tok/s` (`-8.1%`)**. Reverted.
+- **Omitting `minBlocksPerMultiprocessor` (`__launch_bounds__(128)` vs `__launch_bounds__(128, 4)`):** Caused `nvcc` to cap `quant_linear_4bit_m1_row4_f16` at 32 registers with `16B` local memory spills; restoring `__launch_bounds__(128, 4)` eliminated all spills (`46` regs, `0` stack).
+
+### 4. Summary Progression (`KnightsAnalytics/qwen3-4B-int4`, `-n=11 -prompt_tokens=1024 -gen_tokens=512`, RTX 5090)
+
+| Step | Prefill (1,511 tok) | Decode (4,010 tok) | Total Wall | MaxRSS | Parity vs ORT |
+|---|---:|---:|---:|---:|---:|
+| Baseline (`quant_dense_linear_nf4_float` `M=1`) | `536 ms` (`2819 tok/s`) | `144.7 s` (`27.71 tok/s`) | `145.2 s` | `3.7 GiB` | — |
+| + Step 1: Packed 4-bit `M=1` kernels (`1-warp` + `row4`) | `535.9 ms` (`2819.5 tok/s`) | `22.2 s` (`179.78 tok/s`, `6.5×`) | `22.8 s` | `3.7 GiB` | `4465/4522` (`98.74%`) |
+| **+ Steps 2 & 3: GQA dedup/`KVSeqLen` + Zero-Copy Multi-4bit + Self-SiLU** | **`531.2 ms` (`2844.73 tok/s`)** | **`15.3 s` (`262.04 tok/s`, `9.5×`)** | **`15.8 s`** | **`3.7 GiB`** | **`4466/4522` (`98.76%`)** |
+| *Reference: ORT CUDA 1.31.1 (`ort-gpu-qwen3-4b-int4.json`)* | *`6.7 s` (`227.07 tok/s`)* | *`12.3 s` (`325.02 tok/s`)* | *`19.0 s`* | *`2.1 GiB`* | *reference* |
+
+*(Unit tests `TestQuantLinear4BitM1`, `TestQuantLinear4BitM1MultiAndSelfSilu`, and `BenchmarkQuantLinear4BitM1` in `quant_mmq_test.go` verify `Uint4`/`Int4`, `Float16`/`BFloat16`/`Float32` activations and scales, all zero-point modes, bias/activations, zero-copy `Bitcast` folding, zero `mergedWeights` allocation, `FuseActMul` self-gated SiLU collapsing, and `M=1`/`M=8` CUDA Graph capture/replay under both `CGO_ENABLED=0` and `-race`.)*
+
+---
+
+## Follow-Up 21: GQA-Grouped, 128-Bit Vectorized Split-KV FlashDecoding (`264.95 → 288.32 tok/s`, KV Slope `1.09 → 0.19 µs/kv_tok`)
+
+Per-example decode profiling on `KnightsAnalytics/qwen3-4B-int4` (`-n=11 -prompt_tokens=1024 -gen_tokens=512`, RTX 5090) against ORT CUDA 1.31.1 revealed a sharp linear scaling gap with active KV cache length (`avg_kv = prompt + gen/2`):
+- **Post-FU20 GoMLX CUDA:** `3.37 ms + 1.09 µs × avg_kv` (`ex=8` `avg_kv=153`: `3.53 ms` vs ORT `3.05 ms`; `ex=10` `avg_kv=696`: `4.13 ms` vs ORT `3.10 ms`, `+1.03 ms`).
+- **ORT CUDA 1.31.1:** `3.04 ms + 0.08 µs × avg_kv`.
+- **Root cause (`GOMLX_OP_PROFILE=50`):** `fused_sdpa_splitkv_stage1_f16` launched 1 CTA per query head (loading K and V `4×` redundantly for GQA `H=32, KVH=8`) using scalar element-by-element loads (`load_norm_val`) with `expf()` and 3 separate scratch allocations per call (`22.6 µs/layer` = `0.81 ms/tok` at `kv_len ~ 470`).
+
+### 1. Kernel & Host Changes (`kernels/gomlx/fused.cu`, `internal/ptx/gen_fused.ptx`, `exec_fused.go`, `decode_opt_test.go`)
+
+1. **GQA-Grouped, 128-Bit Vectorized Split-KV Stage 1 (`fused_sdpa_splitkv_gqa_{vec16,vec32}_{f32,f16,bf16}`):**
+   - **GQA tile sharing (`≤ 4` query heads per CTA):** 1 CTA of 256 threads (8 warps, `__launch_bounds__(256, 2)`) per `(batch, kv_head, g_tile, seq_pos, kv_split)` loads K and V **once** and updates up to 4 query heads simultaneously (`4×` less KV DRAM traffic for `GQA=4`), handling arbitrary `group_size` via `g_tiles = ceil(group_size / 4)` and `g_cnt = min(4, remaining)`.
+   - **128-bit `uint4`/`float4` loads + concurrent K/V prefetching:** Extracted `ln_unpack_vec<Mode>` so each sub-warp issues both `k_vec[...]` and `v_vec[...]` 128-bit global loads before the 4 Q·K dot products + sub-warp `__shfl_xor_sync` reductions, overlapping `V`'s DRAM latency with K-dot compute.
+   - **Sub-warp geometry (`vec16` vs `vec32`):**
+     - `SubLanes=16` (`16` sub-warps/CTA → 16 KV tokens in parallel) for `head_dim <= 128` (`F16`/`BF16`) or `<= 64` (`F32`); pairs of 16-lane sub-warps merge in registers via `__shfl_xor_sync(..., 16)` and all `≤ 4` heads reduce in parallel across 4×64 thread groups in `16.6 KB` shared memory after a single `__syncthreads()`.
+     - `SubLanes=32` (`8` warps/CTA) for `head_dim <= 256` (`F16`/`BF16`) or `<= 128` (`F32`) in `8.2 KB` shared memory.
+   - **Zero spills & fast math:** Unrolling the epilogue `g ∈ [0..3]` kept `o_reg[4][VEC]`, `w_max[4]`, `w_sum[4]` 100% register-resident (**`0` bytes stack frame, `0` spills** across all 6 kernels; `92` regs for `vec16_f16/bf16`, `70` regs for `vec16_f32`, `95` regs for `vec32_f16/bf16`, `71` regs for `vec32_f32`), reused shared memory via a `union` (`smem.q` / `smem.wout`), switched `expf` → `__expf` in both stage 1 and `sdpa_splitkv_reduce_impl`, and clamped `chunk >= NUM_SUB` so short `kv_limit` steps dynamically exit unused splits early (and stage 2 skips their `part_out` loads via `sc != 0.0f`).
+2. **Single Merged Split-KV Scratch Allocation (`allocSDPASplitKVScratchInContext` in `exec_fused.go`):**
+   - Packed `partOut`, `partMax`, and `partSum` into a single 256-byte-aligned scratch buffer (cutting 6 alloc/free calls to 2 per SDPA op) and dispatched `fused_sdpa_splitkv_gqa_{vec16,vec32}_{f32,f16,bf16}` for `seqLen <= 4, totalRows <= 64, kvLen >= 64, headDim <= 256`, 16-byte aligned pointers, no bias, and `MaskMode == 0 || (MaskMode == 1 && MaskHeadStride == 0)`.
+
+### 2. Cold-DRAM Micro-Benchmark Tuning (`BenchmarkSDPASplitKVGQA/ColdDRAM`, 36 Distinct KV Buffers = 226 MB, RTX 5090)
+
+| Variant (`F16, H=32, KVH=8, D=128, kvCap=1536`) | `kv=150` | `kv=470` | `kv=700` | `kv=1024` | `kv=1536` | `kv=1536` BW |
+|---|---:|---:|---:|---:|---:|---:|
+| `128` thr, `32` splits, sequential K→V load | `7.82 µs` | `9.33 µs` | `11.72 µs` | `13.55 µs` | `16.73 µs` | `376 GB/s` |
+| `128` thr, `32` splits, + concurrent K+V prefetch | `7.70 µs` | `8.99 µs` | `10.81 µs` | `12.31 µs` | `14.86 µs` | `423 GB/s` |
+| `256` thr, `32` splits, + K+V prefetch, unclamped `chunk` | `8.62 µs` | `8.95 µs` | `10.73 µs` | `11.48 µs` | `13.03 µs` | `483 GB/s` |
+| `256` thr, `21` splits (1 CTA/SM) *(discarded)* | `7.70 µs` | `9.02 µs` | `10.91 µs` | `12.60 µs` | `14.02 µs` | `449 GB/s` |
+| `256` thr, `42` splits + `s_scales[64]` *(discarded)* | `8.43 µs` | `9.28 µs` | `11.62 µs` | `12.56 µs` | `14.28 µs` | `441 GB/s` |
+| **`256` thr, `32` splits + K+V prefetch + `chunk >= NUM_SUB` (kept)** | **`8.14 µs`** | **`8.99 µs`** | **`10.77 µs`** | **`11.54 µs`** | **`13.13 µs`** | **`479 GB/s`** |
+
+- *Discarded:* Raising `numSplits` to `42` (2 CTAs/SM with `s_scales[64]`) expanded `part_out` (`512 → 672 KB`) and stage-2 loop overhead (`42` vs `32`), regressing all lengths (`14.28 vs 13.13 µs` at `kv=1536`); dropping to `21` splits (`1` CTA/SM) under-saturated DRAM latency at `kv >= 1024` (`14.02 vs 13.13 µs`).
+
+### 3. End-to-End Impact (`KnightsAnalytics/qwen3-4B-int4`, `-n=11 -prompt_tokens=1024 -gen_tokens=512`, RTX 5090)
+
+| Metric (10 warm examples, 1,511 prompt / 4,010 gen tok) | Post-FU20 | Post-FU21 (GQA Vec Split-KV) | ORT CUDA 1.31.1 |
+|---|---:|---:|---:|
+| Prefill | `523.2 ms` (`2887.8 tok/s`) | **`523.4 ms` (`2887.1 tok/s`)** | `6.7 s` (`227.1 tok/s`) |
+| Decode | `15.1 s` (`264.95 tok/s`, `3.77 ms/tok`) | **`13.9 s` (`288.32 tok/s`, `3.47 ms/tok`, `+8.8%`)** | `12.3 s` (`325.02 tok/s`, `3.08 ms/tok`) |
+| Total Wall | `15.6 s` | **`14.4 s` (`32%` faster than ORT)** | `19.0 s` |
+| Decode KV-Length Fit | `3.37 ms + 1.09 µs/kv_tok` | **`3.39 ms + 0.19 µs/kv_tok` (`5.7×` lower slope)** | `3.04 ms + 0.08 µs/kv_tok` |
+| `ex=10` (`avg_kv=696`) Decode | `4.13 ms/tok` (`+1.03 ms` vs ORT) | **`3.52 ms/tok` (`+0.42 ms` vs ORT, `-0.61 ms/tok`)** | `3.10 ms/tok` |
+| Parity vs ORT | `4466/4522` (`98.76%`) | **`4468/4522` (`98.81%`, `2/11` exact)** | reference |
+
+*(Unit tests `TestSDPASplitKVGQAVec` covering `BHSD`/`BSHD`, `Float16`/`BFloat16`/`Float32`, `vec16`/`vec32`, partial-lane `D=80`, GQA group sizes `1/2/4/6/8`, `QuerySeqLen`/`KeyValueSeqLen` including zero/padded/mixed batch lengths, bool masks, causal, and CUDA Graph capture/replay, plus `BenchmarkSDPASplitKVGQA` in `decode_opt_test.go`, all pass under `CGO_ENABLED=0` and `-race`.)*
+
+---
+
+## Follow-Up 22: 6-in-1 `FuseAttentionQKVPrep` Pass & Kernel (`288.32 → 306.60 tok/s`, `-180` Launches/Token)
+
+After Follow-Up 21 eliminated the SDPA KV-length scaling gap (`1.09 → 0.19 µs/kv_tok`), the remaining gap vs ORT CUDA 1.31.1 on `KnightsAnalytics/qwen3-4B-int4` was dominated by the constant per-token intercept (`3.39 ms` vs ORT `3.04 ms`, `+0.35 ms/tok`): every attention layer executed **6 tiny sequential kernels** (`q_norm`, `k_norm`, `q_rope`, `k_rope`, `k_dus`, `v_dus` — touching only `12 KB` total per layer, `216` launches/token across 36 layers) plus `Reshape`/`Transpose([0,2,1,3])` views between `QKV FusedMultiDense` and `FusedScaledDotProductAttention`.
+
+### 1. Compile-Time Pass & Kernel (`internal/passes/fuse_qkv_prep.go`, `kernels/gomlx/fused.cu`, `internal/ptx/{fused_specs.go,gen_fused.ptx}`, `exec_rope.go`, `executable.go`)
+
+1. **`FuseAttentionQKVPrep` Compile-Time IR Pass (priority `70`, after `FuseSiblingDense` and `FuseDecomposedNorm`):**
+   - Groups eligible 4D split-half (full or partial, `dimStart == 0`, `headDim <= 256`) `FusedRoPE` pairs sharing `(cos, sin, dtype, seqAxis, B, S, headDim, rotaryHalfDim)` within non-overlapping consumer windows (preventing cross-layer mis-pairing when `cos`/`sin` are shared across all 36 layers).
+   - Walks backwards through single-use `Reshape` (any layout-preserving reshape of `B*H*S*D` elements, such as Qwen3's `[B, S, H*D] → [B*S*H, D]`) and `Transpose([0,2,1,3])` view chains to absorb optional upstream `q_norm`/`k_norm` (`FusedLayerNorm` with `IsRMSNorm && !IsL2Norm && !HasBeta && ResidualMode == None`, supporting arbitrary `Epsilon` and `GammaOffset`).
+   - Looks forward from `kRope` to absorb a sole-consumer 4D KV-cache `DynamicUpdateSlice` along `seqAxis` (requiring compile-time constant `0` starts on the other 3 axes) plus a sibling `vDUS` sharing the same `(seqAxis, posScalar)` and cache/update shape (peeling `V`'s `Reshape`/`Transpose` views too).
+   - Anchors at `leadID = max(qOut, kOut, vOut)` with deduplicated external inputs on `g.Nodes[leadID].Inputs` so `builder.go`'s `lastUse` and `tryReuseInputLocked` preserve **zero-copy in-place KV cache donation** (`past_present_share_buffer`) under both eager execution and CUDA Graphs, while disconnecting absorbed intermediates for `PruneDead`.
+2. **Zero-Spill 6-in-1 Kernel (`fused_qkv_prep_{f32,f16,bf16}`, `47–48` regs, `0` bytes stack / `0` spills, `0` smem):**
+   - 1 warp (`32` lanes, `4` warps/CTA = `128` threads, `__launch_bounds__(128, 4)`) per `(b, head, s)` vector across `rows_q + rows_k + rows_v` (`48` warps = `12` CTAs for Qwen3-4B decode).
+   - Applies optional RMSNorm (`warp_reduce_sum_f32` + `rsqrtf` + `gamma + gamma_offset`), full or partial split-half RoPE (supporting `F32` `cos`/`sin` on `F16`/`BF16` activations), `BSHD↔BHSD` strided layout conversion, and clamped device-scalar KV-cache scatter for K and V in a single launch.
+
+### 2. Profile & End-to-End Impact (`KnightsAnalytics/qwen3-4B-int4`, `-n=11 -prompt_tokens=1024 -gen_tokens=512`, RTX 5090)
+
+- **Op-Count Reduction (`GOMLX_OP_PROFILE=50`, 100 decode steps):**
+  - `FusedLayerNorm`: **`145 → 73` / tok** (all 72 `q_norm + k_norm` absorbed)
+  - `FusedRoPE`: **`72 → 0` / decode tok** (all 72 decode RoPE launches absorbed)
+  - `DynamicUpdateSlice`: **`72 → 36` / tok** (all 6 prep ops per layer run as 1 single `5.4 µs` `FusedQKVPrep` launch)
+  - `Reshape`: **`188 → 45` / tok** (`-143`/tok); `Transpose`: **`144 → 37` / tok** (`-107`/tok); `FusedQuantizedDense` now accounts for **`71.6%`** of total GPU time.
+
+| Metric (10 warm examples, 1,511 prompt / 4,010 gen tok) | Post-FU21 (Step #1) | Post-FU22 (Step #2) | ORT CUDA 1.31.1 |
+|---|---:|---:|---:|
+| Prefill | `523.4 ms` (`2887.1 tok/s`) | **`523.9 ms` (`2884.4 tok/s`)** | `6.7 s` (`227.1 tok/s`) |
+| Decode | `13.9 s` (`288.32 tok/s`, `3.47 ms/tok`) | **`13.0 s` (`306.60 tok/s`, `3.26 ms/tok`, `+6.3%`)** | `12.3 s` (`325.02 tok/s`, `3.08 ms/tok`) |
+| Total Wall | `14.4 s` (`32%` faster than ORT) | **`13.6 s` (`40%` faster than ORT)** | `19.0 s` |
+| Decode KV-Length Fit | `3.39 ms + 0.19 µs/kv_tok` | **`3.19 ms + 0.17 µs/kv_tok` (`-0.20 ms` intercept)** | `3.04 ms + 0.08 µs/kv_tok` |
+| `ex=8` (`avg_kv=153`) | `3.41 ms/tok` (`+0.37 ms` vs ORT) | **`3.21 ms/tok` (`+0.16 ms` vs ORT)** | `3.05 ms/tok` |
+| `ex=10` (`avg_kv=696`) | `3.52 ms/tok` (`+0.42 ms` vs ORT) | **`3.31 ms/tok` (`+0.21 ms` vs ORT)** | `3.10 ms/tok` |
+| Parity vs ORT | `4468/4522` (`98.81%`) | **`4465/4522` (`98.74%`)** | reference |
+
+*(Unit test `TestFuseAttentionQKVPrep` in `decode_opt_test.go` verifies Qwen3-style `F16 BHSD` `S=1`/`S=5` donated & non-donated KV caches with out-of-range `pos` clamping, Llama-style `F32 BSHD` no-norm `S=4`, Qwen3.5/Gemma-style `BF16` partial RoPE `D=256, halfD=32` with `F32` `cos`/`sin` and `GammaOffset=1.0`, and 2-layer shared `cos`/`sin` non-interference; `sizeof(QKVPrepSpec) == 216` is checked in `internal/ptx/ptx_test.go`; all pass under `CGO_ENABLED=0` and `-race`.)*
+
+---
+
+## Follow-Up 23: High-Bandwidth `group_size=32` 4-Bit `QuantLinear` `M=1` Kernels (`306.60 → 419.19 tok/s`, `+29%` Faster Decode & `1.88×` Faster End-to-End vs ORT CUDA)
+
+After Follow-Up 22, `FusedQuantizedDense` accounted for **`71.6%`** of total GPU time on `KnightsAnalytics/qwen3-4B-int4`. Adding a 36-layer cold-DRAM microbenchmark (`BenchmarkQuantLinear4BitM1ColdDRAM`, streaming all 2.26 GB of layer weights out of L2 cache) exposed why the 4 per-layer projections were lagging `lm_head` (`1,473 GB/s`):
+- `linear_4bit_dot_row` ran a generic per-iteration inner loop with `switch (spec.ws_dt)`, `if (block_wz)`, `if (eff_zp != 0.0f)`, `if (block_ws)`, runtime shifts `blk >> shift`, 32-bit (`uint32_t`) weight loads (`4` bytes/lane), 8 `I2F` conversions + 7 `FADD`s (`sx`) per 8 nibbles, and `61` registers on `multi` (`8` CTAs/SM → wave-2 tail on `QKV_multi`'s `1,536` CTAs) while `row4` launched `2,560` CTAs on `o_proj`/`down_proj` (`1.50` waves on 170 SMs).
+
+### 1. Kernel & Dispatch Optimizations (`kernels/gomlx/quant.cu`, `internal/ptx/gen_quant.ptx`, `exec_quant.go`, `quant_mmq_test.go`)
+
+1. **Zero-Branch `group_size=32`, `Float16`-Scale Fast Path (`linear_4bit_dot_row_g32_f16s` + `dot8_q4_h2magic_f32`):**
+   - **64-bit coalesced `uint2` weight loads:** `2` lanes per 32-element block load `8` bytes = `16` packed 4-bit weights (`256 B/warp`, `512` elements/warp/iteration — exact divisor of `K = 2560, 4096, 9728`), halving weight load instructions, `w_scale` loads, and loop iterations.
+   - **IEEE FP16 `0x64006400` magic nibble unpack with folded integer zero-point & FP32 accumulation:** Maps each 4-bit nibble pair `(n_i, n_{i+4})` via `((q4 >> shift) & 0x000F000F) | 0x64006400` → `__hsub2(..., __float2half2_rn(1024.0f + zp))` → `__half22float2` → 4-way ILP FP32 FMA (`__fmaf_rn`), eliminating all 8 `I2F` instructions, all 7 `sx` `FADD`s, and every inner-loop branch/switch while preserving 100% FP32 accumulation (zero FP16 overflow risk) and keeping packed 4-bit weights unchanged in VRAM.
+2. **2-Warp/Row (`row2`) & Low-Register Multi-Output Specialized Kernels (`__launch_bounds__(128, 6)`):**
+   - Added `quant_linear_4bit_m1_g32_f16s_{f16,bf16,f32}` (`55` regs, `0` spills), `quant_linear_4bit_m1_row2_g32_f16s_{f16,bf16,f32}` (`2` warps/row, `2` rows/CTA with CTA-uniform loop for arbitrary odd/even `N`, `56` regs, `0` spills — launching `1,280` CTAs for `N = 2560` to fit in 1 single wave on RTX 5090), and `quant_linear_4bit_m1_multi_g32_f16s_{f16,bf16,f32}` (`54` regs vs `61`, `0` spills, eliminating the local `QuantLinear4BitM1Spec` copy and using a tight `if/else if` segment resolver).
+   - Dispatched automatically in `exec_quant.go` whenever `wsMode == 2 && wsBlkShift == 0 && wsDT == Float16 && (wzMode == 0 || (wzMode == 1 && wzDT in {Int8, Uint8}))` and 8-byte aligned `wPtr` (`row2` for `N <= 4096 && K >= 1024`, `1-warp` for larger `N`, `multi_g32_f16s` for sibling groups).
+
+### 2. Cold-DRAM Micro-Benchmark (`BenchmarkQuantLinear4BitM1ColdDRAM`, RTX 5090 = 1,792 GB/s Peak)
+
+| Qwen3-4B Shape (36-layer cold DRAM) | Pre-FU23 | `#pragma unroll 1` *(discarded)* | **`#pragma unroll 2` (kept)** | Speedup |
+|---|---:|---:|---:|---:|
+| `QKV_multi` `(4096+1024+1024)×2560` | `14.43 µs` (`613 GB/s`) | `9.09 µs` (`973 GB/s`) | **`8.18 µs` (`1,081 GB/s`)** | **`1.76×`** |
+| `o_proj` `2560×4096` | `8.80 µs` (`670 GB/s`) | `5.82 µs` (`1,013 GB/s`) | **`5.88 µs` (`1,003 GB/s`)** | **`1.50×`** |
+| `gate_up_multi` `(9728+9728)×2560` | `27.85 µs` (`1,006 GB/s`) | `19.69 µs` (`1,423 GB/s`) | **`19.23 µs` (`1,457 GB/s`)** | **`1.45×`** |
+| `down_proj` `2560×9728` | `17.47 µs` (`802 GB/s`) | `11.37 µs` (`1,232 GB/s`) | **`11.08 µs` (`1,264 GB/s`)** | **`1.58×`** |
+| `lm_head` `151936×2560` | `148.6 µs` (`1,473 GB/s`) | `136.3 µs` (`1,605 GB/s`) | **`136.1 µs` (`1,607 GB/s`, `89.7%` peak)** | **`1.09×`** |
+| **36-layer GEMV Sum (`2.26 GB`)** | **`2.617 ms` (`864 GB/s`)** | `1.797 ms` (`1,259 GB/s`) | **`1.733 ms` (`1,305 GB/s`, `-0.884 ms/tok`)** | **`1.51×`** |
+
+- *Discarded:* `#pragma unroll 1` lowered register count from `54–56 → 42–47`, but regressed `QKV_multi` (`1,081 → 973 GB/s`), `gate_up_multi` (`1,457 → 1,423 GB/s`), and `down_proj` (`1,264 → 1,232 GB/s`) because keeping 2 `uint2` loads (`16 B/thread`) in flight via `#pragma unroll 2` hid DRAM latency better than the extra occupancy.
+
+### 3. End-to-End Progression (`KnightsAnalytics/qwen3-4B-int4`, `-n=11 -prompt_tokens=1024 -gen_tokens=512`, RTX 5090)
+
+| Stage (10 warm examples, 1,511 prompt / 4,010 gen tok) | Prefill | Decode | Total Wall | Decode KV-Length Fit | Parity vs ORT |
+|---|---:|---:|---:|---:|---:|
+| Baseline (`quant_dense_linear_nf4_float` `M=1`) | `536 ms` (`2819 tok/s`) | `144.7 s` (`27.71 tok/s`) | `145.2 s` | — | — |
+| Follow-Up 20 (Packed 4-bit `M=1` + Multi + GQA dedup) | `523.2 ms` (`2888 tok/s`) | `15.1 s` (`264.95 tok/s`, `3.77 ms/tok`) | `15.6 s` | `3.37 ms + 1.09 µs/kv_tok` | `4466/4522` (`98.76%`) |
+| Follow-Up 21 (GQA Vec Split-KV FlashDecoding) | `523.4 ms` (`2887 tok/s`) | `13.9 s` (`288.32 tok/s`, `3.47 ms/tok`) | `14.4 s` | `3.39 ms + 0.19 µs/kv_tok` | `4468/4522` (`98.81%`) |
+| Follow-Up 22 (6-in-1 `FuseAttentionQKVPrep`) | `523.9 ms` (`2884 tok/s`) | `13.0 s` (`306.60 tok/s`, `3.26 ms/tok`) | `13.6 s` | `3.19 ms + 0.17 µs/kv_tok` | `4465/4522` (`98.74%`) |
+| **Follow-Up 23 (`g32_f16s` `uint2` + `h2magic` + `row2`)** | **`523.0 ms` (`2889 tok/s`)** | **`9.5 s` (`419.19 tok/s`, `2.38 ms/tok`)** | **`10.1 s`** | **`2.31 ms + 0.18 µs/kv_tok`** | **`4466/4522` (`98.76%`)** |
+| *Reference: ORT CUDA 1.31.1 (`ort-gpu-qwen3-4b-int4.json`)* | *`6.7 s` (`227.1 tok/s`)* | *`12.3 s` (`325.02 tok/s`, `3.08 ms/tok`)* | *`19.0 s`* | *`3.04 ms + 0.08 µs/kv_tok`* | *reference* |
+
+- **vs ORT CUDA 1.31.1:** **`12.7×`** faster prefill, **`+29.0%`** faster decode (`1.27×–1.31×` faster on every single example), and **`1.88×`** faster end-to-end (`10.1s` vs `19.0s`), with packed 4-bit weights preserved in VRAM.
+- *(Verified with `TestQuantLinear4BitM1` including odd-`N` `row2` `N=255`/`129` and large-`N` `1-warp` `N=4097`, `TestQuantLinear4BitM1MultiAndSelfSilu`, and `BenchmarkQuantLinear4BitM1ColdDRAM` under both `CGO_ENABLED=0` and `-race`.)*
+
+
+
+
+
 

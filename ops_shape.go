@@ -15,6 +15,9 @@ type transposeParams struct {
 	permutation []int
 }
 
+// GetPermutation returns the transpose permutation (implements passes.TransposePermInfo).
+func (p transposeParams) GetPermutation() []int { return p.permutation }
+
 type concatParams struct {
 	axis int
 }

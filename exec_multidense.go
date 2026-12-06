@@ -192,7 +192,7 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 	}
 
 	for nodeID, spec := range cf.fusedMultiDense {
-		if !cf.live[nodeID] {
+		if !cf.live[nodeID] || spec.IsLinear4Bit {
 			continue
 		}
 		node := cf.nodes[nodeID]

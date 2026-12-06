@@ -210,6 +210,9 @@ func TestShapeMultiSpecSizes(t *testing.T) {
 	if sz := unsafe.Sizeof(ptx.LinearAttnSpec{}); sz != 104 {
 		t.Fatalf("sizeof(LinearAttnSpec) = %d, want 104", sz)
 	}
+	if sz := unsafe.Sizeof(ptx.QKVPrepSpec{}); sz != 216 {
+		t.Fatalf("sizeof(QKVPrepSpec) = %d, want 216", sz)
+	}
 }
 
 func TestMagicDivU32(t *testing.T) {

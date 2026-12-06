@@ -3,6 +3,8 @@
 package passes
 
 import (
+	"math/bits"
+
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
 )
@@ -32,20 +34,21 @@ type FusedGatedDenseSpec struct {
 	QuantizedMatmul bool
 }
 
-// FusedMultiDenseSpec describes 2..4 sibling FusedDense or GGML FusedQuantizedDense projections
-// sharing input x with compile-time constant weights (and optional constant biases for float dense),
-// merged into a single GEMM + fused column split (+ bias) kernel.
+// FusedMultiDenseSpec describes 2..4 sibling FusedDense, GGML FusedQuantizedDense, or
+// zero-copy packed 4-bit QuantLinear FusedQuantizedDense projections sharing input x.
 type FusedMultiDenseSpec struct {
-	MemberIDs       []int
-	MemberDims      []int
-	Layout          compute.DenseLayout
-	InDim           int
-	TotalOut        int
-	HasBias         bool
-	IsGGML          bool
-	GGMLType        compute.GGMLQuantType
-	WBytesPerRow    int
-	QuantizedMatmul bool
+	MemberIDs               []int
+	MemberDims              []int
+	Layout                  compute.DenseLayout
+	InDim                   int
+	TotalOut                int
+	HasBias                 bool
+	IsGGML                  bool
+	IsLinear4Bit            bool
+	Linear4BitPerMemberArgs int
+	GGMLType                compute.GGMLQuantType
+	WBytesPerRow            int
+	QuantizedMatmul         bool
 }
 
 // FuseSiblingDense merges sibling FusedDense projections sharing the same input x and
@@ -66,11 +69,23 @@ func (*FuseSiblingDense) Apply(g *Graph, state *State) bool {
 	type groupKey struct {
 		xID             int
 		dtype           dtypes.DType
+		xDType          dtypes.DType
+		wDType          dtypes.DType
+		wsDType         dtypes.DType
+		wzDType         dtypes.DType
+		biasDType       dtypes.DType
 		layout          compute.DenseLayout
 		hasBias         bool
 		isGGML          bool
+		isLinear4Bit    bool
 		ggmlType        compute.GGMLQuantType
 		quantizedMatmul bool
+		wsMode          uint32
+		wsBlkShift      uint32
+		wzMode          uint32
+		wzBlkShift      uint32
+		actType         compute.ActivationType
+		perMemberArgs   int
 	}
 
 	var groupOrder []groupKey
@@ -110,33 +125,129 @@ func (*FuseSiblingDense) Apply(g *Graph, state *State) bool {
 				hasBias: p.HasBias,
 			}
 		case compute.OpTypeFusedQuantizedDense:
-			qInfo, ok := node.Data.(QuantizedDenseGGMLInfo)
+			if qInfo, ok := node.Data.(QuantizedDenseGGMLInfo); ok {
+				if ggmlType, layout, quantMatmul, ok := qInfo.GGMLSiblingMergeInfo(); ok {
+					dt := node.Shape.DType
+					if dt != dtypes.Float32 && dt != dtypes.Float16 && dt != dtypes.BFloat16 {
+						continue
+					}
+					xNode := node.Inputs[0]
+					wNode := node.Inputs[1]
+					if xNode.Shape.DType != dt || xNode.Shape.Rank() < 2 || xNode.Shape.Dimensions[xNode.Shape.Rank()-1] <= 0 {
+						continue
+					}
+					if wNode.OpType != compute.OpTypeConstant || wNode.Shape.Rank() != 2 || wNode.Shape.IsDynamic() || wNode.Shape.DType != dtypes.Uint8 {
+						continue
+					}
+					k = groupKey{
+						xID:             xNode.ID,
+						dtype:           dt,
+						layout:          layout,
+						isGGML:          true,
+						ggmlType:        ggmlType,
+						quantizedMatmul: quantMatmul,
+					}
+					break
+				}
+			}
+			lInfo, ok := node.Data.(QuantizedDenseLinear4BitInfo)
 			if !ok {
 				continue
 			}
-			ggmlType, layout, quantMatmul, ok := qInfo.GGMLSiblingMergeInfo()
+			wsRowBlk, wsColBlk, _, wzRowBlk, wzColBlk, _, wScaleIdx, wZPIdx, biasIdx, actType, quantMatmul, ok := lInfo.Linear4BitSiblingMergeInfo()
 			if !ok {
-				continue
-			}
-			dt := node.Shape.DType
-			if dt != dtypes.Float32 && dt != dtypes.Float16 && dt != dtypes.BFloat16 {
 				continue
 			}
 			xNode := node.Inputs[0]
 			wNode := node.Inputs[1]
-			if xNode.Shape.DType != dt || xNode.Shape.Rank() < 2 || xNode.Shape.Dimensions[xNode.Shape.Rank()-1] <= 0 {
+			outDT := node.Shape.DType
+			xDT := xNode.Shape.DType
+			wDT := wNode.Shape.DType
+			if (xDT != dtypes.Float16 && xDT != dtypes.BFloat16 && xDT != dtypes.Float32) ||
+				(outDT != dtypes.Float16 && outDT != dtypes.BFloat16 && outDT != dtypes.Float32) ||
+				(wDT != dtypes.Uint4 && wDT != dtypes.Int4) {
 				continue
 			}
-			if wNode.OpType != compute.OpTypeConstant || wNode.Shape.Rank() != 2 || wNode.Shape.IsDynamic() || wNode.Shape.DType != dtypes.Uint8 {
+			if xNode.Shape.Rank() < 2 || wNode.Shape.Rank() != 2 || wNode.Shape.IsDynamic() {
 				continue
+			}
+			inDim := xNode.Shape.Dimensions[xNode.Shape.Rank()-1]
+			nOut := node.Shape.Dimensions[node.Shape.Rank()-1]
+			if inDim < 32 || inDim%32 != 0 || nOut <= 0 {
+				continue
+			}
+			// Require all non-x inputs (w, wScale, wZP, bias) to be Constants or Parameters so
+			// moving siblings to the lead node's step preserves topological ordering with zero copying.
+			allReady := true
+			for _, inp := range node.Inputs[1:] {
+				if inp.OpType != compute.OpTypeConstant && inp.OpType != compute.OpTypeParameter {
+					allReady = false
+					break
+				}
+			}
+			if !allReady || wScaleIdx >= len(node.Inputs) {
+				continue
+			}
+			wsDT := node.Inputs[wScaleIdx].Shape.DType
+			if wsDT != dtypes.Float16 && wsDT != dtypes.BFloat16 && wsDT != dtypes.Float32 {
+				continue
+			}
+			var wsMode, wsBlkShift uint32
+			switch {
+			case wsRowBlk >= nOut && wsColBlk >= inDim:
+				wsMode = 0
+			case wsRowBlk == 1 && wsColBlk >= inDim:
+				wsMode = 1
+			case wsRowBlk == 1 && wsColBlk >= 32 && (wsColBlk&(wsColBlk-1)) == 0:
+				wsMode = 2
+				wsBlkShift = uint32(bits.TrailingZeros(uint(wsColBlk >> 5)))
+			default:
+				continue
+			}
+			var wzMode, wzBlkShift uint32
+			var wzDT dtypes.DType
+			if wZPIdx >= 0 {
+				if wZPIdx >= len(node.Inputs) {
+					continue
+				}
+				wzDT = node.Inputs[wZPIdx].Shape.DType
+				switch {
+				case wzRowBlk >= nOut && wzColBlk >= inDim:
+					wzMode = 1
+				case wzRowBlk == 1 && wzColBlk >= inDim:
+					wzMode = 2
+				case wzRowBlk == 1 && wzColBlk >= 32 && (wzColBlk&(wzColBlk-1)) == 0:
+					wzMode = 3
+					wzBlkShift = uint32(bits.TrailingZeros(uint(wzColBlk >> 5)))
+				default:
+					continue
+				}
+			}
+			var biasDT dtypes.DType
+			if biasIdx >= 0 {
+				if biasIdx >= len(node.Inputs) {
+					continue
+				}
+				biasDT = node.Inputs[biasIdx].Shape.DType
 			}
 			k = groupKey{
 				xID:             xNode.ID,
-				dtype:           dt,
-				layout:          layout,
-				isGGML:          true,
-				ggmlType:        ggmlType,
+				dtype:           outDT,
+				xDType:          xDT,
+				wDType:          wDT,
+				wsDType:         wsDT,
+				wzDType:         wzDT,
+				biasDType:       biasDT,
+				layout:          compute.DenseLayoutOutputsInput,
+				hasBias:         biasIdx >= 0,
+				isLinear4Bit:    true,
 				quantizedMatmul: quantMatmul,
+				wsMode:          wsMode,
+				wsBlkShift:      wsBlkShift,
+				wzMode:          wzMode,
+				wzBlkShift:      wzBlkShift,
+				actType:         actType,
+				perMemberArgs:   len(node.Inputs) - 1,
 			}
 		default:
 			continue
@@ -167,8 +278,9 @@ func (*FuseSiblingDense) Apply(g *Graph, state *State) bool {
 		}
 
 		// 1. Detect gated MLP pairs (gate, up) feeding a single FusedActMul node.
+		// Skip for IsLinear4Bit so weights stay zero-copy in place (grouped via FusedMultiDense below).
 		used := make([]bool, len(sibs))
-		if !key.hasBias {
+		if !key.hasBias && !key.isLinear4Bit {
 			for i := range sibs {
 				if used[i] || useCount[sibs[i].ID] != 1 || state.IsOutput[sibs[i].ID] {
 					continue
@@ -242,18 +354,31 @@ func (*FuseSiblingDense) Apply(g *Graph, state *State) bool {
 			memberIDs := make([]int, len(chunk))
 			memberDims := make([]int, len(chunk))
 			totalOut := 0
-			newInputs := make([]*Node, 0, 1+len(chunk)*2)
-			newInputs = append(newInputs, xNode)
-			for i, s := range chunk {
-				nOut := s.Shape.Dimensions[s.Shape.Rank()-1]
-				memberIDs[i] = s.ID
-				memberDims[i] = nOut
-				totalOut += nOut
-				newInputs = append(newInputs, s.Inputs[1]) // weight_i
-			}
-			if key.hasBias {
-				for _, s := range chunk {
-					newInputs = append(newInputs, s.Inputs[2]) // bias_i
+			var newInputs []*Node
+			if key.isLinear4Bit {
+				newInputs = make([]*Node, 0, 1+len(chunk)*key.perMemberArgs)
+				newInputs = append(newInputs, xNode)
+				for i, s := range chunk {
+					nOut := s.Shape.Dimensions[s.Shape.Rank()-1]
+					memberIDs[i] = s.ID
+					memberDims[i] = nOut
+					totalOut += nOut
+					newInputs = append(newInputs, s.Inputs[1:]...)
+				}
+			} else {
+				newInputs = make([]*Node, 0, 1+len(chunk)*2)
+				newInputs = append(newInputs, xNode)
+				for i, s := range chunk {
+					nOut := s.Shape.Dimensions[s.Shape.Rank()-1]
+					memberIDs[i] = s.ID
+					memberDims[i] = nOut
+					totalOut += nOut
+					newInputs = append(newInputs, s.Inputs[1]) // weight_i
+				}
+				if key.hasBias {
+					for _, s := range chunk {
+						newInputs = append(newInputs, s.Inputs[2]) // bias_i
+					}
 				}
 			}
 			lead.Inputs = newInputs
@@ -272,16 +397,18 @@ func (*FuseSiblingDense) Apply(g *Graph, state *State) bool {
 				wBytesPerRow = lead.Inputs[1].Shape.Dimensions[1]
 			}
 			state.FusedMultiDense[lead.ID] = FusedMultiDenseSpec{
-				MemberIDs:       memberIDs,
-				MemberDims:      memberDims,
-				Layout:          key.layout,
-				InDim:           inDim,
-				TotalOut:        totalOut,
-				HasBias:         key.hasBias,
-				IsGGML:          key.isGGML,
-				GGMLType:        key.ggmlType,
-				WBytesPerRow:    wBytesPerRow,
-				QuantizedMatmul: key.quantizedMatmul,
+				MemberIDs:               memberIDs,
+				MemberDims:              memberDims,
+				Layout:                  key.layout,
+				InDim:                   inDim,
+				TotalOut:                totalOut,
+				HasBias:                 key.hasBias,
+				IsGGML:                  key.isGGML,
+				IsLinear4Bit:            key.isLinear4Bit,
+				Linear4BitPerMemberArgs: key.perMemberArgs,
+				GGMLType:                key.ggmlType,
+				WBytesPerRow:            wBytesPerRow,
+				QuantizedMatmul:         key.quantizedMatmul,
 			}
 			modified = true
 		}

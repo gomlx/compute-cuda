@@ -357,6 +357,9 @@ func (e *Executable) execFuncInContextWithProf(
 		if _, skipped := cf.multiSliceSkipped[node.id]; skipped {
 			continue
 		}
+		if _, skipped := cf.qkvPrepSkipped[node.id]; skipped {
+			continue
+		}
 		if _, skipped := cf.layerNormSumSkipped[node.id]; skipped {
 			continue
 		}
@@ -878,6 +881,103 @@ func (e *Executable) execFuncInContextWithProf(
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
+
+		case cf.fusedQKVPrep != nil && cf.fusedQKVPrep[node.id].SeqAxis != 0:
+			qpSpec := cf.fusedQKVPrep[node.id]
+			lookupBuf := func(id int) *Buffer {
+				if id < 0 {
+					return nil
+				}
+				if buf := nodeBufs[id]; buf != nil {
+					return buf
+				}
+				if cb, ok := cf.constBufs[id]; ok {
+					return cb
+				}
+				if n := cf.nodes[id]; n.opType == compute.OpTypeParameter {
+					return paramBufs[n.paramIdx]
+				}
+				return nil
+			}
+			qInBuf := lookupBuf(qpSpec.QInID)
+			kInBuf := lookupBuf(qpSpec.KInID)
+			vInBuf := lookupBuf(qpSpec.VInID)
+			qGammaBuf := lookupBuf(qpSpec.QGammaID)
+			kGammaBuf := lookupBuf(qpSpec.KGammaID)
+			cosBuf := lookupBuf(qpSpec.CosID)
+			sinBuf := lookupBuf(qpSpec.SinID)
+			posBuf := lookupBuf(qpSpec.PosID)
+
+			qOutShape := cf.nodes[qpSpec.QOutID].shape
+			kOutShape := cf.nodes[qpSpec.KOutID].shape
+			qOutBuf, aErr := b.newExecBufferOnStreamInContextLocked(deviceNum, qOutShape, stream)
+			if aErr != nil {
+				cleanupOnErr()
+				return nil, aErr
+			}
+			var kOutBuf, vOutBuf, kCacheCopySrc, vCacheCopySrc *Buffer
+			cleanupQKV := func() {
+				_ = qOutBuf.finalizeOnStreamInContextLocked(stream)
+				if kOutBuf != nil {
+					_ = kOutBuf.finalizeOnStreamInContextLocked(stream)
+				}
+				if vOutBuf != nil {
+					_ = vOutBuf.finalizeOnStreamInContextLocked(stream)
+				}
+			}
+			if qpSpec.HasKCache {
+				kCacheOrig := lookupBuf(qpSpec.KCacheID)
+				kOutBuf = tryReuseInputLocked(step, kOutShape, cf.nodes[qpSpec.KCacheID])
+				if kOutBuf == nil {
+					kOutBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, kOutShape, stream)
+					if aErr != nil {
+						cleanupQKV()
+						cleanupOnErr()
+						return nil, aErr
+					}
+					kCacheCopySrc = kCacheOrig
+				}
+			} else {
+				kOutBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, kOutShape, stream)
+				if aErr != nil {
+					cleanupQKV()
+					cleanupOnErr()
+					return nil, aErr
+				}
+			}
+			if qpSpec.HasVCache {
+				vOutShape := cf.nodes[qpSpec.VOutID].shape
+				vCacheOrig := lookupBuf(qpSpec.VCacheID)
+				vOutBuf = tryReuseInputLocked(step, vOutShape, cf.nodes[qpSpec.VCacheID])
+				if vOutBuf == nil {
+					vOutBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, vOutShape, stream)
+					if aErr != nil {
+						cleanupQKV()
+						cleanupOnErr()
+						return nil, aErr
+					}
+					vCacheCopySrc = vCacheOrig
+				}
+			}
+			if err = e.execFusedQKVPrepInContext(
+				qpSpec,
+				qInBuf, kInBuf, vInBuf, qGammaBuf, kGammaBuf, cosBuf, sinBuf, posBuf,
+				qOutBuf, kOutBuf, vOutBuf,
+				kCacheCopySrc, vCacheCopySrc,
+				stream,
+			); err != nil {
+				cleanupQKV()
+				cleanupOnErr()
+				return nil, err
+			}
+			nodeBufs[qpSpec.QOutID] = qOutBuf
+			owned[qpSpec.QOutID] = true
+			nodeBufs[qpSpec.KOutID] = kOutBuf
+			owned[qpSpec.KOutID] = true
+			if qpSpec.HasVCache {
+				nodeBufs[qpSpec.VOutID] = vOutBuf
+				owned[qpSpec.VOutID] = true
+			}
 
 		case cf.fusedMultiSlice != nil && len(cf.fusedMultiSlice[node.id].OutIDs) > 0:
 			msSpec := cf.fusedMultiSlice[node.id]
@@ -1890,7 +1990,52 @@ func (e *Executable) execFuncInContextWithProf(
 					}
 					outBufs[i] = ob
 				}
-				if err = e.execFusedMultiDenseInContext(mdSpec, xBuf, cf.mergedWeights[node.id], nil, outBufs, deviceNum, stream); err != nil {
+				if mdSpec.IsLinear4Bit {
+					inBufs := make([]*Buffer, len(node.inputs))
+					for i, in := range node.inputs {
+						if buf := nodeBufs[in.id]; buf != nil {
+							inBufs[i] = buf
+						} else if cb, ok := cf.constBufs[in.id]; ok && cb != nil {
+							inBufs[i] = cb
+						} else if in.opType == compute.OpTypeParameter {
+							inBufs[i] = paramBufs[in.paramIdx]
+						}
+					}
+					xNodeID := node.inputs[0].id
+					var xBF16Cached, xQ8Cached *Buffer
+					if bf16CastCache != nil {
+						xBF16Cached = bf16CastCache[xNodeID]
+					}
+					if q8QuantCache != nil {
+						xQ8Cached = q8QuantCache[xNodeID]
+					}
+					var xBF16Produced, xQ8Produced *Buffer
+					if err = e.execFusedMultiLinear4BitInContext(cf, node, mdSpec, inBufs, outBufs, xBF16Cached, xQ8Cached, cf.lastUse[xNodeID] > step, &xBF16Produced, &xQ8Produced, deviceNum, stream); err != nil {
+						if xBF16Produced != nil {
+							_ = xBF16Produced.finalizeOnStreamInContextLocked(stream)
+						}
+						if xQ8Produced != nil {
+							_ = xQ8Produced.finalizeOnStreamInContextLocked(stream)
+						}
+						for _, ob := range outBufs {
+							_ = ob.finalizeOnStreamInContextLocked(stream)
+						}
+						cleanupOnErr()
+						return nil, err
+					}
+					if xBF16Produced != nil {
+						if bf16CastCache == nil {
+							bf16CastCache = make(map[int]*Buffer)
+						}
+						bf16CastCache[xNodeID] = xBF16Produced
+					}
+					if xQ8Produced != nil {
+						if q8QuantCache == nil {
+							q8QuantCache = make(map[int]*Buffer)
+						}
+						q8QuantCache[xNodeID] = xQ8Produced
+					}
+				} else if err = e.execFusedMultiDenseInContext(mdSpec, xBuf, cf.mergedWeights[node.id], nil, outBufs, deviceNum, stream); err != nil {
 					for _, ob := range outBufs {
 						_ = ob.finalizeOnStreamInContextLocked(stream)
 					}

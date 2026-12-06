@@ -1962,11 +1962,48 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 	totalRows := batchSize * numHeads * seqLen
 
 	// Fast Split-KV FlashDecoding path for low-row autoregressive decode (seqLen <= 4, headDim <= 256):
-	// splits kvLen across up to 32 CTAs per head to saturate SMs, skips masked-out KV chunks early,
-	// and keeps Q and O 100% register-resident with zero inner-loop barriers.
+	// splits kvLen across up to 32 CTAs per head/GQA-group to saturate SMs, skips masked-out KV chunks early,
+	// and keeps Q and O register/shared-memory resident with zero inner-loop barriers.
 	if seqLen <= 4 && totalRows <= 64 && kvLen >= 64 && headDim > 0 && headDim <= 256 &&
 		(outDT == dtypes.Float32 || outDT == dtypes.Float16 || outDT == dtypes.BFloat16) {
 		numSMs := uint64(max(1, e.backend.devCtx.Info().MultiprocessorCount))
+		vecElems := uint64(8)
+		if outDT == dtypes.Float32 {
+			vecElems = 4
+		}
+		canGQAVec := numKVHeads > 0 && numHeads%numKVHeads == 0 &&
+			headDim%vecElems == 0 && headDim/vecElems <= 32 &&
+			spec.HasBias == 0 &&
+			(spec.MaskMode == 0 || (spec.MaskMode == 1 && spec.MaskHeadStride == 0)) &&
+			(uint64(qPtr)|uint64(kPtr)|uint64(vPtr))%16 == 0
+		if canGQAVec {
+			groupSize := numHeads / numKVHeads
+			gTiles := (groupSize + 3) / 4
+			totalGroups := batchSize * numKVHeads * gTiles * seqLen
+			// Each GQA vec CTA runs 256 threads (8 warps); target up to 32 splits so long-KV
+			// splits saturate DRAM bandwidth, while the kernel clamps chunk >= NUM_SUB so short
+			// kv_limit steps dynamically use fewer active splits with zero wasted stage-2 reads.
+			numSplits := (numSMs*2 + totalGroups - 1) / totalGroups
+			maxByKV := kvLen / 32
+			if numSplits > maxByKV {
+				numSplits = maxByKV
+			}
+			if numSplits > 32 {
+				numSplits = 32
+			}
+			if numSplits >= 2 {
+				subTag := "vec32_"
+				if headDim/vecElems <= 16 {
+					subTag = "vec16_"
+				}
+				return e.execFusedSDPASplitKVGQAVecInContext(
+					"fused_sdpa_splitkv_gqa_"+subTag+suffix, suffix,
+					qPtr, kPtr, vPtr, maskPtr, qLenPtr, kvLenPtr, outPtr,
+					totalRows, totalGroups, numSplits, headDim, spec, deviceNum, stream,
+				)
+			}
+		}
+
 		numSplits := (numSMs*2 + totalRows - 1) / totalRows
 		maxByKV := kvLen / 32
 		if numSplits > maxByKV {
@@ -2005,6 +2042,82 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 	return err
 }
 
+func (e *Executable) allocSDPASplitKVScratchInContext(
+	totalRows, numSplits, headDim uint64,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) (scratchBuf *Buffer, partOutPtr, partMaxPtr, partSumPtr driver.DevicePtr, err error) {
+	partOutBytes := alignUp256(uintptr(totalRows * numSplits * headDim * 4))
+	partStatBytes := alignUp256(uintptr(totalRows * numSplits * 4))
+	totalBytes := partOutBytes + 2*partStatBytes
+	scratchBuf, err = e.backend.newExecBufferOnStreamInContextLocked(
+		deviceNum, shapes.Make(dtypes.Uint8, int(totalBytes)), stream,
+	)
+	if err != nil {
+		return nil, 0, 0, 0, err
+	}
+	basePtr, err := scratchBuf.devicePtrLocked()
+	if err != nil {
+		_ = scratchBuf.finalizeOnStreamInContextLocked(stream)
+		return nil, 0, 0, 0, err
+	}
+	return scratchBuf, basePtr, basePtr + driver.DevicePtr(partOutBytes), basePtr + driver.DevicePtr(partOutBytes+partStatBytes), nil
+}
+
+func (e *Executable) execFusedSDPASplitKVGQAVecInContext(
+	stage1Kernel, suffix string,
+	qPtr, kPtr, vPtr, maskPtr, qLenPtr, kvLenPtr, outPtr driver.DevicePtr,
+	totalRows, totalGroups, numSplits, headDim uint64,
+	spec ptx.SDPASpec,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
+	scratchBuf, partOutPtr, partMaxPtr, partSumPtr, err := e.allocSDPASplitKVScratchInContext(totalRows, numSplits, headDim, deviceNum, stream)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = scratchBuf.finalizeOnStreamInContextLocked(stream) }()
+
+	fn1, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, stage1Kernel)
+	if err != nil {
+		return err
+	}
+	fn2, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_sdpa_splitkv_reduce_"+suffix)
+	if err != nil {
+		return err
+	}
+
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(qPtr))
+	ka.PushUint64(uint64(kPtr))
+	ka.PushUint64(uint64(vPtr))
+	ka.PushUint64(uint64(maskPtr))
+	ka.PushUint64(uint64(qLenPtr))
+	ka.PushUint64(uint64(kvLenPtr))
+	ka.PushUint64(uint64(partOutPtr))
+	ka.PushUint64(uint64(partMaxPtr))
+	ka.PushUint64(uint64(partSumPtr))
+	ka.PushUint32(uint32(numSplits))
+	arena.PushValue(ka, spec)
+	if err = e.backend.api.LaunchKernel(fn1, uint32(numSplits), uint32(totalGroups), 1, 256, 1, 1, 0, stream, ka.ParamsPtr()); err != nil {
+		runtime.KeepAlive(ka)
+		return err
+	}
+	runtime.KeepAlive(ka)
+
+	ka.Reset()
+	ka.PushUint64(uint64(partOutPtr))
+	ka.PushUint64(uint64(partMaxPtr))
+	ka.PushUint64(uint64(partSumPtr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint32(uint32(numSplits))
+	arena.PushValue(ka, spec)
+	err = e.backend.api.LaunchKernel(fn2, uint32(totalRows), 1, 1, ptx.SDPABlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
 func (e *Executable) execFusedSDPASplitKVInContext(
 	suffix string,
 	qPtr, kPtr, vPtr, maskPtr, biasPtr, qLenPtr, kvLenPtr, outPtr driver.DevicePtr,
@@ -2013,42 +2126,11 @@ func (e *Executable) execFusedSDPASplitKVInContext(
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) error {
-	partOutBuf, err := e.backend.newExecBufferOnStreamInContextLocked(
-		deviceNum, shapes.Make(dtypes.Float32, int(totalRows*numSplits*headDim)), stream,
-	)
+	scratchBuf, partOutPtr, partMaxPtr, partSumPtr, err := e.allocSDPASplitKVScratchInContext(totalRows, numSplits, headDim, deviceNum, stream)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = partOutBuf.finalizeOnStreamInContextLocked(stream) }()
-
-	partMaxBuf, err := e.backend.newExecBufferOnStreamInContextLocked(
-		deviceNum, shapes.Make(dtypes.Float32, int(totalRows*numSplits)), stream,
-	)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = partMaxBuf.finalizeOnStreamInContextLocked(stream) }()
-
-	partSumBuf, err := e.backend.newExecBufferOnStreamInContextLocked(
-		deviceNum, shapes.Make(dtypes.Float32, int(totalRows*numSplits)), stream,
-	)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = partSumBuf.finalizeOnStreamInContextLocked(stream) }()
-
-	partOutPtr, err := partOutBuf.devicePtrLocked()
-	if err != nil {
-		return err
-	}
-	partMaxPtr, err := partMaxBuf.devicePtrLocked()
-	if err != nil {
-		return err
-	}
-	partSumPtr, err := partSumBuf.devicePtrLocked()
-	if err != nil {
-		return err
-	}
+	defer func() { _ = scratchBuf.finalizeOnStreamInContextLocked(stream) }()
 
 	fn1, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_sdpa_splitkv_stage1_"+suffix)
 	if err != nil {

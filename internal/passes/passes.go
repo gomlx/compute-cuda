@@ -21,6 +21,7 @@
 //   - 85: FuseSiblingDense
 //   - 80: FuseLayerNormResidual
 //   - 75: FuseDecomposedNorm (fuses decomposed trailing-axis L2Norm / RMSNorm into FusedLayerNorm)
+//   - 70: FuseAttentionQKVPrep (fuses Q/K RMSNorm + shared-cos/sin RoPE + layout transpose + K/V cache DUS)
 //   - 60: FuseElementwiseSubgraphs (vertical/diamond/multi-output ElemVM + horizontal batching)
 //   - 58: FuseElemVMReduce (fuses ElemVM or standalone elementwise ops into downstream Reduce*)
 //   - 55: FuseSiblingSlices
@@ -72,11 +73,35 @@ type AxisProvider interface {
 	GetAxis() int
 }
 
+// TransposePermInfo is implemented by cudabackend's transposeParams.
+type TransposePermInfo interface {
+	GetPermutation() []int
+}
+
+// RoPEParamsInfo is implemented by cudabackend's fusedRoPEParams.
+type RoPEParamsInfo interface {
+	RoPEParams() (seqAxis, dimStart int, interleaved, inverse bool)
+}
+
 // QuantizedDenseGGMLInfo is implemented by cudabackend's fusedQuantizedDenseParams so
 // FuseSiblingDense can safely merge sibling constant-weight GGML projections without
 // importing root-package types.
 type QuantizedDenseGGMLInfo interface {
 	GGMLSiblingMergeInfo() (ggmlType compute.GGMLQuantType, layout compute.DenseLayout, quantizedMatmul bool, ok bool)
+}
+
+// QuantizedDenseLinear4BitInfo is implemented by cudabackend's fusedQuantizedDenseParams so
+// FuseSiblingDense can group sibling packed 4-bit QuantLinear projections into a zero-copy
+// multi-output launch (no weight copying or extra VRAM).
+type QuantizedDenseLinear4BitInfo interface {
+	Linear4BitSiblingMergeInfo() (
+		wsRowBlk, wsColBlk, wsNumColBlks int,
+		wzRowBlk, wzColBlk, wzNumColBlks int,
+		wScaleIdx, wZPIdx, biasIdx int,
+		act compute.ActivationType,
+		quantizedMatmul bool,
+		ok bool,
+	)
 }
 
 // SliceParams holds immutable parameters for OpTypeSlice.
@@ -175,6 +200,8 @@ type State struct {
 	ElemVMSkipped       map[int]int // skipped member/reduce node ID -> lead node ID
 	FusedMultiSlice     map[int]FusedMultiSliceSpec
 	MultiSliceSkipped   map[int]int // skipped member node ID -> lead node ID
+	FusedQKVPrep        map[int]FusedQKVPrepSpec
+	QKVPrepSkipped      map[int]int // skipped member node ID -> lead node ID
 	LayerNormSumSkipped map[int]int // skipped multi-consumer Add node ID -> FusedLayerNorm lead node ID
 }
 
@@ -233,6 +260,9 @@ func (s *State) PruneDead(g *Graph) {
 			mark(leadID)
 		}
 		if leadID, ok := s.MultiSliceSkipped[id]; ok {
+			mark(leadID)
+		}
+		if leadID, ok := s.QKVPrepSkipped[id]; ok {
 			mark(leadID)
 		}
 		if leadID, ok := s.LayerNormSumSkipped[id]; ok {
@@ -513,6 +543,12 @@ func ComputeConstExprMask(g *Graph, state *State) []bool {
 			continue
 		}
 		if _, ok := state.MultiSliceSkipped[step]; ok {
+			continue
+		}
+		if _, ok := state.FusedQKVPrep[step]; ok {
+			continue
+		}
+		if _, ok := state.QKVPrepSkipped[step]; ok {
 			continue
 		}
 		if _, ok := state.LayerNormSumSkipped[step]; ok {

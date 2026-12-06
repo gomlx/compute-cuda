@@ -140,6 +140,9 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 		if _, skipped := cf.multiSliceSkipped[step]; skipped {
 			continue
 		}
+		if _, skipped := cf.qkvPrepSkipped[step]; skipped {
+			continue
+		}
 		if _, skipped := cf.layerNormSumSkipped[step]; skipped {
 			continue
 		}
@@ -174,9 +177,11 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			continue
 		}
 		if mdSpec, isMulti := cf.fusedMultiDense[step]; isMulti {
-			cf.usesCuBLAS = true
+			if !mdSpec.IsLinear4Bit {
+				cf.usesCuBLAS = true
+			}
 			addMod(ptx.ModuleFused)
-			if mdSpec.IsGGML {
+			if mdSpec.IsGGML || mdSpec.IsLinear4Bit {
 				addMod(ptx.ModuleQuant)
 				addMod(ptx.ModuleConvert)
 				if mdSpec.QuantizedMatmul {
@@ -206,6 +211,10 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 		}
 		if _, isMS := cf.fusedMultiSlice[step]; isMS {
 			addMod(ptx.ModuleShape)
+			continue
+		}
+		if _, isQP := cf.fusedQKVPrep[step]; isQP {
+			addMod(ptx.ModuleFused)
 			continue
 		}
 

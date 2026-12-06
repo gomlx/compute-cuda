@@ -77,6 +77,53 @@ type QuantMMQSpec struct {
 	_            uint32
 }
 
+// QuantLinear4BitM1Spec matches struct QuantLinear4BitM1Spec in kernels/gomlx/quant.cu (80 bytes, 8-byte aligned).
+type QuantLinear4BitM1Spec struct {
+	K            uint64
+	N            uint64
+	WSNumColBlks uint64
+	WZNumColBlks uint64
+	WSBlkShift   uint32
+	WZBlkShift   uint32
+	WSMode       uint32 // 0=per-tensor, 1=per-row, 2=per-block
+	WZMode       uint32 // 0=none, 1=scalar, 2=per-row, 3=per-block
+	IsSigned     uint32 // 1=Int4, 0=Uint4
+	WSDT         uint32
+	WZDT         uint32
+	OutDT        uint32
+	BiasDT       uint32
+	HasBias      uint32
+	ActType      uint32
+	_            uint32
+}
+
+// QuantLinear4BitM1MultiSpec matches struct QuantLinear4BitM1MultiSpec in kernels/gomlx/quant.cu (304 bytes, 8-byte aligned).
+type QuantLinear4BitM1MultiSpec struct {
+	WPtrs        [4]uint64
+	WSPtrs       [4]uint64
+	WZPtrs       [4]uint64
+	BiasPtrs     [4]uint64
+	OutPtrs      [4]uint64
+	Offsets      [4]uint64
+	Dims         [4]uint64
+	K            uint64
+	TotalOut     uint64
+	WSNumColBlks uint64
+	WZNumColBlks uint64
+	Count        uint32
+	WSBlkShift   uint32
+	WZBlkShift   uint32
+	WSMode       uint32
+	WZMode       uint32
+	IsSigned     uint32
+	WSDT         uint32
+	WZDT         uint32
+	OutDT        uint32
+	BiasDT       uint32
+	HasBias      uint32
+	ActType      uint32
+}
+
 // QuantMMQLinearSpec matches struct QuantMMQLinearSpec in kernels/gomlx/quant_mmq.cu (120 bytes, 8-byte aligned).
 type QuantMMQLinearSpec struct {
 	M            uint64
