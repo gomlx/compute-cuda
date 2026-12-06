@@ -282,7 +282,7 @@ func (f *Function) Bitcast(x compute.Value, targetDType dtypes.DType) (compute.V
 	if err != nil {
 		return nil, err
 	}
-	if !f.builder.backend.capabilities.DTypes[targetDType] {
+	if !f.builder.backend.capabilities.DTypes[targetDType] && !targetDType.IsPacked() {
 		return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: Bitcast target %s", BackendName, targetDType)
 	}
 	outShape, err := shapeinference.Bitcast(xNode.shape, targetDType)

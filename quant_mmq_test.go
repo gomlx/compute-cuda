@@ -291,6 +291,7 @@ func TestQuantLinearInt8TensorCoreMMQ(t *testing.T) {
 		{name: "Uint8_OI_large_group64_zp", wDT: dtypes.Uint8, layout: compute.DenseLayoutOutputsInput, M: 130, K: 128, N: 130, groupK: 64, withZP: true, xDT: dtypes.Float32},
 		{name: "Int8_OI_tiny_splitk_oddN", wDT: dtypes.Int8, layout: compute.DenseLayoutOutputsInput, M: 7, K: 1024, N: 37, groupK: 32, withBias: true, act: compute.ActivationRelu, xDT: dtypes.Float32},
 		{name: "Uint8_OI_small_splitk_bf16", wDT: dtypes.Uint8, layout: compute.DenseLayoutOutputsInput, M: 48, K: 1024, N: 128, groupK: 64, withZP: true, withBias: true, act: compute.ActivationSilu, xDT: dtypes.BFloat16},
+		{name: "Uint4_OI_group32_f16", wDT: dtypes.Uint4, layout: compute.DenseLayoutOutputsInput, M: 32, K: 128, N: 64, groupK: 32, withZP: true, xDT: dtypes.Float16},
 	}
 
 	for _, tc := range cases {

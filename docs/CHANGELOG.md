@@ -1,3 +1,8 @@
+## Next
+
+- 2026-12-06:
+  - **Packed Sub-Byte `Bitcast` (`ops_elementwise.go`, `quant_mmq_test.go`):** Allowed packed sub-byte target dtypes (`Int2`, `Uint2`, `Int4`, `Uint4` via `targetDType.IsPacked()`) in `Function.Bitcast`, enabling zero-copy `Uint8 -> Uint4`/`Uint2` weight aliasing for `FusedQuantizedDense` (e.g., ONNX `MatMulNBits` 4-bit models) without unpacking weights to `Uint8` on every step; added `Uint4_OI_group32_f16` test coverage to `TestQuantLinearInt8TensorCoreMMQ`.
+
 ## v0.1.4 - 2026-12-06
 
 ## v0.1.3 - 2026-12-05
