@@ -41,6 +41,39 @@ type Im2Col2DNHWCSpec struct {
 	KDilW   uint32
 }
 
+// Col2Im1DNLCSpec matches struct Col2Im1DNLCSpec in kernels/gomlx/conv_pool_bn.cu (48 bytes, 8-byte aligned).
+type Col2Im1DNLCSpec struct {
+	Batch    uint32
+	InS      uint32
+	OutS     uint32
+	COut     uint32
+	KSize    uint32
+	InDil    uint32
+	PadLow   int32
+	HasBias  uint32
+	HasRes   uint32
+	Act      uint32
+	ActParam float64
+}
+
+// Conv1DImplicitGemmSpec matches struct Conv1DImplicitGemmSpec in kernels/gomlx/conv1d_tc.cu (56 bytes, 4-byte aligned).
+type Conv1DImplicitGemmSpec struct {
+	Batch    uint32
+	InS      uint32
+	OutS     uint32
+	CIn      uint32
+	COut     uint32
+	KSize    uint32
+	Stride   uint32
+	PadLow   int32
+	KDil     uint32
+	HasBias  uint32
+	HasRes   uint32
+	Act      uint32
+	ActParam float32
+	_        uint32
+}
+
 // Im2ColSpec matches struct Im2ColSpec in kernels/gomlx/conv_pool_bn.cu.
 type Im2ColSpec struct {
 	OutSpatialDims   [MaxSpatialRank]uint64

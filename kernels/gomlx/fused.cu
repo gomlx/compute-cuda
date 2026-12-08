@@ -662,16 +662,30 @@ extern "C" __global__ void fused_swiglu_vjp_bf16(const uint16_t* x, const uint16
 // 2. FusedDense Bias+Activation Epilogue, dBias Reduction, QKV Split+Bias
 // ============================================================================
 
-extern "C" __global__ void fused_bias_act_f32(float* out, const float* bias, uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act) {
+__device__ __forceinline__ float apply_act_f32_param(float x, uint32_t act, float param) {
+    if (act == ACT_LEAKY_RELU) {
+        return x >= 0.0f ? x : param * x;
+    }
+    return apply_act_f32(x, act);
+}
+
+__device__ __forceinline__ double apply_act_f64_param(double x, uint32_t act, double param) {
+    if (act == ACT_LEAKY_RELU) {
+        return x >= 0.0 ? x : param * x;
+    }
+    return apply_act_f64(x, act);
+}
+
+extern "C" __global__ void fused_bias_act_f32(float* out, const float* bias, uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act, float act_param) {
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     uint64_t total = M * N;
     if (idx >= total) return;
     float v = out[idx];
     if (has_bias) v += bias[idx % N];
-    out[idx] = apply_act_f32(v, act);
+    out[idx] = apply_act_f32_param(v, act, act_param);
 }
 
-extern "C" __global__ void fused_bias_act_vec4_f32(float4* __restrict__ out, const float4* __restrict__ bias, uint32_t total_vec4, uint32_t n_vec4, uint32_t has_bias, uint32_t act) {
+extern "C" __global__ void fused_bias_act_vec4_f32(float4* __restrict__ out, const float4* __restrict__ bias, uint32_t total_vec4, uint32_t n_vec4, uint32_t has_bias, uint32_t act, float act_param) {
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total_vec4) return;
     float4 v = out[idx];
@@ -687,11 +701,16 @@ extern "C" __global__ void fused_bias_act_vec4_f32(float4* __restrict__ out, con
         v.y = v.y > 0.0f ? v.y : 0.0f;
         v.z = v.z > 0.0f ? v.z : 0.0f;
         v.w = v.w > 0.0f ? v.w : 0.0f;
+    } else if (act == 4U) { // LeakyReLU fast path
+        v.x = v.x >= 0.0f ? v.x : v.x * act_param;
+        v.y = v.y >= 0.0f ? v.y : v.y * act_param;
+        v.z = v.z >= 0.0f ? v.z : v.z * act_param;
+        v.w = v.w >= 0.0f ? v.w : v.w * act_param;
     } else if (act != 0U) {
-        v.x = apply_act_f32(v.x, act);
-        v.y = apply_act_f32(v.y, act);
-        v.z = apply_act_f32(v.z, act);
-        v.w = apply_act_f32(v.w, act);
+        v.x = apply_act_f32_param(v.x, act, act_param);
+        v.y = apply_act_f32_param(v.y, act, act_param);
+        v.z = apply_act_f32_param(v.z, act, act_param);
+        v.w = apply_act_f32_param(v.w, act, act_param);
     }
     out[idx] = v;
 }
@@ -703,7 +722,8 @@ extern "C" __global__ void fused_bias_act_res_vec4_f32(
     uint32_t total_vec4,
     uint32_t n_vec4,
     uint32_t has_bias,
-    uint32_t act) {
+    uint32_t act,
+    float act_param) {
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total_vec4) return;
     float4 v = out[idx];
@@ -724,58 +744,64 @@ extern "C" __global__ void fused_bias_act_res_vec4_f32(
         v.y = v.y > 0.0f ? v.y : 0.0f;
         v.z = v.z > 0.0f ? v.z : 0.0f;
         v.w = v.w > 0.0f ? v.w : 0.0f;
+    } else if (act == 4U) {
+        v.x = v.x >= 0.0f ? v.x : v.x * act_param;
+        v.y = v.y >= 0.0f ? v.y : v.y * act_param;
+        v.z = v.z >= 0.0f ? v.z : v.z * act_param;
+        v.w = v.w >= 0.0f ? v.w : v.w * act_param;
     } else if (act != 0U) {
-        v.x = apply_act_f32(v.x, act);
-        v.y = apply_act_f32(v.y, act);
-        v.z = apply_act_f32(v.z, act);
-        v.w = apply_act_f32(v.w, act);
+        v.x = apply_act_f32_param(v.x, act, act_param);
+        v.y = apply_act_f32_param(v.y, act, act_param);
+        v.z = apply_act_f32_param(v.z, act, act_param);
+        v.w = apply_act_f32_param(v.w, act, act_param);
     }
     out[idx] = v;
 }
 
-#define DEFINE_FUSED_BIAS_ACT_RES(SUFFIX, T, LOAD_EXPR, STORE_EXPR, ACT_FN) \
+#define DEFINE_FUSED_BIAS_ACT_RES(SUFFIX, T, ACC_T, PARAM_T, LOAD_EXPR, STORE_EXPR, ACT_FN) \
 extern "C" __global__ void fused_bias_act_res_##SUFFIX( \
     T* __restrict__ out, const T* __restrict__ bias, const T* __restrict__ res, \
-    uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act) { \
+    uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act, PARAM_T act_param) { \
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; \
     uint64_t total = M * N; \
     if (idx >= total) return; \
-    float v = LOAD_EXPR(out[idx]); \
+    ACC_T v = LOAD_EXPR(out[idx]); \
     if (has_bias) v += LOAD_EXPR(bias[idx % N]); \
     v += LOAD_EXPR(res[idx]); \
-    out[idx] = STORE_EXPR(ACT_FN(v, act)); \
+    out[idx] = STORE_EXPR(ACT_FN(v, act, static_cast<ACC_T>(act_param))); \
 }
 
 #define FBAR_ID(v) (v)
-DEFINE_FUSED_BIAS_ACT_RES(f32,  float,    FBAR_ID,     FBAR_ID,     apply_act_f32)
-DEFINE_FUSED_BIAS_ACT_RES(f16,  uint16_t, f16_to_f32,  f32_to_f16,  apply_act_f32)
-DEFINE_FUSED_BIAS_ACT_RES(bf16, uint16_t, bf16_to_f32, f32_to_bf16, apply_act_f32)
+DEFINE_FUSED_BIAS_ACT_RES(f32,  float,    float,  float,  FBAR_ID,     FBAR_ID,     apply_act_f32_param)
+DEFINE_FUSED_BIAS_ACT_RES(f64,  double,   double, double, FBAR_ID,     FBAR_ID,     apply_act_f64_param)
+DEFINE_FUSED_BIAS_ACT_RES(f16,  uint16_t, float,  float,  f16_to_f32,  f32_to_f16,  apply_act_f32_param)
+DEFINE_FUSED_BIAS_ACT_RES(bf16, uint16_t, float,  float,  bf16_to_f32, f32_to_bf16, apply_act_f32_param)
 
-extern "C" __global__ void fused_bias_act_f64(double* out, const double* bias, uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act) {
+extern "C" __global__ void fused_bias_act_f64(double* out, const double* bias, uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act, double act_param) {
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     uint64_t total = M * N;
     if (idx >= total) return;
     double v = out[idx];
     if (has_bias) v += bias[idx % N];
-    out[idx] = apply_act_f64(v, act);
+    out[idx] = apply_act_f64_param(v, act, act_param);
 }
 
-extern "C" __global__ void fused_bias_act_f16(uint16_t* out, const uint16_t* bias, uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act) {
+extern "C" __global__ void fused_bias_act_f16(uint16_t* out, const uint16_t* bias, uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act, float act_param) {
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     uint64_t total = M * N;
     if (idx >= total) return;
     float v = f16_to_f32(out[idx]);
     if (has_bias) v += f16_to_f32(bias[idx % N]);
-    out[idx] = f32_to_f16(apply_act_f32(v, act));
+    out[idx] = f32_to_f16(apply_act_f32_param(v, act, act_param));
 }
 
-extern "C" __global__ void fused_bias_act_bf16(uint16_t* out, const uint16_t* bias, uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act) {
+extern "C" __global__ void fused_bias_act_bf16(uint16_t* out, const uint16_t* bias, uint64_t M, uint64_t N, uint32_t has_bias, uint32_t act, float act_param) {
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     uint64_t total = M * N;
     if (idx >= total) return;
     float v = bf16_to_f32(out[idx]);
     if (has_bias) v += bf16_to_f32(bias[idx % N]);
-    out[idx] = f32_to_bf16(apply_act_f32(v, act));
+    out[idx] = f32_to_bf16(apply_act_f32_param(v, act, act_param));
 }
 
 // Block-wide sum reduction over 256 threads. Returns the broadcast total to all threads

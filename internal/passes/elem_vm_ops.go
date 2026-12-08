@@ -35,6 +35,7 @@ type FusedElemVMSpec struct {
 	OutShapes          []shapes.Shape
 	MemberIDs          []int   // all fused node IDs (sorted ascending)
 	ReusePrefs         [][]int // per output slot: preferred mode-0 input slot indices for in-place reuse
+	NumRegs            int     // peak VM register count used by Prog (1..ElemVMMaxRegs)
 }
 
 // FusedMultiElemVMItem describes one tensor instance inside a horizontal multi-tensor VM batch.

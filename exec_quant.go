@@ -1668,6 +1668,11 @@ func (e *Executable) execGGMLDequantGemmInContext(
 		kaEpi.PushUint64(N)
 		kaEpi.PushUint32(hasBias)
 		kaEpi.PushUint32(uint32(p.activation.Type))
+		if out.shape.DType == dtypes.Float64 {
+			kaEpi.PushFloat64(0.3)
+		} else {
+			kaEpi.PushFloat32(0.3)
+		}
 		err = e.backend.api.LaunchKernel(fnEpi, ptx.Grid1D(M*N, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, kaEpi.ParamsPtr())
 		runtime.KeepAlive(kaEpi)
 		return err

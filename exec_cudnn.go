@@ -66,7 +66,7 @@ func getOrCreateCuDNNPlan(lane *execLane, stream driver.Stream, api *cudnn.API, 
 }
 
 // tryExecCuDNNConv2DFwdInContext attempts to execute a 2D NHWC forward or dInput convolution
-// (with optional fused bias and ReLU activation) via optional cuDNN implicit-GEMM/Tensor Core
+// (with optional fused bias and activation) via optional cuDNN implicit-GEMM/Tensor Core
 // kernels, eliminating global-memory im2col materialization.
 // Returns (true, nil) if executed, (false, nil) to fall back to im2col + cuBLAS, or (true, err).
 func (e *Executable) tryExecCuDNNConv2DFwdInContext(
@@ -76,17 +76,6 @@ func (e *Executable) tryExecCuDNNConv2DFwdInContext(
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) (bool, error) {
-	if !e.backend.cfg.useCuDNN {
-		return false, nil
-	}
-	dt := out.shape.DType
-	cudnnDT, computeDT, ok := dtypeToCuDNN(dt)
-	if !ok {
-		return false, nil
-	}
-	if dt == dtypes.BFloat16 && !e.backend.devCtx.Info().SupportsNativeBF16() {
-		return false, nil
-	}
 	// cuDNN 2D conv requires symmetric padding and unit input dilation.
 	var padH, padW int
 	if len(p.Paddings) >= 2 {
@@ -114,6 +103,84 @@ func (e *Executable) tryExecCuDNNConv2DFwdInContext(
 	iH, iW, cIn := input.shape.Dimensions[1], input.shape.Dimensions[2], input.shape.Dimensions[3]
 	oH, oW, cOut := out.shape.Dimensions[1], out.shape.Dimensions[2], out.shape.Dimensions[3]
 	kH, kW := kernel.shape.Dimensions[0], kernel.shape.Dimensions[1]
+
+	kPerm := []int{3, 0, 1, 2}
+	if isHWOI {
+		kPerm = []int{2, 0, 1, 3}
+	}
+	return e.tryExecCuDNNConvFwdNHWCInContext(
+		p, input, kernel, bias, res, out,
+		B, iH, iW, cIn, oH, oW, cOut, kH, kW, padH, padW, sH, sW, dH, dW,
+		kPerm, deviceNum, stream,
+	)
+}
+
+// tryExecCuDNNConv1DFwdInContext executes a 1D ChannelsLast [B, T, C] convolution as an
+// equivalent 2D NHWC [B, 1, T, C] cuDNN implicit-GEMM Tensor Core convolution (zero im2col!).
+func (e *Executable) tryExecCuDNNConv1DFwdInContext(
+	p convGeneralParams,
+	input, kernel, bias, res, out *Buffer,
+	isKOI bool,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) (bool, error) {
+	var padW int
+	if len(p.Paddings) >= 1 {
+		if p.Paddings[0][0] != p.Paddings[0][1] || p.Paddings[0][0] < 0 {
+			return false, nil
+		}
+		padW = p.Paddings[0][0]
+	}
+	for _, d := range p.InputDilations {
+		if d != 1 {
+			return false, nil
+		}
+	}
+	sW := 1
+	if len(p.Strides) >= 1 && p.Strides[0] > 0 {
+		sW = p.Strides[0]
+	}
+	dW := 1
+	if len(p.KernelDilations) >= 1 && p.KernelDilations[0] > 0 {
+		dW = p.KernelDilations[0]
+	}
+
+	B := input.shape.Dimensions[0]
+	iW, cIn := input.shape.Dimensions[1], input.shape.Dimensions[2]
+	oW, cOut := out.shape.Dimensions[1], out.shape.Dimensions[2]
+	kW := kernel.shape.Dimensions[0]
+
+	// cuDNN NHWC filter layout for [C_out, 1, K, C_in] is memory-identical to [C_out, K, C_in].
+	kPerm := []int{2, 0, 1}
+	if isKOI {
+		kPerm = []int{1, 0, 2}
+	}
+	return e.tryExecCuDNNConvFwdNHWCInContext(
+		p, input, kernel, bias, res, out,
+		B, 1, iW, cIn, 1, oW, cOut, 1, kW, 0, padW, 1, sW, 1, dW,
+		kPerm, deviceNum, stream,
+	)
+}
+
+func (e *Executable) tryExecCuDNNConvFwdNHWCInContext(
+	p convGeneralParams,
+	input, kernel, bias, res, out *Buffer,
+	B, iH, iW, cIn, oH, oW, cOut, kH, kW, padH, padW, sH, sW, dH, dW int,
+	kPerm []int,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) (bool, error) {
+	if !e.backend.cfg.useCuDNN {
+		return false, nil
+	}
+	dt := out.shape.DType
+	cudnnDT, computeDT, ok := dtypeToCuDNN(dt)
+	if !ok {
+		return false, nil
+	}
+	if dt == dtypes.BFloat16 && !e.backend.devCtx.Info().SupportsNativeBF16() {
+		return false, nil
+	}
 
 	im2colBytes := int64(B) * int64(oH) * int64(oW) * int64(kH) * int64(kW) * int64(cIn) * int64(dt.Size())
 	if im2colBytes < cudnnMinIm2ColBytes {
@@ -164,12 +231,6 @@ func (e *Executable) tryExecCuDNNConv2DFwdInContext(
 		return false, nil
 	}
 
-	// cuDNN NHWC filter layout is OHWI: [C_out, kH, kW, C_in].
-	// Transpose the tiny filter tensor from HWIO ([3,0,1,2]) or HWOI ([2,0,1,3]).
-	kPerm := []int{3, 0, 1, 2}
-	if isHWOI {
-		kPerm = []int{2, 0, 1, 3}
-	}
 	wBuf := kernel
 	var wTemp *Buffer
 	if !isIdentityPermIgnoringOnes(kernel.shape.Dimensions, kPerm) {
@@ -200,7 +261,7 @@ func (e *Executable) tryExecCuDNNConv2DFwdInContext(
 	}
 	if postBiasAct {
 		M := B * oH * oW
-		return true, e.launchConvBiasActInContext(out, bias, res, M, cOut, p.Activation, stream)
+		return true, e.launchConvBiasActInContext(out, bias, res, M, cOut, p.Activation, p.ActivationParam, stream)
 	}
 	return true, nil
 }

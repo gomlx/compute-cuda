@@ -128,6 +128,7 @@ type ConvGeneralParams struct {
 	HasBias           bool
 	HasResidual       bool
 	Activation        compute.ActivationType
+	ActivationParam   float64
 }
 
 // FusedActivationParams holds immutable parameters for OpTypeFusedActivation.

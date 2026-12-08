@@ -223,10 +223,14 @@ func compileClusterToElemVM(
 
 	// 4. Emit bytecode instructions with deterministic linear-scan register allocation.
 	var regInUse [ptx.ElemVMMaxRegs]bool
+	numRegs := 0
 	allocReg := func() (uint8, bool) {
 		for r := range ptx.ElemVMMaxRegs {
 			if !regInUse[r] {
 				regInUse[r] = true
+				if r+1 > numRegs {
+					numRegs = r + 1
+				}
 				return uint8(r), true
 			}
 		}
@@ -433,6 +437,7 @@ func compileClusterToElemVM(
 		OutShapes:          outShapes,
 		MemberIDs:          members,
 		ReusePrefs:         reusePrefs,
+		NumRegs:            numRegs,
 	}, foldedAnyBcast, true
 }
 

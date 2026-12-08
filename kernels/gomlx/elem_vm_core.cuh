@@ -802,14 +802,51 @@ __device__ __forceinline__ void elem_vm_store_f32_vec4(uint64_t ptr, uint64_t id
     }
 }
 
-template <typename Resolver, bool RET_REG = false>
-__device__ __forceinline__ ElemVMVec<float, 4> elem_vm_exec_f32_vec4(
+template <typename T>
+struct ElemVMRegFile16 {
+    T r[ELEM_VM_MAX_REGS];
+    __device__ __forceinline__ T get(uint8_t idx) const { return r[idx]; }
+    __device__ __forceinline__ void set(uint8_t idx, T v) { r[idx] = v; }
+};
+
+// Register-resident 8-slot register file (zero .local memory spilling on GPU!).
+template <typename T>
+struct ElemVMRegFile8 {
+    T r0, r1, r2, r3, r4, r5, r6, r7;
+    __device__ __forceinline__ T get(uint8_t idx) const {
+        switch (idx & 7U) {
+            case 0: return r0;
+            case 1: return r1;
+            case 2: return r2;
+            case 3: return r3;
+            case 4: return r4;
+            case 5: return r5;
+            case 6: return r6;
+            default: return r7;
+        }
+    }
+    __device__ __forceinline__ void set(uint8_t idx, T v) {
+        switch (idx & 7U) {
+            case 0: r0 = v; break;
+            case 1: r1 = v; break;
+            case 2: r2 = v; break;
+            case 3: r3 = v; break;
+            case 4: r4 = v; break;
+            case 5: r5 = v; break;
+            case 6: r6 = v; break;
+            default: r7 = v; break;
+        }
+    }
+};
+
+template <typename Resolver, typename RegFile, bool RET_REG = false>
+__device__ __forceinline__ ElemVMVec<float, 4> elem_vm_exec_f32_vec4_rf(
     const ElemVMProgram& prog,
     uint64_t i0,
     const Resolver& res,
     uint8_t ret_reg = 0
 ) {
-    ElemVMVec<float, 4> r[ELEM_VM_MAX_REGS];
+    RegFile rf;
     const uint32_t num_insts = prog.num_insts;
     for (uint32_t pc = 0; pc < num_insts; ++pc) {
         const uint32_t inst = prog.insts[pc];
@@ -822,353 +859,353 @@ __device__ __forceinline__ ElemVMVec<float, 4> elem_vm_exec_f32_vec4(
             case VM_OP_LOAD_INPUT: {
                 const uint8_t mode = prog.in_modes[src0];
                 if (mode == ELEM_VM_MODE_FULL) {
-                    r[dst] = elem_vm_load_f32_vec4(res.in_ptr(src0), i0, prog.in_dtypes[src0]);
+                    rf.set(dst, elem_vm_load_f32_vec4(res.in_ptr(src0), i0, prog.in_dtypes[src0]));
                 } else if (mode == ELEM_VM_MODE_MOD) {
                     uint64_t idx = elem_vm_input_index(i0, prog, src0);
-                    r[dst] = elem_vm_load_f32_vec4(res.in_ptr(src0), idx, prog.in_dtypes[src0]);
+                    rf.set(dst, elem_vm_load_f32_vec4(res.in_ptr(src0), idx, prog.in_dtypes[src0]));
                 } else {
                     uint64_t idx = elem_vm_input_index(i0, prog, src0);
-                    r[dst] = elem_vm_splat<float, 4>(elem_vm_load_f32(res.in_ptr(src0), idx, prog.in_dtypes[src0]));
+                    rf.set(dst, elem_vm_splat<float, 4>(elem_vm_load_f32(res.in_ptr(src0), idx, prog.in_dtypes[src0])));
                 }
                 break;
             }
             case VM_OP_LOAD_CONST:
-                r[dst] = elem_vm_splat<float, 4>(__uint_as_float(static_cast<uint32_t>(prog.consts[src0])));
+                rf.set(dst, elem_vm_splat<float, 4>(__uint_as_float(static_cast<uint32_t>(prog.consts[src0]))));
                 break;
             case VM_OP_STORE_OUTPUT:
-                elem_vm_store_f32_vec4(res.out_ptr(dst), i0, r[src0], prog.out_dtypes[dst]);
+                elem_vm_store_f32_vec4(res.out_ptr(dst), i0, rf.get(src0), prog.out_dtypes[dst]);
                 break;
-            case VM_OP_COPY: r[dst] = r[src0]; break;
+            case VM_OP_COPY: rf.set(dst, rf.get(src0)); break;
             case VM_OP_ROUND_F16: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = f16_to_f32(f32_to_f16(a.v[k]));
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_ROUND_BF16: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = bf16_to_f32(f32_to_bf16(a.v[k]));
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
 
             // --- Unary ops ---
             case VM_OP_NEG: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = -a.v[k];
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_ABS: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = fabsf(a.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_SIGN: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     float x = a.v[k];
                     o.v[k] = isnan(x) ? x : (x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f));
                 }
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_SQRT: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = sqrtf(a.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_RSQRT: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = rsqrtf(a.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_EXP: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = expf(a.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_EXPM1: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = expm1f(a.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_LOG: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = logf(a.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_LOG1P: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = log1pf(a.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_SIN: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = sinf(a.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_COS: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = cosf(a.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_TANH: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = tanhf(a.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_SIGMOID: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = 1.0f / (1.0f + expf(-a.v[k]));
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_RELU: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     float x = a.v[k];
                     o.v[k] = isnan(x) ? x : (x > 0.0f ? x : 0.0f);
                 }
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_SILU: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     float x = a.v[k];
                     o.v[k] = x / (1.0f + expf(-x));
                 }
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_SOFTPLUS: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     float x = a.v[k];
                     o.v[k] = (x > 0.0f) ? (x + log1pf(expf(-x))) : log1pf(expf(x));
                 }
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_FLOOR: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = floorf(a.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_CEIL: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = ceilf(a.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_ROUND: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = roundf(a.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_ERF: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = erff(a.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_LOGICAL_NOT: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = (a.v[k] == 0.0f) ? 1.0f : 0.0f;
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_TO_BOOL: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = (a.v[k] != 0.0f) ? 1.0f : 0.0f;
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_IS_FINITE: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = isfinite(a.v[k]) ? 1.0f : 0.0f;
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_IS_NAN: {
-                ElemVMVec<float, 4> a = r[src0], o;
+                ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = isnan(a.v[k]) ? 1.0f : 0.0f;
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
 
             // --- Binary arithmetic ops ---
             case VM_OP_ADD: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = a.v[k] + b.v[k];
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_SUB: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = a.v[k] - b.v[k];
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_MUL: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = a.v[k] * b.v[k];
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_DIV: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = a.v[k] / b.v[k];
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_MAX: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     float av = a.v[k], bv = b.v[k];
                     o.v[k] = (isnan(av) || isnan(bv)) ? NAN : (av > bv ? av : bv);
                 }
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_MIN: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     float av = a.v[k], bv = b.v[k];
                     o.v[k] = (isnan(av) || isnan(bv)) ? NAN : (av < bv ? av : bv);
                 }
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_POW: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = powf(a.v[k], b.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_REM: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = fmodf(a.v[k], b.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_ATAN2: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = atan2f(a.v[k], b.v[k]);
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
 
             // --- Comparisons & logical ops ---
             case VM_OP_EQ: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = (a.v[k] == b.v[k]) ? 1.0f : 0.0f;
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_NE: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = (a.v[k] != b.v[k]) ? 1.0f : 0.0f;
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_GT: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = (a.v[k] > b.v[k]) ? 1.0f : 0.0f;
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_GE: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = (a.v[k] >= b.v[k]) ? 1.0f : 0.0f;
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_LT: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = (a.v[k] < b.v[k]) ? 1.0f : 0.0f;
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_LE: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = (a.v[k] <= b.v[k]) ? 1.0f : 0.0f;
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_LOG_AND: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = ((a.v[k] != 0.0f) && (b.v[k] != 0.0f)) ? 1.0f : 0.0f;
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_LOG_OR: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = ((a.v[k] != 0.0f) || (b.v[k] != 0.0f)) ? 1.0f : 0.0f;
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_LOG_XOR: {
-                ElemVMVec<float, 4> a = r[src0], b = r[src1], o;
+                ElemVMVec<float, 4> a = rf.get(src0), b = rf.get(src1), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = ((a.v[k] != 0.0f) != (b.v[k] != 0.0f)) ? 1.0f : 0.0f;
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
 
@@ -1176,22 +1213,22 @@ __device__ __forceinline__ ElemVMVec<float, 4> elem_vm_exec_f32_vec4(
             case VM_OP_WHERE: {
                 const uint8_t rb = src1 & 0xFU;
                 const uint8_t rc = (src1 >> 4) & 0xFU;
-                ElemVMVec<float, 4> c = r[src0], tb = r[rb], fc = r[rc], o;
+                ElemVMVec<float, 4> c = rf.get(src0), tb = rf.get(rb), fc = rf.get(rc), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) o.v[k] = (c.v[k] != 0.0f) ? tb.v[k] : fc.v[k];
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             case VM_OP_CLAMP: {
                 const uint8_t rx = src1 & 0xFU;
                 const uint8_t rh = (src1 >> 4) & 0xFU;
-                ElemVMVec<float, 4> lv = r[src0], xv = r[rx], hv = r[rh], o;
+                ElemVMVec<float, 4> lv = rf.get(src0), xv = rf.get(rx), hv = rf.get(rh), o;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     float lo = lv.v[k], x = xv.v[k], hi = hv.v[k];
                     o.v[k] = (isnan(lo) || isnan(x) || isnan(hi)) ? NAN : (x < lo ? lo : (x > hi ? hi : x));
                 }
-                r[dst] = o;
+                rf.set(dst, o);
                 break;
             }
             default:
@@ -1199,9 +1236,29 @@ __device__ __forceinline__ ElemVMVec<float, 4> elem_vm_exec_f32_vec4(
         }
     }
     if constexpr (RET_REG) {
-        return r[ret_reg];
+        return rf.get(ret_reg);
     }
     return elem_vm_splat<float, 4>(0.0f);
+}
+
+template <typename Resolver, bool RET_REG = false>
+__device__ __forceinline__ ElemVMVec<float, 4> elem_vm_exec_f32_vec4(
+    const ElemVMProgram& prog,
+    uint64_t i0,
+    const Resolver& res,
+    uint8_t ret_reg = 0
+) {
+    return elem_vm_exec_f32_vec4_rf<Resolver, ElemVMRegFile16<ElemVMVec<float, 4>>, RET_REG>(prog, i0, res, ret_reg);
+}
+
+template <typename Resolver, bool RET_REG = false>
+__device__ __forceinline__ ElemVMVec<float, 4> elem_vm_exec_f32_vec4_reg8(
+    const ElemVMProgram& prog,
+    uint64_t i0,
+    const Resolver& res,
+    uint8_t ret_reg = 0
+) {
+    return elem_vm_exec_f32_vec4_rf<Resolver, ElemVMRegFile8<ElemVMVec<float, 4>>, RET_REG>(prog, i0, res, ret_reg);
 }
 
 // --- Vectorized Domain 1: Float64 / Bool (VEC = 2) ---

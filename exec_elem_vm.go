@@ -50,6 +50,9 @@ func (e *Executable) execFusedElemVMInContext(
 	launchCount := n
 	if vec := ptx.ElemVMVecWidth(spec.Prog.Domain); canUseElemVMVec(spec, ptrs, n, vec) {
 		kname = ptx.ElemVMVecKernelName(spec.Prog.Domain)
+		if spec.Prog.Domain == ptx.ElemVMDomainF32 && spec.NumRegs > 0 && spec.NumRegs <= 8 {
+			kname = "fused_elem_vm_vec_reg8_f32"
+		}
 		launchCount = n / vec
 	}
 

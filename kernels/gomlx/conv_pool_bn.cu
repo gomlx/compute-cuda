@@ -159,7 +159,181 @@ struct Im2Col2DNHWCSpec {
 
 DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_b2,       uint16_t, 0,                             0)
 DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_b4,       uint32_t, 0,                             0)
+DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_b8,       uint64_t, 0,                             0)
+DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_vec8_b2,  uint4,    make_uint4(0U, 0U, 0U, 0U),    3)
 DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_vec4_f32, uint4,    make_uint4(0U, 0U, 0U, 0U),    2)
+
+// ============================================================================
+// 1a. Fast 1D NLC Transposed Convolution Col2Im (InputDilation > 1, Stride == 1, KDilation == 1)
+//     cols layout: [B, in_s, k_size, c_out] (produced by GEMM input[B*in_s, c_in] @ W[c_in, k_size*c_out])
+//     out  layout: [B, out_s, c_out]
+//     For each output position o, sums only the ceil(k_size / in_dil) non-zero taps with zero atomics
+//     and 100% coalesced channel loads/stores, with optional fused bias, residual, and activation.
+// ============================================================================
+
+struct Col2Im1DNLCSpec {
+    uint32_t batch;
+    uint32_t in_s;
+    uint32_t out_s;
+    uint32_t c_out;
+    uint32_t k_size;
+    uint32_t in_dil;
+    int32_t  pad_low;
+    uint32_t has_bias;
+    uint32_t has_res;
+    uint32_t act;        // compute.ActivationType: 0=None, 1=ReLU, 4=LeakyReLU, 10=GELUApprox
+    double   act_param;  // e.g. LeakyReLU negative slope (exact FP64 precision)
+};
+
+__device__ __forceinline__ float col2im_apply_act_f32(float x, uint32_t act, float param) {
+    if (act == 1U) {
+        return x > 0.0f ? x : 0.0f;
+    }
+    if (act == 4U) {
+        return x >= 0.0f ? x : x * param;
+    }
+    if (act == 10U) {
+        float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+        float t;
+        asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(inner));
+        return 0.5f * x * (1.0f + t);
+    }
+    return x;
+}
+
+__device__ __forceinline__ double col2im_apply_act_f64(double x, uint32_t act, double param) {
+    if (act == 1U) {
+        return x > 0.0 ? x : 0.0;
+    }
+    if (act == 4U) {
+        return x >= 0.0 ? x : x * param;
+    }
+    if (act == 10U) {
+        double inner = 0.7978845608028654 * (x + 0.044715 * x * x * x);
+        return 0.5 * x * (1.0 + tanh(inner));
+    }
+    return x;
+}
+
+#define DEFINE_COL2IM_1D_NLC_SCALAR(SUFFIX, T, ACC_T, ZERO_EXPR, LOAD_EXPR, STORE_EXPR, ACT_FN)           \
+    extern "C" __global__ void col2im_1d_nlc_##SUFFIX(                                                    \
+        const T* __restrict__ cols,                                                                       \
+        const T* __restrict__ bias,                                                                       \
+        const T* __restrict__ res,                                                                        \
+        T* __restrict__ out,                                                                              \
+        uint64_t total,                                                                                   \
+        Col2Im1DNLCSpec s                                                                                 \
+    ) {                                                                                                   \
+        uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                    \
+        if (idx64 >= total) return;                                                                       \
+        uint32_t c, o, b;                                                                                 \
+        if (idx64 <= 0xFFFFFFFFULL) {                                                                     \
+            uint32_t idx = static_cast<uint32_t>(idx64);                                                  \
+            uint32_t bo = idx / s.c_out;                                                                  \
+            c = idx - bo * s.c_out;                                                                       \
+            b = bo / s.out_s;                                                                             \
+            o = bo - b * s.out_s;                                                                         \
+        } else {                                                                                          \
+            uint64_t bo64 = idx64 / s.c_out;                                                              \
+            c = static_cast<uint32_t>(idx64 - bo64 * s.c_out);                                            \
+            uint64_t b64 = bo64 / s.out_s;                                                                \
+            b = static_cast<uint32_t>(b64);                                                               \
+            o = static_cast<uint32_t>(bo64 - b64 * s.out_s);                                              \
+        }                                                                                                 \
+        int32_t in_dil_i = static_cast<int32_t>(s.in_dil);                                                \
+        int32_t diff = static_cast<int32_t>(o) - s.pad_low;                                               \
+        int32_t rem = diff % in_dil_i;                                                                    \
+        if (rem < 0) rem += in_dil_i;                                                                     \
+        uint32_t k0 = (rem == 0) ? 0U : static_cast<uint32_t>(in_dil_i - rem);                            \
+        int32_t t0 = (diff + static_cast<int32_t>(k0)) / in_dil_i;                                        \
+        uint64_t t_stride = static_cast<uint64_t>(s.k_size) * s.c_out;                                    \
+        uint64_t batch_base = static_cast<uint64_t>(b) * s.in_s * t_stride + c;                           \
+        int32_t in_s_i = static_cast<int32_t>(s.in_s);                                                    \
+        ACC_T acc = ZERO_EXPR;                                                                            \
+        for (uint32_t k = k0; k < s.k_size; k += s.in_dil, ++t0) {                                        \
+            if (t0 >= 0 && t0 < in_s_i) {                                                                 \
+                acc += LOAD_EXPR(cols[batch_base + static_cast<uint64_t>(t0) * t_stride +                 \
+                                      static_cast<uint64_t>(k) * s.c_out]);                               \
+            }                                                                                             \
+        }                                                                                                 \
+        if (s.has_bias) acc += LOAD_EXPR(bias[c]);                                                        \
+        if (s.has_res) acc += LOAD_EXPR(res[idx64]);                                                      \
+        if (s.act != 0U) acc = ACT_FN(acc, s.act, static_cast<ACC_T>(s.act_param));                       \
+        out[idx64] = STORE_EXPR(acc);                                                                     \
+    }
+
+DEFINE_COL2IM_1D_NLC_SCALAR(f32,  float,    float,  0.0f, (float),     (float),     col2im_apply_act_f32)
+DEFINE_COL2IM_1D_NLC_SCALAR(f64,  double,   double, 0.0,  (double),    (double),    col2im_apply_act_f64)
+DEFINE_COL2IM_1D_NLC_SCALAR(f16,  uint16_t, float,  0.0f, f16_to_f32,  f32_to_f16,  col2im_apply_act_f32)
+DEFINE_COL2IM_1D_NLC_SCALAR(bf16, uint16_t, float,  0.0f, bf16_to_f32, f32_to_bf16, col2im_apply_act_f32)
+
+extern "C" __global__ void col2im_1d_nlc_vec4_f32(
+    const float4* __restrict__ cols,
+    const float4* __restrict__ bias,
+    const float4* __restrict__ res,
+    float4* __restrict__ out,
+    uint64_t total_vec4,
+    Col2Im1DNLCSpec s
+) {
+    uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx64 >= total_vec4) return;
+    uint32_t c_vec = s.c_out >> 2;
+    uint32_t c, o, b;
+    if (idx64 <= 0xFFFFFFFFULL) {
+        uint32_t idx = static_cast<uint32_t>(idx64);
+        uint32_t bo = idx / c_vec;
+        c = idx - bo * c_vec;
+        b = bo / s.out_s;
+        o = bo - b * s.out_s;
+    } else {
+        uint64_t bo64 = idx64 / c_vec;
+        c = static_cast<uint32_t>(idx64 - bo64 * c_vec);
+        uint64_t b64 = bo64 / s.out_s;
+        b = static_cast<uint32_t>(b64);
+        o = static_cast<uint32_t>(bo64 - b64 * s.out_s);
+    }
+    int32_t in_dil_i = static_cast<int32_t>(s.in_dil);
+    int32_t diff = static_cast<int32_t>(o) - s.pad_low;
+    int32_t rem = diff % in_dil_i;
+    if (rem < 0) rem += in_dil_i;
+    uint32_t k0 = (rem == 0) ? 0U : static_cast<uint32_t>(in_dil_i - rem);
+    int32_t t0 = (diff + static_cast<int32_t>(k0)) / in_dil_i;
+    uint64_t t_stride = static_cast<uint64_t>(s.k_size) * c_vec;
+    uint64_t batch_base = static_cast<uint64_t>(b) * s.in_s * t_stride + c;
+    int32_t in_s_i = static_cast<int32_t>(s.in_s);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint32_t k = k0; k < s.k_size; k += s.in_dil, ++t0) {
+        if (t0 >= 0 && t0 < in_s_i) {
+            float4 v = cols[batch_base + static_cast<uint64_t>(t0) * t_stride + static_cast<uint64_t>(k) * c_vec];
+            a0 += v.x;
+            a1 += v.y;
+            a2 += v.z;
+            a3 += v.w;
+        }
+    }
+    if (s.has_bias) {
+        float4 bv = bias[c];
+        a0 += bv.x;
+        a1 += bv.y;
+        a2 += bv.z;
+        a3 += bv.w;
+    }
+    if (s.has_res) {
+        float4 rv = res[idx64];
+        a0 += rv.x;
+        a1 += rv.y;
+        a2 += rv.z;
+        a3 += rv.w;
+    }
+    if (s.act != 0U) {
+        float ap = static_cast<float>(s.act_param);
+        a0 = col2im_apply_act_f32(a0, s.act, ap);
+        a1 = col2im_apply_act_f32(a1, s.act, ap);
+        a2 = col2im_apply_act_f32(a2, s.act, ap);
+        a3 = col2im_apply_act_f32(a3, s.act, ap);
+    }
+    out[idx64] = make_float4(a0, a1, a2, a3);
+}
 
 // ============================================================================
 // 1b. Direct 1D Depthwise Channels-Last Convolution: [B, in_s, C] * K -> [B, out_s, C]
