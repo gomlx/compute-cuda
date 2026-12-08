@@ -495,10 +495,11 @@ func ContiguousSliceByteOffset(inShape, outShape shapes.Shape, starts, limits, s
 			}
 		}
 	}
-	inStrides := ptx.RowMajorStrides(inDims)
 	elemOff := uint64(0)
-	for d := range rank {
-		elemOff += uint64(starts[d]) * inStrides[d]
+	stride := uint64(1)
+	for d := rank - 1; d >= 0; d-- {
+		elemOff += uint64(starts[d]) * stride
+		stride *= uint64(inDims[d])
 	}
 	return uintptr(elemOff) * uintptr(inShape.DType.Size()), true
 }

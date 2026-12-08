@@ -106,7 +106,7 @@ type InlineI64Spec struct {
 	Vals [MaxBroadcastRank]int64
 }
 
-// RowMajorStrides computes contiguous row-major element strides for dims.
+// RowMajorStrides computes contiguous row-major element strides for dims (requires len(dims) <= MaxBroadcastRank).
 func RowMajorStrides(dims []int) [MaxBroadcastRank]uint64 {
 	var strides [MaxBroadcastRank]uint64
 	if len(dims) == 0 {
@@ -118,4 +118,35 @@ func RowMajorStrides(dims []int) [MaxBroadcastRank]uint64 {
 		s *= uint64(dims[i])
 	}
 	return strides
+}
+
+// RowMajorStridesSlice computes contiguous row-major element strides for dims of arbitrary rank,
+// reusing scratch without heap allocation whenever len(dims) <= MaxBroadcastRank.
+func RowMajorStridesSlice(dims []int, scratch *[MaxBroadcastRank]uint64) []uint64 {
+	n := len(dims)
+	if n == 0 {
+		return nil
+	}
+	var strides []uint64
+	if n <= MaxBroadcastRank && scratch != nil {
+		strides = scratch[:n]
+	} else {
+		strides = make([]uint64, n)
+	}
+	s := uint64(1)
+	for i := n - 1; i >= 0; i-- {
+		strides[i] = s
+		s *= uint64(dims[i])
+	}
+	return strides
+}
+
+// InnerStride returns the product of dims[axis+1:] (the row-major element stride along axis)
+// for shapes of arbitrary rank without allocating.
+func InnerStride(dims []int, axis int) uint64 {
+	s := uint64(1)
+	for i := len(dims) - 1; i > axis; i-- {
+		s *= uint64(dims[i])
+	}
+	return s
 }

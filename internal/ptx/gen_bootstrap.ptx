@@ -60,7 +60,7 @@ $L__BB0_2:
 	.param .u64 add_bcast_f32_param_1,
 	.param .u64 add_bcast_f32_param_2,
 	.param .u64 add_bcast_f32_param_3,
-	.param .align 8 .b8 add_bcast_f32_param_4[200]
+	.param .align 8 .b8 add_bcast_f32_param_4[392]
 )
 {
 	.reg .pred 	%p<12>;
@@ -83,7 +83,7 @@ $L__BB0_2:
 	setp.ge.u64 	%p1, %rd135, %rd73;
 	@%p1 bra 	$L__BB1_24;
 
-	ld.param.u32 	%r60, [%rd72+192];
+	ld.param.u32 	%r60, [%rd72+384];
 	mov.u64 	%rd158, 0;
 	setp.lt.s32 	%p2, %r60, 1;
 	mov.u64 	%rd159, %rd158;
@@ -128,10 +128,10 @@ $L__BB1_6:
 	cvt.u64.u32 	%rd140, %r24;
 
 $L__BB1_7:
-	ld.param.u64 	%rd88, [%rd138+64];
+	ld.param.u64 	%rd88, [%rd138+128];
 	mul.lo.s64 	%rd89, %rd88, %rd140;
 	add.s64 	%rd16, %rd89, %rd158;
-	ld.param.u64 	%rd90, [%rd138+128];
+	ld.param.u64 	%rd90, [%rd138+256];
 	mul.lo.s64 	%rd91, %rd90, %rd140;
 	add.s64 	%rd17, %rd91, %rd159;
 	ld.param.u64 	%rd18, [%rd138+-8];
@@ -155,10 +155,10 @@ $L__BB1_9:
 	cvt.u64.u32 	%rd142, %r29;
 
 $L__BB1_10:
-	ld.param.u64 	%rd95, [%rd138+56];
+	ld.param.u64 	%rd95, [%rd138+120];
 	mul.lo.s64 	%rd96, %rd95, %rd142;
 	add.s64 	%rd25, %rd96, %rd16;
-	ld.param.u64 	%rd97, [%rd138+120];
+	ld.param.u64 	%rd97, [%rd138+248];
 	mul.lo.s64 	%rd98, %rd97, %rd142;
 	add.s64 	%rd26, %rd98, %rd17;
 	ld.param.u64 	%rd27, [%rd138+-16];
@@ -182,10 +182,10 @@ $L__BB1_12:
 	cvt.u64.u32 	%rd144, %r34;
 
 $L__BB1_13:
-	ld.param.u64 	%rd102, [%rd138+48];
+	ld.param.u64 	%rd102, [%rd138+112];
 	mul.lo.s64 	%rd103, %rd102, %rd144;
 	add.s64 	%rd34, %rd103, %rd25;
-	ld.param.u64 	%rd104, [%rd138+112];
+	ld.param.u64 	%rd104, [%rd138+240];
 	mul.lo.s64 	%rd105, %rd104, %rd144;
 	add.s64 	%rd35, %rd105, %rd26;
 	add.s32 	%r60, %r60, -4;
@@ -211,10 +211,10 @@ $L__BB1_15:
 
 $L__BB1_16:
 	add.s64 	%rd43, %rd138, -32;
-	ld.param.u64 	%rd109, [%rd138+40];
+	ld.param.u64 	%rd109, [%rd138+104];
 	mul.lo.s64 	%rd110, %rd109, %rd146;
 	add.s64 	%rd158, %rd110, %rd34;
-	ld.param.u64 	%rd111, [%rd138+104];
+	ld.param.u64 	%rd111, [%rd138+232];
 	mul.lo.s64 	%rd112, %rd111, %rd146;
 	add.s64 	%rd159, %rd112, %rd35;
 	add.s32 	%r58, %r58, -4;
@@ -231,12 +231,12 @@ $L__BB1_17:
 	add.s32 	%r45, %r60, -1;
 	mul.wide.s32 	%rd114, %r45, 8;
 	add.s64 	%rd115, %rd72, %rd114;
-	add.s64 	%rd152, %rd115, 128;
+	add.s64 	%rd152, %rd115, 256;
 
 $L__BB1_19:
 	.pragma "nounroll";
-	add.s64 	%rd56, %rd152, -128;
-	ld.param.u64 	%rd57, [%rd152+-128];
+	add.s64 	%rd56, %rd152, -256;
+	ld.param.u64 	%rd57, [%rd152+-256];
 	or.b64  	%rd116, %rd135, %rd57;
 	and.b64  	%rd117, %rd116, -4294967296;
 	setp.eq.s64 	%p10, %rd117, 0;
@@ -258,10 +258,10 @@ $L__BB1_21:
 	cvt.u64.u32 	%rd157, %r54;
 
 $L__BB1_22:
-	ld.param.u64 	%rd119, [%rd56+64];
+	ld.param.u64 	%rd119, [%rd56+128];
 	mul.lo.s64 	%rd120, %rd119, %rd157;
 	add.s64 	%rd158, %rd120, %rd158;
-	ld.param.u64 	%rd121, [%rd56+128];
+	ld.param.u64 	%rd121, [%rd56+256];
 	mul.lo.s64 	%rd122, %rd121, %rd157;
 	add.s64 	%rd159, %rd122, %rd159;
 	add.s64 	%rd152, %rd152, -8;
@@ -338,7 +338,7 @@ $L__BB2_2:
 	.param .u64 add_bcast_f64_param_1,
 	.param .u64 add_bcast_f64_param_2,
 	.param .u64 add_bcast_f64_param_3,
-	.param .align 8 .b8 add_bcast_f64_param_4[200]
+	.param .align 8 .b8 add_bcast_f64_param_4[392]
 )
 {
 	.reg .pred 	%p<12>;
@@ -361,7 +361,7 @@ $L__BB2_2:
 	setp.ge.u64 	%p1, %rd135, %rd73;
 	@%p1 bra 	$L__BB3_24;
 
-	ld.param.u32 	%r60, [%rd72+192];
+	ld.param.u32 	%r60, [%rd72+384];
 	mov.u64 	%rd158, 0;
 	setp.lt.s32 	%p2, %r60, 1;
 	mov.u64 	%rd159, %rd158;
@@ -406,10 +406,10 @@ $L__BB3_6:
 	cvt.u64.u32 	%rd140, %r24;
 
 $L__BB3_7:
-	ld.param.u64 	%rd88, [%rd138+64];
+	ld.param.u64 	%rd88, [%rd138+128];
 	mul.lo.s64 	%rd89, %rd88, %rd140;
 	add.s64 	%rd16, %rd89, %rd158;
-	ld.param.u64 	%rd90, [%rd138+128];
+	ld.param.u64 	%rd90, [%rd138+256];
 	mul.lo.s64 	%rd91, %rd90, %rd140;
 	add.s64 	%rd17, %rd91, %rd159;
 	ld.param.u64 	%rd18, [%rd138+-8];
@@ -433,10 +433,10 @@ $L__BB3_9:
 	cvt.u64.u32 	%rd142, %r29;
 
 $L__BB3_10:
-	ld.param.u64 	%rd95, [%rd138+56];
+	ld.param.u64 	%rd95, [%rd138+120];
 	mul.lo.s64 	%rd96, %rd95, %rd142;
 	add.s64 	%rd25, %rd96, %rd16;
-	ld.param.u64 	%rd97, [%rd138+120];
+	ld.param.u64 	%rd97, [%rd138+248];
 	mul.lo.s64 	%rd98, %rd97, %rd142;
 	add.s64 	%rd26, %rd98, %rd17;
 	ld.param.u64 	%rd27, [%rd138+-16];
@@ -460,10 +460,10 @@ $L__BB3_12:
 	cvt.u64.u32 	%rd144, %r34;
 
 $L__BB3_13:
-	ld.param.u64 	%rd102, [%rd138+48];
+	ld.param.u64 	%rd102, [%rd138+112];
 	mul.lo.s64 	%rd103, %rd102, %rd144;
 	add.s64 	%rd34, %rd103, %rd25;
-	ld.param.u64 	%rd104, [%rd138+112];
+	ld.param.u64 	%rd104, [%rd138+240];
 	mul.lo.s64 	%rd105, %rd104, %rd144;
 	add.s64 	%rd35, %rd105, %rd26;
 	add.s32 	%r60, %r60, -4;
@@ -489,10 +489,10 @@ $L__BB3_15:
 
 $L__BB3_16:
 	add.s64 	%rd43, %rd138, -32;
-	ld.param.u64 	%rd109, [%rd138+40];
+	ld.param.u64 	%rd109, [%rd138+104];
 	mul.lo.s64 	%rd110, %rd109, %rd146;
 	add.s64 	%rd158, %rd110, %rd34;
-	ld.param.u64 	%rd111, [%rd138+104];
+	ld.param.u64 	%rd111, [%rd138+232];
 	mul.lo.s64 	%rd112, %rd111, %rd146;
 	add.s64 	%rd159, %rd112, %rd35;
 	add.s32 	%r58, %r58, -4;
@@ -509,12 +509,12 @@ $L__BB3_17:
 	add.s32 	%r45, %r60, -1;
 	mul.wide.s32 	%rd114, %r45, 8;
 	add.s64 	%rd115, %rd72, %rd114;
-	add.s64 	%rd152, %rd115, 128;
+	add.s64 	%rd152, %rd115, 256;
 
 $L__BB3_19:
 	.pragma "nounroll";
-	add.s64 	%rd56, %rd152, -128;
-	ld.param.u64 	%rd57, [%rd152+-128];
+	add.s64 	%rd56, %rd152, -256;
+	ld.param.u64 	%rd57, [%rd152+-256];
 	or.b64  	%rd116, %rd135, %rd57;
 	and.b64  	%rd117, %rd116, -4294967296;
 	setp.eq.s64 	%p10, %rd117, 0;
@@ -536,10 +536,10 @@ $L__BB3_21:
 	cvt.u64.u32 	%rd157, %r54;
 
 $L__BB3_22:
-	ld.param.u64 	%rd119, [%rd56+64];
+	ld.param.u64 	%rd119, [%rd56+128];
 	mul.lo.s64 	%rd120, %rd119, %rd157;
 	add.s64 	%rd158, %rd120, %rd158;
-	ld.param.u64 	%rd121, [%rd56+128];
+	ld.param.u64 	%rd121, [%rd56+256];
 	mul.lo.s64 	%rd122, %rd121, %rd157;
 	add.s64 	%rd159, %rd122, %rd159;
 	add.s64 	%rd152, %rd152, -8;
@@ -615,7 +615,7 @@ $L__BB4_2:
 	.param .u64 add_bcast_i8_param_1,
 	.param .u64 add_bcast_i8_param_2,
 	.param .u64 add_bcast_i8_param_3,
-	.param .align 8 .b8 add_bcast_i8_param_4[200]
+	.param .align 8 .b8 add_bcast_i8_param_4[392]
 )
 {
 	.reg .pred 	%p<12>;
@@ -638,7 +638,7 @@ $L__BB4_2:
 	setp.ge.u64 	%p1, %rd132, %rd73;
 	@%p1 bra 	$L__BB5_24;
 
-	ld.param.u32 	%r60, [%rd72+192];
+	ld.param.u32 	%r60, [%rd72+384];
 	mov.u64 	%rd155, 0;
 	setp.lt.s32 	%p2, %r60, 1;
 	mov.u64 	%rd156, %rd155;
@@ -683,10 +683,10 @@ $L__BB5_6:
 	cvt.u64.u32 	%rd137, %r24;
 
 $L__BB5_7:
-	ld.param.u64 	%rd88, [%rd135+64];
+	ld.param.u64 	%rd88, [%rd135+128];
 	mul.lo.s64 	%rd89, %rd88, %rd137;
 	add.s64 	%rd16, %rd89, %rd155;
-	ld.param.u64 	%rd90, [%rd135+128];
+	ld.param.u64 	%rd90, [%rd135+256];
 	mul.lo.s64 	%rd91, %rd90, %rd137;
 	add.s64 	%rd17, %rd91, %rd156;
 	ld.param.u64 	%rd18, [%rd135+-8];
@@ -710,10 +710,10 @@ $L__BB5_9:
 	cvt.u64.u32 	%rd139, %r29;
 
 $L__BB5_10:
-	ld.param.u64 	%rd95, [%rd135+56];
+	ld.param.u64 	%rd95, [%rd135+120];
 	mul.lo.s64 	%rd96, %rd95, %rd139;
 	add.s64 	%rd25, %rd96, %rd16;
-	ld.param.u64 	%rd97, [%rd135+120];
+	ld.param.u64 	%rd97, [%rd135+248];
 	mul.lo.s64 	%rd98, %rd97, %rd139;
 	add.s64 	%rd26, %rd98, %rd17;
 	ld.param.u64 	%rd27, [%rd135+-16];
@@ -737,10 +737,10 @@ $L__BB5_12:
 	cvt.u64.u32 	%rd141, %r34;
 
 $L__BB5_13:
-	ld.param.u64 	%rd102, [%rd135+48];
+	ld.param.u64 	%rd102, [%rd135+112];
 	mul.lo.s64 	%rd103, %rd102, %rd141;
 	add.s64 	%rd34, %rd103, %rd25;
-	ld.param.u64 	%rd104, [%rd135+112];
+	ld.param.u64 	%rd104, [%rd135+240];
 	mul.lo.s64 	%rd105, %rd104, %rd141;
 	add.s64 	%rd35, %rd105, %rd26;
 	add.s32 	%r60, %r60, -4;
@@ -766,10 +766,10 @@ $L__BB5_15:
 
 $L__BB5_16:
 	add.s64 	%rd43, %rd135, -32;
-	ld.param.u64 	%rd109, [%rd135+40];
+	ld.param.u64 	%rd109, [%rd135+104];
 	mul.lo.s64 	%rd110, %rd109, %rd143;
 	add.s64 	%rd155, %rd110, %rd34;
-	ld.param.u64 	%rd111, [%rd135+104];
+	ld.param.u64 	%rd111, [%rd135+232];
 	mul.lo.s64 	%rd112, %rd111, %rd143;
 	add.s64 	%rd156, %rd112, %rd35;
 	add.s32 	%r58, %r58, -4;
@@ -786,12 +786,12 @@ $L__BB5_17:
 	add.s32 	%r45, %r60, -1;
 	mul.wide.s32 	%rd114, %r45, 8;
 	add.s64 	%rd115, %rd72, %rd114;
-	add.s64 	%rd149, %rd115, 128;
+	add.s64 	%rd149, %rd115, 256;
 
 $L__BB5_19:
 	.pragma "nounroll";
-	add.s64 	%rd56, %rd149, -128;
-	ld.param.u64 	%rd57, [%rd149+-128];
+	add.s64 	%rd56, %rd149, -256;
+	ld.param.u64 	%rd57, [%rd149+-256];
 	or.b64  	%rd116, %rd132, %rd57;
 	and.b64  	%rd117, %rd116, -4294967296;
 	setp.eq.s64 	%p10, %rd117, 0;
@@ -813,10 +813,10 @@ $L__BB5_21:
 	cvt.u64.u32 	%rd154, %r54;
 
 $L__BB5_22:
-	ld.param.u64 	%rd119, [%rd56+64];
+	ld.param.u64 	%rd119, [%rd56+128];
 	mul.lo.s64 	%rd120, %rd119, %rd154;
 	add.s64 	%rd155, %rd120, %rd155;
-	ld.param.u64 	%rd121, [%rd56+128];
+	ld.param.u64 	%rd121, [%rd56+256];
 	mul.lo.s64 	%rd122, %rd121, %rd154;
 	add.s64 	%rd156, %rd122, %rd156;
 	add.s64 	%rd149, %rd149, -8;
@@ -890,7 +890,7 @@ $L__BB6_2:
 	.param .u64 add_bcast_i16_param_1,
 	.param .u64 add_bcast_i16_param_2,
 	.param .u64 add_bcast_i16_param_3,
-	.param .align 8 .b8 add_bcast_i16_param_4[200]
+	.param .align 8 .b8 add_bcast_i16_param_4[392]
 )
 {
 	.reg .pred 	%p<12>;
@@ -913,7 +913,7 @@ $L__BB6_2:
 	setp.ge.u64 	%p1, %rd135, %rd73;
 	@%p1 bra 	$L__BB7_24;
 
-	ld.param.u32 	%r60, [%rd72+192];
+	ld.param.u32 	%r60, [%rd72+384];
 	mov.u64 	%rd158, 0;
 	setp.lt.s32 	%p2, %r60, 1;
 	mov.u64 	%rd159, %rd158;
@@ -958,10 +958,10 @@ $L__BB7_6:
 	cvt.u64.u32 	%rd140, %r24;
 
 $L__BB7_7:
-	ld.param.u64 	%rd88, [%rd138+64];
+	ld.param.u64 	%rd88, [%rd138+128];
 	mul.lo.s64 	%rd89, %rd88, %rd140;
 	add.s64 	%rd16, %rd89, %rd158;
-	ld.param.u64 	%rd90, [%rd138+128];
+	ld.param.u64 	%rd90, [%rd138+256];
 	mul.lo.s64 	%rd91, %rd90, %rd140;
 	add.s64 	%rd17, %rd91, %rd159;
 	ld.param.u64 	%rd18, [%rd138+-8];
@@ -985,10 +985,10 @@ $L__BB7_9:
 	cvt.u64.u32 	%rd142, %r29;
 
 $L__BB7_10:
-	ld.param.u64 	%rd95, [%rd138+56];
+	ld.param.u64 	%rd95, [%rd138+120];
 	mul.lo.s64 	%rd96, %rd95, %rd142;
 	add.s64 	%rd25, %rd96, %rd16;
-	ld.param.u64 	%rd97, [%rd138+120];
+	ld.param.u64 	%rd97, [%rd138+248];
 	mul.lo.s64 	%rd98, %rd97, %rd142;
 	add.s64 	%rd26, %rd98, %rd17;
 	ld.param.u64 	%rd27, [%rd138+-16];
@@ -1012,10 +1012,10 @@ $L__BB7_12:
 	cvt.u64.u32 	%rd144, %r34;
 
 $L__BB7_13:
-	ld.param.u64 	%rd102, [%rd138+48];
+	ld.param.u64 	%rd102, [%rd138+112];
 	mul.lo.s64 	%rd103, %rd102, %rd144;
 	add.s64 	%rd34, %rd103, %rd25;
-	ld.param.u64 	%rd104, [%rd138+112];
+	ld.param.u64 	%rd104, [%rd138+240];
 	mul.lo.s64 	%rd105, %rd104, %rd144;
 	add.s64 	%rd35, %rd105, %rd26;
 	add.s32 	%r60, %r60, -4;
@@ -1041,10 +1041,10 @@ $L__BB7_15:
 
 $L__BB7_16:
 	add.s64 	%rd43, %rd138, -32;
-	ld.param.u64 	%rd109, [%rd138+40];
+	ld.param.u64 	%rd109, [%rd138+104];
 	mul.lo.s64 	%rd110, %rd109, %rd146;
 	add.s64 	%rd158, %rd110, %rd34;
-	ld.param.u64 	%rd111, [%rd138+104];
+	ld.param.u64 	%rd111, [%rd138+232];
 	mul.lo.s64 	%rd112, %rd111, %rd146;
 	add.s64 	%rd159, %rd112, %rd35;
 	add.s32 	%r58, %r58, -4;
@@ -1061,12 +1061,12 @@ $L__BB7_17:
 	add.s32 	%r45, %r60, -1;
 	mul.wide.s32 	%rd114, %r45, 8;
 	add.s64 	%rd115, %rd72, %rd114;
-	add.s64 	%rd152, %rd115, 128;
+	add.s64 	%rd152, %rd115, 256;
 
 $L__BB7_19:
 	.pragma "nounroll";
-	add.s64 	%rd56, %rd152, -128;
-	ld.param.u64 	%rd57, [%rd152+-128];
+	add.s64 	%rd56, %rd152, -256;
+	ld.param.u64 	%rd57, [%rd152+-256];
 	or.b64  	%rd116, %rd135, %rd57;
 	and.b64  	%rd117, %rd116, -4294967296;
 	setp.eq.s64 	%p10, %rd117, 0;
@@ -1088,10 +1088,10 @@ $L__BB7_21:
 	cvt.u64.u32 	%rd157, %r54;
 
 $L__BB7_22:
-	ld.param.u64 	%rd119, [%rd56+64];
+	ld.param.u64 	%rd119, [%rd56+128];
 	mul.lo.s64 	%rd120, %rd119, %rd157;
 	add.s64 	%rd158, %rd120, %rd158;
-	ld.param.u64 	%rd121, [%rd56+128];
+	ld.param.u64 	%rd121, [%rd56+256];
 	mul.lo.s64 	%rd122, %rd121, %rd157;
 	add.s64 	%rd159, %rd122, %rd159;
 	add.s64 	%rd152, %rd152, -8;
@@ -1167,7 +1167,7 @@ $L__BB8_2:
 	.param .u64 add_bcast_i32_param_1,
 	.param .u64 add_bcast_i32_param_2,
 	.param .u64 add_bcast_i32_param_3,
-	.param .align 8 .b8 add_bcast_i32_param_4[200]
+	.param .align 8 .b8 add_bcast_i32_param_4[392]
 )
 {
 	.reg .pred 	%p<12>;
@@ -1189,7 +1189,7 @@ $L__BB8_2:
 	setp.ge.u64 	%p1, %rd135, %rd73;
 	@%p1 bra 	$L__BB9_24;
 
-	ld.param.u32 	%r63, [%rd72+192];
+	ld.param.u32 	%r63, [%rd72+384];
 	mov.u64 	%rd158, 0;
 	setp.lt.s32 	%p2, %r63, 1;
 	mov.u64 	%rd159, %rd158;
@@ -1234,10 +1234,10 @@ $L__BB9_6:
 	cvt.u64.u32 	%rd140, %r24;
 
 $L__BB9_7:
-	ld.param.u64 	%rd88, [%rd138+64];
+	ld.param.u64 	%rd88, [%rd138+128];
 	mul.lo.s64 	%rd89, %rd88, %rd140;
 	add.s64 	%rd16, %rd89, %rd158;
-	ld.param.u64 	%rd90, [%rd138+128];
+	ld.param.u64 	%rd90, [%rd138+256];
 	mul.lo.s64 	%rd91, %rd90, %rd140;
 	add.s64 	%rd17, %rd91, %rd159;
 	ld.param.u64 	%rd18, [%rd138+-8];
@@ -1261,10 +1261,10 @@ $L__BB9_9:
 	cvt.u64.u32 	%rd142, %r29;
 
 $L__BB9_10:
-	ld.param.u64 	%rd95, [%rd138+56];
+	ld.param.u64 	%rd95, [%rd138+120];
 	mul.lo.s64 	%rd96, %rd95, %rd142;
 	add.s64 	%rd25, %rd96, %rd16;
-	ld.param.u64 	%rd97, [%rd138+120];
+	ld.param.u64 	%rd97, [%rd138+248];
 	mul.lo.s64 	%rd98, %rd97, %rd142;
 	add.s64 	%rd26, %rd98, %rd17;
 	ld.param.u64 	%rd27, [%rd138+-16];
@@ -1288,10 +1288,10 @@ $L__BB9_12:
 	cvt.u64.u32 	%rd144, %r34;
 
 $L__BB9_13:
-	ld.param.u64 	%rd102, [%rd138+48];
+	ld.param.u64 	%rd102, [%rd138+112];
 	mul.lo.s64 	%rd103, %rd102, %rd144;
 	add.s64 	%rd34, %rd103, %rd25;
-	ld.param.u64 	%rd104, [%rd138+112];
+	ld.param.u64 	%rd104, [%rd138+240];
 	mul.lo.s64 	%rd105, %rd104, %rd144;
 	add.s64 	%rd35, %rd105, %rd26;
 	add.s32 	%r63, %r63, -4;
@@ -1317,10 +1317,10 @@ $L__BB9_15:
 
 $L__BB9_16:
 	add.s64 	%rd43, %rd138, -32;
-	ld.param.u64 	%rd109, [%rd138+40];
+	ld.param.u64 	%rd109, [%rd138+104];
 	mul.lo.s64 	%rd110, %rd109, %rd146;
 	add.s64 	%rd158, %rd110, %rd34;
-	ld.param.u64 	%rd111, [%rd138+104];
+	ld.param.u64 	%rd111, [%rd138+232];
 	mul.lo.s64 	%rd112, %rd111, %rd146;
 	add.s64 	%rd159, %rd112, %rd35;
 	add.s32 	%r61, %r61, -4;
@@ -1337,12 +1337,12 @@ $L__BB9_17:
 	add.s32 	%r45, %r63, -1;
 	mul.wide.s32 	%rd114, %r45, 8;
 	add.s64 	%rd115, %rd72, %rd114;
-	add.s64 	%rd152, %rd115, 128;
+	add.s64 	%rd152, %rd115, 256;
 
 $L__BB9_19:
 	.pragma "nounroll";
-	add.s64 	%rd56, %rd152, -128;
-	ld.param.u64 	%rd57, [%rd152+-128];
+	add.s64 	%rd56, %rd152, -256;
+	ld.param.u64 	%rd57, [%rd152+-256];
 	or.b64  	%rd116, %rd135, %rd57;
 	and.b64  	%rd117, %rd116, -4294967296;
 	setp.eq.s64 	%p10, %rd117, 0;
@@ -1364,10 +1364,10 @@ $L__BB9_21:
 	cvt.u64.u32 	%rd157, %r54;
 
 $L__BB9_22:
-	ld.param.u64 	%rd119, [%rd56+64];
+	ld.param.u64 	%rd119, [%rd56+128];
 	mul.lo.s64 	%rd120, %rd119, %rd157;
 	add.s64 	%rd158, %rd120, %rd158;
-	ld.param.u64 	%rd121, [%rd56+128];
+	ld.param.u64 	%rd121, [%rd56+256];
 	mul.lo.s64 	%rd122, %rd121, %rd157;
 	add.s64 	%rd159, %rd122, %rd159;
 	add.s64 	%rd152, %rd152, -8;
@@ -1443,7 +1443,7 @@ $L__BB10_2:
 	.param .u64 add_bcast_i64_param_1,
 	.param .u64 add_bcast_i64_param_2,
 	.param .u64 add_bcast_i64_param_3,
-	.param .align 8 .b8 add_bcast_i64_param_4[200]
+	.param .align 8 .b8 add_bcast_i64_param_4[392]
 )
 {
 	.reg .pred 	%p<12>;
@@ -1465,7 +1465,7 @@ $L__BB10_2:
 	setp.ge.u64 	%p1, %rd138, %rd73;
 	@%p1 bra 	$L__BB11_24;
 
-	ld.param.u32 	%r60, [%rd72+192];
+	ld.param.u32 	%r60, [%rd72+384];
 	mov.u64 	%rd161, 0;
 	setp.lt.s32 	%p2, %r60, 1;
 	mov.u64 	%rd162, %rd161;
@@ -1510,10 +1510,10 @@ $L__BB11_6:
 	cvt.u64.u32 	%rd143, %r24;
 
 $L__BB11_7:
-	ld.param.u64 	%rd88, [%rd141+64];
+	ld.param.u64 	%rd88, [%rd141+128];
 	mul.lo.s64 	%rd89, %rd88, %rd143;
 	add.s64 	%rd16, %rd89, %rd161;
-	ld.param.u64 	%rd90, [%rd141+128];
+	ld.param.u64 	%rd90, [%rd141+256];
 	mul.lo.s64 	%rd91, %rd90, %rd143;
 	add.s64 	%rd17, %rd91, %rd162;
 	ld.param.u64 	%rd18, [%rd141+-8];
@@ -1537,10 +1537,10 @@ $L__BB11_9:
 	cvt.u64.u32 	%rd145, %r29;
 
 $L__BB11_10:
-	ld.param.u64 	%rd95, [%rd141+56];
+	ld.param.u64 	%rd95, [%rd141+120];
 	mul.lo.s64 	%rd96, %rd95, %rd145;
 	add.s64 	%rd25, %rd96, %rd16;
-	ld.param.u64 	%rd97, [%rd141+120];
+	ld.param.u64 	%rd97, [%rd141+248];
 	mul.lo.s64 	%rd98, %rd97, %rd145;
 	add.s64 	%rd26, %rd98, %rd17;
 	ld.param.u64 	%rd27, [%rd141+-16];
@@ -1564,10 +1564,10 @@ $L__BB11_12:
 	cvt.u64.u32 	%rd147, %r34;
 
 $L__BB11_13:
-	ld.param.u64 	%rd102, [%rd141+48];
+	ld.param.u64 	%rd102, [%rd141+112];
 	mul.lo.s64 	%rd103, %rd102, %rd147;
 	add.s64 	%rd34, %rd103, %rd25;
-	ld.param.u64 	%rd104, [%rd141+112];
+	ld.param.u64 	%rd104, [%rd141+240];
 	mul.lo.s64 	%rd105, %rd104, %rd147;
 	add.s64 	%rd35, %rd105, %rd26;
 	add.s32 	%r60, %r60, -4;
@@ -1593,10 +1593,10 @@ $L__BB11_15:
 
 $L__BB11_16:
 	add.s64 	%rd43, %rd141, -32;
-	ld.param.u64 	%rd109, [%rd141+40];
+	ld.param.u64 	%rd109, [%rd141+104];
 	mul.lo.s64 	%rd110, %rd109, %rd149;
 	add.s64 	%rd161, %rd110, %rd34;
-	ld.param.u64 	%rd111, [%rd141+104];
+	ld.param.u64 	%rd111, [%rd141+232];
 	mul.lo.s64 	%rd112, %rd111, %rd149;
 	add.s64 	%rd162, %rd112, %rd35;
 	add.s32 	%r58, %r58, -4;
@@ -1613,12 +1613,12 @@ $L__BB11_17:
 	add.s32 	%r45, %r60, -1;
 	mul.wide.s32 	%rd114, %r45, 8;
 	add.s64 	%rd115, %rd72, %rd114;
-	add.s64 	%rd155, %rd115, 128;
+	add.s64 	%rd155, %rd115, 256;
 
 $L__BB11_19:
 	.pragma "nounroll";
-	add.s64 	%rd56, %rd155, -128;
-	ld.param.u64 	%rd57, [%rd155+-128];
+	add.s64 	%rd56, %rd155, -256;
+	ld.param.u64 	%rd57, [%rd155+-256];
 	or.b64  	%rd116, %rd138, %rd57;
 	and.b64  	%rd117, %rd116, -4294967296;
 	setp.eq.s64 	%p10, %rd117, 0;
@@ -1640,10 +1640,10 @@ $L__BB11_21:
 	cvt.u64.u32 	%rd160, %r54;
 
 $L__BB11_22:
-	ld.param.u64 	%rd119, [%rd56+64];
+	ld.param.u64 	%rd119, [%rd56+128];
 	mul.lo.s64 	%rd120, %rd119, %rd160;
 	add.s64 	%rd161, %rd120, %rd161;
-	ld.param.u64 	%rd121, [%rd56+128];
+	ld.param.u64 	%rd121, [%rd56+256];
 	mul.lo.s64 	%rd122, %rd121, %rd160;
 	add.s64 	%rd162, %rd122, %rd162;
 	add.s64 	%rd155, %rd155, -8;
@@ -1719,7 +1719,7 @@ $L__BB12_2:
 	.param .u64 add_bcast_u8_param_1,
 	.param .u64 add_bcast_u8_param_2,
 	.param .u64 add_bcast_u8_param_3,
-	.param .align 8 .b8 add_bcast_u8_param_4[200]
+	.param .align 8 .b8 add_bcast_u8_param_4[392]
 )
 {
 	.reg .pred 	%p<12>;
@@ -1742,7 +1742,7 @@ $L__BB12_2:
 	setp.ge.u64 	%p1, %rd132, %rd73;
 	@%p1 bra 	$L__BB13_24;
 
-	ld.param.u32 	%r60, [%rd72+192];
+	ld.param.u32 	%r60, [%rd72+384];
 	mov.u64 	%rd155, 0;
 	setp.lt.s32 	%p2, %r60, 1;
 	mov.u64 	%rd156, %rd155;
@@ -1787,10 +1787,10 @@ $L__BB13_6:
 	cvt.u64.u32 	%rd137, %r24;
 
 $L__BB13_7:
-	ld.param.u64 	%rd88, [%rd135+64];
+	ld.param.u64 	%rd88, [%rd135+128];
 	mul.lo.s64 	%rd89, %rd88, %rd137;
 	add.s64 	%rd16, %rd89, %rd155;
-	ld.param.u64 	%rd90, [%rd135+128];
+	ld.param.u64 	%rd90, [%rd135+256];
 	mul.lo.s64 	%rd91, %rd90, %rd137;
 	add.s64 	%rd17, %rd91, %rd156;
 	ld.param.u64 	%rd18, [%rd135+-8];
@@ -1814,10 +1814,10 @@ $L__BB13_9:
 	cvt.u64.u32 	%rd139, %r29;
 
 $L__BB13_10:
-	ld.param.u64 	%rd95, [%rd135+56];
+	ld.param.u64 	%rd95, [%rd135+120];
 	mul.lo.s64 	%rd96, %rd95, %rd139;
 	add.s64 	%rd25, %rd96, %rd16;
-	ld.param.u64 	%rd97, [%rd135+120];
+	ld.param.u64 	%rd97, [%rd135+248];
 	mul.lo.s64 	%rd98, %rd97, %rd139;
 	add.s64 	%rd26, %rd98, %rd17;
 	ld.param.u64 	%rd27, [%rd135+-16];
@@ -1841,10 +1841,10 @@ $L__BB13_12:
 	cvt.u64.u32 	%rd141, %r34;
 
 $L__BB13_13:
-	ld.param.u64 	%rd102, [%rd135+48];
+	ld.param.u64 	%rd102, [%rd135+112];
 	mul.lo.s64 	%rd103, %rd102, %rd141;
 	add.s64 	%rd34, %rd103, %rd25;
-	ld.param.u64 	%rd104, [%rd135+112];
+	ld.param.u64 	%rd104, [%rd135+240];
 	mul.lo.s64 	%rd105, %rd104, %rd141;
 	add.s64 	%rd35, %rd105, %rd26;
 	add.s32 	%r60, %r60, -4;
@@ -1870,10 +1870,10 @@ $L__BB13_15:
 
 $L__BB13_16:
 	add.s64 	%rd43, %rd135, -32;
-	ld.param.u64 	%rd109, [%rd135+40];
+	ld.param.u64 	%rd109, [%rd135+104];
 	mul.lo.s64 	%rd110, %rd109, %rd143;
 	add.s64 	%rd155, %rd110, %rd34;
-	ld.param.u64 	%rd111, [%rd135+104];
+	ld.param.u64 	%rd111, [%rd135+232];
 	mul.lo.s64 	%rd112, %rd111, %rd143;
 	add.s64 	%rd156, %rd112, %rd35;
 	add.s32 	%r58, %r58, -4;
@@ -1890,12 +1890,12 @@ $L__BB13_17:
 	add.s32 	%r45, %r60, -1;
 	mul.wide.s32 	%rd114, %r45, 8;
 	add.s64 	%rd115, %rd72, %rd114;
-	add.s64 	%rd149, %rd115, 128;
+	add.s64 	%rd149, %rd115, 256;
 
 $L__BB13_19:
 	.pragma "nounroll";
-	add.s64 	%rd56, %rd149, -128;
-	ld.param.u64 	%rd57, [%rd149+-128];
+	add.s64 	%rd56, %rd149, -256;
+	ld.param.u64 	%rd57, [%rd149+-256];
 	or.b64  	%rd116, %rd132, %rd57;
 	and.b64  	%rd117, %rd116, -4294967296;
 	setp.eq.s64 	%p10, %rd117, 0;
@@ -1917,10 +1917,10 @@ $L__BB13_21:
 	cvt.u64.u32 	%rd154, %r54;
 
 $L__BB13_22:
-	ld.param.u64 	%rd119, [%rd56+64];
+	ld.param.u64 	%rd119, [%rd56+128];
 	mul.lo.s64 	%rd120, %rd119, %rd154;
 	add.s64 	%rd155, %rd120, %rd155;
-	ld.param.u64 	%rd121, [%rd56+128];
+	ld.param.u64 	%rd121, [%rd56+256];
 	mul.lo.s64 	%rd122, %rd121, %rd154;
 	add.s64 	%rd156, %rd122, %rd156;
 	add.s64 	%rd149, %rd149, -8;
@@ -1994,7 +1994,7 @@ $L__BB14_2:
 	.param .u64 add_bcast_u16_param_1,
 	.param .u64 add_bcast_u16_param_2,
 	.param .u64 add_bcast_u16_param_3,
-	.param .align 8 .b8 add_bcast_u16_param_4[200]
+	.param .align 8 .b8 add_bcast_u16_param_4[392]
 )
 {
 	.reg .pred 	%p<12>;
@@ -2017,7 +2017,7 @@ $L__BB14_2:
 	setp.ge.u64 	%p1, %rd135, %rd73;
 	@%p1 bra 	$L__BB15_24;
 
-	ld.param.u32 	%r60, [%rd72+192];
+	ld.param.u32 	%r60, [%rd72+384];
 	mov.u64 	%rd158, 0;
 	setp.lt.s32 	%p2, %r60, 1;
 	mov.u64 	%rd159, %rd158;
@@ -2062,10 +2062,10 @@ $L__BB15_6:
 	cvt.u64.u32 	%rd140, %r24;
 
 $L__BB15_7:
-	ld.param.u64 	%rd88, [%rd138+64];
+	ld.param.u64 	%rd88, [%rd138+128];
 	mul.lo.s64 	%rd89, %rd88, %rd140;
 	add.s64 	%rd16, %rd89, %rd158;
-	ld.param.u64 	%rd90, [%rd138+128];
+	ld.param.u64 	%rd90, [%rd138+256];
 	mul.lo.s64 	%rd91, %rd90, %rd140;
 	add.s64 	%rd17, %rd91, %rd159;
 	ld.param.u64 	%rd18, [%rd138+-8];
@@ -2089,10 +2089,10 @@ $L__BB15_9:
 	cvt.u64.u32 	%rd142, %r29;
 
 $L__BB15_10:
-	ld.param.u64 	%rd95, [%rd138+56];
+	ld.param.u64 	%rd95, [%rd138+120];
 	mul.lo.s64 	%rd96, %rd95, %rd142;
 	add.s64 	%rd25, %rd96, %rd16;
-	ld.param.u64 	%rd97, [%rd138+120];
+	ld.param.u64 	%rd97, [%rd138+248];
 	mul.lo.s64 	%rd98, %rd97, %rd142;
 	add.s64 	%rd26, %rd98, %rd17;
 	ld.param.u64 	%rd27, [%rd138+-16];
@@ -2116,10 +2116,10 @@ $L__BB15_12:
 	cvt.u64.u32 	%rd144, %r34;
 
 $L__BB15_13:
-	ld.param.u64 	%rd102, [%rd138+48];
+	ld.param.u64 	%rd102, [%rd138+112];
 	mul.lo.s64 	%rd103, %rd102, %rd144;
 	add.s64 	%rd34, %rd103, %rd25;
-	ld.param.u64 	%rd104, [%rd138+112];
+	ld.param.u64 	%rd104, [%rd138+240];
 	mul.lo.s64 	%rd105, %rd104, %rd144;
 	add.s64 	%rd35, %rd105, %rd26;
 	add.s32 	%r60, %r60, -4;
@@ -2145,10 +2145,10 @@ $L__BB15_15:
 
 $L__BB15_16:
 	add.s64 	%rd43, %rd138, -32;
-	ld.param.u64 	%rd109, [%rd138+40];
+	ld.param.u64 	%rd109, [%rd138+104];
 	mul.lo.s64 	%rd110, %rd109, %rd146;
 	add.s64 	%rd158, %rd110, %rd34;
-	ld.param.u64 	%rd111, [%rd138+104];
+	ld.param.u64 	%rd111, [%rd138+232];
 	mul.lo.s64 	%rd112, %rd111, %rd146;
 	add.s64 	%rd159, %rd112, %rd35;
 	add.s32 	%r58, %r58, -4;
@@ -2165,12 +2165,12 @@ $L__BB15_17:
 	add.s32 	%r45, %r60, -1;
 	mul.wide.s32 	%rd114, %r45, 8;
 	add.s64 	%rd115, %rd72, %rd114;
-	add.s64 	%rd152, %rd115, 128;
+	add.s64 	%rd152, %rd115, 256;
 
 $L__BB15_19:
 	.pragma "nounroll";
-	add.s64 	%rd56, %rd152, -128;
-	ld.param.u64 	%rd57, [%rd152+-128];
+	add.s64 	%rd56, %rd152, -256;
+	ld.param.u64 	%rd57, [%rd152+-256];
 	or.b64  	%rd116, %rd135, %rd57;
 	and.b64  	%rd117, %rd116, -4294967296;
 	setp.eq.s64 	%p10, %rd117, 0;
@@ -2192,10 +2192,10 @@ $L__BB15_21:
 	cvt.u64.u32 	%rd157, %r54;
 
 $L__BB15_22:
-	ld.param.u64 	%rd119, [%rd56+64];
+	ld.param.u64 	%rd119, [%rd56+128];
 	mul.lo.s64 	%rd120, %rd119, %rd157;
 	add.s64 	%rd158, %rd120, %rd158;
-	ld.param.u64 	%rd121, [%rd56+128];
+	ld.param.u64 	%rd121, [%rd56+256];
 	mul.lo.s64 	%rd122, %rd121, %rd157;
 	add.s64 	%rd159, %rd122, %rd159;
 	add.s64 	%rd152, %rd152, -8;
@@ -2271,7 +2271,7 @@ $L__BB16_2:
 	.param .u64 add_bcast_u32_param_1,
 	.param .u64 add_bcast_u32_param_2,
 	.param .u64 add_bcast_u32_param_3,
-	.param .align 8 .b8 add_bcast_u32_param_4[200]
+	.param .align 8 .b8 add_bcast_u32_param_4[392]
 )
 {
 	.reg .pred 	%p<12>;
@@ -2293,7 +2293,7 @@ $L__BB16_2:
 	setp.ge.u64 	%p1, %rd135, %rd73;
 	@%p1 bra 	$L__BB17_24;
 
-	ld.param.u32 	%r63, [%rd72+192];
+	ld.param.u32 	%r63, [%rd72+384];
 	mov.u64 	%rd158, 0;
 	setp.lt.s32 	%p2, %r63, 1;
 	mov.u64 	%rd159, %rd158;
@@ -2338,10 +2338,10 @@ $L__BB17_6:
 	cvt.u64.u32 	%rd140, %r24;
 
 $L__BB17_7:
-	ld.param.u64 	%rd88, [%rd138+64];
+	ld.param.u64 	%rd88, [%rd138+128];
 	mul.lo.s64 	%rd89, %rd88, %rd140;
 	add.s64 	%rd16, %rd89, %rd158;
-	ld.param.u64 	%rd90, [%rd138+128];
+	ld.param.u64 	%rd90, [%rd138+256];
 	mul.lo.s64 	%rd91, %rd90, %rd140;
 	add.s64 	%rd17, %rd91, %rd159;
 	ld.param.u64 	%rd18, [%rd138+-8];
@@ -2365,10 +2365,10 @@ $L__BB17_9:
 	cvt.u64.u32 	%rd142, %r29;
 
 $L__BB17_10:
-	ld.param.u64 	%rd95, [%rd138+56];
+	ld.param.u64 	%rd95, [%rd138+120];
 	mul.lo.s64 	%rd96, %rd95, %rd142;
 	add.s64 	%rd25, %rd96, %rd16;
-	ld.param.u64 	%rd97, [%rd138+120];
+	ld.param.u64 	%rd97, [%rd138+248];
 	mul.lo.s64 	%rd98, %rd97, %rd142;
 	add.s64 	%rd26, %rd98, %rd17;
 	ld.param.u64 	%rd27, [%rd138+-16];
@@ -2392,10 +2392,10 @@ $L__BB17_12:
 	cvt.u64.u32 	%rd144, %r34;
 
 $L__BB17_13:
-	ld.param.u64 	%rd102, [%rd138+48];
+	ld.param.u64 	%rd102, [%rd138+112];
 	mul.lo.s64 	%rd103, %rd102, %rd144;
 	add.s64 	%rd34, %rd103, %rd25;
-	ld.param.u64 	%rd104, [%rd138+112];
+	ld.param.u64 	%rd104, [%rd138+240];
 	mul.lo.s64 	%rd105, %rd104, %rd144;
 	add.s64 	%rd35, %rd105, %rd26;
 	add.s32 	%r63, %r63, -4;
@@ -2421,10 +2421,10 @@ $L__BB17_15:
 
 $L__BB17_16:
 	add.s64 	%rd43, %rd138, -32;
-	ld.param.u64 	%rd109, [%rd138+40];
+	ld.param.u64 	%rd109, [%rd138+104];
 	mul.lo.s64 	%rd110, %rd109, %rd146;
 	add.s64 	%rd158, %rd110, %rd34;
-	ld.param.u64 	%rd111, [%rd138+104];
+	ld.param.u64 	%rd111, [%rd138+232];
 	mul.lo.s64 	%rd112, %rd111, %rd146;
 	add.s64 	%rd159, %rd112, %rd35;
 	add.s32 	%r61, %r61, -4;
@@ -2441,12 +2441,12 @@ $L__BB17_17:
 	add.s32 	%r45, %r63, -1;
 	mul.wide.s32 	%rd114, %r45, 8;
 	add.s64 	%rd115, %rd72, %rd114;
-	add.s64 	%rd152, %rd115, 128;
+	add.s64 	%rd152, %rd115, 256;
 
 $L__BB17_19:
 	.pragma "nounroll";
-	add.s64 	%rd56, %rd152, -128;
-	ld.param.u64 	%rd57, [%rd152+-128];
+	add.s64 	%rd56, %rd152, -256;
+	ld.param.u64 	%rd57, [%rd152+-256];
 	or.b64  	%rd116, %rd135, %rd57;
 	and.b64  	%rd117, %rd116, -4294967296;
 	setp.eq.s64 	%p10, %rd117, 0;
@@ -2468,10 +2468,10 @@ $L__BB17_21:
 	cvt.u64.u32 	%rd157, %r54;
 
 $L__BB17_22:
-	ld.param.u64 	%rd119, [%rd56+64];
+	ld.param.u64 	%rd119, [%rd56+128];
 	mul.lo.s64 	%rd120, %rd119, %rd157;
 	add.s64 	%rd158, %rd120, %rd158;
-	ld.param.u64 	%rd121, [%rd56+128];
+	ld.param.u64 	%rd121, [%rd56+256];
 	mul.lo.s64 	%rd122, %rd121, %rd157;
 	add.s64 	%rd159, %rd122, %rd159;
 	add.s64 	%rd152, %rd152, -8;
@@ -2547,7 +2547,7 @@ $L__BB18_2:
 	.param .u64 add_bcast_u64_param_1,
 	.param .u64 add_bcast_u64_param_2,
 	.param .u64 add_bcast_u64_param_3,
-	.param .align 8 .b8 add_bcast_u64_param_4[200]
+	.param .align 8 .b8 add_bcast_u64_param_4[392]
 )
 {
 	.reg .pred 	%p<12>;
@@ -2569,7 +2569,7 @@ $L__BB18_2:
 	setp.ge.u64 	%p1, %rd138, %rd73;
 	@%p1 bra 	$L__BB19_24;
 
-	ld.param.u32 	%r60, [%rd72+192];
+	ld.param.u32 	%r60, [%rd72+384];
 	mov.u64 	%rd161, 0;
 	setp.lt.s32 	%p2, %r60, 1;
 	mov.u64 	%rd162, %rd161;
@@ -2614,10 +2614,10 @@ $L__BB19_6:
 	cvt.u64.u32 	%rd143, %r24;
 
 $L__BB19_7:
-	ld.param.u64 	%rd88, [%rd141+64];
+	ld.param.u64 	%rd88, [%rd141+128];
 	mul.lo.s64 	%rd89, %rd88, %rd143;
 	add.s64 	%rd16, %rd89, %rd161;
-	ld.param.u64 	%rd90, [%rd141+128];
+	ld.param.u64 	%rd90, [%rd141+256];
 	mul.lo.s64 	%rd91, %rd90, %rd143;
 	add.s64 	%rd17, %rd91, %rd162;
 	ld.param.u64 	%rd18, [%rd141+-8];
@@ -2641,10 +2641,10 @@ $L__BB19_9:
 	cvt.u64.u32 	%rd145, %r29;
 
 $L__BB19_10:
-	ld.param.u64 	%rd95, [%rd141+56];
+	ld.param.u64 	%rd95, [%rd141+120];
 	mul.lo.s64 	%rd96, %rd95, %rd145;
 	add.s64 	%rd25, %rd96, %rd16;
-	ld.param.u64 	%rd97, [%rd141+120];
+	ld.param.u64 	%rd97, [%rd141+248];
 	mul.lo.s64 	%rd98, %rd97, %rd145;
 	add.s64 	%rd26, %rd98, %rd17;
 	ld.param.u64 	%rd27, [%rd141+-16];
@@ -2668,10 +2668,10 @@ $L__BB19_12:
 	cvt.u64.u32 	%rd147, %r34;
 
 $L__BB19_13:
-	ld.param.u64 	%rd102, [%rd141+48];
+	ld.param.u64 	%rd102, [%rd141+112];
 	mul.lo.s64 	%rd103, %rd102, %rd147;
 	add.s64 	%rd34, %rd103, %rd25;
-	ld.param.u64 	%rd104, [%rd141+112];
+	ld.param.u64 	%rd104, [%rd141+240];
 	mul.lo.s64 	%rd105, %rd104, %rd147;
 	add.s64 	%rd35, %rd105, %rd26;
 	add.s32 	%r60, %r60, -4;
@@ -2697,10 +2697,10 @@ $L__BB19_15:
 
 $L__BB19_16:
 	add.s64 	%rd43, %rd141, -32;
-	ld.param.u64 	%rd109, [%rd141+40];
+	ld.param.u64 	%rd109, [%rd141+104];
 	mul.lo.s64 	%rd110, %rd109, %rd149;
 	add.s64 	%rd161, %rd110, %rd34;
-	ld.param.u64 	%rd111, [%rd141+104];
+	ld.param.u64 	%rd111, [%rd141+232];
 	mul.lo.s64 	%rd112, %rd111, %rd149;
 	add.s64 	%rd162, %rd112, %rd35;
 	add.s32 	%r58, %r58, -4;
@@ -2717,12 +2717,12 @@ $L__BB19_17:
 	add.s32 	%r45, %r60, -1;
 	mul.wide.s32 	%rd114, %r45, 8;
 	add.s64 	%rd115, %rd72, %rd114;
-	add.s64 	%rd155, %rd115, 128;
+	add.s64 	%rd155, %rd115, 256;
 
 $L__BB19_19:
 	.pragma "nounroll";
-	add.s64 	%rd56, %rd155, -128;
-	ld.param.u64 	%rd57, [%rd155+-128];
+	add.s64 	%rd56, %rd155, -256;
+	ld.param.u64 	%rd57, [%rd155+-256];
 	or.b64  	%rd116, %rd138, %rd57;
 	and.b64  	%rd117, %rd116, -4294967296;
 	setp.eq.s64 	%p10, %rd117, 0;
@@ -2744,10 +2744,10 @@ $L__BB19_21:
 	cvt.u64.u32 	%rd160, %r54;
 
 $L__BB19_22:
-	ld.param.u64 	%rd119, [%rd56+64];
+	ld.param.u64 	%rd119, [%rd56+128];
 	mul.lo.s64 	%rd120, %rd119, %rd160;
 	add.s64 	%rd161, %rd120, %rd161;
-	ld.param.u64 	%rd121, [%rd56+128];
+	ld.param.u64 	%rd121, [%rd56+256];
 	mul.lo.s64 	%rd122, %rd121, %rd160;
 	add.s64 	%rd162, %rd122, %rd162;
 	add.s64 	%rd155, %rd155, -8;
@@ -3062,7 +3062,7 @@ $L__BB26_2:
 	.param .u64 add_bcast_f16_param_1,
 	.param .u64 add_bcast_f16_param_2,
 	.param .u64 add_bcast_f16_param_3,
-	.param .align 8 .b8 add_bcast_f16_param_4[200]
+	.param .align 8 .b8 add_bcast_f16_param_4[392]
 )
 {
 	.reg .pred 	%p<12>;
@@ -3086,7 +3086,7 @@ $L__BB26_2:
 	setp.ge.u64 	%p1, %rd135, %rd73;
 	@%p1 bra 	$L__BB27_24;
 
-	ld.param.u32 	%r60, [%rd72+192];
+	ld.param.u32 	%r60, [%rd72+384];
 	mov.u64 	%rd158, 0;
 	setp.lt.s32 	%p2, %r60, 1;
 	mov.u64 	%rd159, %rd158;
@@ -3131,10 +3131,10 @@ $L__BB27_6:
 	cvt.u64.u32 	%rd140, %r24;
 
 $L__BB27_7:
-	ld.param.u64 	%rd88, [%rd138+64];
+	ld.param.u64 	%rd88, [%rd138+128];
 	mul.lo.s64 	%rd89, %rd88, %rd140;
 	add.s64 	%rd16, %rd89, %rd158;
-	ld.param.u64 	%rd90, [%rd138+128];
+	ld.param.u64 	%rd90, [%rd138+256];
 	mul.lo.s64 	%rd91, %rd90, %rd140;
 	add.s64 	%rd17, %rd91, %rd159;
 	ld.param.u64 	%rd18, [%rd138+-8];
@@ -3158,10 +3158,10 @@ $L__BB27_9:
 	cvt.u64.u32 	%rd142, %r29;
 
 $L__BB27_10:
-	ld.param.u64 	%rd95, [%rd138+56];
+	ld.param.u64 	%rd95, [%rd138+120];
 	mul.lo.s64 	%rd96, %rd95, %rd142;
 	add.s64 	%rd25, %rd96, %rd16;
-	ld.param.u64 	%rd97, [%rd138+120];
+	ld.param.u64 	%rd97, [%rd138+248];
 	mul.lo.s64 	%rd98, %rd97, %rd142;
 	add.s64 	%rd26, %rd98, %rd17;
 	ld.param.u64 	%rd27, [%rd138+-16];
@@ -3185,10 +3185,10 @@ $L__BB27_12:
 	cvt.u64.u32 	%rd144, %r34;
 
 $L__BB27_13:
-	ld.param.u64 	%rd102, [%rd138+48];
+	ld.param.u64 	%rd102, [%rd138+112];
 	mul.lo.s64 	%rd103, %rd102, %rd144;
 	add.s64 	%rd34, %rd103, %rd25;
-	ld.param.u64 	%rd104, [%rd138+112];
+	ld.param.u64 	%rd104, [%rd138+240];
 	mul.lo.s64 	%rd105, %rd104, %rd144;
 	add.s64 	%rd35, %rd105, %rd26;
 	add.s32 	%r60, %r60, -4;
@@ -3214,10 +3214,10 @@ $L__BB27_15:
 
 $L__BB27_16:
 	add.s64 	%rd43, %rd138, -32;
-	ld.param.u64 	%rd109, [%rd138+40];
+	ld.param.u64 	%rd109, [%rd138+104];
 	mul.lo.s64 	%rd110, %rd109, %rd146;
 	add.s64 	%rd158, %rd110, %rd34;
-	ld.param.u64 	%rd111, [%rd138+104];
+	ld.param.u64 	%rd111, [%rd138+232];
 	mul.lo.s64 	%rd112, %rd111, %rd146;
 	add.s64 	%rd159, %rd112, %rd35;
 	add.s32 	%r58, %r58, -4;
@@ -3234,12 +3234,12 @@ $L__BB27_17:
 	add.s32 	%r45, %r60, -1;
 	mul.wide.s32 	%rd114, %r45, 8;
 	add.s64 	%rd115, %rd72, %rd114;
-	add.s64 	%rd152, %rd115, 128;
+	add.s64 	%rd152, %rd115, 256;
 
 $L__BB27_19:
 	.pragma "nounroll";
-	add.s64 	%rd56, %rd152, -128;
-	ld.param.u64 	%rd57, [%rd152+-128];
+	add.s64 	%rd56, %rd152, -256;
+	ld.param.u64 	%rd57, [%rd152+-256];
 	or.b64  	%rd116, %rd135, %rd57;
 	and.b64  	%rd117, %rd116, -4294967296;
 	setp.eq.s64 	%p10, %rd117, 0;
@@ -3261,10 +3261,10 @@ $L__BB27_21:
 	cvt.u64.u32 	%rd157, %r54;
 
 $L__BB27_22:
-	ld.param.u64 	%rd119, [%rd56+64];
+	ld.param.u64 	%rd119, [%rd56+128];
 	mul.lo.s64 	%rd120, %rd119, %rd157;
 	add.s64 	%rd158, %rd120, %rd158;
-	ld.param.u64 	%rd121, [%rd56+128];
+	ld.param.u64 	%rd121, [%rd56+256];
 	mul.lo.s64 	%rd122, %rd121, %rd157;
 	add.s64 	%rd159, %rd122, %rd159;
 	add.s64 	%rd152, %rd152, -8;
@@ -3417,7 +3417,7 @@ $L__BB29_2:
 	.param .u64 add_bcast_bf16_param_1,
 	.param .u64 add_bcast_bf16_param_2,
 	.param .u64 add_bcast_bf16_param_3,
-	.param .align 8 .b8 add_bcast_bf16_param_4[200]
+	.param .align 8 .b8 add_bcast_bf16_param_4[392]
 )
 {
 	.reg .pred 	%p<13>;
@@ -3441,7 +3441,7 @@ $L__BB29_2:
 	setp.ge.u64 	%p1, %rd135, %rd73;
 	@%p1 bra 	$L__BB30_24;
 
-	ld.param.u32 	%r71, [%rd72+192];
+	ld.param.u32 	%r71, [%rd72+384];
 	mov.u64 	%rd158, 0;
 	setp.lt.s32 	%p2, %r71, 1;
 	mov.u64 	%rd159, %rd158;
@@ -3486,10 +3486,10 @@ $L__BB30_6:
 	cvt.u64.u32 	%rd140, %r24;
 
 $L__BB30_7:
-	ld.param.u64 	%rd88, [%rd138+64];
+	ld.param.u64 	%rd88, [%rd138+128];
 	mul.lo.s64 	%rd89, %rd88, %rd140;
 	add.s64 	%rd16, %rd89, %rd158;
-	ld.param.u64 	%rd90, [%rd138+128];
+	ld.param.u64 	%rd90, [%rd138+256];
 	mul.lo.s64 	%rd91, %rd90, %rd140;
 	add.s64 	%rd17, %rd91, %rd159;
 	ld.param.u64 	%rd18, [%rd138+-8];
@@ -3513,10 +3513,10 @@ $L__BB30_9:
 	cvt.u64.u32 	%rd142, %r29;
 
 $L__BB30_10:
-	ld.param.u64 	%rd95, [%rd138+56];
+	ld.param.u64 	%rd95, [%rd138+120];
 	mul.lo.s64 	%rd96, %rd95, %rd142;
 	add.s64 	%rd25, %rd96, %rd16;
-	ld.param.u64 	%rd97, [%rd138+120];
+	ld.param.u64 	%rd97, [%rd138+248];
 	mul.lo.s64 	%rd98, %rd97, %rd142;
 	add.s64 	%rd26, %rd98, %rd17;
 	ld.param.u64 	%rd27, [%rd138+-16];
@@ -3540,10 +3540,10 @@ $L__BB30_12:
 	cvt.u64.u32 	%rd144, %r34;
 
 $L__BB30_13:
-	ld.param.u64 	%rd102, [%rd138+48];
+	ld.param.u64 	%rd102, [%rd138+112];
 	mul.lo.s64 	%rd103, %rd102, %rd144;
 	add.s64 	%rd34, %rd103, %rd25;
-	ld.param.u64 	%rd104, [%rd138+112];
+	ld.param.u64 	%rd104, [%rd138+240];
 	mul.lo.s64 	%rd105, %rd104, %rd144;
 	add.s64 	%rd35, %rd105, %rd26;
 	add.s32 	%r71, %r71, -4;
@@ -3569,10 +3569,10 @@ $L__BB30_15:
 
 $L__BB30_16:
 	add.s64 	%rd43, %rd138, -32;
-	ld.param.u64 	%rd109, [%rd138+40];
+	ld.param.u64 	%rd109, [%rd138+104];
 	mul.lo.s64 	%rd110, %rd109, %rd146;
 	add.s64 	%rd158, %rd110, %rd34;
-	ld.param.u64 	%rd111, [%rd138+104];
+	ld.param.u64 	%rd111, [%rd138+232];
 	mul.lo.s64 	%rd112, %rd111, %rd146;
 	add.s64 	%rd159, %rd112, %rd35;
 	add.s32 	%r69, %r69, -4;
@@ -3589,12 +3589,12 @@ $L__BB30_17:
 	add.s32 	%r45, %r71, -1;
 	mul.wide.s32 	%rd114, %r45, 8;
 	add.s64 	%rd115, %rd72, %rd114;
-	add.s64 	%rd152, %rd115, 128;
+	add.s64 	%rd152, %rd115, 256;
 
 $L__BB30_19:
 	.pragma "nounroll";
-	add.s64 	%rd56, %rd152, -128;
-	ld.param.u64 	%rd57, [%rd152+-128];
+	add.s64 	%rd56, %rd152, -256;
+	ld.param.u64 	%rd57, [%rd152+-256];
 	or.b64  	%rd116, %rd135, %rd57;
 	and.b64  	%rd117, %rd116, -4294967296;
 	setp.eq.s64 	%p10, %rd117, 0;
@@ -3616,10 +3616,10 @@ $L__BB30_21:
 	cvt.u64.u32 	%rd157, %r54;
 
 $L__BB30_22:
-	ld.param.u64 	%rd119, [%rd56+64];
+	ld.param.u64 	%rd119, [%rd56+128];
 	mul.lo.s64 	%rd120, %rd119, %rd157;
 	add.s64 	%rd158, %rd120, %rd158;
-	ld.param.u64 	%rd121, [%rd56+128];
+	ld.param.u64 	%rd121, [%rd56+256];
 	mul.lo.s64 	%rd122, %rd121, %rd157;
 	add.s64 	%rd159, %rd122, %rd159;
 	add.s64 	%rd152, %rd152, -8;
@@ -3766,7 +3766,7 @@ $L__BB32_2:
 	.param .u64 add_bcast_c64_param_1,
 	.param .u64 add_bcast_c64_param_2,
 	.param .u64 add_bcast_c64_param_3,
-	.param .align 8 .b8 add_bcast_c64_param_4[200]
+	.param .align 8 .b8 add_bcast_c64_param_4[392]
 )
 {
 	.reg .pred 	%p<12>;
@@ -3789,7 +3789,7 @@ $L__BB32_2:
 	setp.ge.u64 	%p1, %rd135, %rd73;
 	@%p1 bra 	$L__BB33_24;
 
-	ld.param.u32 	%r60, [%rd72+192];
+	ld.param.u32 	%r60, [%rd72+384];
 	mov.u64 	%rd158, 0;
 	setp.lt.s32 	%p2, %r60, 1;
 	mov.u64 	%rd159, %rd158;
@@ -3834,10 +3834,10 @@ $L__BB33_6:
 	cvt.u64.u32 	%rd140, %r24;
 
 $L__BB33_7:
-	ld.param.u64 	%rd88, [%rd138+64];
+	ld.param.u64 	%rd88, [%rd138+128];
 	mul.lo.s64 	%rd89, %rd88, %rd140;
 	add.s64 	%rd16, %rd89, %rd158;
-	ld.param.u64 	%rd90, [%rd138+128];
+	ld.param.u64 	%rd90, [%rd138+256];
 	mul.lo.s64 	%rd91, %rd90, %rd140;
 	add.s64 	%rd17, %rd91, %rd159;
 	ld.param.u64 	%rd18, [%rd138+-8];
@@ -3861,10 +3861,10 @@ $L__BB33_9:
 	cvt.u64.u32 	%rd142, %r29;
 
 $L__BB33_10:
-	ld.param.u64 	%rd95, [%rd138+56];
+	ld.param.u64 	%rd95, [%rd138+120];
 	mul.lo.s64 	%rd96, %rd95, %rd142;
 	add.s64 	%rd25, %rd96, %rd16;
-	ld.param.u64 	%rd97, [%rd138+120];
+	ld.param.u64 	%rd97, [%rd138+248];
 	mul.lo.s64 	%rd98, %rd97, %rd142;
 	add.s64 	%rd26, %rd98, %rd17;
 	ld.param.u64 	%rd27, [%rd138+-16];
@@ -3888,10 +3888,10 @@ $L__BB33_12:
 	cvt.u64.u32 	%rd144, %r34;
 
 $L__BB33_13:
-	ld.param.u64 	%rd102, [%rd138+48];
+	ld.param.u64 	%rd102, [%rd138+112];
 	mul.lo.s64 	%rd103, %rd102, %rd144;
 	add.s64 	%rd34, %rd103, %rd25;
-	ld.param.u64 	%rd104, [%rd138+112];
+	ld.param.u64 	%rd104, [%rd138+240];
 	mul.lo.s64 	%rd105, %rd104, %rd144;
 	add.s64 	%rd35, %rd105, %rd26;
 	add.s32 	%r60, %r60, -4;
@@ -3917,10 +3917,10 @@ $L__BB33_15:
 
 $L__BB33_16:
 	add.s64 	%rd43, %rd138, -32;
-	ld.param.u64 	%rd109, [%rd138+40];
+	ld.param.u64 	%rd109, [%rd138+104];
 	mul.lo.s64 	%rd110, %rd109, %rd146;
 	add.s64 	%rd158, %rd110, %rd34;
-	ld.param.u64 	%rd111, [%rd138+104];
+	ld.param.u64 	%rd111, [%rd138+232];
 	mul.lo.s64 	%rd112, %rd111, %rd146;
 	add.s64 	%rd159, %rd112, %rd35;
 	add.s32 	%r58, %r58, -4;
@@ -3937,12 +3937,12 @@ $L__BB33_17:
 	add.s32 	%r45, %r60, -1;
 	mul.wide.s32 	%rd114, %r45, 8;
 	add.s64 	%rd115, %rd72, %rd114;
-	add.s64 	%rd152, %rd115, 128;
+	add.s64 	%rd152, %rd115, 256;
 
 $L__BB33_19:
 	.pragma "nounroll";
-	add.s64 	%rd56, %rd152, -128;
-	ld.param.u64 	%rd57, [%rd152+-128];
+	add.s64 	%rd56, %rd152, -256;
+	ld.param.u64 	%rd57, [%rd152+-256];
 	or.b64  	%rd116, %rd135, %rd57;
 	and.b64  	%rd117, %rd116, -4294967296;
 	setp.eq.s64 	%p10, %rd117, 0;
@@ -3964,10 +3964,10 @@ $L__BB33_21:
 	cvt.u64.u32 	%rd157, %r54;
 
 $L__BB33_22:
-	ld.param.u64 	%rd119, [%rd56+64];
+	ld.param.u64 	%rd119, [%rd56+128];
 	mul.lo.s64 	%rd120, %rd119, %rd157;
 	add.s64 	%rd158, %rd120, %rd158;
-	ld.param.u64 	%rd121, [%rd56+128];
+	ld.param.u64 	%rd121, [%rd56+256];
 	mul.lo.s64 	%rd122, %rd121, %rd157;
 	add.s64 	%rd159, %rd122, %rd159;
 	add.s64 	%rd152, %rd152, -8;
@@ -4085,7 +4085,7 @@ $L__BB35_2:
 	.param .u64 add_bcast_c128_param_1,
 	.param .u64 add_bcast_c128_param_2,
 	.param .u64 add_bcast_c128_param_3,
-	.param .align 8 .b8 add_bcast_c128_param_4[200]
+	.param .align 8 .b8 add_bcast_c128_param_4[392]
 )
 {
 	.reg .pred 	%p<12>;
@@ -4108,7 +4108,7 @@ $L__BB35_2:
 	setp.ge.u64 	%p1, %rd135, %rd73;
 	@%p1 bra 	$L__BB36_24;
 
-	ld.param.u32 	%r60, [%rd72+192];
+	ld.param.u32 	%r60, [%rd72+384];
 	mov.u64 	%rd158, 0;
 	setp.lt.s32 	%p2, %r60, 1;
 	mov.u64 	%rd159, %rd158;
@@ -4153,10 +4153,10 @@ $L__BB36_6:
 	cvt.u64.u32 	%rd140, %r24;
 
 $L__BB36_7:
-	ld.param.u64 	%rd88, [%rd138+64];
+	ld.param.u64 	%rd88, [%rd138+128];
 	mul.lo.s64 	%rd89, %rd88, %rd140;
 	add.s64 	%rd16, %rd89, %rd158;
-	ld.param.u64 	%rd90, [%rd138+128];
+	ld.param.u64 	%rd90, [%rd138+256];
 	mul.lo.s64 	%rd91, %rd90, %rd140;
 	add.s64 	%rd17, %rd91, %rd159;
 	ld.param.u64 	%rd18, [%rd138+-8];
@@ -4180,10 +4180,10 @@ $L__BB36_9:
 	cvt.u64.u32 	%rd142, %r29;
 
 $L__BB36_10:
-	ld.param.u64 	%rd95, [%rd138+56];
+	ld.param.u64 	%rd95, [%rd138+120];
 	mul.lo.s64 	%rd96, %rd95, %rd142;
 	add.s64 	%rd25, %rd96, %rd16;
-	ld.param.u64 	%rd97, [%rd138+120];
+	ld.param.u64 	%rd97, [%rd138+248];
 	mul.lo.s64 	%rd98, %rd97, %rd142;
 	add.s64 	%rd26, %rd98, %rd17;
 	ld.param.u64 	%rd27, [%rd138+-16];
@@ -4207,10 +4207,10 @@ $L__BB36_12:
 	cvt.u64.u32 	%rd144, %r34;
 
 $L__BB36_13:
-	ld.param.u64 	%rd102, [%rd138+48];
+	ld.param.u64 	%rd102, [%rd138+112];
 	mul.lo.s64 	%rd103, %rd102, %rd144;
 	add.s64 	%rd34, %rd103, %rd25;
-	ld.param.u64 	%rd104, [%rd138+112];
+	ld.param.u64 	%rd104, [%rd138+240];
 	mul.lo.s64 	%rd105, %rd104, %rd144;
 	add.s64 	%rd35, %rd105, %rd26;
 	add.s32 	%r60, %r60, -4;
@@ -4236,10 +4236,10 @@ $L__BB36_15:
 
 $L__BB36_16:
 	add.s64 	%rd43, %rd138, -32;
-	ld.param.u64 	%rd109, [%rd138+40];
+	ld.param.u64 	%rd109, [%rd138+104];
 	mul.lo.s64 	%rd110, %rd109, %rd146;
 	add.s64 	%rd158, %rd110, %rd34;
-	ld.param.u64 	%rd111, [%rd138+104];
+	ld.param.u64 	%rd111, [%rd138+232];
 	mul.lo.s64 	%rd112, %rd111, %rd146;
 	add.s64 	%rd159, %rd112, %rd35;
 	add.s32 	%r58, %r58, -4;
@@ -4256,12 +4256,12 @@ $L__BB36_17:
 	add.s32 	%r45, %r60, -1;
 	mul.wide.s32 	%rd114, %r45, 8;
 	add.s64 	%rd115, %rd72, %rd114;
-	add.s64 	%rd152, %rd115, 128;
+	add.s64 	%rd152, %rd115, 256;
 
 $L__BB36_19:
 	.pragma "nounroll";
-	add.s64 	%rd56, %rd152, -128;
-	ld.param.u64 	%rd57, [%rd152+-128];
+	add.s64 	%rd56, %rd152, -256;
+	ld.param.u64 	%rd57, [%rd152+-256];
 	or.b64  	%rd116, %rd135, %rd57;
 	and.b64  	%rd117, %rd116, -4294967296;
 	setp.eq.s64 	%p10, %rd117, 0;
@@ -4283,10 +4283,10 @@ $L__BB36_21:
 	cvt.u64.u32 	%rd157, %r54;
 
 $L__BB36_22:
-	ld.param.u64 	%rd119, [%rd56+64];
+	ld.param.u64 	%rd119, [%rd56+128];
 	mul.lo.s64 	%rd120, %rd119, %rd157;
 	add.s64 	%rd158, %rd120, %rd158;
-	ld.param.u64 	%rd121, [%rd56+128];
+	ld.param.u64 	%rd121, [%rd56+256];
 	mul.lo.s64 	%rd122, %rd121, %rd157;
 	add.s64 	%rd159, %rd122, %rd159;
 	add.s64 	%rd152, %rd152, -8;

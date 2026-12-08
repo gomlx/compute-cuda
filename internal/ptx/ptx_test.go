@@ -213,6 +213,15 @@ func TestShapeMultiSpecSizes(t *testing.T) {
 	if sz := unsafe.Sizeof(ptx.QKVPrepSpec{}); sz != 216 {
 		t.Fatalf("sizeof(QKVPrepSpec) = %d, want 216", sz)
 	}
+	if sz := unsafe.Sizeof(ptx.BroadcastSpec{}); sz != 392 {
+		t.Fatalf("sizeof(BroadcastSpec) = %d, want 392", sz)
+	}
+	if sz := unsafe.Sizeof(ptx.TernaryBroadcastSpec{}); sz != 520 {
+		t.Fatalf("sizeof(TernaryBroadcastSpec) = %d, want 520", sz)
+	}
+	if sz := unsafe.Sizeof(ptx.StridedCopySpec{}); sz != 272 {
+		t.Fatalf("sizeof(StridedCopySpec) = %d, want 272", sz)
+	}
 }
 
 func TestMagicDivU32(t *testing.T) {

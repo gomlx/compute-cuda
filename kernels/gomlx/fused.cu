@@ -778,14 +778,19 @@ extern "C" __global__ void fused_bias_act_bf16(uint16_t* out, const uint16_t* bi
     out[idx] = f32_to_bf16(apply_act_f32(v, act));
 }
 
-// Column sum reduction: dBias[n] = sum_{m=0..M-1} dZ[m*N + n], 1 block per column.
+// Block-wide sum reduction over 256 threads. Returns the broadcast total to all threads
+// and synchronizes before returning so callers can safely reuse sdata without WAR races.
 template <typename Acc>
-__device__ __forceinline__ void block_sum_256(Acc* sdata, int tid) {
+__device__ __forceinline__ Acc block_sum_256(Acc* sdata, int tid, Acc val) {
+    sdata[tid] = val;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
         if (tid < s) sdata[tid] += sdata[tid + s];
         __syncthreads();
     }
+    Acc total = sdata[0];
+    __syncthreads();
+    return total;
 }
 
 extern "C" __global__ void fused_sum_rows_f32(const float* dz, float* dbias, uint64_t M, uint64_t N) {
@@ -794,9 +799,8 @@ extern "C" __global__ void fused_sum_rows_f32(const float* dz, float* dbias, uin
     for (uint64_t col = blockIdx.x; col < N; col += gridDim.x) {
         float acc = 0.0f;
         for (uint64_t r = tid; r < M; r += 256) acc += dz[r * N + col];
-        sdata[tid] = acc;
-        block_sum_256(sdata, tid);
-        if (tid == 0) dbias[col] = sdata[0];
+        float total = block_sum_256(sdata, tid, acc);
+        if (tid == 0) dbias[col] = total;
     }
 }
 
@@ -806,9 +810,8 @@ extern "C" __global__ void fused_sum_rows_f64(const double* dz, double* dbias, u
     for (uint64_t col = blockIdx.x; col < N; col += gridDim.x) {
         double acc = 0.0;
         for (uint64_t r = tid; r < M; r += 256) acc += dz[r * N + col];
-        sdata[tid] = acc;
-        block_sum_256(sdata, tid);
-        if (tid == 0) dbias[col] = sdata[0];
+        double total = block_sum_256(sdata, tid, acc);
+        if (tid == 0) dbias[col] = total;
     }
 }
 
@@ -818,9 +821,8 @@ extern "C" __global__ void fused_sum_rows_f16(const uint16_t* dz, uint16_t* dbia
     for (uint64_t col = blockIdx.x; col < N; col += gridDim.x) {
         float acc = 0.0f;
         for (uint64_t r = tid; r < M; r += 256) acc += f16_to_f32(dz[r * N + col]);
-        sdata[tid] = acc;
-        block_sum_256(sdata, tid);
-        if (tid == 0) dbias[col] = f32_to_f16(sdata[0]);
+        float total = block_sum_256(sdata, tid, acc);
+        if (tid == 0) dbias[col] = f32_to_f16(total);
     }
 }
 
@@ -830,9 +832,8 @@ extern "C" __global__ void fused_sum_rows_bf16(const uint16_t* dz, uint16_t* dbi
     for (uint64_t col = blockIdx.x; col < N; col += gridDim.x) {
         float acc = 0.0f;
         for (uint64_t r = tid; r < M; r += 256) acc += bf16_to_f32(dz[r * N + col]);
-        sdata[tid] = acc;
-        block_sum_256(sdata, tid);
-        if (tid == 0) dbias[col] = f32_to_bf16(sdata[0]);
+        float total = block_sum_256(sdata, tid, acc);
+        if (tid == 0) dbias[col] = f32_to_bf16(total);
     }
 }
 
@@ -946,7 +947,8 @@ extern "C" __global__ void fused_qkv_split_bf16(
 // ============================================================================
 
 template <typename Acc>
-__device__ __forceinline__ void block_max_256(Acc* sdata, int tid) {
+__device__ __forceinline__ Acc block_max_256(Acc* sdata, int tid, Acc val) {
+    sdata[tid] = val;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
         if (tid < s) {
@@ -956,6 +958,9 @@ __device__ __forceinline__ void block_max_256(Acc* sdata, int tid) {
         }
         __syncthreads();
     }
+    Acc best = sdata[0];
+    __syncthreads();
+    return best;
 }
 
 template <typename T, typename Acc, bool IsF16, bool IsBF16>
@@ -987,18 +992,15 @@ __device__ void softmax_impl(const T* x, T* out, uint64_t outer, uint64_t axis_d
             Acc v = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + k * inner);
             if (v > local_max || isnan(v)) local_max = v;
         }
-        sdata[tid] = local_max;
-        block_max_256(sdata, tid);
-        Acc row_max = sdata[0];
+        Acc row_max = block_max_256(sdata, tid, local_max);
 
         Acc local_sum = static_cast<Acc>(0);
         for (uint64_t k = tid; k < axis_dim; k += 256) {
             Acc v = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + k * inner);
             local_sum += exp(v - row_max);
         }
-        sdata[tid] = local_sum;
-        block_sum_256(sdata, tid);
-        Acc inv_sum = (sdata[0] > static_cast<Acc>(0)) ? (static_cast<Acc>(1) / sdata[0]) : static_cast<Acc>(0);
+        Acc row_sum = block_sum_256(sdata, tid, local_sum);
+        Acc inv_sum = (row_sum > static_cast<Acc>(0)) ? (static_cast<Acc>(1) / row_sum) : static_cast<Acc>(0);
 
         for (uint64_t k = tid; k < axis_dim; k += 256) {
             Acc v = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + k * inner);
@@ -1048,9 +1050,7 @@ __device__ void layernorm_fwd_impl(
                 if (pre_res) xv += load_norm_val<T, Acc, IsF16, IsBF16>(residual, base + c);
                 sum += xv;
             }
-            sdata[tid] = sum;
-            block_sum_256(sdata, tid);
-            mean = sdata[0] * inv_n;
+            mean = block_sum_256(sdata, tid, sum) * inv_n;
         }
 
         Acc var_sum = static_cast<Acc>(0);
@@ -1060,11 +1060,10 @@ __device__ void layernorm_fwd_impl(
             Acc d = xv - mean;
             var_sum += d * d;
         }
-        sdata[tid] = var_sum;
-        block_sum_256(sdata, tid);
+        Acc total_var = block_sum_256(sdata, tid, var_sum);
         // is_rms: 0 = LayerNorm (mean + var*inv_n), 1 = RMSNorm (sq*inv_n), 2 = L2Norm (sq without inv_n).
         // has_gamma: 0 = none, 1 = per-channel gamma[c] + gamma_offset, 2 = scalar scale gamma_offset.
-        Acc inv_std = rsqrt(((is_rms == 2U) ? sdata[0] : (sdata[0] * inv_n)) + eps_acc);
+        Acc inv_std = rsqrt(((is_rms == 2U) ? total_var : (total_var * inv_n)) + eps_acc);
         if (has_gamma == 2U) inv_std *= g_off;
 
         for (uint64_t c = tid; c < norm_size; c += 256) {
@@ -1302,6 +1301,7 @@ __device__ void layernorm_fwd_block_vec_impl(
             }
             __syncthreads();
             mean = s_warp[0] * inv_n;
+            __syncthreads();
 
             sq_sum = 0.0f;
             for (int r = 0; r < n_reg; ++r) {
@@ -1328,6 +1328,7 @@ __device__ void layernorm_fwd_block_vec_impl(
         }
         __syncthreads();
         float inv_std = s_warp[0];
+        if (row + gridDim.x < outer) __syncthreads();
 
         int r_idx = 0;
         for (uint64_t c = tid; c < n_vecs; c += blockDim.x) {
@@ -1414,9 +1415,7 @@ __device__ void layernorm_vjp_dx_impl(
             for (uint64_t c = tid; c < norm_size; c += 256) {
                 sum += load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c);
             }
-            sdata[tid] = sum;
-            block_sum_256(sdata, tid);
-            mean = sdata[0] * inv_n;
+            mean = block_sum_256(sdata, tid, sum) * inv_n;
         }
 
         Acc var_sum = static_cast<Acc>(0);
@@ -1424,9 +1423,7 @@ __device__ void layernorm_vjp_dx_impl(
             Acc d = load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c) - mean;
             var_sum += d * d;
         }
-        sdata[tid] = var_sum;
-        block_sum_256(sdata, tid);
-        Acc inv_std = rsqrt(sdata[0] * inv_n + eps_acc);
+        Acc inv_std = rsqrt(block_sum_256(sdata, tid, var_sum) * inv_n + eps_acc);
 
         if (tid == 0 && row_mean != nullptr) {
             row_mean[row] = static_cast<double>(mean);
@@ -1444,14 +1441,10 @@ __device__ void layernorm_vjp_dx_impl(
         }
         Acc mean_g = static_cast<Acc>(0);
         if (!is_rms) {
-            sdata[tid] = sum_g;
-            block_sum_256(sdata, tid);
-            mean_g = sdata[0] * inv_n;
+            mean_g = block_sum_256(sdata, tid, sum_g) * inv_n;
         }
 
-        sdata[tid] = sum_gd;
-        block_sum_256(sdata, tid);
-        Acc mean_ghat = (sdata[0] * inv_n) * inv_std;
+        Acc mean_ghat = (block_sum_256(sdata, tid, sum_gd) * inv_n) * inv_std;
 
         for (uint64_t c = tid; c < norm_size; c += 256) {
             Acc x_hat = (load_norm_val<T, Acc, IsF16, IsBF16>(x, base + c) - mean) * inv_std;
@@ -1519,14 +1512,12 @@ __device__ void layernorm_vjp_gb_impl(
             }
         }
         if (has_gamma) {
-            sdata_g[tid] = acc_g;
-            block_sum_256(sdata_g, tid);
-            if (tid == 0) store_norm_val<T, Acc, IsF16, IsBF16>(dGamma, c, sdata_g[0]);
+            Acc total_g = block_sum_256(sdata_g, tid, acc_g);
+            if (tid == 0) store_norm_val<T, Acc, IsF16, IsBF16>(dGamma, c, total_g);
         }
         if (has_beta) {
-            sdata_b[tid] = acc_b;
-            block_sum_256(sdata_b, tid);
-            if (tid == 0) store_norm_val<T, Acc, IsF16, IsBF16>(dBeta, c, sdata_b[0]);
+            Acc total_b = block_sum_256(sdata_b, tid, acc_b);
+            if (tid == 0) store_norm_val<T, Acc, IsF16, IsBF16>(dBeta, c, total_b);
         }
     }
 }
@@ -1632,6 +1623,7 @@ extern "C" __global__ void fused_layernorm_vjp_dx_block_f32(
         __syncthreads();
         float mean = smem0[0];
         float inv_std = smem1[0];
+        __syncthreads();
 
         float sum_dyg = 0.0f;
         float sum_dyg_xhat = 0.0f;
@@ -1670,6 +1662,7 @@ extern "C" __global__ void fused_layernorm_vjp_dx_block_f32(
         __syncthreads();
         float mean_dyg = smem0[0];
         float mean_dyg_xhat = smem1[0];
+        if (row + gridDim.x < outer) __syncthreads();
 
         uint32_t k = 0U;
         for (uint64_t vi = tid; vi < vec_n; vi += 256ULL) {
@@ -2367,9 +2360,9 @@ __device__ void sdpa_impl(
                 __syncthreads();
             }
             Acc tile_max = s_red[0];
+            __syncthreads();
 
             if (tile_max == static_cast<Acc>(-INFINITY)) {
-                __syncthreads();
                 continue;
             }
 

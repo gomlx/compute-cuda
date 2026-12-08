@@ -9,9 +9,9 @@
 #include <math.h>
 #include <stdint.h>
 
-#define MAX_BCAST_RANK 8
+#define MAX_BCAST_RANK 16
 
-// 2-operand broadcast descriptor passed by value (200 bytes, 8-byte aligned).
+// 2-operand broadcast descriptor passed by value (392 bytes, 8-byte aligned).
 struct BroadcastSpec {
     uint64_t dims[MAX_BCAST_RANK];
     uint64_t lhs_strides[MAX_BCAST_RANK];
@@ -20,7 +20,7 @@ struct BroadcastSpec {
     uint32_t _pad;
 };
 
-// 3-operand broadcast descriptor passed by value (264 bytes, 8-byte aligned), used by Where & Clamp.
+// 3-operand broadcast descriptor passed by value (520 bytes, 8-byte aligned), used by Where & Clamp.
 struct TernaryBroadcastSpec {
     uint64_t dims[MAX_BCAST_RANK];
     uint64_t s0[MAX_BCAST_RANK];

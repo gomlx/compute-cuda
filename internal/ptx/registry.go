@@ -95,9 +95,9 @@ var embeddedModules = map[string][]byte{
 
 // MaxBroadcastRank is the maximum tensor rank supported by inline value-passed BroadcastSpec.
 // Must stay synchronized with MAX_BCAST_RANK in kernels/gomlx/*.cu.
-const MaxBroadcastRank = 8
+const MaxBroadcastRank = 16
 
-// BroadcastSpec matches struct BroadcastSpec in kernels/gomlx/bootstrap.cu (200 bytes, 8-byte aligned).
+// BroadcastSpec matches struct BroadcastSpec in kernels/gomlx/bootstrap.cu (392 bytes, 8-byte aligned).
 type BroadcastSpec struct {
 	Dims       [MaxBroadcastRank]uint64
 	LHSStrides [MaxBroadcastRank]uint64
@@ -106,7 +106,8 @@ type BroadcastSpec struct {
 	_          uint32
 }
 
-// BuildBroadcastSpec builds a BroadcastSpec for binary broadcasting between lhs and rhs into out.
+// BuildBroadcastSpec builds a collapsed BroadcastSpec for binary broadcasting between lhs and rhs into out.
+// Drops size-1 axes and merges adjacent contiguous/repeated axes before checking MaxBroadcastRank.
 // Returns needsBcast=false when lhs, rhs, and out have identical dimensions (contiguous fast path).
 func BuildBroadcastSpec(lhs, rhs, out shapes.Shape) (BroadcastSpec, bool, error) {
 	var spec BroadcastSpec
@@ -114,39 +115,61 @@ func BuildBroadcastSpec(lhs, rhs, out shapes.Shape) (BroadcastSpec, bool, error)
 		return spec, false, nil
 	}
 	rank := out.Rank()
-	if rank > MaxBroadcastRank {
-		return spec, false, errors.Errorf("broadcast rank %d exceeds maximum supported rank %d", rank, MaxBroadcastRank)
-	}
-	spec.Rank = uint32(rank)
-	for i := range rank {
-		spec.Dims[i] = uint64(out.Dimensions[i])
+
+	var lhsBuf, rhsBuf [MaxBroadcastRank]uint64
+	var lhsStrides, rhsStrides []uint64
+	if rank <= MaxBroadcastRank {
+		lhsStrides = lhsBuf[:rank]
+		rhsStrides = rhsBuf[:rank]
+	} else {
+		lhsStrides = make([]uint64, rank)
+		rhsStrides = make([]uint64, rank)
 	}
 
-	fillStrides := func(s shapes.Shape, dst *[MaxBroadcastRank]uint64) {
+	fillStrides := func(s shapes.Shape, dst []uint64) {
 		sRank := s.Rank()
 		if sRank == 0 {
 			return // scalar broadcasts with all-zero strides
 		}
-		// Compute contiguous row-major strides for s.
-		var raw [MaxBroadcastRank]uint64
+		offset := rank - sRank
 		stride := uint64(1)
 		for i := sRank - 1; i >= 0; i-- {
-			raw[i] = stride
-			stride *= uint64(s.Dimensions[i])
-		}
-		// Right-align onto out axes; size-1 axes get stride 0.
-		offset := rank - sRank
-		for i := range sRank {
 			if s.Dimensions[i] == 1 {
 				dst[offset+i] = 0
 			} else {
-				dst[offset+i] = raw[i]
+				dst[offset+i] = stride
 			}
+			stride *= uint64(s.Dimensions[i])
 		}
 	}
 
-	fillStrides(lhs, &spec.LHSStrides)
-	fillStrides(rhs, &spec.RHSStrides)
+	fillStrides(lhs, lhsStrides)
+	fillStrides(rhs, rhsStrides)
+
+	// Collapse size-1 axes and merge adjacent axes where prevStride == curDim * curStride for both operands.
+	cRank := 0
+	for i := range rank {
+		dim := uint64(out.Dimensions[i])
+		if dim <= 1 {
+			continue
+		}
+		ls := lhsStrides[i]
+		rs := rhsStrides[i]
+		if cRank > 0 && spec.LHSStrides[cRank-1] == dim*ls && spec.RHSStrides[cRank-1] == dim*rs {
+			spec.Dims[cRank-1] *= dim
+			spec.LHSStrides[cRank-1] = ls
+			spec.RHSStrides[cRank-1] = rs
+		} else {
+			if cRank >= MaxBroadcastRank {
+				return BroadcastSpec{}, false, errors.Errorf("broadcast rank %d (collapsed >%d) exceeds maximum supported rank %d", rank, MaxBroadcastRank, MaxBroadcastRank)
+			}
+			spec.Dims[cRank] = dim
+			spec.LHSStrides[cRank] = ls
+			spec.RHSStrides[cRank] = rs
+			cRank++
+		}
+	}
+	spec.Rank = uint32(cRank)
 	return spec, true, nil
 }
 
