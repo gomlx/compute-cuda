@@ -327,3 +327,118 @@ func TestFusedSoftmaxAndLayerNormDeterminism(t *testing.T) {
 		})
 	}
 }
+
+// TestFusedSiblingDenseInterleavedConstBias verifies that FuseSiblingDense applies all
+// sibling biases even when non-lead constant bias nodes are created after the lead FusedDense
+// node (the standard Q/K/V projection IR order in transformers and VITS).
+func TestFusedSiblingDenseInterleavedConstBias(t *testing.T) {
+	b, err := New("notf32")
+	if err != nil {
+		t.Skipf("CUDA backend unavailable: %v", err)
+	}
+	defer b.Finalize()
+
+	const (
+		M = 4
+		K = 8
+		N = 8
+	)
+	xData := make([]float32, M*K)
+	w0Data := make([]float32, K*N)
+	w1Data := make([]float32, K*N)
+	b0Data := make([]float32, N)
+	b1Data := make([]float32, N)
+	for i := range xData {
+		xData[i] = float32((i%5)-2) * 0.25
+	}
+	for i := range w0Data {
+		w0Data[i] = float32((i%7)-3) * 0.1
+		w1Data[i] = float32(((i*3)%7)-3) * 0.1
+	}
+	for i := range N {
+		b0Data[i] = float32(i+1) * 0.1
+		b1Data[i] = float32(i+1) * 0.75
+	}
+
+	builder := b.Builder("sibling_dense_interleaved_bias")
+	f := builder.Main()
+	x, err := f.Parameter("x", shapes.Make(dtypes.Float32, M, K), nil)
+	if err != nil {
+		t.Fatalf("Parameter x: %+v", err)
+	}
+	// Create w0, b0, y0 FIRST, then w1, b1, y1 AFTER y0 so b1.ID > y0.ID.
+	w0, err := f.Constant(w0Data, K, N)
+	if err != nil {
+		t.Fatalf("Constant w0: %+v", err)
+	}
+	b0, err := f.Constant(b0Data, N)
+	if err != nil {
+		t.Fatalf("Constant b0: %+v", err)
+	}
+	y0, err := f.FusedDense(x, w0, b0, compute.DenseConfig{WeightLayout: compute.DenseLayoutInputOutputs})
+	if err != nil {
+		t.Fatalf("FusedDense y0: %+v", err)
+	}
+	w1, err := f.Constant(w1Data, K, N)
+	if err != nil {
+		t.Fatalf("Constant w1: %+v", err)
+	}
+	b1, err := f.Constant(b1Data, N)
+	if err != nil {
+		t.Fatalf("Constant b1: %+v", err)
+	}
+	y1, err := f.FusedDense(x, w1, b1, compute.DenseConfig{WeightLayout: compute.DenseLayoutInputOutputs})
+	if err != nil {
+		t.Fatalf("FusedDense y1: %+v", err)
+	}
+	if err := f.Return([]compute.Value{y0, y1}, nil); err != nil {
+		t.Fatalf("Return: %+v", err)
+	}
+	exec, err := builder.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %+v", err)
+	}
+	defer exec.Finalize()
+
+	xBuf, err := b.BufferFromFlatData(0, xData, shapes.Make(dtypes.Float32, M, K))
+	if err != nil {
+		t.Fatalf("BufferFromFlatData: %+v", err)
+	}
+	defer xBuf.Finalize()
+
+	outs, err := exec.Execute([]compute.Buffer{xBuf}, []bool{false}, 0)
+	if err != nil {
+		t.Fatalf("Execute: %+v", err)
+	}
+	defer outs[0].Finalize()
+	defer outs[1].Finalize()
+
+	got0 := make([]float32, M*N)
+	got1 := make([]float32, M*N)
+	if err := outs[0].ToFlatData(got0); err != nil {
+		t.Fatalf("ToFlatData y0: %+v", err)
+	}
+	if err := outs[1].ToFlatData(got1); err != nil {
+		t.Fatalf("ToFlatData y1: %+v", err)
+	}
+
+	for m := range M {
+		for n := range N {
+			var want0, want1 float64
+			for k := range K {
+				xv := float64(xData[m*K+k])
+				want0 += xv * float64(w0Data[k*N+n])
+				want1 += xv * float64(w1Data[k*N+n])
+			}
+			want0 += float64(b0Data[n])
+			want1 += float64(b1Data[n])
+			if d := math.Abs(float64(got0[m*N+n]) - want0); d > 1e-5 {
+				t.Fatalf("y0[%d,%d]=%g want=%g (diff=%g)", m, n, got0[m*N+n], want0, d)
+			}
+			if d := math.Abs(float64(got1[m*N+n]) - want1); d > 1e-5 {
+				t.Fatalf("y1[%d,%d]=%g want=%g (diff=%g)", m, n, got1[m*N+n], want1, d)
+			}
+		}
+	}
+}
+

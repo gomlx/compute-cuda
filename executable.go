@@ -1848,7 +1848,11 @@ func (e *Executable) execFuncInContextWithProf(
 				if mdSpec.HasBias {
 					biasBufs = make([]*Buffer, count)
 					for i := range count {
-						biasBufs[i] = nodeBufs[node.inputs[1+count+i].id]
+						bID := node.inputs[1+count+i].id
+						biasBufs[i] = nodeBufs[bID]
+						if biasBufs[i] == nil {
+							biasBufs[i] = cf.constBufs[bID]
+						}
 					}
 				}
 				outBufs := make([]*Buffer, count)
