@@ -1,3 +1,9 @@
+## Next
+
+- 2026-12-08:
+  - **Fix Sibling `FusedDense` Constant-Bias Lookup (`executable.go`, `fused_test.go`):**
+    - Fixed `OpTypeFusedDense` `fusedMultiDense` execution in `executable.go` silently dropping non-lead sibling biases when a sibling's constant bias node had a higher IR node ID than the lead `FusedDense` node (causing `nodeBufs[bID]` to be `nil` at the lead step). Falls back to `cf.constBufs[bID]` so all constant sibling biases (e.g., `k_proj.bias` and `v_proj.bias` in attention blocks with biases such as VITS/MMS-TTS) are properly applied; added `TestFusedSiblingDenseInterleavedConstBias` regression test.
+
 ## v0.1.6 - 2026-12-08
 
 ## Next
