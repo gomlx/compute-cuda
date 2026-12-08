@@ -6,8 +6,8 @@
 #include <cuda_fp16.h>
 #include <stdint.h>
 
-// Maximum rank supported inline via value-passed BroadcastSpec (covers 99.9% of ML tensors).
-#define MAX_BCAST_RANK 8
+// Maximum rank supported inline via value-passed BroadcastSpec.
+#define MAX_BCAST_RANK 16
 
 struct BroadcastSpec {
     uint64_t dims[MAX_BCAST_RANK];

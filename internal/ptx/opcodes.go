@@ -9,7 +9,7 @@ import (
 	"github.com/pkg/errors"
 )
 
-// TernaryBroadcastSpec matches struct TernaryBroadcastSpec in kernels/gomlx/common.cuh (264 bytes).
+// TernaryBroadcastSpec matches struct TernaryBroadcastSpec in kernels/gomlx/common.cuh (520 bytes).
 type TernaryBroadcastSpec struct {
 	Dims [MaxBroadcastRank]uint64
 	S0   [MaxBroadcastRank]uint64
@@ -19,7 +19,8 @@ type TernaryBroadcastSpec struct {
 	_    uint32
 }
 
-// BuildTernaryBroadcastSpec constructs a 3-operand broadcast spec for Where / Clamp.
+// BuildTernaryBroadcastSpec constructs a collapsed 3-operand broadcast spec for Where / Clamp.
+// Drops size-1 axes and merges adjacent contiguous/repeated axes before checking MaxBroadcastRank.
 // Returns needsBcast=false if all three inputs already match out's dimensions.
 func BuildTernaryBroadcastSpec(s0, s1, s2, out shapes.Shape) (TernaryBroadcastSpec, bool, error) {
 	var spec TernaryBroadcastSpec
@@ -27,36 +28,61 @@ func BuildTernaryBroadcastSpec(s0, s1, s2, out shapes.Shape) (TernaryBroadcastSp
 		return spec, false, nil
 	}
 	rank := out.Rank()
-	if rank > MaxBroadcastRank {
-		return spec, false, errors.Errorf("ternary broadcast rank %d exceeds max %d", rank, MaxBroadcastRank)
+
+	var b0, b1, b2 [MaxBroadcastRank]uint64
+	var st0, st1, st2 []uint64
+	if rank <= MaxBroadcastRank {
+		st0, st1, st2 = b0[:rank], b1[:rank], b2[:rank]
+	} else {
+		st0 = make([]uint64, rank)
+		st1 = make([]uint64, rank)
+		st2 = make([]uint64, rank)
 	}
-	spec.Rank = uint32(rank)
-	for i := range rank {
-		spec.Dims[i] = uint64(out.Dimensions[i])
-	}
-	fill := func(s shapes.Shape, dst *[MaxBroadcastRank]uint64) {
+
+	fill := func(s shapes.Shape, dst []uint64) {
 		sRank := s.Rank()
 		if sRank == 0 {
 			return
 		}
-		var raw [MaxBroadcastRank]uint64
+		offset := rank - sRank
 		stride := uint64(1)
 		for i := sRank - 1; i >= 0; i-- {
-			raw[i] = stride
-			stride *= uint64(s.Dimensions[i])
-		}
-		offset := rank - sRank
-		for i := range sRank {
 			if s.Dimensions[i] == 1 {
 				dst[offset+i] = 0
 			} else {
-				dst[offset+i] = raw[i]
+				dst[offset+i] = stride
 			}
+			stride *= uint64(s.Dimensions[i])
 		}
 	}
-	fill(s0, &spec.S0)
-	fill(s1, &spec.S1)
-	fill(s2, &spec.S2)
+	fill(s0, st0)
+	fill(s1, st1)
+	fill(s2, st2)
+
+	cRank := 0
+	for i := range rank {
+		dim := uint64(out.Dimensions[i])
+		if dim <= 1 {
+			continue
+		}
+		v0, v1, v2 := st0[i], st1[i], st2[i]
+		if cRank > 0 && spec.S0[cRank-1] == dim*v0 && spec.S1[cRank-1] == dim*v1 && spec.S2[cRank-1] == dim*v2 {
+			spec.Dims[cRank-1] *= dim
+			spec.S0[cRank-1] = v0
+			spec.S1[cRank-1] = v1
+			spec.S2[cRank-1] = v2
+		} else {
+			if cRank >= MaxBroadcastRank {
+				return TernaryBroadcastSpec{}, false, errors.Errorf("ternary broadcast rank %d (collapsed >%d) exceeds max %d", rank, MaxBroadcastRank, MaxBroadcastRank)
+			}
+			spec.Dims[cRank] = dim
+			spec.S0[cRank] = v0
+			spec.S1[cRank] = v1
+			spec.S2[cRank] = v2
+			cRank++
+		}
+	}
+	spec.Rank = uint32(cRank)
 	return spec, true, nil
 }
 

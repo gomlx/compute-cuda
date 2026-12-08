@@ -1,3 +1,12 @@
+## Next
+
+- 2026-12-08:
+  - **High-Rank Tensor Support (`MaxBroadcastRank` 8 → 16 & Early Axis Collapsing) (`kernels/gomlx/{common.cuh,bootstrap.cu}`, `internal/ptx/{registry,opcodes,shape_specs,ptx_test}.go`, `internal/ptx/gen_*.ptx`, `exec_{shape,dot,fused,reduce,elem_vm}.go`, `internal/passes/passes.go`, `high_rank_test.go`):**
+    - Raised `ptx.MaxBroadcastRank` / `MAX_BCAST_RANK` from `8` to `16` and regenerated embedded PTX kernels, fixing `BroadcastInDim rank 10 exceeds max 8` failures in high-rank ONNX models (e.g., SlimSAM mask generation).
+    - Collapsed size-1 and adjacent contiguous/repeated axes *before* enforcing `MaxBroadcastRank` in `BuildBroadcastSpec`, `BuildTernaryBroadcastSpec`, `buildCollapsedStridedSpec` (`Transpose`, `BroadcastInDim`, `Slice`, `Reverse`, `DotGeneral`/`FusedLayerNorm` transposes), and `buildCollapsedReduceSpec` (`Reduce*`).
+    - Removed unnecessary `MaxBroadcastRank` limits and fixed-array `RowMajorStrides` bounds panics for rank-independent ops (`Concatenate`, `Iota`, `ArgMinMax`, `CumSum`/`CumMax`, and `passes.ContiguousSliceByteOffset`).
+    - Added `TestHighRankOps` covering rank-10 uncollapsible and rank-18/20 collapsible/rank-independent ops (passing under `CGO_ENABLED=0` and `-race`).
+
 ## v0.1.5 - 2026-12-07
 
 ## Next

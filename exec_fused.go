@@ -836,12 +836,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 				return err
 			}
 			if !isTrailing {
-				inStrides := ptx.RowMajorStrides(workOut.shape.Dimensions)
-				var spec ptx.StridedCopySpec
-				spec.Rank = uint32(len(invPerm))
-				for i, axis := range invPerm {
-					spec.Dims[i] = uint64(out.shape.Dimensions[i])
-					spec.Strides[i] = int64(inStrides[axis])
+				spec, err := buildTransposeStridedSpec("FusedLayerNorm transpose", workOut.shape.Dimensions, out.shape.Dimensions, invPerm)
+				if err != nil {
+					return err
 				}
 				return e.launchStridedKernelInContext("strided_copy", workOut, out, uint64(out.shape.Size()), spec, stream)
 			}
@@ -879,12 +876,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	}
 
 	if !isTrailing {
-		inStrides := ptx.RowMajorStrides(workOut.shape.Dimensions)
-		var spec ptx.StridedCopySpec
-		spec.Rank = uint32(len(invPerm))
-		for i, axis := range invPerm {
-			spec.Dims[i] = uint64(out.shape.Dimensions[i])
-			spec.Strides[i] = int64(inStrides[axis])
+		spec, err := buildTransposeStridedSpec("FusedLayerNorm transpose", workOut.shape.Dimensions, out.shape.Dimensions, invPerm)
+		if err != nil {
+			return err
 		}
 		return e.launchStridedKernelInContext("strided_copy", workOut, out, uint64(out.shape.Size()), spec, stream)
 	}
@@ -1310,12 +1304,10 @@ func (e *Executable) execFusedLayerNormVJPInContext(node *irNode, inBufs []*Buff
 			}
 		}
 		if !isTrailing {
-			inStrides := ptx.RowMajorStrides(workDX.shape.Dimensions)
-			var spec ptx.StridedCopySpec
-			spec.Rank = uint32(len(invPerm))
-			for i, axis := range invPerm {
-				spec.Dims[i] = uint64(dxBuf.shape.Dimensions[i])
-				spec.Strides[i] = int64(inStrides[axis])
+			spec, err := buildTransposeStridedSpec("FusedLayerNormVJP transpose", workDX.shape.Dimensions, dxBuf.shape.Dimensions, invPerm)
+			if err != nil {
+				cleanupOuts()
+				return nil, err
 			}
 			if err := e.launchStridedKernelInContext("strided_copy", workDX, dxBuf, uint64(dxBuf.shape.Size()), spec, stream); err != nil {
 				cleanupOuts()
@@ -1417,12 +1409,10 @@ func (e *Executable) execFusedLayerNormVJPInContext(node *irNode, inBufs []*Buff
 	}
 
 	if !isTrailing {
-		inStrides := ptx.RowMajorStrides(workDX.shape.Dimensions)
-		var spec ptx.StridedCopySpec
-		spec.Rank = uint32(len(invPerm))
-		for i, axis := range invPerm {
-			spec.Dims[i] = uint64(dxBuf.shape.Dimensions[i])
-			spec.Strides[i] = int64(inStrides[axis])
+		spec, err := buildTransposeStridedSpec("FusedLayerNormVJP transpose", workDX.shape.Dimensions, dxBuf.shape.Dimensions, invPerm)
+		if err != nil {
+			cleanupOuts()
+			return nil, err
 		}
 		if err := e.launchStridedKernelInContext("strided_copy", workDX, dxBuf, uint64(dxBuf.shape.Size()), spec, stream); err != nil {
 			cleanupOuts()

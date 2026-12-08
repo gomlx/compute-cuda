@@ -239,7 +239,10 @@ func (e *Executable) execFusedElemVMReduceInContext(
 		}
 	}
 
-	redSpec := buildCollapsedReduceSpec(spec.InShape, spec.Axes)
+	redSpec, err := buildCollapsedReduceSpec(spec.InShape, spec.Axes)
+	if err != nil {
+		return err
+	}
 
 	var variant string
 	var gridX, blockX uint32 = 1, ptx.DefaultBlockSize

@@ -383,21 +383,68 @@ func (e *Executable) launchStridedKernelInContext(kernelPrefix string, in, out *
 	return err
 }
 
+// buildCollapsedStridedSpec collapses size-1 axes and merges adjacent contiguous/repeated axes
+// from arbitrary-rank dims/strides into a StridedCopySpec, failing only if the collapsed rank
+// still exceeds ptx.MaxBroadcastRank.
+func buildCollapsedStridedSpec(opName string, dims []int, strides []int64, baseOffset int64) (ptx.StridedCopySpec, error) {
+	var spec ptx.StridedCopySpec
+	spec.BaseOffset = baseOffset
+	cRank := 0
+	for d, dimInt := range dims {
+		dim := uint64(dimInt)
+		if dim <= 1 {
+			continue
+		}
+		stride := strides[d]
+		if cRank > 0 && spec.Strides[cRank-1] == int64(dim)*stride {
+			spec.Dims[cRank-1] *= dim
+			spec.Strides[cRank-1] = stride
+		} else {
+			if cRank >= ptx.MaxBroadcastRank {
+				return ptx.StridedCopySpec{}, errors.Errorf("backend %q: %s collapsed rank exceeds max %d (rank %d)",
+					BackendName, opName, ptx.MaxBroadcastRank, len(dims))
+			}
+			spec.Dims[cRank] = dim
+			spec.Strides[cRank] = stride
+			cRank++
+		}
+	}
+	if cRank == 0 {
+		spec.Rank = 1
+		spec.Dims[0] = 1
+		spec.Strides[0] = 0
+		return spec, nil
+	}
+	spec.Rank = uint32(cRank)
+	return spec, nil
+}
+
+func buildTransposeStridedSpec(opName string, inDims, outDims, perm []int) (ptx.StridedCopySpec, error) {
+	var inStridesBuf [ptx.MaxBroadcastRank]uint64
+	inStrides := ptx.RowMajorStridesSlice(inDims, &inStridesBuf)
+	rank := len(perm)
+	var stridesBuf [ptx.MaxBroadcastRank]int64
+	var strides []int64
+	if rank <= ptx.MaxBroadcastRank {
+		strides = stridesBuf[:rank]
+	} else {
+		strides = make([]int64, rank)
+	}
+	for i, p := range perm {
+		strides[i] = int64(inStrides[p])
+	}
+	return buildCollapsedStridedSpec(opName, outDims, strides, 0)
+}
+
 func (e *Executable) execTransposeInContext(node *irNode, in, out *Buffer, stream driver.Stream) error {
 	rank := out.shape.Rank()
-	if rank > ptx.MaxBroadcastRank {
-		return errors.Errorf("backend %q: Transpose rank %d exceeds max %d", BackendName, rank, ptx.MaxBroadcastRank)
-	}
 	if rank == 0 || out.shape.IsZeroSize() {
 		return e.execCopyBytesInContext(in, out, stream)
 	}
 	perm := node.data.(transposeParams).permutation
-	inStrides := ptx.RowMajorStrides(in.shape.Dimensions)
-	var spec ptx.StridedCopySpec
-	spec.Rank = uint32(rank)
-	for i := range rank {
-		spec.Dims[i] = uint64(out.shape.Dimensions[i])
-		spec.Strides[i] = int64(inStrides[perm[i]])
+	spec, err := buildTransposeStridedSpec("Transpose", in.shape.Dimensions, out.shape.Dimensions, perm)
+	if err != nil {
+		return err
 	}
 	return e.launchStridedKernelInContext("strided_copy", in, out, uint64(out.shape.Size()), spec, stream)
 }
@@ -407,86 +454,101 @@ func (e *Executable) execBroadcastInDimInContext(node *irNode, in, out *Buffer, 
 }
 
 func (e *Executable) execBroadcastWithAxesInContext(in, out *Buffer, axes []int, stream driver.Stream) error {
-	rank := out.shape.Rank()
-	if rank > ptx.MaxBroadcastRank {
-		return errors.Errorf("backend %q: BroadcastInDim rank %d exceeds max %d", BackendName, rank, ptx.MaxBroadcastRank)
-	}
 	if out.shape.IsZeroSize() {
 		return nil
 	}
+	rank := out.shape.Rank()
 	if rank == 0 {
 		return e.execCopyBytesInContext(in, out, stream)
 	}
-	inStrides := ptx.RowMajorStrides(in.shape.Dimensions)
-	var spec ptx.StridedCopySpec
-	spec.Rank = uint32(rank)
-	for i := range rank {
-		spec.Dims[i] = uint64(out.shape.Dimensions[i])
+	var inStridesBuf [ptx.MaxBroadcastRank]uint64
+	inStrides := ptx.RowMajorStridesSlice(in.shape.Dimensions, &inStridesBuf)
+	var stridesBuf [ptx.MaxBroadcastRank]int64
+	var strides []int64
+	if rank <= ptx.MaxBroadcastRank {
+		strides = stridesBuf[:rank]
+	} else {
+		strides = make([]int64, rank)
 	}
 	for i, outAxis := range axes {
 		if in.shape.Dimensions[i] == 1 {
-			spec.Strides[outAxis] = 0
+			strides[outAxis] = 0
 		} else {
-			spec.Strides[outAxis] = int64(inStrides[i])
+			strides[outAxis] = int64(inStrides[i])
 		}
+	}
+	spec, err := buildCollapsedStridedSpec("BroadcastInDim", out.shape.Dimensions, strides, 0)
+	if err != nil {
+		return err
 	}
 	return e.launchStridedKernelInContext("strided_copy", in, out, uint64(out.shape.Size()), spec, stream)
 }
 
 func (e *Executable) execSliceInContext(node *irNode, in, out *Buffer, stream driver.Stream) error {
-	rank := out.shape.Rank()
-	if rank > ptx.MaxBroadcastRank {
-		return errors.Errorf("backend %q: Slice rank %d exceeds max %d", BackendName, rank, ptx.MaxBroadcastRank)
-	}
 	if out.shape.IsZeroSize() {
 		return nil
 	}
+	rank := out.shape.Rank()
 	if rank == 0 {
 		return e.execCopyBytesInContext(in, out, stream)
 	}
 	p := node.data.(sliceParams)
-	inStrides := ptx.RowMajorStrides(in.shape.Dimensions)
-	var spec ptx.StridedCopySpec
-	spec.Rank = uint32(rank)
+	var inStridesBuf [ptx.MaxBroadcastRank]uint64
+	inStrides := ptx.RowMajorStridesSlice(in.shape.Dimensions, &inStridesBuf)
+	var stridesBuf [ptx.MaxBroadcastRank]int64
+	var strides []int64
+	if rank <= ptx.MaxBroadcastRank {
+		strides = stridesBuf[:rank]
+	} else {
+		strides = make([]int64, rank)
+	}
+	var baseOffset int64
 	for i := range rank {
-		spec.Dims[i] = uint64(out.shape.Dimensions[i])
-		spec.Strides[i] = int64(inStrides[i]) * int64(p.Strides[i])
-		spec.BaseOffset += int64(p.Starts[i]) * int64(inStrides[i])
+		strides[i] = int64(inStrides[i]) * int64(p.Strides[i])
+		baseOffset += int64(p.Starts[i]) * int64(inStrides[i])
+	}
+	spec, err := buildCollapsedStridedSpec("Slice", out.shape.Dimensions, strides, baseOffset)
+	if err != nil {
+		return err
 	}
 	return e.launchStridedKernelInContext("strided_copy", in, out, uint64(out.shape.Size()), spec, stream)
 }
 
 func (e *Executable) execReverseInContext(node *irNode, in, out *Buffer, stream driver.Stream) error {
 	rank := out.shape.Rank()
-	if rank > ptx.MaxBroadcastRank {
-		return errors.Errorf("backend %q: Reverse rank %d exceeds max %d", BackendName, rank, ptx.MaxBroadcastRank)
-	}
 	axes := node.data.(reverseParams).axes
 	if len(axes) == 0 || out.shape.IsZeroSize() || rank == 0 {
 		return e.execCopyBytesInContext(in, out, stream)
 	}
-	inStrides := ptx.RowMajorStrides(in.shape.Dimensions)
-	var spec ptx.StridedCopySpec
-	spec.Rank = uint32(rank)
-	for i := range rank {
-		spec.Dims[i] = uint64(out.shape.Dimensions[i])
-		spec.Strides[i] = int64(inStrides[i])
+	var inStridesBuf [ptx.MaxBroadcastRank]uint64
+	inStrides := ptx.RowMajorStridesSlice(in.shape.Dimensions, &inStridesBuf)
+	var stridesBuf [ptx.MaxBroadcastRank]int64
+	var strides []int64
+	if rank <= ptx.MaxBroadcastRank {
+		strides = stridesBuf[:rank]
+	} else {
+		strides = make([]int64, rank)
 	}
+	for i := range rank {
+		strides[i] = int64(inStrides[i])
+	}
+	var baseOffset int64
 	for _, a := range axes {
-		spec.BaseOffset += int64(out.shape.Dimensions[a]-1) * int64(inStrides[a])
-		spec.Strides[a] = -int64(inStrides[a])
+		baseOffset += int64(out.shape.Dimensions[a]-1) * int64(inStrides[a])
+		strides[a] = -int64(inStrides[a])
+	}
+	spec, err := buildCollapsedStridedSpec("Reverse", out.shape.Dimensions, strides, baseOffset)
+	if err != nil {
+		return err
 	}
 	return e.launchStridedKernelInContext("strided_copy", in, out, uint64(out.shape.Size()), spec, stream)
 }
 
 func (e *Executable) execConcatenateInContext(node *irNode, inBufs []*Buffer, out *Buffer, stream driver.Stream) error {
-	rank := out.shape.Rank()
-	if rank > ptx.MaxBroadcastRank {
-		return errors.Errorf("backend %q: Concatenate rank %d exceeds max %d", BackendName, rank, ptx.MaxBroadcastRank)
-	}
 	if out.shape.IsZeroSize() {
 		return nil
 	}
+	rank := out.shape.Rank()
 	axis := node.data.(concatParams).axis
 	dims := out.shape.Dimensions
 	outer := uint64(1)
@@ -779,9 +841,8 @@ func (e *Executable) execIotaAxisInContext(axis int, out *Buffer, stream driver.
 	if !ok {
 		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: Iota unsupported dtype %s", BackendName, out.shape.DType)
 	}
-	strides := ptx.RowMajorStrides(out.shape.Dimensions)
 	axisDim := uint64(out.shape.Dimensions[axis])
-	innerStride := strides[axis]
+	innerStride := ptx.InnerStride(out.shape.Dimensions, axis)
 
 	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, "iota_"+suffix)
 	if err != nil {

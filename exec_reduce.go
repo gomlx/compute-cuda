@@ -26,8 +26,10 @@ func reduceOpCode(op compute.OpType) (uint32, bool) {
 
 // buildCollapsedReduceSpec builds a collapsed ptx.ReduceSpec (skipping size-1 axes and merging
 // adjacent contiguous kept/reduced axes so OutRank/RedRank collapse to 1 whenever possible).
-func buildCollapsedReduceSpec(inShape shapes.Shape, axes []int) ptx.ReduceSpec {
-	inStrides := ptx.RowMajorStrides(inShape.Dimensions)
+// Supports arbitrary input ranks as long as the collapsed kept/reduced ranks fit in ptx.MaxBroadcastRank.
+func buildCollapsedReduceSpec(inShape shapes.Shape, axes []int) (ptx.ReduceSpec, error) {
+	var inStridesBuf [ptx.MaxBroadcastRank]uint64
+	inStrides := ptx.RowMajorStridesSlice(inShape.Dimensions, &inStridesBuf)
 	var spec ptx.ReduceSpec
 	spec.RedSize = 1
 	outPos := 0
@@ -44,6 +46,10 @@ func buildCollapsedReduceSpec(inShape shapes.Shape, axes []int) ptx.ReduceSpec {
 				spec.RedDims[redPos-1] *= dim
 				spec.RedInStrides[redPos-1] = st
 			} else {
+				if redPos >= ptx.MaxBroadcastRank {
+					return ptx.ReduceSpec{}, errors.Errorf("backend %q: Reduce collapsed reduced rank exceeds max %d (input rank %d)",
+						BackendName, ptx.MaxBroadcastRank, inShape.Rank())
+				}
 				spec.RedDims[redPos] = dim
 				spec.RedInStrides[redPos] = st
 				redPos++
@@ -57,6 +63,10 @@ func buildCollapsedReduceSpec(inShape shapes.Shape, axes []int) ptx.ReduceSpec {
 				spec.OutDims[outPos-1] *= dim
 				spec.OutInStrides[outPos-1] = st
 			} else {
+				if outPos >= ptx.MaxBroadcastRank {
+					return ptx.ReduceSpec{}, errors.Errorf("backend %q: Reduce collapsed output rank exceeds max %d (input rank %d)",
+						BackendName, ptx.MaxBroadcastRank, inShape.Rank())
+				}
 				spec.OutDims[outPos] = dim
 				spec.OutInStrides[outPos] = st
 				outPos++
@@ -65,7 +75,7 @@ func buildCollapsedReduceSpec(inShape shapes.Shape, axes []int) ptx.ReduceSpec {
 	}
 	spec.OutRank = uint32(outPos)
 	spec.RedRank = uint32(redPos)
-	return spec
+	return spec, nil
 }
 
 func (e *Executable) execReduceInContext(node *irNode, in, out *Buffer, stream driver.Stream) error {
@@ -75,9 +85,6 @@ func (e *Executable) execReduceInContext(node *irNode, in, out *Buffer, stream d
 	}
 	if in.shape.IsScalar() {
 		return e.execCopyBytesInContext(in, out, stream)
-	}
-	if in.shape.Rank() > ptx.MaxBroadcastRank {
-		return errors.Errorf("backend %q: %s rank %d exceeds max %d", BackendName, node.opType, in.shape.Rank(), ptx.MaxBroadcastRank)
 	}
 	opCode, ok := reduceOpCode(node.opType)
 	if !ok {
@@ -172,7 +179,10 @@ func (e *Executable) execReduceInContext(node *irNode, in, out *Buffer, stream d
 		}
 	}
 
-	spec := buildCollapsedReduceSpec(in.shape, axes)
+	spec, err := buildCollapsedReduceSpec(in.shape, axes)
+	if err != nil {
+		return err
+	}
 
 	isTrailingContig := spec.RedRank == 1 && spec.RedInStrides[0] == 1
 	dt := out.shape.DType
@@ -217,8 +227,7 @@ func (e *Executable) execArgMinMaxInContext(node *irNode, in, out *Buffer, strea
 	if axisDim == 0 {
 		return nil
 	}
-	inStrides := ptx.RowMajorStrides(in.shape.Dimensions)
-	innerStride := inStrides[p.axis]
+	innerStride := ptx.InnerStride(in.shape.Dimensions, p.axis)
 
 	suffix, ok := ptx.DTypeSuffix(in.shape.DType)
 	if !ok {
@@ -344,8 +353,7 @@ func (e *Executable) execScanInContext(node *irNode, in, out *Buffer, stream dri
 		return nil
 	}
 	numSlices := total / axisDim
-	inStrides := ptx.RowMajorStrides(in.shape.Dimensions)
-	innerStride := inStrides[p.axis]
+	innerStride := ptx.InnerStride(in.shape.Dimensions, p.axis)
 
 	suffix, ok := ptx.DTypeSuffix(in.shape.DType)
 	if !ok {

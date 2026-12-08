@@ -98926,7 +98926,7 @@ $L__BB121_103:
 	.param .u64 fused_rope_f32_param_1,
 	.param .u64 fused_rope_f32_param_2,
 	.param .u64 fused_rope_f32_param_3,
-	.param .align 8 .b8 fused_rope_f32_param_4[176]
+	.param .align 8 .b8 fused_rope_f32_param_4[304]
 )
 {
 	.reg .pred 	%p<59>;
@@ -98942,11 +98942,11 @@ $L__BB121_103:
 	mov.b64 	%rd215, fused_rope_f32_param_4;
 	cvta.to.global.u64 	%rd2, %rd214;
 	cvta.to.global.u64 	%rd3, %rd213;
-	ld.param.u64 	%rd4, [fused_rope_f32_param_4+144];
-	ld.param.u64 	%rd5, [fused_rope_f32_param_4+152];
-	ld.param.u64 	%rd6, [fused_rope_f32_param_4+136];
+	ld.param.u64 	%rd4, [fused_rope_f32_param_4+272];
+	ld.param.u64 	%rd5, [fused_rope_f32_param_4+280];
+	ld.param.u64 	%rd6, [fused_rope_f32_param_4+264];
 	sub.s64 	%rd7, %rd6, %rd5;
-	ld.param.u64 	%rd216, [fused_rope_f32_param_4+128];
+	ld.param.u64 	%rd216, [fused_rope_f32_param_4+256];
 	mul.lo.s64 	%rd8, %rd216, %rd7;
 	mov.u32 	%r47, %ctaid.x;
 	mov.u32 	%r48, %ntid.x;
@@ -98962,11 +98962,11 @@ $L__BB121_103:
 	setp.eq.s64 	%p2, %rd3, %rd2;
 	cvta.to.global.u64 	%rd11, %rd211;
 	cvta.to.global.u64 	%rd12, %rd212;
-	ld.param.v2.u32 	{%r51, %r52}, [%rd215+160];
+	ld.param.v2.u32 	{%r51, %r52}, [%rd215+288];
 	ld.param.u64 	%rd13, [%rd215];
 	cvt.u32.u64 	%r4, %rd13;
-	ld.param.u64 	%rd14, [%rd215+64];
-	ld.param.u32 	%r5, [%rd215+160];
+	ld.param.u64 	%rd14, [%rd215+128];
+	ld.param.u32 	%r5, [%rd215+288];
 	not.b32 	%r53, %r5;
 	max.s32 	%r54, %r53, -3;
 	add.s32 	%r55, %r5, %r54;
@@ -98997,7 +98997,7 @@ $L__BB122_4:
 	cvt.u64.u32 	%rd21, %r61;
 
 $L__BB122_5:
-	ld.param.u64 	%rd416, [fused_rope_f32_param_4+136];
+	ld.param.u64 	%rd416, [fused_rope_f32_param_4+264];
 	mul.lo.s64 	%rd22, %rd422, %rd416;
 	setp.lt.u64 	%p4, %rd21, %rd4;
 	@%p4 bra 	$L__BB122_55;
@@ -99050,7 +99050,7 @@ $L__BB122_45:
 	mul.lo.s32 	%r103, %r102, %r101;
 	sub.s32 	%r104, %r205, %r103;
 	cvt.u64.u32 	%rd278, %r104;
-	ld.param.u64 	%rd279, [%rd277+56];
+	ld.param.u64 	%rd279, [%rd277+120];
 	mul.lo.s64 	%rd280, %rd279, %rd278;
 	add.s64 	%rd281, %rd280, %rd445;
 	ld.param.u32 	%r105, [%rd277+-16];
@@ -99058,7 +99058,7 @@ $L__BB122_45:
 	mul.lo.s32 	%r107, %r106, %r105;
 	sub.s32 	%r108, %r102, %r107;
 	cvt.u64.u32 	%rd282, %r108;
-	ld.param.u64 	%rd283, [%rd277+48];
+	ld.param.u64 	%rd283, [%rd277+112];
 	mul.lo.s64 	%rd284, %rd283, %rd282;
 	add.s64 	%rd285, %rd284, %rd281;
 	ld.param.u32 	%r109, [%rd277+-24];
@@ -99066,7 +99066,7 @@ $L__BB122_45:
 	mul.lo.s32 	%r111, %r110, %r109;
 	sub.s32 	%r112, %r106, %r111;
 	cvt.u64.u32 	%rd286, %r112;
-	ld.param.u64 	%rd287, [%rd277+40];
+	ld.param.u64 	%rd287, [%rd277+104];
 	mul.lo.s64 	%rd288, %rd287, %rd286;
 	add.s64 	%rd289, %rd288, %rd285;
 	add.s32 	%r203, %r203, -4;
@@ -99075,7 +99075,7 @@ $L__BB122_45:
 	mul.lo.s32 	%r114, %r205, %r113;
 	sub.s32 	%r115, %r110, %r114;
 	cvt.u64.u32 	%rd290, %r115;
-	ld.param.u64 	%rd291, [%rd277+32];
+	ld.param.u64 	%rd291, [%rd277+96];
 	mul.lo.s64 	%rd292, %rd291, %rd290;
 	add.s64 	%rd445, %rd292, %rd289;
 	add.s32 	%r201, %r201, -4;
@@ -99094,7 +99094,7 @@ $L__BB122_46:
 	mul.lo.s32 	%r117, %r24, %r116;
 	sub.s32 	%r118, %r205, %r117;
 	cvt.u64.u32 	%rd294, %r118;
-	ld.param.u64 	%rd295, [%rd98+56];
+	ld.param.u64 	%rd295, [%rd98+120];
 	mul.lo.s64 	%rd296, %rd295, %rd294;
 	add.s64 	%rd445, %rd296, %rd445;
 	mov.u32 	%r205, %r24;
@@ -99106,7 +99106,7 @@ $L__BB122_46:
 	mul.lo.s32 	%r120, %r205, %r119;
 	sub.s32 	%r121, %r24, %r120;
 	cvt.u64.u32 	%rd297, %r121;
-	ld.param.u64 	%rd298, [%rd98+48];
+	ld.param.u64 	%rd298, [%rd98+112];
 	mul.lo.s64 	%rd299, %rd298, %rd297;
 	add.s64 	%rd445, %rd299, %rd445;
 	@%p27 bra 	$L__BB122_50;
@@ -99116,7 +99116,7 @@ $L__BB122_46:
 	mul.lo.s32 	%r123, %r26, %r122;
 	sub.s32 	%r124, %r205, %r123;
 	cvt.u64.u32 	%rd300, %r124;
-	ld.param.u64 	%rd301, [%rd98+40];
+	ld.param.u64 	%rd301, [%rd98+104];
 	mul.lo.s64 	%rd302, %rd301, %rd300;
 	add.s64 	%rd445, %rd302, %rd445;
 	mov.u32 	%r205, %r26;
@@ -99173,7 +99173,7 @@ $L__BB122_14:
 	cvt.u64.u32 	%rd424, %r66;
 
 $L__BB122_15:
-	ld.param.u64 	%rd236, [%rd26+56];
+	ld.param.u64 	%rd236, [%rd26+120];
 	mul.lo.s64 	%rd237, %rd236, %rd424;
 	add.s64 	%rd34, %rd237, %rd440;
 	ld.param.u64 	%rd35, [%rd26+-16];
@@ -99197,7 +99197,7 @@ $L__BB122_17:
 	cvt.u64.u32 	%rd426, %r71;
 
 $L__BB122_18:
-	ld.param.u64 	%rd241, [%rd26+48];
+	ld.param.u64 	%rd241, [%rd26+112];
 	mul.lo.s64 	%rd242, %rd241, %rd426;
 	add.s64 	%rd42, %rd242, %rd34;
 	ld.param.u64 	%rd43, [%rd26+-24];
@@ -99221,7 +99221,7 @@ $L__BB122_20:
 	cvt.u64.u32 	%rd428, %r76;
 
 $L__BB122_21:
-	ld.param.u64 	%rd246, [%rd26+40];
+	ld.param.u64 	%rd246, [%rd26+104];
 	mul.lo.s64 	%rd247, %rd246, %rd428;
 	add.s64 	%rd50, %rd247, %rd42;
 	add.s32 	%r197, %r197, -4;
@@ -99246,7 +99246,7 @@ $L__BB122_23:
 	cvt.u64.u32 	%rd430, %r81;
 
 $L__BB122_24:
-	ld.param.u64 	%rd251, [%rd26+32];
+	ld.param.u64 	%rd251, [%rd26+96];
 	mul.lo.s64 	%rd252, %rd251, %rd430;
 	add.s64 	%rd440, %rd252, %rd50;
 	add.s32 	%r198, %r198, -4;
@@ -99281,7 +99281,7 @@ $L__BB122_28:
 	cvt.u64.u32 	%rd434, %r86;
 
 $L__BB122_29:
-	ld.param.u64 	%rd257, [%rd63+56];
+	ld.param.u64 	%rd257, [%rd63+120];
 	mul.lo.s64 	%rd258, %rd257, %rd434;
 	add.s64 	%rd440, %rd258, %rd440;
 	setp.eq.s32 	%p17, %r7, 1;
@@ -99309,7 +99309,7 @@ $L__BB122_32:
 	cvt.u64.u32 	%rd436, %r91;
 
 $L__BB122_33:
-	ld.param.u64 	%rd262, [%rd63+48];
+	ld.param.u64 	%rd262, [%rd63+112];
 	mul.lo.s64 	%rd263, %rd262, %rd436;
 	add.s64 	%rd440, %rd263, %rd440;
 	setp.eq.s32 	%p19, %r7, 2;
@@ -99337,7 +99337,7 @@ $L__BB122_36:
 	cvt.u64.u32 	%rd438, %r96;
 
 $L__BB122_37:
-	ld.param.u64 	%rd267, [%rd63+40];
+	ld.param.u64 	%rd267, [%rd63+104];
 	mul.lo.s64 	%rd268, %rd267, %rd438;
 	add.s64 	%rd440, %rd268, %rd440;
 
@@ -99376,7 +99376,7 @@ $L__BB122_53:
 	add.s64 	%rd448, %rd447, %rd5;
 
 $L__BB122_54:
-	ld.param.u32 	%r195, [%rd215+168];
+	ld.param.u32 	%r195, [%rd215+296];
 	sub.s64 	%rd413, %rd21, %rd4;
 	add.s64 	%rd307, %rd105, %rd413;
 	shl.b64 	%rd308, %rd307, 2;
@@ -99430,7 +99430,7 @@ $L__BB122_59:
 	cvt.u64.u32 	%rd451, %r130;
 
 $L__BB122_60:
-	ld.param.u64 	%rd417, [fused_rope_f32_param_4+136];
+	ld.param.u64 	%rd417, [fused_rope_f32_param_4+264];
 	mul.lo.s64 	%rd120, %rd453, %rd417;
 	setp.lt.u64 	%p32, %rd451, %rd4;
 	@%p32 bra 	$L__BB122_109;
@@ -99470,7 +99470,7 @@ $L__BB122_99:
 	mul.lo.s32 	%r172, %r171, %r170;
 	sub.s32 	%r173, %r214, %r172;
 	cvt.u64.u32 	%rd375, %r173;
-	ld.param.u64 	%rd376, [%rd374+56];
+	ld.param.u64 	%rd376, [%rd374+120];
 	mul.lo.s64 	%rd377, %rd376, %rd375;
 	add.s64 	%rd378, %rd377, %rd476;
 	ld.param.u32 	%r174, [%rd374+-16];
@@ -99478,7 +99478,7 @@ $L__BB122_99:
 	mul.lo.s32 	%r176, %r175, %r174;
 	sub.s32 	%r177, %r171, %r176;
 	cvt.u64.u32 	%rd379, %r177;
-	ld.param.u64 	%rd380, [%rd374+48];
+	ld.param.u64 	%rd380, [%rd374+112];
 	mul.lo.s64 	%rd381, %rd380, %rd379;
 	add.s64 	%rd382, %rd381, %rd378;
 	ld.param.u32 	%r178, [%rd374+-24];
@@ -99486,7 +99486,7 @@ $L__BB122_99:
 	mul.lo.s32 	%r180, %r179, %r178;
 	sub.s32 	%r181, %r175, %r180;
 	cvt.u64.u32 	%rd383, %r181;
-	ld.param.u64 	%rd384, [%rd374+40];
+	ld.param.u64 	%rd384, [%rd374+104];
 	mul.lo.s64 	%rd385, %rd384, %rd383;
 	add.s64 	%rd386, %rd385, %rd382;
 	add.s32 	%r212, %r212, -4;
@@ -99495,7 +99495,7 @@ $L__BB122_99:
 	mul.lo.s32 	%r183, %r214, %r182;
 	sub.s32 	%r184, %r179, %r183;
 	cvt.u64.u32 	%rd387, %r184;
-	ld.param.u64 	%rd388, [%rd374+32];
+	ld.param.u64 	%rd388, [%rd374+96];
 	mul.lo.s64 	%rd389, %rd388, %rd387;
 	add.s64 	%rd476, %rd389, %rd386;
 	add.s32 	%r210, %r210, -4;
@@ -99514,7 +99514,7 @@ $L__BB122_100:
 	mul.lo.s32 	%r186, %r43, %r185;
 	sub.s32 	%r187, %r214, %r186;
 	cvt.u64.u32 	%rd391, %r187;
-	ld.param.u64 	%rd392, [%rd196+56];
+	ld.param.u64 	%rd392, [%rd196+120];
 	mul.lo.s64 	%rd393, %rd392, %rd391;
 	add.s64 	%rd476, %rd393, %rd476;
 	mov.u32 	%r214, %r43;
@@ -99526,7 +99526,7 @@ $L__BB122_100:
 	mul.lo.s32 	%r189, %r214, %r188;
 	sub.s32 	%r190, %r43, %r189;
 	cvt.u64.u32 	%rd394, %r190;
-	ld.param.u64 	%rd395, [%rd196+48];
+	ld.param.u64 	%rd395, [%rd196+112];
 	mul.lo.s64 	%rd396, %rd395, %rd394;
 	add.s64 	%rd476, %rd396, %rd476;
 	@%p55 bra 	$L__BB122_104;
@@ -99536,7 +99536,7 @@ $L__BB122_100:
 	mul.lo.s32 	%r192, %r45, %r191;
 	sub.s32 	%r193, %r214, %r192;
 	cvt.u64.u32 	%rd397, %r193;
-	ld.param.u64 	%rd398, [%rd196+40];
+	ld.param.u64 	%rd398, [%rd196+104];
 	mul.lo.s64 	%rd399, %rd398, %rd397;
 	add.s64 	%rd476, %rd399, %rd476;
 	mov.u32 	%r214, %r45;
@@ -99583,7 +99583,7 @@ $L__BB122_68:
 	cvt.u64.u32 	%rd455, %r135;
 
 $L__BB122_69:
-	ld.param.u64 	%rd333, [%rd124+56];
+	ld.param.u64 	%rd333, [%rd124+120];
 	mul.lo.s64 	%rd334, %rd333, %rd455;
 	add.s64 	%rd132, %rd334, %rd471;
 	ld.param.u64 	%rd133, [%rd124+-16];
@@ -99607,7 +99607,7 @@ $L__BB122_71:
 	cvt.u64.u32 	%rd457, %r140;
 
 $L__BB122_72:
-	ld.param.u64 	%rd338, [%rd124+48];
+	ld.param.u64 	%rd338, [%rd124+112];
 	mul.lo.s64 	%rd339, %rd338, %rd457;
 	add.s64 	%rd140, %rd339, %rd132;
 	ld.param.u64 	%rd141, [%rd124+-24];
@@ -99631,7 +99631,7 @@ $L__BB122_74:
 	cvt.u64.u32 	%rd459, %r145;
 
 $L__BB122_75:
-	ld.param.u64 	%rd343, [%rd124+40];
+	ld.param.u64 	%rd343, [%rd124+104];
 	mul.lo.s64 	%rd344, %rd343, %rd459;
 	add.s64 	%rd148, %rd344, %rd140;
 	add.s32 	%r206, %r206, -4;
@@ -99656,7 +99656,7 @@ $L__BB122_77:
 	cvt.u64.u32 	%rd461, %r150;
 
 $L__BB122_78:
-	ld.param.u64 	%rd348, [%rd124+32];
+	ld.param.u64 	%rd348, [%rd124+96];
 	mul.lo.s64 	%rd349, %rd348, %rd461;
 	add.s64 	%rd471, %rd349, %rd148;
 	add.s32 	%r207, %r207, -4;
@@ -99691,7 +99691,7 @@ $L__BB122_82:
 	cvt.u64.u32 	%rd465, %r155;
 
 $L__BB122_83:
-	ld.param.u64 	%rd354, [%rd161+56];
+	ld.param.u64 	%rd354, [%rd161+120];
 	mul.lo.s64 	%rd355, %rd354, %rd465;
 	add.s64 	%rd471, %rd355, %rd471;
 	setp.eq.s32 	%p45, %r7, 1;
@@ -99719,7 +99719,7 @@ $L__BB122_86:
 	cvt.u64.u32 	%rd467, %r160;
 
 $L__BB122_87:
-	ld.param.u64 	%rd359, [%rd161+48];
+	ld.param.u64 	%rd359, [%rd161+112];
 	mul.lo.s64 	%rd360, %rd359, %rd467;
 	add.s64 	%rd471, %rd360, %rd471;
 	setp.eq.s32 	%p47, %r7, 2;
@@ -99747,7 +99747,7 @@ $L__BB122_90:
 	cvt.u64.u32 	%rd469, %r165;
 
 $L__BB122_91:
-	ld.param.u64 	%rd364, [%rd161+40];
+	ld.param.u64 	%rd364, [%rd161+104];
 	mul.lo.s64 	%rd365, %rd364, %rd469;
 	add.s64 	%rd471, %rd365, %rd471;
 
@@ -99786,7 +99786,7 @@ $L__BB122_107:
 	add.s64 	%rd479, %rd478, %rd5;
 
 $L__BB122_108:
-	ld.param.u32 	%r196, [%rd215+168];
+	ld.param.u32 	%r196, [%rd215+296];
 	sub.s64 	%rd415, %rd451, %rd4;
 	add.s64 	%rd404, %rd203, %rd415;
 	shl.b64 	%rd405, %rd404, 2;
@@ -99826,7 +99826,7 @@ $L__BB122_110:
 	.param .u64 fused_rope_f64_param_1,
 	.param .u64 fused_rope_f64_param_2,
 	.param .u64 fused_rope_f64_param_3,
-	.param .align 8 .b8 fused_rope_f64_param_4[176]
+	.param .align 8 .b8 fused_rope_f64_param_4[304]
 )
 {
 	.reg .pred 	%p<59>;
@@ -99842,11 +99842,11 @@ $L__BB122_110:
 	mov.b64 	%rd215, fused_rope_f64_param_4;
 	cvta.to.global.u64 	%rd2, %rd214;
 	cvta.to.global.u64 	%rd3, %rd213;
-	ld.param.u64 	%rd4, [fused_rope_f64_param_4+144];
-	ld.param.u64 	%rd5, [fused_rope_f64_param_4+152];
-	ld.param.u64 	%rd6, [fused_rope_f64_param_4+136];
+	ld.param.u64 	%rd4, [fused_rope_f64_param_4+272];
+	ld.param.u64 	%rd5, [fused_rope_f64_param_4+280];
+	ld.param.u64 	%rd6, [fused_rope_f64_param_4+264];
 	sub.s64 	%rd7, %rd6, %rd5;
-	ld.param.u64 	%rd216, [fused_rope_f64_param_4+128];
+	ld.param.u64 	%rd216, [fused_rope_f64_param_4+256];
 	mul.lo.s64 	%rd8, %rd216, %rd7;
 	mov.u32 	%r47, %ctaid.x;
 	mov.u32 	%r48, %ntid.x;
@@ -99862,11 +99862,11 @@ $L__BB122_110:
 	setp.eq.s64 	%p2, %rd3, %rd2;
 	cvta.to.global.u64 	%rd11, %rd211;
 	cvta.to.global.u64 	%rd12, %rd212;
-	ld.param.v2.u32 	{%r51, %r52}, [%rd215+160];
+	ld.param.v2.u32 	{%r51, %r52}, [%rd215+288];
 	ld.param.u64 	%rd13, [%rd215];
 	cvt.u32.u64 	%r4, %rd13;
-	ld.param.u64 	%rd14, [%rd215+64];
-	ld.param.u32 	%r5, [%rd215+160];
+	ld.param.u64 	%rd14, [%rd215+128];
+	ld.param.u32 	%r5, [%rd215+288];
 	not.b32 	%r53, %r5;
 	max.s32 	%r54, %r53, -3;
 	add.s32 	%r55, %r5, %r54;
@@ -99897,7 +99897,7 @@ $L__BB123_4:
 	cvt.u64.u32 	%rd21, %r61;
 
 $L__BB123_5:
-	ld.param.u64 	%rd416, [fused_rope_f64_param_4+136];
+	ld.param.u64 	%rd416, [fused_rope_f64_param_4+264];
 	mul.lo.s64 	%rd22, %rd422, %rd416;
 	setp.lt.u64 	%p4, %rd21, %rd4;
 	@%p4 bra 	$L__BB123_55;
@@ -99950,7 +99950,7 @@ $L__BB123_45:
 	mul.lo.s32 	%r103, %r102, %r101;
 	sub.s32 	%r104, %r205, %r103;
 	cvt.u64.u32 	%rd278, %r104;
-	ld.param.u64 	%rd279, [%rd277+56];
+	ld.param.u64 	%rd279, [%rd277+120];
 	mul.lo.s64 	%rd280, %rd279, %rd278;
 	add.s64 	%rd281, %rd280, %rd445;
 	ld.param.u32 	%r105, [%rd277+-16];
@@ -99958,7 +99958,7 @@ $L__BB123_45:
 	mul.lo.s32 	%r107, %r106, %r105;
 	sub.s32 	%r108, %r102, %r107;
 	cvt.u64.u32 	%rd282, %r108;
-	ld.param.u64 	%rd283, [%rd277+48];
+	ld.param.u64 	%rd283, [%rd277+112];
 	mul.lo.s64 	%rd284, %rd283, %rd282;
 	add.s64 	%rd285, %rd284, %rd281;
 	ld.param.u32 	%r109, [%rd277+-24];
@@ -99966,7 +99966,7 @@ $L__BB123_45:
 	mul.lo.s32 	%r111, %r110, %r109;
 	sub.s32 	%r112, %r106, %r111;
 	cvt.u64.u32 	%rd286, %r112;
-	ld.param.u64 	%rd287, [%rd277+40];
+	ld.param.u64 	%rd287, [%rd277+104];
 	mul.lo.s64 	%rd288, %rd287, %rd286;
 	add.s64 	%rd289, %rd288, %rd285;
 	add.s32 	%r203, %r203, -4;
@@ -99975,7 +99975,7 @@ $L__BB123_45:
 	mul.lo.s32 	%r114, %r205, %r113;
 	sub.s32 	%r115, %r110, %r114;
 	cvt.u64.u32 	%rd290, %r115;
-	ld.param.u64 	%rd291, [%rd277+32];
+	ld.param.u64 	%rd291, [%rd277+96];
 	mul.lo.s64 	%rd292, %rd291, %rd290;
 	add.s64 	%rd445, %rd292, %rd289;
 	add.s32 	%r201, %r201, -4;
@@ -99994,7 +99994,7 @@ $L__BB123_46:
 	mul.lo.s32 	%r117, %r24, %r116;
 	sub.s32 	%r118, %r205, %r117;
 	cvt.u64.u32 	%rd294, %r118;
-	ld.param.u64 	%rd295, [%rd98+56];
+	ld.param.u64 	%rd295, [%rd98+120];
 	mul.lo.s64 	%rd296, %rd295, %rd294;
 	add.s64 	%rd445, %rd296, %rd445;
 	mov.u32 	%r205, %r24;
@@ -100006,7 +100006,7 @@ $L__BB123_46:
 	mul.lo.s32 	%r120, %r205, %r119;
 	sub.s32 	%r121, %r24, %r120;
 	cvt.u64.u32 	%rd297, %r121;
-	ld.param.u64 	%rd298, [%rd98+48];
+	ld.param.u64 	%rd298, [%rd98+112];
 	mul.lo.s64 	%rd299, %rd298, %rd297;
 	add.s64 	%rd445, %rd299, %rd445;
 	@%p27 bra 	$L__BB123_50;
@@ -100016,7 +100016,7 @@ $L__BB123_46:
 	mul.lo.s32 	%r123, %r26, %r122;
 	sub.s32 	%r124, %r205, %r123;
 	cvt.u64.u32 	%rd300, %r124;
-	ld.param.u64 	%rd301, [%rd98+40];
+	ld.param.u64 	%rd301, [%rd98+104];
 	mul.lo.s64 	%rd302, %rd301, %rd300;
 	add.s64 	%rd445, %rd302, %rd445;
 	mov.u32 	%r205, %r26;
@@ -100073,7 +100073,7 @@ $L__BB123_14:
 	cvt.u64.u32 	%rd424, %r66;
 
 $L__BB123_15:
-	ld.param.u64 	%rd236, [%rd26+56];
+	ld.param.u64 	%rd236, [%rd26+120];
 	mul.lo.s64 	%rd237, %rd236, %rd424;
 	add.s64 	%rd34, %rd237, %rd440;
 	ld.param.u64 	%rd35, [%rd26+-16];
@@ -100097,7 +100097,7 @@ $L__BB123_17:
 	cvt.u64.u32 	%rd426, %r71;
 
 $L__BB123_18:
-	ld.param.u64 	%rd241, [%rd26+48];
+	ld.param.u64 	%rd241, [%rd26+112];
 	mul.lo.s64 	%rd242, %rd241, %rd426;
 	add.s64 	%rd42, %rd242, %rd34;
 	ld.param.u64 	%rd43, [%rd26+-24];
@@ -100121,7 +100121,7 @@ $L__BB123_20:
 	cvt.u64.u32 	%rd428, %r76;
 
 $L__BB123_21:
-	ld.param.u64 	%rd246, [%rd26+40];
+	ld.param.u64 	%rd246, [%rd26+104];
 	mul.lo.s64 	%rd247, %rd246, %rd428;
 	add.s64 	%rd50, %rd247, %rd42;
 	add.s32 	%r197, %r197, -4;
@@ -100146,7 +100146,7 @@ $L__BB123_23:
 	cvt.u64.u32 	%rd430, %r81;
 
 $L__BB123_24:
-	ld.param.u64 	%rd251, [%rd26+32];
+	ld.param.u64 	%rd251, [%rd26+96];
 	mul.lo.s64 	%rd252, %rd251, %rd430;
 	add.s64 	%rd440, %rd252, %rd50;
 	add.s32 	%r198, %r198, -4;
@@ -100181,7 +100181,7 @@ $L__BB123_28:
 	cvt.u64.u32 	%rd434, %r86;
 
 $L__BB123_29:
-	ld.param.u64 	%rd257, [%rd63+56];
+	ld.param.u64 	%rd257, [%rd63+120];
 	mul.lo.s64 	%rd258, %rd257, %rd434;
 	add.s64 	%rd440, %rd258, %rd440;
 	setp.eq.s32 	%p17, %r7, 1;
@@ -100209,7 +100209,7 @@ $L__BB123_32:
 	cvt.u64.u32 	%rd436, %r91;
 
 $L__BB123_33:
-	ld.param.u64 	%rd262, [%rd63+48];
+	ld.param.u64 	%rd262, [%rd63+112];
 	mul.lo.s64 	%rd263, %rd262, %rd436;
 	add.s64 	%rd440, %rd263, %rd440;
 	setp.eq.s32 	%p19, %r7, 2;
@@ -100237,7 +100237,7 @@ $L__BB123_36:
 	cvt.u64.u32 	%rd438, %r96;
 
 $L__BB123_37:
-	ld.param.u64 	%rd267, [%rd63+40];
+	ld.param.u64 	%rd267, [%rd63+104];
 	mul.lo.s64 	%rd268, %rd267, %rd438;
 	add.s64 	%rd440, %rd268, %rd440;
 
@@ -100276,7 +100276,7 @@ $L__BB123_53:
 	add.s64 	%rd448, %rd447, %rd5;
 
 $L__BB123_54:
-	ld.param.u32 	%r195, [%rd215+168];
+	ld.param.u32 	%r195, [%rd215+296];
 	sub.s64 	%rd413, %rd21, %rd4;
 	add.s64 	%rd307, %rd105, %rd413;
 	shl.b64 	%rd308, %rd307, 3;
@@ -100330,7 +100330,7 @@ $L__BB123_59:
 	cvt.u64.u32 	%rd451, %r130;
 
 $L__BB123_60:
-	ld.param.u64 	%rd417, [fused_rope_f64_param_4+136];
+	ld.param.u64 	%rd417, [fused_rope_f64_param_4+264];
 	mul.lo.s64 	%rd120, %rd453, %rd417;
 	setp.lt.u64 	%p32, %rd451, %rd4;
 	@%p32 bra 	$L__BB123_109;
@@ -100370,7 +100370,7 @@ $L__BB123_99:
 	mul.lo.s32 	%r172, %r171, %r170;
 	sub.s32 	%r173, %r214, %r172;
 	cvt.u64.u32 	%rd375, %r173;
-	ld.param.u64 	%rd376, [%rd374+56];
+	ld.param.u64 	%rd376, [%rd374+120];
 	mul.lo.s64 	%rd377, %rd376, %rd375;
 	add.s64 	%rd378, %rd377, %rd476;
 	ld.param.u32 	%r174, [%rd374+-16];
@@ -100378,7 +100378,7 @@ $L__BB123_99:
 	mul.lo.s32 	%r176, %r175, %r174;
 	sub.s32 	%r177, %r171, %r176;
 	cvt.u64.u32 	%rd379, %r177;
-	ld.param.u64 	%rd380, [%rd374+48];
+	ld.param.u64 	%rd380, [%rd374+112];
 	mul.lo.s64 	%rd381, %rd380, %rd379;
 	add.s64 	%rd382, %rd381, %rd378;
 	ld.param.u32 	%r178, [%rd374+-24];
@@ -100386,7 +100386,7 @@ $L__BB123_99:
 	mul.lo.s32 	%r180, %r179, %r178;
 	sub.s32 	%r181, %r175, %r180;
 	cvt.u64.u32 	%rd383, %r181;
-	ld.param.u64 	%rd384, [%rd374+40];
+	ld.param.u64 	%rd384, [%rd374+104];
 	mul.lo.s64 	%rd385, %rd384, %rd383;
 	add.s64 	%rd386, %rd385, %rd382;
 	add.s32 	%r212, %r212, -4;
@@ -100395,7 +100395,7 @@ $L__BB123_99:
 	mul.lo.s32 	%r183, %r214, %r182;
 	sub.s32 	%r184, %r179, %r183;
 	cvt.u64.u32 	%rd387, %r184;
-	ld.param.u64 	%rd388, [%rd374+32];
+	ld.param.u64 	%rd388, [%rd374+96];
 	mul.lo.s64 	%rd389, %rd388, %rd387;
 	add.s64 	%rd476, %rd389, %rd386;
 	add.s32 	%r210, %r210, -4;
@@ -100414,7 +100414,7 @@ $L__BB123_100:
 	mul.lo.s32 	%r186, %r43, %r185;
 	sub.s32 	%r187, %r214, %r186;
 	cvt.u64.u32 	%rd391, %r187;
-	ld.param.u64 	%rd392, [%rd196+56];
+	ld.param.u64 	%rd392, [%rd196+120];
 	mul.lo.s64 	%rd393, %rd392, %rd391;
 	add.s64 	%rd476, %rd393, %rd476;
 	mov.u32 	%r214, %r43;
@@ -100426,7 +100426,7 @@ $L__BB123_100:
 	mul.lo.s32 	%r189, %r214, %r188;
 	sub.s32 	%r190, %r43, %r189;
 	cvt.u64.u32 	%rd394, %r190;
-	ld.param.u64 	%rd395, [%rd196+48];
+	ld.param.u64 	%rd395, [%rd196+112];
 	mul.lo.s64 	%rd396, %rd395, %rd394;
 	add.s64 	%rd476, %rd396, %rd476;
 	@%p55 bra 	$L__BB123_104;
@@ -100436,7 +100436,7 @@ $L__BB123_100:
 	mul.lo.s32 	%r192, %r45, %r191;
 	sub.s32 	%r193, %r214, %r192;
 	cvt.u64.u32 	%rd397, %r193;
-	ld.param.u64 	%rd398, [%rd196+40];
+	ld.param.u64 	%rd398, [%rd196+104];
 	mul.lo.s64 	%rd399, %rd398, %rd397;
 	add.s64 	%rd476, %rd399, %rd476;
 	mov.u32 	%r214, %r45;
@@ -100483,7 +100483,7 @@ $L__BB123_68:
 	cvt.u64.u32 	%rd455, %r135;
 
 $L__BB123_69:
-	ld.param.u64 	%rd333, [%rd124+56];
+	ld.param.u64 	%rd333, [%rd124+120];
 	mul.lo.s64 	%rd334, %rd333, %rd455;
 	add.s64 	%rd132, %rd334, %rd471;
 	ld.param.u64 	%rd133, [%rd124+-16];
@@ -100507,7 +100507,7 @@ $L__BB123_71:
 	cvt.u64.u32 	%rd457, %r140;
 
 $L__BB123_72:
-	ld.param.u64 	%rd338, [%rd124+48];
+	ld.param.u64 	%rd338, [%rd124+112];
 	mul.lo.s64 	%rd339, %rd338, %rd457;
 	add.s64 	%rd140, %rd339, %rd132;
 	ld.param.u64 	%rd141, [%rd124+-24];
@@ -100531,7 +100531,7 @@ $L__BB123_74:
 	cvt.u64.u32 	%rd459, %r145;
 
 $L__BB123_75:
-	ld.param.u64 	%rd343, [%rd124+40];
+	ld.param.u64 	%rd343, [%rd124+104];
 	mul.lo.s64 	%rd344, %rd343, %rd459;
 	add.s64 	%rd148, %rd344, %rd140;
 	add.s32 	%r206, %r206, -4;
@@ -100556,7 +100556,7 @@ $L__BB123_77:
 	cvt.u64.u32 	%rd461, %r150;
 
 $L__BB123_78:
-	ld.param.u64 	%rd348, [%rd124+32];
+	ld.param.u64 	%rd348, [%rd124+96];
 	mul.lo.s64 	%rd349, %rd348, %rd461;
 	add.s64 	%rd471, %rd349, %rd148;
 	add.s32 	%r207, %r207, -4;
@@ -100591,7 +100591,7 @@ $L__BB123_82:
 	cvt.u64.u32 	%rd465, %r155;
 
 $L__BB123_83:
-	ld.param.u64 	%rd354, [%rd161+56];
+	ld.param.u64 	%rd354, [%rd161+120];
 	mul.lo.s64 	%rd355, %rd354, %rd465;
 	add.s64 	%rd471, %rd355, %rd471;
 	setp.eq.s32 	%p45, %r7, 1;
@@ -100619,7 +100619,7 @@ $L__BB123_86:
 	cvt.u64.u32 	%rd467, %r160;
 
 $L__BB123_87:
-	ld.param.u64 	%rd359, [%rd161+48];
+	ld.param.u64 	%rd359, [%rd161+112];
 	mul.lo.s64 	%rd360, %rd359, %rd467;
 	add.s64 	%rd471, %rd360, %rd471;
 	setp.eq.s32 	%p47, %r7, 2;
@@ -100647,7 +100647,7 @@ $L__BB123_90:
 	cvt.u64.u32 	%rd469, %r165;
 
 $L__BB123_91:
-	ld.param.u64 	%rd364, [%rd161+40];
+	ld.param.u64 	%rd364, [%rd161+104];
 	mul.lo.s64 	%rd365, %rd364, %rd469;
 	add.s64 	%rd471, %rd365, %rd471;
 
@@ -100686,7 +100686,7 @@ $L__BB123_107:
 	add.s64 	%rd479, %rd478, %rd5;
 
 $L__BB123_108:
-	ld.param.u32 	%r196, [%rd215+168];
+	ld.param.u32 	%r196, [%rd215+296];
 	sub.s64 	%rd415, %rd451, %rd4;
 	add.s64 	%rd404, %rd203, %rd415;
 	shl.b64 	%rd405, %rd404, 3;
@@ -100726,7 +100726,7 @@ $L__BB123_110:
 	.param .u64 fused_rope_f16_param_1,
 	.param .u64 fused_rope_f16_param_2,
 	.param .u64 fused_rope_f16_param_3,
-	.param .align 8 .b8 fused_rope_f16_param_4[176]
+	.param .align 8 .b8 fused_rope_f16_param_4[304]
 )
 {
 	.reg .pred 	%p<61>;
@@ -100745,11 +100745,11 @@ $L__BB123_110:
 	cvta.to.global.u64 	%rd3, %rd214;
 	cvta.to.global.u64 	%rd4, %rd216;
 	cvta.to.global.u64 	%rd5, %rd213;
-	ld.param.u64 	%rd6, [fused_rope_f16_param_4+144];
-	ld.param.u64 	%rd7, [fused_rope_f16_param_4+152];
-	ld.param.u64 	%rd8, [fused_rope_f16_param_4+136];
+	ld.param.u64 	%rd6, [fused_rope_f16_param_4+272];
+	ld.param.u64 	%rd7, [fused_rope_f16_param_4+280];
+	ld.param.u64 	%rd8, [fused_rope_f16_param_4+264];
 	sub.s64 	%rd9, %rd8, %rd7;
-	ld.param.u64 	%rd218, [fused_rope_f16_param_4+128];
+	ld.param.u64 	%rd218, [fused_rope_f16_param_4+256];
 	mul.lo.s64 	%rd10, %rd218, %rd9;
 	mov.u32 	%r48, %ctaid.x;
 	mov.u32 	%r49, %ntid.x;
@@ -100763,12 +100763,12 @@ $L__BB123_110:
 	@%p1 bra 	$L__BB124_116;
 
 	setp.eq.s64 	%p2, %rd5, %rd4;
-	ld.param.v2.u32 	{%r52, %r53}, [%rd217+160];
-	ld.param.v2.u32 	{%r54, %r55}, [%rd217+168];
+	ld.param.v2.u32 	{%r52, %r53}, [%rd217+288];
+	ld.param.v2.u32 	{%r54, %r55}, [%rd217+296];
 	ld.param.u64 	%rd13, [%rd217];
 	cvt.u32.u64 	%r5, %rd13;
-	ld.param.u64 	%rd14, [%rd217+64];
-	ld.param.u32 	%r6, [%rd217+160];
+	ld.param.u64 	%rd14, [%rd217+128];
+	ld.param.u32 	%r6, [%rd217+288];
 	not.b32 	%r56, %r6;
 	max.s32 	%r57, %r56, -3;
 	add.s32 	%r58, %r6, %r57;
@@ -100851,7 +100851,7 @@ $L__BB124_45:
 	mul.lo.s32 	%r106, %r105, %r104;
 	sub.s32 	%r107, %r206, %r106;
 	cvt.u64.u32 	%rd280, %r107;
-	ld.param.u64 	%rd281, [%rd279+56];
+	ld.param.u64 	%rd281, [%rd279+120];
 	mul.lo.s64 	%rd282, %rd281, %rd280;
 	add.s64 	%rd283, %rd282, %rd453;
 	ld.param.u32 	%r108, [%rd279+-16];
@@ -100859,7 +100859,7 @@ $L__BB124_45:
 	mul.lo.s32 	%r110, %r109, %r108;
 	sub.s32 	%r111, %r105, %r110;
 	cvt.u64.u32 	%rd284, %r111;
-	ld.param.u64 	%rd285, [%rd279+48];
+	ld.param.u64 	%rd285, [%rd279+112];
 	mul.lo.s64 	%rd286, %rd285, %rd284;
 	add.s64 	%rd287, %rd286, %rd283;
 	ld.param.u32 	%r112, [%rd279+-24];
@@ -100867,7 +100867,7 @@ $L__BB124_45:
 	mul.lo.s32 	%r114, %r113, %r112;
 	sub.s32 	%r115, %r109, %r114;
 	cvt.u64.u32 	%rd288, %r115;
-	ld.param.u64 	%rd289, [%rd279+40];
+	ld.param.u64 	%rd289, [%rd279+104];
 	mul.lo.s64 	%rd290, %rd289, %rd288;
 	add.s64 	%rd291, %rd290, %rd287;
 	add.s32 	%r204, %r204, -4;
@@ -100876,7 +100876,7 @@ $L__BB124_45:
 	mul.lo.s32 	%r117, %r206, %r116;
 	sub.s32 	%r118, %r113, %r117;
 	cvt.u64.u32 	%rd292, %r118;
-	ld.param.u64 	%rd293, [%rd279+32];
+	ld.param.u64 	%rd293, [%rd279+96];
 	mul.lo.s64 	%rd294, %rd293, %rd292;
 	add.s64 	%rd453, %rd294, %rd291;
 	add.s32 	%r202, %r202, -4;
@@ -100895,7 +100895,7 @@ $L__BB124_46:
 	mul.lo.s32 	%r120, %r25, %r119;
 	sub.s32 	%r121, %r206, %r120;
 	cvt.u64.u32 	%rd296, %r121;
-	ld.param.u64 	%rd297, [%rd98+56];
+	ld.param.u64 	%rd297, [%rd98+120];
 	mul.lo.s64 	%rd298, %rd297, %rd296;
 	add.s64 	%rd453, %rd298, %rd453;
 	mov.u32 	%r206, %r25;
@@ -100907,7 +100907,7 @@ $L__BB124_46:
 	mul.lo.s32 	%r123, %r206, %r122;
 	sub.s32 	%r124, %r25, %r123;
 	cvt.u64.u32 	%rd299, %r124;
-	ld.param.u64 	%rd300, [%rd98+48];
+	ld.param.u64 	%rd300, [%rd98+112];
 	mul.lo.s64 	%rd301, %rd300, %rd299;
 	add.s64 	%rd453, %rd301, %rd453;
 	@%p27 bra 	$L__BB124_50;
@@ -100917,7 +100917,7 @@ $L__BB124_46:
 	mul.lo.s32 	%r126, %r27, %r125;
 	sub.s32 	%r127, %r206, %r126;
 	cvt.u64.u32 	%rd302, %r127;
-	ld.param.u64 	%rd303, [%rd98+40];
+	ld.param.u64 	%rd303, [%rd98+104];
 	mul.lo.s64 	%rd304, %rd303, %rd302;
 	add.s64 	%rd453, %rd304, %rd453;
 	mov.u32 	%r206, %r27;
@@ -100974,7 +100974,7 @@ $L__BB124_14:
 	cvt.u64.u32 	%rd432, %r69;
 
 $L__BB124_15:
-	ld.param.u64 	%rd238, [%rd26+56];
+	ld.param.u64 	%rd238, [%rd26+120];
 	mul.lo.s64 	%rd239, %rd238, %rd432;
 	add.s64 	%rd34, %rd239, %rd448;
 	ld.param.u64 	%rd35, [%rd26+-16];
@@ -100998,7 +100998,7 @@ $L__BB124_17:
 	cvt.u64.u32 	%rd434, %r74;
 
 $L__BB124_18:
-	ld.param.u64 	%rd243, [%rd26+48];
+	ld.param.u64 	%rd243, [%rd26+112];
 	mul.lo.s64 	%rd244, %rd243, %rd434;
 	add.s64 	%rd42, %rd244, %rd34;
 	ld.param.u64 	%rd43, [%rd26+-24];
@@ -101022,7 +101022,7 @@ $L__BB124_20:
 	cvt.u64.u32 	%rd436, %r79;
 
 $L__BB124_21:
-	ld.param.u64 	%rd248, [%rd26+40];
+	ld.param.u64 	%rd248, [%rd26+104];
 	mul.lo.s64 	%rd249, %rd248, %rd436;
 	add.s64 	%rd50, %rd249, %rd42;
 	add.s32 	%r198, %r198, -4;
@@ -101047,7 +101047,7 @@ $L__BB124_23:
 	cvt.u64.u32 	%rd438, %r84;
 
 $L__BB124_24:
-	ld.param.u64 	%rd253, [%rd26+32];
+	ld.param.u64 	%rd253, [%rd26+96];
 	mul.lo.s64 	%rd254, %rd253, %rd438;
 	add.s64 	%rd448, %rd254, %rd50;
 	add.s32 	%r199, %r199, -4;
@@ -101082,7 +101082,7 @@ $L__BB124_28:
 	cvt.u64.u32 	%rd442, %r89;
 
 $L__BB124_29:
-	ld.param.u64 	%rd259, [%rd63+56];
+	ld.param.u64 	%rd259, [%rd63+120];
 	mul.lo.s64 	%rd260, %rd259, %rd442;
 	add.s64 	%rd448, %rd260, %rd448;
 	setp.eq.s32 	%p17, %r8, 1;
@@ -101110,7 +101110,7 @@ $L__BB124_32:
 	cvt.u64.u32 	%rd444, %r94;
 
 $L__BB124_33:
-	ld.param.u64 	%rd264, [%rd63+48];
+	ld.param.u64 	%rd264, [%rd63+112];
 	mul.lo.s64 	%rd265, %rd264, %rd444;
 	add.s64 	%rd448, %rd265, %rd448;
 	setp.eq.s32 	%p19, %r8, 2;
@@ -101138,7 +101138,7 @@ $L__BB124_36:
 	cvt.u64.u32 	%rd446, %r99;
 
 $L__BB124_37:
-	ld.param.u64 	%rd269, [%rd63+40];
+	ld.param.u64 	%rd269, [%rd63+104];
 	mul.lo.s64 	%rd270, %rd269, %rd446;
 	add.s64 	%rd448, %rd270, %rd448;
 
@@ -101305,7 +101305,7 @@ $L__BB124_102:
 	mul.lo.s32 	%r175, %r174, %r173;
 	sub.s32 	%r176, %r215, %r175;
 	cvt.u64.u32 	%rd382, %r176;
-	ld.param.u64 	%rd383, [%rd381+56];
+	ld.param.u64 	%rd383, [%rd381+120];
 	mul.lo.s64 	%rd384, %rd383, %rd382;
 	add.s64 	%rd385, %rd384, %rd484;
 	ld.param.u32 	%r177, [%rd381+-16];
@@ -101313,7 +101313,7 @@ $L__BB124_102:
 	mul.lo.s32 	%r179, %r178, %r177;
 	sub.s32 	%r180, %r174, %r179;
 	cvt.u64.u32 	%rd386, %r180;
-	ld.param.u64 	%rd387, [%rd381+48];
+	ld.param.u64 	%rd387, [%rd381+112];
 	mul.lo.s64 	%rd388, %rd387, %rd386;
 	add.s64 	%rd389, %rd388, %rd385;
 	ld.param.u32 	%r181, [%rd381+-24];
@@ -101321,7 +101321,7 @@ $L__BB124_102:
 	mul.lo.s32 	%r183, %r182, %r181;
 	sub.s32 	%r184, %r178, %r183;
 	cvt.u64.u32 	%rd390, %r184;
-	ld.param.u64 	%rd391, [%rd381+40];
+	ld.param.u64 	%rd391, [%rd381+104];
 	mul.lo.s64 	%rd392, %rd391, %rd390;
 	add.s64 	%rd393, %rd392, %rd389;
 	add.s32 	%r213, %r213, -4;
@@ -101330,7 +101330,7 @@ $L__BB124_102:
 	mul.lo.s32 	%r186, %r215, %r185;
 	sub.s32 	%r187, %r182, %r186;
 	cvt.u64.u32 	%rd394, %r187;
-	ld.param.u64 	%rd395, [%rd381+32];
+	ld.param.u64 	%rd395, [%rd381+96];
 	mul.lo.s64 	%rd396, %rd395, %rd394;
 	add.s64 	%rd484, %rd396, %rd393;
 	add.s32 	%r211, %r211, -4;
@@ -101349,7 +101349,7 @@ $L__BB124_103:
 	mul.lo.s32 	%r189, %r44, %r188;
 	sub.s32 	%r190, %r215, %r189;
 	cvt.u64.u32 	%rd398, %r190;
-	ld.param.u64 	%rd399, [%rd196+56];
+	ld.param.u64 	%rd399, [%rd196+120];
 	mul.lo.s64 	%rd400, %rd399, %rd398;
 	add.s64 	%rd484, %rd400, %rd484;
 	mov.u32 	%r215, %r44;
@@ -101361,7 +101361,7 @@ $L__BB124_103:
 	mul.lo.s32 	%r192, %r215, %r191;
 	sub.s32 	%r193, %r44, %r192;
 	cvt.u64.u32 	%rd401, %r193;
-	ld.param.u64 	%rd402, [%rd196+48];
+	ld.param.u64 	%rd402, [%rd196+112];
 	mul.lo.s64 	%rd403, %rd402, %rd401;
 	add.s64 	%rd484, %rd403, %rd484;
 	@%p56 bra 	$L__BB124_107;
@@ -101371,7 +101371,7 @@ $L__BB124_103:
 	mul.lo.s32 	%r195, %r46, %r194;
 	sub.s32 	%r196, %r215, %r195;
 	cvt.u64.u32 	%rd404, %r196;
-	ld.param.u64 	%rd405, [%rd196+40];
+	ld.param.u64 	%rd405, [%rd196+104];
 	mul.lo.s64 	%rd406, %rd405, %rd404;
 	add.s64 	%rd484, %rd406, %rd484;
 	mov.u32 	%r215, %r46;
@@ -101420,7 +101420,7 @@ $L__BB124_71:
 	cvt.u64.u32 	%rd463, %r138;
 
 $L__BB124_72:
-	ld.param.u64 	%rd340, [%rd124+56];
+	ld.param.u64 	%rd340, [%rd124+120];
 	mul.lo.s64 	%rd341, %rd340, %rd463;
 	add.s64 	%rd132, %rd341, %rd479;
 	ld.param.u64 	%rd133, [%rd124+-16];
@@ -101444,7 +101444,7 @@ $L__BB124_74:
 	cvt.u64.u32 	%rd465, %r143;
 
 $L__BB124_75:
-	ld.param.u64 	%rd345, [%rd124+48];
+	ld.param.u64 	%rd345, [%rd124+112];
 	mul.lo.s64 	%rd346, %rd345, %rd465;
 	add.s64 	%rd140, %rd346, %rd132;
 	ld.param.u64 	%rd141, [%rd124+-24];
@@ -101468,7 +101468,7 @@ $L__BB124_77:
 	cvt.u64.u32 	%rd467, %r148;
 
 $L__BB124_78:
-	ld.param.u64 	%rd350, [%rd124+40];
+	ld.param.u64 	%rd350, [%rd124+104];
 	mul.lo.s64 	%rd351, %rd350, %rd467;
 	add.s64 	%rd148, %rd351, %rd140;
 	add.s32 	%r207, %r207, -4;
@@ -101493,7 +101493,7 @@ $L__BB124_80:
 	cvt.u64.u32 	%rd469, %r153;
 
 $L__BB124_81:
-	ld.param.u64 	%rd355, [%rd124+32];
+	ld.param.u64 	%rd355, [%rd124+96];
 	mul.lo.s64 	%rd356, %rd355, %rd469;
 	add.s64 	%rd479, %rd356, %rd148;
 	add.s32 	%r208, %r208, -4;
@@ -101528,7 +101528,7 @@ $L__BB124_85:
 	cvt.u64.u32 	%rd473, %r158;
 
 $L__BB124_86:
-	ld.param.u64 	%rd361, [%rd161+56];
+	ld.param.u64 	%rd361, [%rd161+120];
 	mul.lo.s64 	%rd362, %rd361, %rd473;
 	add.s64 	%rd479, %rd362, %rd479;
 	setp.eq.s32 	%p46, %r8, 1;
@@ -101556,7 +101556,7 @@ $L__BB124_89:
 	cvt.u64.u32 	%rd475, %r163;
 
 $L__BB124_90:
-	ld.param.u64 	%rd366, [%rd161+48];
+	ld.param.u64 	%rd366, [%rd161+112];
 	mul.lo.s64 	%rd367, %rd366, %rd475;
 	add.s64 	%rd479, %rd367, %rd479;
 	setp.eq.s32 	%p48, %r8, 2;
@@ -101584,7 +101584,7 @@ $L__BB124_93:
 	cvt.u64.u32 	%rd477, %r168;
 
 $L__BB124_94:
-	ld.param.u64 	%rd371, [%rd161+40];
+	ld.param.u64 	%rd371, [%rd161+104];
 	mul.lo.s64 	%rd372, %rd371, %rd477;
 	add.s64 	%rd479, %rd372, %rd479;
 
@@ -101701,7 +101701,7 @@ $L__BB124_116:
 	.param .u64 fused_rope_bf16_param_1,
 	.param .u64 fused_rope_bf16_param_2,
 	.param .u64 fused_rope_bf16_param_3,
-	.param .align 8 .b8 fused_rope_bf16_param_4[176]
+	.param .align 8 .b8 fused_rope_bf16_param_4[304]
 )
 {
 	.reg .pred 	%p<35>;
@@ -101720,12 +101720,12 @@ $L__BB124_116:
 	cvta.to.global.u64 	%rd3, %rd116;
 	cvta.to.global.u64 	%rd4, %rd118;
 	cvta.to.global.u64 	%rd5, %rd115;
-	add.s64 	%rd6, %rd119, 136;
-	ld.param.u64 	%rd7, [fused_rope_bf16_param_4+144];
-	ld.param.u64 	%rd8, [fused_rope_bf16_param_4+152];
-	ld.param.u64 	%rd9, [fused_rope_bf16_param_4+136];
+	add.s64 	%rd6, %rd119, 264;
+	ld.param.u64 	%rd7, [fused_rope_bf16_param_4+272];
+	ld.param.u64 	%rd8, [fused_rope_bf16_param_4+280];
+	ld.param.u64 	%rd9, [fused_rope_bf16_param_4+264];
 	sub.s64 	%rd10, %rd9, %rd8;
-	ld.param.u64 	%rd120, [fused_rope_bf16_param_4+128];
+	ld.param.u64 	%rd120, [fused_rope_bf16_param_4+256];
 	mul.lo.s64 	%rd11, %rd120, %rd10;
 	mov.u32 	%r29, %ctaid.x;
 	mov.u32 	%r30, %ntid.x;
@@ -101739,9 +101739,9 @@ $L__BB124_116:
 
 	ld.param.v2.u32 	{%r32, %r33}, [%rd6+24];
 	ld.param.v2.u32 	{%r34, %r35}, [%rd6+32];
-	ld.param.u64 	%rd14, [%rd6+-136];
+	ld.param.u64 	%rd14, [%rd6+-264];
 	cvt.u32.u64 	%r5, %rd14;
-	ld.param.u64 	%rd15, [%rd6+-72];
+	ld.param.u64 	%rd15, [%rd6+-136];
 	ld.param.u32 	%r6, [%rd6+24];
 	not.b32 	%r36, %r6;
 	max.s32 	%r37, %r36, -3;
@@ -101775,7 +101775,7 @@ $L__BB125_4:
 	cvt.u64.u32 	%rd23, %r45;
 
 $L__BB125_5:
-	ld.param.u64 	%rd233, [fused_rope_bf16_param_4+136];
+	ld.param.u64 	%rd233, [fused_rope_bf16_param_4+264];
 	mul.lo.s64 	%rd24, %rd238, %rd233;
 	setp.lt.u64 	%p3, %rd23, %rd7;
 	@%p3 bra 	$L__BB125_59;
@@ -101831,7 +101831,7 @@ $L__BB125_46:
 	mul.lo.s32 	%r87, %r86, %r85;
 	sub.s32 	%r88, %r140, %r87;
 	cvt.u64.u32 	%rd183, %r88;
-	ld.param.u64 	%rd184, [%rd182+56];
+	ld.param.u64 	%rd184, [%rd182+120];
 	mul.lo.s64 	%rd185, %rd184, %rd183;
 	add.s64 	%rd186, %rd185, %rd261;
 	ld.param.u32 	%r89, [%rd182+-16];
@@ -101839,7 +101839,7 @@ $L__BB125_46:
 	mul.lo.s32 	%r91, %r90, %r89;
 	sub.s32 	%r92, %r86, %r91;
 	cvt.u64.u32 	%rd187, %r92;
-	ld.param.u64 	%rd188, [%rd182+48];
+	ld.param.u64 	%rd188, [%rd182+112];
 	mul.lo.s64 	%rd189, %rd188, %rd187;
 	add.s64 	%rd190, %rd189, %rd186;
 	ld.param.u32 	%r93, [%rd182+-24];
@@ -101847,7 +101847,7 @@ $L__BB125_46:
 	mul.lo.s32 	%r95, %r94, %r93;
 	sub.s32 	%r96, %r90, %r95;
 	cvt.u64.u32 	%rd191, %r96;
-	ld.param.u64 	%rd192, [%rd182+40];
+	ld.param.u64 	%rd192, [%rd182+104];
 	mul.lo.s64 	%rd193, %rd192, %rd191;
 	add.s64 	%rd194, %rd193, %rd190;
 	add.s32 	%r138, %r138, -4;
@@ -101856,7 +101856,7 @@ $L__BB125_46:
 	mul.lo.s32 	%r98, %r140, %r97;
 	sub.s32 	%r99, %r94, %r98;
 	cvt.u64.u32 	%rd195, %r99;
-	ld.param.u64 	%rd196, [%rd182+32];
+	ld.param.u64 	%rd196, [%rd182+96];
 	mul.lo.s64 	%rd197, %rd196, %rd195;
 	add.s64 	%rd261, %rd197, %rd194;
 	add.s32 	%r136, %r136, -4;
@@ -101875,7 +101875,7 @@ $L__BB125_47:
 	mul.lo.s32 	%r101, %r25, %r100;
 	sub.s32 	%r102, %r140, %r101;
 	cvt.u64.u32 	%rd199, %r102;
-	ld.param.u64 	%rd200, [%rd100+56];
+	ld.param.u64 	%rd200, [%rd100+120];
 	mul.lo.s64 	%rd201, %rd200, %rd199;
 	add.s64 	%rd261, %rd201, %rd261;
 	mov.u32 	%r140, %r25;
@@ -101887,7 +101887,7 @@ $L__BB125_47:
 	mul.lo.s32 	%r104, %r140, %r103;
 	sub.s32 	%r105, %r25, %r104;
 	cvt.u64.u32 	%rd202, %r105;
-	ld.param.u64 	%rd203, [%rd100+48];
+	ld.param.u64 	%rd203, [%rd100+112];
 	mul.lo.s64 	%rd204, %rd203, %rd202;
 	add.s64 	%rd261, %rd204, %rd261;
 	@%p27 bra 	$L__BB125_51;
@@ -101897,7 +101897,7 @@ $L__BB125_47:
 	mul.lo.s32 	%r107, %r27, %r106;
 	sub.s32 	%r108, %r140, %r107;
 	cvt.u64.u32 	%rd205, %r108;
-	ld.param.u64 	%rd206, [%rd100+40];
+	ld.param.u64 	%rd206, [%rd100+104];
 	mul.lo.s64 	%rd207, %rd206, %rd205;
 	add.s64 	%rd261, %rd207, %rd261;
 	mov.u32 	%r140, %r27;
@@ -101957,7 +101957,7 @@ $L__BB125_15:
 	cvt.u64.u32 	%rd240, %r50;
 
 $L__BB125_16:
-	ld.param.u64 	%rd141, [%rd28+56];
+	ld.param.u64 	%rd141, [%rd28+120];
 	mul.lo.s64 	%rd142, %rd141, %rd240;
 	add.s64 	%rd36, %rd142, %rd256;
 	ld.param.u64 	%rd37, [%rd28+-16];
@@ -101981,7 +101981,7 @@ $L__BB125_18:
 	cvt.u64.u32 	%rd242, %r55;
 
 $L__BB125_19:
-	ld.param.u64 	%rd146, [%rd28+48];
+	ld.param.u64 	%rd146, [%rd28+112];
 	mul.lo.s64 	%rd147, %rd146, %rd242;
 	add.s64 	%rd44, %rd147, %rd36;
 	ld.param.u64 	%rd45, [%rd28+-24];
@@ -102005,7 +102005,7 @@ $L__BB125_21:
 	cvt.u64.u32 	%rd244, %r60;
 
 $L__BB125_22:
-	ld.param.u64 	%rd151, [%rd28+40];
+	ld.param.u64 	%rd151, [%rd28+104];
 	mul.lo.s64 	%rd152, %rd151, %rd244;
 	add.s64 	%rd52, %rd152, %rd44;
 	add.s32 	%r132, %r132, -4;
@@ -102030,7 +102030,7 @@ $L__BB125_24:
 	cvt.u64.u32 	%rd246, %r65;
 
 $L__BB125_25:
-	ld.param.u64 	%rd156, [%rd28+32];
+	ld.param.u64 	%rd156, [%rd28+96];
 	mul.lo.s64 	%rd157, %rd156, %rd246;
 	add.s64 	%rd256, %rd157, %rd52;
 	add.s32 	%r133, %r133, -4;
@@ -102065,7 +102065,7 @@ $L__BB125_29:
 	cvt.u64.u32 	%rd250, %r70;
 
 $L__BB125_30:
-	ld.param.u64 	%rd162, [%rd65+56];
+	ld.param.u64 	%rd162, [%rd65+120];
 	mul.lo.s64 	%rd163, %rd162, %rd250;
 	add.s64 	%rd256, %rd163, %rd256;
 	setp.eq.s32 	%p17, %r8, 1;
@@ -102093,7 +102093,7 @@ $L__BB125_33:
 	cvt.u64.u32 	%rd252, %r75;
 
 $L__BB125_34:
-	ld.param.u64 	%rd167, [%rd65+48];
+	ld.param.u64 	%rd167, [%rd65+112];
 	mul.lo.s64 	%rd168, %rd167, %rd252;
 	add.s64 	%rd256, %rd168, %rd256;
 	setp.eq.s32 	%p19, %r8, 2;
@@ -102121,7 +102121,7 @@ $L__BB125_37:
 	cvt.u64.u32 	%rd254, %r80;
 
 $L__BB125_38:
-	ld.param.u64 	%rd172, [%rd65+40];
+	ld.param.u64 	%rd172, [%rd65+104];
 	mul.lo.s64 	%rd173, %rd172, %rd254;
 	add.s64 	%rd256, %rd173, %rd256;
 
@@ -102248,7 +102248,7 @@ $L__BB125_62:
 	.param .u64 fused_rope_vec4_f32_param_1,
 	.param .u64 fused_rope_vec4_f32_param_2,
 	.param .u64 fused_rope_vec4_f32_param_3,
-	.param .align 8 .b8 fused_rope_vec4_f32_param_4[176]
+	.param .align 8 .b8 fused_rope_vec4_f32_param_4[304]
 )
 {
 	.reg .pred 	%p<29>;
@@ -102266,13 +102266,13 @@ $L__BB125_62:
 	cvta.to.global.u64 	%rd3, %rd114;
 	cvta.to.global.u64 	%rd4, %rd113;
 	cvta.to.global.u64 	%rd5, %rd112;
-	add.s64 	%rd6, %rd116, 152;
-	ld.param.u64 	%rd7, [fused_rope_vec4_f32_param_4+136];
-	ld.param.u64 	%rd8, [fused_rope_vec4_f32_param_4+152];
+	add.s64 	%rd6, %rd116, 280;
+	ld.param.u64 	%rd7, [fused_rope_vec4_f32_param_4+264];
+	ld.param.u64 	%rd8, [fused_rope_vec4_f32_param_4+280];
 	shr.u64 	%rd9, %rd8, 2;
-	ld.param.u64 	%rd117, [fused_rope_vec4_f32_param_4+128];
+	ld.param.u64 	%rd117, [fused_rope_vec4_f32_param_4+256];
 	mul.lo.s64 	%rd10, %rd117, %rd9;
-	ld.param.u32 	%r25, [fused_rope_vec4_f32_param_4+168];
+	ld.param.u32 	%r25, [fused_rope_vec4_f32_param_4+296];
 	setp.eq.s32 	%p1, %r25, 0;
 	selp.f32 	%f1, 0f3F800000, 0fBF800000, %p1;
 	mov.u32 	%r26, %ctaid.x;
@@ -102288,8 +102288,8 @@ $L__BB125_62:
 
 	ld.param.u32 	%r1, [%rd6+8];
 	setp.eq.s32 	%p3, %r1, 0;
-	ld.param.u64 	%rd13, [%rd6+-152];
-	ld.param.u64 	%rd14, [%rd6+-88];
+	ld.param.u64 	%rd13, [%rd6+-280];
+	ld.param.u64 	%rd14, [%rd6+-152];
 	@%p3 bra 	$L__BB126_49;
 
 	not.b32 	%r30, %r1;
@@ -102349,7 +102349,7 @@ $L__BB126_42:
 	mul.lo.s32 	%r80, %r79, %r78;
 	sub.s32 	%r81, %r116, %r80;
 	cvt.u64.u32 	%rd173, %r81;
-	ld.param.u64 	%rd174, [%rd172+56];
+	ld.param.u64 	%rd174, [%rd172+120];
 	mul.lo.s64 	%rd175, %rd174, %rd173;
 	add.s64 	%rd176, %rd175, %rd258;
 	ld.param.u32 	%r82, [%rd172+-16];
@@ -102357,7 +102357,7 @@ $L__BB126_42:
 	mul.lo.s32 	%r84, %r83, %r82;
 	sub.s32 	%r85, %r79, %r84;
 	cvt.u64.u32 	%rd177, %r85;
-	ld.param.u64 	%rd178, [%rd172+48];
+	ld.param.u64 	%rd178, [%rd172+112];
 	mul.lo.s64 	%rd179, %rd178, %rd177;
 	add.s64 	%rd180, %rd179, %rd176;
 	ld.param.u32 	%r86, [%rd172+-24];
@@ -102365,7 +102365,7 @@ $L__BB126_42:
 	mul.lo.s32 	%r88, %r87, %r86;
 	sub.s32 	%r89, %r83, %r88;
 	cvt.u64.u32 	%rd181, %r89;
-	ld.param.u64 	%rd182, [%rd172+40];
+	ld.param.u64 	%rd182, [%rd172+104];
 	mul.lo.s64 	%rd183, %rd182, %rd181;
 	add.s64 	%rd184, %rd183, %rd180;
 	add.s32 	%r114, %r114, -4;
@@ -102374,7 +102374,7 @@ $L__BB126_42:
 	mul.lo.s32 	%r91, %r116, %r90;
 	sub.s32 	%r92, %r87, %r91;
 	cvt.u64.u32 	%rd185, %r92;
-	ld.param.u64 	%rd186, [%rd172+32];
+	ld.param.u64 	%rd186, [%rd172+96];
 	mul.lo.s64 	%rd187, %rd186, %rd185;
 	add.s64 	%rd258, %rd187, %rd184;
 	add.s32 	%r112, %r112, -4;
@@ -102393,7 +102393,7 @@ $L__BB126_43:
 	mul.lo.s32 	%r94, %r21, %r93;
 	sub.s32 	%r95, %r116, %r94;
 	cvt.u64.u32 	%rd189, %r95;
-	ld.param.u64 	%rd190, [%rd96+56];
+	ld.param.u64 	%rd190, [%rd96+120];
 	mul.lo.s64 	%rd191, %rd190, %rd189;
 	add.s64 	%rd258, %rd191, %rd258;
 	mov.u32 	%r116, %r21;
@@ -102405,7 +102405,7 @@ $L__BB126_43:
 	mul.lo.s32 	%r97, %r116, %r96;
 	sub.s32 	%r98, %r21, %r97;
 	cvt.u64.u32 	%rd192, %r98;
-	ld.param.u64 	%rd193, [%rd96+48];
+	ld.param.u64 	%rd193, [%rd96+112];
 	mul.lo.s64 	%rd194, %rd193, %rd192;
 	add.s64 	%rd258, %rd194, %rd258;
 	@%p25 bra 	$L__BB126_47;
@@ -102415,7 +102415,7 @@ $L__BB126_43:
 	mul.lo.s32 	%r100, %r23, %r99;
 	sub.s32 	%r101, %r116, %r100;
 	cvt.u64.u32 	%rd195, %r101;
-	ld.param.u64 	%rd196, [%rd96+40];
+	ld.param.u64 	%rd196, [%rd96+104];
 	mul.lo.s64 	%rd197, %rd196, %rd195;
 	add.s64 	%rd258, %rd197, %rd258;
 	mov.u32 	%r116, %r23;
@@ -102464,7 +102464,7 @@ $L__BB126_11:
 	cvt.u64.u32 	%rd237, %r43;
 
 $L__BB126_12:
-	ld.param.u64 	%rd131, [%rd24+56];
+	ld.param.u64 	%rd131, [%rd24+120];
 	mul.lo.s64 	%rd132, %rd131, %rd237;
 	add.s64 	%rd32, %rd132, %rd253;
 	ld.param.u64 	%rd33, [%rd24+-16];
@@ -102488,7 +102488,7 @@ $L__BB126_14:
 	cvt.u64.u32 	%rd239, %r48;
 
 $L__BB126_15:
-	ld.param.u64 	%rd136, [%rd24+48];
+	ld.param.u64 	%rd136, [%rd24+112];
 	mul.lo.s64 	%rd137, %rd136, %rd239;
 	add.s64 	%rd40, %rd137, %rd32;
 	ld.param.u64 	%rd41, [%rd24+-24];
@@ -102512,7 +102512,7 @@ $L__BB126_17:
 	cvt.u64.u32 	%rd241, %r53;
 
 $L__BB126_18:
-	ld.param.u64 	%rd141, [%rd24+40];
+	ld.param.u64 	%rd141, [%rd24+104];
 	mul.lo.s64 	%rd142, %rd141, %rd241;
 	add.s64 	%rd48, %rd142, %rd40;
 	add.s32 	%r108, %r108, -4;
@@ -102537,7 +102537,7 @@ $L__BB126_20:
 	cvt.u64.u32 	%rd243, %r58;
 
 $L__BB126_21:
-	ld.param.u64 	%rd146, [%rd24+32];
+	ld.param.u64 	%rd146, [%rd24+96];
 	mul.lo.s64 	%rd147, %rd146, %rd243;
 	add.s64 	%rd253, %rd147, %rd48;
 	add.s32 	%r109, %r109, -4;
@@ -102572,7 +102572,7 @@ $L__BB126_25:
 	cvt.u64.u32 	%rd247, %r63;
 
 $L__BB126_26:
-	ld.param.u64 	%rd152, [%rd61+56];
+	ld.param.u64 	%rd152, [%rd61+120];
 	mul.lo.s64 	%rd153, %rd152, %rd247;
 	add.s64 	%rd253, %rd153, %rd253;
 	setp.eq.s32 	%p15, %r3, 1;
@@ -102600,7 +102600,7 @@ $L__BB126_29:
 	cvt.u64.u32 	%rd249, %r68;
 
 $L__BB126_30:
-	ld.param.u64 	%rd157, [%rd61+48];
+	ld.param.u64 	%rd157, [%rd61+112];
 	mul.lo.s64 	%rd158, %rd157, %rd249;
 	add.s64 	%rd253, %rd158, %rd253;
 	setp.eq.s32 	%p17, %r3, 2;
@@ -102628,7 +102628,7 @@ $L__BB126_33:
 	cvt.u64.u32 	%rd251, %r73;
 
 $L__BB126_34:
-	ld.param.u64 	%rd162, [%rd61+40];
+	ld.param.u64 	%rd162, [%rd61+104];
 	mul.lo.s64 	%rd163, %rd162, %rd251;
 	add.s64 	%rd253, %rd163, %rd253;
 
@@ -102651,8 +102651,8 @@ $L__BB126_38:
 	add.s64 	%rd259, %rd166, %rd253;
 
 $L__BB126_48:
-	ld.param.u64 	%rd230, [fused_rope_vec4_f32_param_4+152];
-	ld.param.u64 	%rd229, [fused_rope_vec4_f32_param_4+136];
+	ld.param.u64 	%rd230, [fused_rope_vec4_f32_param_4+280];
+	ld.param.u64 	%rd229, [fused_rope_vec4_f32_param_4+264];
 	shl.b64 	%rd200, %rd233, 2;
 	mul.lo.s64 	%rd201, %rd232, %rd229;
 	add.s64 	%rd202, %rd200, %rd201;
@@ -102779,7 +102779,7 @@ $L__BB126_53:
 	.param .u64 fused_rope_vec8_f16_param_1,
 	.param .u64 fused_rope_vec8_f16_param_2,
 	.param .u64 fused_rope_vec8_f16_param_3,
-	.param .align 8 .b8 fused_rope_vec8_f16_param_4[176]
+	.param .align 8 .b8 fused_rope_vec8_f16_param_4[304]
 )
 {
 	.reg .pred 	%p<28>;
@@ -102796,10 +102796,10 @@ $L__BB126_53:
 	mov.b64 	%rd111, fused_rope_vec8_f16_param_4;
 	cvta.to.global.u64 	%rd2, %rd110;
 	cvta.to.global.u64 	%rd3, %rd109;
-	add.s64 	%rd4, %rd111, 152;
-	ld.param.u64 	%rd5, [fused_rope_vec8_f16_param_4+152];
+	add.s64 	%rd4, %rd111, 280;
+	ld.param.u64 	%rd5, [fused_rope_vec8_f16_param_4+280];
 	shr.u64 	%rd6, %rd5, 3;
-	ld.param.u64 	%rd112, [fused_rope_vec8_f16_param_4+128];
+	ld.param.u64 	%rd112, [fused_rope_vec8_f16_param_4+256];
 	mul.lo.s64 	%rd7, %rd112, %rd6;
 	mov.u32 	%r35, %ctaid.x;
 	mov.u32 	%r36, %ntid.x;
@@ -102819,9 +102819,9 @@ $L__BB126_53:
 	ld.param.v2.u32 	{%r39, %r40}, [%rd4+8];
 	.pragma "used_bytes_mask 240";
 	ld.param.v2.u32 	{%r41, %r42}, [%rd4+16];
-	ld.param.u64 	%rd11, [%rd4+-152];
+	ld.param.u64 	%rd11, [%rd4+-280];
 	cvt.u32.u64 	%r3, %rd11;
-	ld.param.u64 	%rd12, [%rd4+-88];
+	ld.param.u64 	%rd12, [%rd4+-152];
 	ld.param.u32 	%r4, [%rd4+8];
 	not.b32 	%r43, %r4;
 	max.s32 	%r44, %r43, -3;
@@ -102888,7 +102888,7 @@ $L__BB127_42:
 	mul.lo.s32 	%r94, %r93, %r92;
 	sub.s32 	%r95, %r173, %r94;
 	cvt.u64.u32 	%rd170, %r95;
-	ld.param.u64 	%rd171, [%rd169+56];
+	ld.param.u64 	%rd171, [%rd169+120];
 	mul.lo.s64 	%rd172, %rd171, %rd170;
 	add.s64 	%rd173, %rd172, %rd244;
 	ld.param.u32 	%r96, [%rd169+-16];
@@ -102896,7 +102896,7 @@ $L__BB127_42:
 	mul.lo.s32 	%r98, %r97, %r96;
 	sub.s32 	%r99, %r93, %r98;
 	cvt.u64.u32 	%rd174, %r99;
-	ld.param.u64 	%rd175, [%rd169+48];
+	ld.param.u64 	%rd175, [%rd169+112];
 	mul.lo.s64 	%rd176, %rd175, %rd174;
 	add.s64 	%rd177, %rd176, %rd173;
 	ld.param.u32 	%r100, [%rd169+-24];
@@ -102904,7 +102904,7 @@ $L__BB127_42:
 	mul.lo.s32 	%r102, %r101, %r100;
 	sub.s32 	%r103, %r97, %r102;
 	cvt.u64.u32 	%rd178, %r103;
-	ld.param.u64 	%rd179, [%rd169+40];
+	ld.param.u64 	%rd179, [%rd169+104];
 	mul.lo.s64 	%rd180, %rd179, %rd178;
 	add.s64 	%rd181, %rd180, %rd177;
 	add.s32 	%r171, %r171, -4;
@@ -102913,7 +102913,7 @@ $L__BB127_42:
 	mul.lo.s32 	%r105, %r173, %r104;
 	sub.s32 	%r106, %r101, %r105;
 	cvt.u64.u32 	%rd182, %r106;
-	ld.param.u64 	%rd183, [%rd169+32];
+	ld.param.u64 	%rd183, [%rd169+96];
 	mul.lo.s64 	%rd184, %rd183, %rd182;
 	add.s64 	%rd244, %rd184, %rd181;
 	add.s32 	%r169, %r169, -4;
@@ -102932,7 +102932,7 @@ $L__BB127_43:
 	mul.lo.s32 	%r108, %r23, %r107;
 	sub.s32 	%r109, %r173, %r108;
 	cvt.u64.u32 	%rd186, %r109;
-	ld.param.u64 	%rd187, [%rd97+56];
+	ld.param.u64 	%rd187, [%rd97+120];
 	mul.lo.s64 	%rd188, %rd187, %rd186;
 	add.s64 	%rd244, %rd188, %rd244;
 	mov.u32 	%r173, %r23;
@@ -102944,7 +102944,7 @@ $L__BB127_43:
 	mul.lo.s32 	%r111, %r173, %r110;
 	sub.s32 	%r112, %r23, %r111;
 	cvt.u64.u32 	%rd189, %r112;
-	ld.param.u64 	%rd190, [%rd97+48];
+	ld.param.u64 	%rd190, [%rd97+112];
 	mul.lo.s64 	%rd191, %rd190, %rd189;
 	add.s64 	%rd244, %rd191, %rd244;
 	@%p25 bra 	$L__BB127_47;
@@ -102954,7 +102954,7 @@ $L__BB127_43:
 	mul.lo.s32 	%r114, %r25, %r113;
 	sub.s32 	%r115, %r173, %r114;
 	cvt.u64.u32 	%rd192, %r115;
-	ld.param.u64 	%rd193, [%rd97+40];
+	ld.param.u64 	%rd193, [%rd97+104];
 	mul.lo.s64 	%rd194, %rd193, %rd192;
 	add.s64 	%rd244, %rd194, %rd244;
 	mov.u32 	%r173, %r25;
@@ -103003,7 +103003,7 @@ $L__BB127_11:
 	cvt.u64.u32 	%rd223, %r57;
 
 $L__BB127_12:
-	ld.param.u64 	%rd128, [%rd25+56];
+	ld.param.u64 	%rd128, [%rd25+120];
 	mul.lo.s64 	%rd129, %rd128, %rd223;
 	add.s64 	%rd33, %rd129, %rd239;
 	ld.param.u64 	%rd34, [%rd25+-16];
@@ -103027,7 +103027,7 @@ $L__BB127_14:
 	cvt.u64.u32 	%rd225, %r62;
 
 $L__BB127_15:
-	ld.param.u64 	%rd133, [%rd25+48];
+	ld.param.u64 	%rd133, [%rd25+112];
 	mul.lo.s64 	%rd134, %rd133, %rd225;
 	add.s64 	%rd41, %rd134, %rd33;
 	ld.param.u64 	%rd42, [%rd25+-24];
@@ -103051,7 +103051,7 @@ $L__BB127_17:
 	cvt.u64.u32 	%rd227, %r67;
 
 $L__BB127_18:
-	ld.param.u64 	%rd138, [%rd25+40];
+	ld.param.u64 	%rd138, [%rd25+104];
 	mul.lo.s64 	%rd139, %rd138, %rd227;
 	add.s64 	%rd49, %rd139, %rd41;
 	add.s32 	%r165, %r165, -4;
@@ -103076,7 +103076,7 @@ $L__BB127_20:
 	cvt.u64.u32 	%rd229, %r72;
 
 $L__BB127_21:
-	ld.param.u64 	%rd143, [%rd25+32];
+	ld.param.u64 	%rd143, [%rd25+96];
 	mul.lo.s64 	%rd144, %rd143, %rd229;
 	add.s64 	%rd239, %rd144, %rd49;
 	add.s32 	%r166, %r166, -4;
@@ -103111,7 +103111,7 @@ $L__BB127_25:
 	cvt.u64.u32 	%rd233, %r77;
 
 $L__BB127_26:
-	ld.param.u64 	%rd149, [%rd62+56];
+	ld.param.u64 	%rd149, [%rd62+120];
 	mul.lo.s64 	%rd150, %rd149, %rd233;
 	add.s64 	%rd239, %rd150, %rd239;
 	setp.eq.s32 	%p15, %r6, 1;
@@ -103139,7 +103139,7 @@ $L__BB127_29:
 	cvt.u64.u32 	%rd235, %r82;
 
 $L__BB127_30:
-	ld.param.u64 	%rd154, [%rd62+48];
+	ld.param.u64 	%rd154, [%rd62+112];
 	mul.lo.s64 	%rd155, %rd154, %rd235;
 	add.s64 	%rd239, %rd155, %rd239;
 	setp.eq.s32 	%p17, %r6, 2;
@@ -103167,7 +103167,7 @@ $L__BB127_33:
 	cvt.u64.u32 	%rd237, %r87;
 
 $L__BB127_34:
-	ld.param.u64 	%rd159, [%rd62+40];
+	ld.param.u64 	%rd159, [%rd62+104];
 	mul.lo.s64 	%rd160, %rd159, %rd237;
 	add.s64 	%rd239, %rd160, %rd239;
 
@@ -103190,7 +103190,7 @@ $L__BB127_38:
 	add.s64 	%rd245, %rd163, %rd239;
 
 $L__BB127_48:
-	ld.param.u64 	%rd216, [fused_rope_vec8_f16_param_4+152];
+	ld.param.u64 	%rd216, [fused_rope_vec8_f16_param_4+280];
 	shl.b64 	%rd197, %rd219, 3;
 	mul.lo.s64 	%rd198, %rd218, %rd10;
 	add.s64 	%rd104, %rd197, %rd198;
@@ -103310,7 +103310,7 @@ $L__BB127_50:
 	// end inline asm
 
 $L__BB127_51:
-	ld.param.u64 	%rd215, [fused_rope_vec8_f16_param_4+152];
+	ld.param.u64 	%rd215, [fused_rope_vec8_f16_param_4+280];
 	shl.b64 	%rd214, %rd215, 1;
 	cvt.u16.u32 	%rs17, %r117;
 	// begin inline asm
@@ -103538,7 +103538,7 @@ $L__BB127_52:
 	.param .u64 fused_rope_vec8_bf16_param_1,
 	.param .u64 fused_rope_vec8_bf16_param_2,
 	.param .u64 fused_rope_vec8_bf16_param_3,
-	.param .align 8 .b8 fused_rope_vec8_bf16_param_4[176]
+	.param .align 8 .b8 fused_rope_vec8_bf16_param_4[304]
 )
 {
 	.reg .pred 	%p<44>;
@@ -103554,10 +103554,10 @@ $L__BB127_52:
 	mov.b64 	%rd111, fused_rope_vec8_bf16_param_4;
 	cvta.to.global.u64 	%rd2, %rd110;
 	cvta.to.global.u64 	%rd3, %rd109;
-	add.s64 	%rd4, %rd111, 152;
-	ld.param.u64 	%rd5, [fused_rope_vec8_bf16_param_4+152];
+	add.s64 	%rd4, %rd111, 280;
+	ld.param.u64 	%rd5, [fused_rope_vec8_bf16_param_4+280];
 	shr.u64 	%rd6, %rd5, 3;
-	ld.param.u64 	%rd112, [fused_rope_vec8_bf16_param_4+128];
+	ld.param.u64 	%rd112, [fused_rope_vec8_bf16_param_4+256];
 	mul.lo.s64 	%rd7, %rd112, %rd6;
 	mov.u32 	%r59, %ctaid.x;
 	mov.u32 	%r60, %ntid.x;
@@ -103577,9 +103577,9 @@ $L__BB127_52:
 	ld.param.v2.u32 	{%r63, %r64}, [%rd4+8];
 	.pragma "used_bytes_mask 240";
 	ld.param.v2.u32 	{%r65, %r66}, [%rd4+16];
-	ld.param.u64 	%rd11, [%rd4+-152];
+	ld.param.u64 	%rd11, [%rd4+-280];
 	cvt.u32.u64 	%r3, %rd11;
-	ld.param.u64 	%rd12, [%rd4+-88];
+	ld.param.u64 	%rd12, [%rd4+-152];
 	ld.param.u32 	%r4, [%rd4+8];
 	not.b32 	%r67, %r4;
 	max.s32 	%r68, %r67, -3;
@@ -103646,7 +103646,7 @@ $L__BB128_42:
 	mul.lo.s32 	%r118, %r117, %r116;
 	sub.s32 	%r119, %r365, %r118;
 	cvt.u64.u32 	%rd170, %r119;
-	ld.param.u64 	%rd171, [%rd169+56];
+	ld.param.u64 	%rd171, [%rd169+120];
 	mul.lo.s64 	%rd172, %rd171, %rd170;
 	add.s64 	%rd173, %rd172, %rd244;
 	ld.param.u32 	%r120, [%rd169+-16];
@@ -103654,7 +103654,7 @@ $L__BB128_42:
 	mul.lo.s32 	%r122, %r121, %r120;
 	sub.s32 	%r123, %r117, %r122;
 	cvt.u64.u32 	%rd174, %r123;
-	ld.param.u64 	%rd175, [%rd169+48];
+	ld.param.u64 	%rd175, [%rd169+112];
 	mul.lo.s64 	%rd176, %rd175, %rd174;
 	add.s64 	%rd177, %rd176, %rd173;
 	ld.param.u32 	%r124, [%rd169+-24];
@@ -103662,7 +103662,7 @@ $L__BB128_42:
 	mul.lo.s32 	%r126, %r125, %r124;
 	sub.s32 	%r127, %r121, %r126;
 	cvt.u64.u32 	%rd178, %r127;
-	ld.param.u64 	%rd179, [%rd169+40];
+	ld.param.u64 	%rd179, [%rd169+104];
 	mul.lo.s64 	%rd180, %rd179, %rd178;
 	add.s64 	%rd181, %rd180, %rd177;
 	add.s32 	%r363, %r363, -4;
@@ -103671,7 +103671,7 @@ $L__BB128_42:
 	mul.lo.s32 	%r129, %r365, %r128;
 	sub.s32 	%r130, %r125, %r129;
 	cvt.u64.u32 	%rd182, %r130;
-	ld.param.u64 	%rd183, [%rd169+32];
+	ld.param.u64 	%rd183, [%rd169+96];
 	mul.lo.s64 	%rd184, %rd183, %rd182;
 	add.s64 	%rd244, %rd184, %rd181;
 	add.s32 	%r361, %r361, -4;
@@ -103690,7 +103690,7 @@ $L__BB128_43:
 	mul.lo.s32 	%r132, %r23, %r131;
 	sub.s32 	%r133, %r365, %r132;
 	cvt.u64.u32 	%rd186, %r133;
-	ld.param.u64 	%rd187, [%rd97+56];
+	ld.param.u64 	%rd187, [%rd97+120];
 	mul.lo.s64 	%rd188, %rd187, %rd186;
 	add.s64 	%rd244, %rd188, %rd244;
 	mov.u32 	%r365, %r23;
@@ -103702,7 +103702,7 @@ $L__BB128_43:
 	mul.lo.s32 	%r135, %r365, %r134;
 	sub.s32 	%r136, %r23, %r135;
 	cvt.u64.u32 	%rd189, %r136;
-	ld.param.u64 	%rd190, [%rd97+48];
+	ld.param.u64 	%rd190, [%rd97+112];
 	mul.lo.s64 	%rd191, %rd190, %rd189;
 	add.s64 	%rd244, %rd191, %rd244;
 	@%p25 bra 	$L__BB128_47;
@@ -103712,7 +103712,7 @@ $L__BB128_43:
 	mul.lo.s32 	%r138, %r25, %r137;
 	sub.s32 	%r139, %r365, %r138;
 	cvt.u64.u32 	%rd192, %r139;
-	ld.param.u64 	%rd193, [%rd97+40];
+	ld.param.u64 	%rd193, [%rd97+104];
 	mul.lo.s64 	%rd194, %rd193, %rd192;
 	add.s64 	%rd244, %rd194, %rd244;
 	mov.u32 	%r365, %r25;
@@ -103761,7 +103761,7 @@ $L__BB128_11:
 	cvt.u64.u32 	%rd223, %r81;
 
 $L__BB128_12:
-	ld.param.u64 	%rd128, [%rd25+56];
+	ld.param.u64 	%rd128, [%rd25+120];
 	mul.lo.s64 	%rd129, %rd128, %rd223;
 	add.s64 	%rd33, %rd129, %rd239;
 	ld.param.u64 	%rd34, [%rd25+-16];
@@ -103785,7 +103785,7 @@ $L__BB128_14:
 	cvt.u64.u32 	%rd225, %r86;
 
 $L__BB128_15:
-	ld.param.u64 	%rd133, [%rd25+48];
+	ld.param.u64 	%rd133, [%rd25+112];
 	mul.lo.s64 	%rd134, %rd133, %rd225;
 	add.s64 	%rd41, %rd134, %rd33;
 	ld.param.u64 	%rd42, [%rd25+-24];
@@ -103809,7 +103809,7 @@ $L__BB128_17:
 	cvt.u64.u32 	%rd227, %r91;
 
 $L__BB128_18:
-	ld.param.u64 	%rd138, [%rd25+40];
+	ld.param.u64 	%rd138, [%rd25+104];
 	mul.lo.s64 	%rd139, %rd138, %rd227;
 	add.s64 	%rd49, %rd139, %rd41;
 	add.s32 	%r357, %r357, -4;
@@ -103834,7 +103834,7 @@ $L__BB128_20:
 	cvt.u64.u32 	%rd229, %r96;
 
 $L__BB128_21:
-	ld.param.u64 	%rd143, [%rd25+32];
+	ld.param.u64 	%rd143, [%rd25+96];
 	mul.lo.s64 	%rd144, %rd143, %rd229;
 	add.s64 	%rd239, %rd144, %rd49;
 	add.s32 	%r358, %r358, -4;
@@ -103869,7 +103869,7 @@ $L__BB128_25:
 	cvt.u64.u32 	%rd233, %r101;
 
 $L__BB128_26:
-	ld.param.u64 	%rd149, [%rd62+56];
+	ld.param.u64 	%rd149, [%rd62+120];
 	mul.lo.s64 	%rd150, %rd149, %rd233;
 	add.s64 	%rd239, %rd150, %rd239;
 	setp.eq.s32 	%p15, %r6, 1;
@@ -103897,7 +103897,7 @@ $L__BB128_29:
 	cvt.u64.u32 	%rd235, %r106;
 
 $L__BB128_30:
-	ld.param.u64 	%rd154, [%rd62+48];
+	ld.param.u64 	%rd154, [%rd62+112];
 	mul.lo.s64 	%rd155, %rd154, %rd235;
 	add.s64 	%rd239, %rd155, %rd239;
 	setp.eq.s32 	%p17, %r6, 2;
@@ -103925,7 +103925,7 @@ $L__BB128_33:
 	cvt.u64.u32 	%rd237, %r111;
 
 $L__BB128_34:
-	ld.param.u64 	%rd159, [%rd62+40];
+	ld.param.u64 	%rd159, [%rd62+104];
 	mul.lo.s64 	%rd160, %rd159, %rd237;
 	add.s64 	%rd239, %rd160, %rd239;
 
@@ -103948,7 +103948,7 @@ $L__BB128_38:
 	add.s64 	%rd245, %rd163, %rd239;
 
 $L__BB128_48:
-	ld.param.u64 	%rd216, [fused_rope_vec8_bf16_param_4+152];
+	ld.param.u64 	%rd216, [fused_rope_vec8_bf16_param_4+280];
 	shl.b64 	%rd197, %rd219, 3;
 	mul.lo.s64 	%rd198, %rd218, %rd10;
 	add.s64 	%rd104, %rd197, %rd198;
@@ -104004,7 +104004,7 @@ $L__BB128_50:
 	mov.b32 	%f113, %r180;
 
 $L__BB128_51:
-	ld.param.u64 	%rd215, [fused_rope_vec8_bf16_param_4+152];
+	ld.param.u64 	%rd215, [fused_rope_vec8_bf16_param_4+280];
 	shl.b64 	%rd214, %rd215, 1;
 	shl.b32 	%r181, %r141, 16;
 	mov.b32 	%f34, %r181;
