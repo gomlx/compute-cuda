@@ -4,9 +4,13 @@ package cudabackend
 
 import (
 	"math"
+	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/compute/support/testutil"
 )
 
@@ -144,4 +148,182 @@ func TestFusedDenseVJPAndSwiGLUVJP(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestFusedSoftmaxAndLayerNormDeterminism is a regression test for shared-memory WAR
+// synchronization races in multi-warp block reductions (e.g., SegFormer [16384, 256] softmax
+// and large-outer LayerNorm forward/VJP kernels).
+func TestFusedSoftmaxAndLayerNormDeterminism(t *testing.T) {
+	b, err := New("")
+	if err != nil {
+		t.Skipf("CUDA unavailable: %v", err)
+	}
+	defer b.Finalize()
+
+	t.Run("FusedSoftmax_16384x256", func(t *testing.T) {
+		const rows, cols = 16384, 256
+		rng := rand.New(rand.NewSource(123))
+		in := make([]float32, rows*cols)
+		for i := range in {
+			in[i] = float32(rng.NormFloat64() * 2.0)
+		}
+
+		shape := shapes.Make(dtypes.Float32, rows, cols)
+		builder := b.Builder("softmax_det")
+		fn := builder.Main()
+		x, err := fn.Parameter("x", shape, nil)
+		if err != nil {
+			t.Fatalf("Parameter failed: %+v", err)
+		}
+		y, err := fn.FusedSoftmax(x, 1)
+		if err != nil {
+			t.Fatalf("FusedSoftmax failed: %+v", err)
+		}
+		if err := fn.Return([]compute.Value{y}, nil); err != nil {
+			t.Fatalf("Return failed: %+v", err)
+		}
+		exec, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile failed: %+v", err)
+		}
+		defer exec.Finalize()
+
+		inBuf, err := b.BufferFromFlatData(0, in, shape)
+		if err != nil {
+			t.Fatalf("BufferFromFlatData failed: %+v", err)
+		}
+		defer inBuf.Finalize()
+
+		run := func() []float32 {
+			outs, err := exec.Execute([]compute.Buffer{inBuf}, []bool{false}, 0)
+			if err != nil {
+				t.Fatalf("Execute failed: %+v", err)
+			}
+			defer outs[0].Finalize()
+			got := make([]float32, rows*cols)
+			if err := outs[0].ToFlatData(got); err != nil {
+				t.Fatalf("ToFlatData failed: %+v", err)
+			}
+			return got
+		}
+
+		got1 := run()
+		got2 := run()
+		if !slices.Equal(got1, got2) {
+			t.Fatalf("FusedSoftmax is non-deterministic across runs")
+		}
+
+		// Verify against CPU reference across all rows.
+		var maxDiff float64
+		for r := range rows {
+			base := r * cols
+			rowMax := float64(in[base])
+			for c := 1; c < cols; c++ {
+				if v := float64(in[base+c]); v > rowMax {
+					rowMax = v
+				}
+			}
+			var sum float64
+			for c := range cols {
+				sum += math.Exp(float64(in[base+c]) - rowMax)
+			}
+			for c := range cols {
+				want := math.Exp(float64(in[base+c])-rowMax) / sum
+				if d := math.Abs(float64(got1[base+c]) - want); d > maxDiff {
+					maxDiff = d
+				}
+			}
+		}
+		if maxDiff > 1e-6 {
+			t.Fatalf("FusedSoftmax maxDiff=%g exceeds 1e-6", maxDiff)
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		rows     int
+		normSize int
+	}{
+		{name: "LayerNorm_General_4096x257", rows: 4096, normSize: 257},
+		{name: "LayerNorm_BlockVec_4096x512", rows: 4096, normSize: 512},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rng := rand.New(rand.NewSource(456))
+			in := make([]float32, tc.rows*tc.normSize)
+			for i := range in {
+				in[i] = float32(rng.NormFloat64() * 3.0 + 1.5)
+			}
+			shape := shapes.Make(dtypes.Float32, tc.rows, tc.normSize)
+			const eps = 1e-5
+
+			builder := b.Builder(tc.name)
+			fn := builder.Main()
+			x, err := fn.Parameter("x", shape, nil)
+			if err != nil {
+				t.Fatalf("Parameter failed: %+v", err)
+			}
+			y, err := fn.FusedLayerNorm(x, nil, nil, compute.FusedLayerNormConfig{Axes: []int{1}, Epsilon: eps})
+			if err != nil {
+				t.Fatalf("FusedLayerNorm failed: %+v", err)
+			}
+			if err := fn.Return([]compute.Value{y}, nil); err != nil {
+				t.Fatalf("Return failed: %+v", err)
+			}
+			exec, err := builder.Compile()
+			if err != nil {
+				t.Fatalf("Compile failed: %+v", err)
+			}
+			defer exec.Finalize()
+
+			inBuf, err := b.BufferFromFlatData(0, in, shape)
+			if err != nil {
+				t.Fatalf("BufferFromFlatData failed: %+v", err)
+			}
+			defer inBuf.Finalize()
+
+			run := func() []float32 {
+				outs, err := exec.Execute([]compute.Buffer{inBuf}, []bool{false}, 0)
+				if err != nil {
+					t.Fatalf("Execute failed: %+v", err)
+				}
+				defer outs[0].Finalize()
+				got := make([]float32, tc.rows*tc.normSize)
+				if err := outs[0].ToFlatData(got); err != nil {
+					t.Fatalf("ToFlatData failed: %+v", err)
+				}
+				return got
+			}
+
+			got1 := run()
+			got2 := run()
+			if !slices.Equal(got1, got2) {
+				t.Fatalf("%s is non-deterministic across runs", tc.name)
+			}
+
+			var maxDiff float64
+			for r := range tc.rows {
+				base := r * tc.normSize
+				var sum float64
+				for c := range tc.normSize {
+					sum += float64(in[base+c])
+				}
+				mean := sum / float64(tc.normSize)
+				var varSum float64
+				for c := range tc.normSize {
+					d := float64(in[base+c]) - mean
+					varSum += d * d
+				}
+				invStd := 1.0 / math.Sqrt(varSum/float64(tc.normSize)+eps)
+				for c := range tc.normSize {
+					want := (float64(in[base+c]) - mean) * invStd
+					if d := math.Abs(float64(got1[base+c]) - want); d > maxDiff {
+						maxDiff = d
+					}
+				}
+			}
+			if maxDiff > 1e-5 {
+				t.Fatalf("%s maxDiff=%g exceeds 1e-5", tc.name, maxDiff)
+			}
+		})
+	}
 }

@@ -1,6 +1,10 @@
 ## Next
 
 - 2026-12-08:
+  - **Fix Shared-Memory WAR Synchronization Races in Fused Kernels (`kernels/gomlx/fused.cu`, `internal/ptx/gen_fused.ptx`, `fused_test.go`):**
+    - Fixed missing `__syncthreads()` barriers after reading shared-memory reduction results (`sdata[0]`, `s_warp[0]`, `smem0[0]`/`smem1[0]`, `s_red[0]`) before overwriting shared memory in subsequent reductions or loop iterations across `softmax_impl`, `layernorm_fwd_impl`, `layernorm_fwd_block_vec_impl`, `layernorm_vjp_dx_impl`, `fused_layernorm_vjp_dx_block_f32`, and `sdpa_impl`.
+    - Refactored `block_sum_256` and `block_max_256` to take the per-thread input value, broadcast `sdata[0]` to a register, and call `__syncthreads()` before returning so callers cannot re-introduce WAR races.
+    - Eliminates non-deterministic corruption in `FusedSoftmax` (e.g., SegFormer `[1, 1, 16384, 256]` attention softmax, reducing `cuda:notf32` vs CPU Go `maxAbs` from `0.605` non-deterministic to `2.86e-5` bit-for-bit deterministic); added `TestFusedSoftmaxAndLayerNormDeterminism` regression test.
   - **High-Rank Tensor Support (`MaxBroadcastRank` 8 → 16 & Early Axis Collapsing) (`kernels/gomlx/{common.cuh,bootstrap.cu}`, `internal/ptx/{registry,opcodes,shape_specs,ptx_test}.go`, `internal/ptx/gen_*.ptx`, `exec_{shape,dot,fused,reduce,elem_vm}.go`, `internal/passes/passes.go`, `high_rank_test.go`):**
     - Raised `ptx.MaxBroadcastRank` / `MAX_BCAST_RANK` from `8` to `16` and regenerated embedded PTX kernels, fixing `BroadcastInDim rank 10 exceeds max 8` failures in high-rank ONNX models (e.g., SlimSAM mask generation).
     - Collapsed size-1 and adjacent contiguous/repeated axes *before* enforcing `MaxBroadcastRank` in `BuildBroadcastSpec`, `BuildTernaryBroadcastSpec`, `buildCollapsedStridedSpec` (`Transpose`, `BroadcastInDim`, `Slice`, `Reverse`, `DotGeneral`/`FusedLayerNorm` transposes), and `buildCollapsedReduceSpec` (`Reduce*`).
