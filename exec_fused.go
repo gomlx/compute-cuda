@@ -1506,6 +1506,11 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, out
 	ka.PushUint64(uint64(N))
 	ka.PushUint32(hasBias)
 	ka.PushUint32(uint32(epilogueAct))
+	if out.shape.DType == dtypes.Float64 {
+		ka.PushFloat64(0.3)
+	} else {
+		ka.PushFloat32(0.3)
+	}
 	grid := ptx.Grid1D(uint64(M)*uint64(N), ptx.DefaultBlockSize)
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)

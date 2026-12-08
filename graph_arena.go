@@ -32,20 +32,22 @@ type arenaFreeBlock struct {
 // yielding deterministic fixed addresses, optimal peak VRAM reuse, and zero memory-pool
 // nodes inside the captured CUgraph.
 type graphCaptureArena struct {
-	basePtr     driver.DevicePtr
-	cap         uintptr
-	highWater   uintptr
-	overflowed  bool
-	multiStream bool
-	freeList    []arenaFreeBlock
+	basePtr       driver.DevicePtr
+	cap           uintptr
+	highWater     uintptr
+	peakHighWater uintptr
+	overflowed    bool
+	multiStream   bool
+	freeList      []arenaFreeBlock
 }
 
 func newGraphCaptureArena(basePtr driver.DevicePtr, capacity, reservedPrefix uintptr) *graphCaptureArena {
 	start := alignUp256(reservedPrefix)
 	return &graphCaptureArena{
-		basePtr:   basePtr,
-		cap:       capacity,
-		highWater: start,
+		basePtr:       basePtr,
+		cap:           capacity,
+		highWater:     start,
+		peakHighWater: start,
 	}
 }
 
@@ -90,6 +92,9 @@ func (a *graphCaptureArena) allocRaw(byteSize uintptr, stream driver.Stream) (of
 	offset = a.highWater
 	next := offset + alignedSize
 	a.highWater = next
+	if next > a.peakHighWater {
+		a.peakHighWater = next
+	}
 	if next > a.cap {
 		a.overflowed = true
 		return 0, 0, false
@@ -369,6 +374,28 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 			splitKPeak := min(alignUp256(nodeBytes[step]*32), uintptr(32<<20))
 			if splitKPeak > scratch {
 				scratch = splitKPeak
+			}
+		} else if node.opType == compute.OpTypeConvGeneral && len(node.inputs) >= 2 {
+			if p, ok := node.data.(convGeneralParams); ok && node.shape.Rank() == 3 && p.ChannelGroupCount == 1 {
+				// 1D NLC conv scratch: col2im (inDil > 1) allocates [B*inS, K*cOut]; im2col allocates [B*outS, K*cIn].
+				kShape := node.inputs[1].shape
+				if kShape.Rank() == 3 && !kShape.IsDynamic() {
+					kSize := uintptr(kShape.Dimensions[p.Axes.KernelSpatial[0]])
+					inBytes := resolveBytes(node.inputs[0].shape)
+					outBytes := nodeBytes[step]
+					if len(p.InputDilations) > 0 && p.InputDilations[0] > 1 {
+						cIn := uintptr(max(kShape.Dimensions[p.Axes.KernelInputChannels], 1))
+						cOut := uintptr(max(kShape.Dimensions[p.Axes.KernelOutputChannels], 1))
+						scratch = alignUp256((inBytes / cIn) * kSize * cOut)
+					} else if outBytes > 0 && kSize > 1 {
+						cIn := uintptr(max(kShape.Dimensions[p.Axes.KernelInputChannels], 1))
+						cOut := uintptr(max(kShape.Dimensions[p.Axes.KernelOutputChannels], 1))
+						im2colEst := alignUp256((outBytes / cOut) * kSize * cIn)
+						if cIn > 128 || im2colEst < (8<<20) {
+							scratch = im2colEst
+						}
+					}
+				}
 			}
 		} else if node.opType == compute.OpTypeFusedScaledDotProductAttention {
 			// BHSD transposes + attention scores (capped at 64 MiB in hybrid SDPA).

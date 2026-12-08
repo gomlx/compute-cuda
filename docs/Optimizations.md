@@ -1246,6 +1246,68 @@ After Follow-Up 22, `FusedQuantizedDense` accounted for **`71.6%`** of total GPU
 - **vs ORT CUDA 1.31.1:** **`12.7×`** faster prefill, **`+29.0%`** faster decode (`1.27×–1.31×` faster on every single example), and **`1.88×`** faster end-to-end (`10.1s` vs `19.0s`), with packed 4-bit weights preserved in VRAM.
 - *(Verified with `TestQuantLinear4BitM1` including odd-`N` `row2` `N=255`/`129` and large-`N` `1-warp` `N=4097`, `TestQuantLinear4BitM1MultiAndSelfSilu`, and `BenchmarkQuantLinear4BitM1ColdDRAM` under both `CGO_ENABLED=0` and `-race`.)*
 
+---
+
+## Follow-Up 24: 1D ChannelsLast Convolutions, Transposed `col2im`, Zero-Im2Col Tensor Core Implicit-GEMM, `ElemVM` Reg8 & Dynamic CUDA Graph Deferral (`facebook/mms-tts-eng` `369.6 → 110.3 ms` Single-Run / `92.7 ms` Steady-State, `3.35×–4.0×` Faster)
+
+Profiling Meta's VITS Text-to-Speech model (`facebook/mms-tts-eng`, `go-huggingface/benchmarks/tts/`, ~1m18s of 16 kHz speech across 10 variable-length chunks) with `GOMLX_OP_PROFILE=20` and `GOMLX_CUDA_GRAPH_DEBUG=1` exposed five major bottlenecks causing `cuda` (`369.6 ms`, `212×` realtime) to lag PyTorch CUDA TF32 (`282 ms`, `273×`) and `xla:cuda` (`109.7 ms`, `714×`):
+
+1. **Missing `WithDynamicAxes` in `go-huggingface/models/tts/vits/synthesizer.go`:** Both `getStage1Exec` and `getStage2Exec` called `exec.Compile(dynShapes...)` without `exec.WithDynamicAxes(...)`, causing every chunk with a distinct length to miss the dynamic cache and recompile a new static graph (`#2..#11`) + capture a one-off CUDA Graph right inside the timed loop (`~65–125 ms` overhead).
+2. **1D ChannelsLast `ConvGeneral` fell through to generic N-D scalar `im2col_b4` (`72.8%` of GPU time, `185 ms/run`):**
+   - `tryExecConv2DNHWCInContext` only handled `Rank == 4` (2D), so all 1D NLC (`[B, T, C]`) HiFi-GAN/WaveNet/FFN convolutions ran generic 64-bit divmod `im2col_b4` with uncoalesced `[B*T, C_in, K]` layout and transposed `[K, C_in, C_out]` kernels on every call.
+   - Transposed 1D convolutions (`vitsConvTranspose1d`, `InputDilations = [8]` / `[2]`, `K = 16` / `4`) filled 87.5% zeros in `im2col` (allocating up to **524 MiB** scratch for a single upsampler!) and executed **8×** redundant GEMM FLOPs.
+   - Large-`T` HiFi-GAN residual blocks (`T = 30k–226k`, `C = 32–128`, `K = 3, 7, 11`, `dil = 1, 3, 5`) materialized **~5.4 GB/chunk** of `im2col` VRAM traffic even though `input` fit in RTX 5090's 96 MiB L2 cache.
+3. **`FuseConvBiasAct` only handled 2D and lacked `LeakyRelu` (`Where` = `13.2%`, `33.5 ms/run`; `Add` = `4.6 ms/run`):** None of the 94 Stage 2 1D convs fused `bias`, `residual`, or `activation.LeakyReluWith(x, alpha)` (`Where(GreaterOrEqual(x, 0), x, Mul(x, alpha))`).
+4. **`.local` stack spilling in `fused_elem_vm_vec_f32` (`__local_depot1[288]`):** Runtime-indexed `ElemVMVec<float, 4> r[16]` spilled 288 bytes/thread to local memory, causing standalone `LeakyRelu` clusters to take `29–40 µs` instead of VRAM-bandwidth speed.
+5. **One-off dynamic CUDA Graph captures & unnecessary cuDNN init for 1D convs:** Capturing a CUDA Graph on the very first observation of every unique dynamic shape key wasted `~3–6 ms` per chunk, and `analyzeCUDAGraphEligibility` unconditionally set `cf.usesCuDNN = true` for 1D `ConvGeneral` (triggering lazy `dlopen(libcudnn)` + two `cudnnCreate` calls taking `~15–18 ms` despite 1D convs never calling cuDNN).
+
+### 1. What Worked
+
+1. **1D NLC Fast Paths & Zero-Atomic Transposed `col2im_1d_nlc` (`kernels/gomlx/conv_pool_bn.cu`, `internal/ptx/conv_specs.go`, `exec_conv.go`):**
+   - Added `tryExecConv1DNLCInContext` covering 1D `[B, T, C]` with `[K, C_in, C_out]` (KIO) or `[K, C_out, C_in]` (KOI) kernels across `Float32`, `Float64`, `Float16`, `BFloat16`:
+     - Zero-copy `1×1` pointwise direct `cuBLASLt`/`cuBLAS` GEMM.
+     - Transposed 1D conv (`InputDilation > 1, Stride == 1, KDilation == 1`): `cols[B*T_in, K*C_out] = input @ W_t` GEMM (**`inDil×` fewer FLOPs**, **`16×` smaller scratch** for HiFi-GAN `S=8, K=16`) + zero-atomic coalesced `col2im_1d_nlc_vec4_f32` / `col2im_1d_nlc_{f32,f64,f16,bf16}` summing only `ceil(K/inDil)` non-zero taps with fused bias, residual, and activation (`ReLU`, `LeakyReLU(param)`, `GELUApprox`).
+     - Vectorized `im2col_2d_nhwc` (`H=1`, adding `im2col_2d_nhwc_vec8_b2` for F16/BF16 and `im2col_2d_nhwc_b8` for F64) + zero-transpose `cuBLASLt`/`cuBLAS` GEMM for small-`T` / large-`C` 1D convs and 1D `dKernel`.
+   - Cut `ConvGeneral` GPU time in half immediately (`185 → 98 ms/run`).
+2. **Zero-Im2Col Ampere+ Tensor Core Implicit-GEMM 1D Conv (`kernels/gomlx/conv1d_tc.cu`, `internal/ptx/gen_conv1d_tc.ptx`, `exec_conv.go`):**
+   - Added lazy-loaded `compute_80` module `ModuleConv1DTC` with zero-spill (`0` `.local`), zero-bank-conflict (`sA` stride `36`, `sB` stride `BN+8`), `BK=32` Tensor Core implicit-GEMM kernels (`conv1d_implicit_gemm_tf32_{n32,n64}` using `mma.sync.m16n8k8` with `BM=64,BN=32` / `BM=128,BN=64`, and `conv1d_implicit_gemm_{f16,bf16}_{n32,n64}` using `mma.sync.m16n8k16`) with fused bias, residual, and activation (`ReLU`/`LeakyReLU`/`GELUApprox`) in registers.
+   - Dispatched for large-`T` 1D convs (`outS >= 4096 && cIn <= 128 && im2colBytes >= 8 MiB`, respecting `notf32` for `Float32`), eliminating `~5.4 GB/chunk` of im2col VRAM traffic and dropping `ConvGeneral` to **`66.9 ms/run`** (`2.93×` faster than baseline).
+3. **1D `FuseConvBiasAct` + Parameterized `LeakyRelu` Epilogue (`internal/passes/{passes,fuse_conv_bias_act}.go`, `kernels/gomlx/fused.cu`, `exec_conv.go`):**
+   - Extended `FuseConvBiasAct` to both 1D NLC (standard, transposed, depthwise) and 2D NHWC convs, reordered residual fusion before activation fusion (`Conv + Bias + Residual + Act`), and matched both `FusedActivation(LeakyRelu)` and decomposed `Where(x >= 0, x, x * alpha)` (preserving full FP64 `ActivationParam`).
+   - Added `act_param` fast path to `fused_bias_act[_res]_vec4_f32` and scalar `{f32,f64,f16,bf16}` kernels. Cut standalone `Where` launches by `45%` (`830 → 460`) and `Add` launches by `29%`.
+4. **Register-Resident 8-Slot `FusedElemVM` (`kernels/gomlx/elem_vm_core.cuh`, `elem_vm.cu`, `internal/passes/{elem_vm_ops,fuse_elem_vm}.go`, `exec_elem_vm.go`):**
+   - Templated `elem_vm_exec_f32_vec4_rf` on `ElemVMRegFile8` (8 explicit struct fields accessed via `switch(idx & 7)`), shrinking `.local` stack frame from `288 → 28 B` (zero register-file spills!) and dispatching `fused_elem_vm_vec_reg8_f32` automatically whenever `spec.NumRegs <= 8`. Cut remaining `Where` (`LeakyRelu`) GPU time another `30%` (`28.7 → 19.3 µs` avg).
+5. **Dynamic-Shape CUDA Graph Capture Deferral, 2D-Only cuDNN Flag & Peak Arena Sizing (`builder.go`, `exec_cudagraph.go`, `graph_arena.go`, `go-huggingface/models/tts/vits/synthesizer.go`):**
+   - Fixed `vits/synthesizer.go` to call `exec.WithDynamicAxes(...)` before `exec.Compile(dynShapes...)` so dynamic backends compile Stage 1 & Stage 2 once instead of per chunk.
+   - Deferred CUDA Graph capture on `hasDynamicShapes` executables until a concrete shape key is seen a 2nd time (`seenCount >= 1`), eliminating wasted captures on one-off variable-length inputs while preserving full CUDA Graph replay on repeated shapes (`modeltests -warmup=2`, bucketed batches, multi-run loops).
+   - Restricted `cf.usesCuDNN = true` to 4D (2D) convs (avoiding lazy `libcudnn` init on 1D-only models), tracked `peakHighWater` in `graphCaptureArena`, and added 1D conv scratch estimation to `estimateGraphArenaBytes`.
+
+### 2. What Was Attempted & Discarded
+
+- **Legacy cuDNN 2D (`[B, 1, T, C]`) for 1D Audio Convolutions:** Mapping 1D `[B, T, C]` to 2D NHWC `[B, 1, T, C]` in `cudnnConvolutionForward` was **`3.0×` slower** than vectorized `im2col_2d_nhwc + cuBLAS` (`295 ms` vs `98 ms` on `ConvGeneral`, warmup `837 ms` vs `158 ms`) because legacy `cudnnGetConvolutionForwardAlgorithm_v7` selects poor tiles for `H=1, W=100k` and triggers heavy per-shape Blackwell JIT compilation. Discarded for 1D convs (cuDNN remains enabled for 2D NHWC `>= 20 MiB`).
+- **3-Stage `cp.async` Pipeline in `conv1d_tc.cu`:** Tripling shared memory (`9.5 → 28.4 KB`) cut SM occupancy and moving `cvt.rna.tf32.f32` into the inner MMA loop (`4×` more converts) regressed `56512×128, K=11` from `291 → 350 µs` and `113024×64, K=11` from `158 → 194 µs`. Discarded in favor of `BK=32` single-stage pre-converted TF32 with zero-bank-conflict SMEM strides.
+- **`BM=64, BN=128` 3rd TF32 Tile Variant (`conv1d_implicit_gemm_tf32_n128`):** Slightly slower than `m64n64`/`m128n64` on `48384×128` (`300` vs `268 µs`) and bloated PTX JIT warmup (`138 → 643 ms`). Discarded; using `BM=128, BN=64, BK=32` (`256` threads) for all `cOut > 32` cut `113024×64` by `27%` (`183 → 144 µs`) and kept PTX compact.
+- **Deferring `cuBLASLt` Plan Creation on Dynamic Shapes (`cublasLtSeen`):** Regressed `cuda:nograph` (`109.5 → 115.0 ms`) because `cublasGemmEx` uses cuBLASLt internally on CUDA 12/13, so skipping `tryExecCuBLASLtGemmEpilogueInContext` merely added an extra `fused_bias_act` kernel launch without avoiding internal heuristic overhead. Reverted.
+
+### 3. End-to-End Progression (`facebook/mms-tts-eng`, `go-huggingface/benchmarks/tts/`, ~1m18s 16 kHz Audio, 10 Chunks, RTX 5090)
+
+| Runtime / Stage | Warmup / Compile | Synthesis Wall (`-runs=1`) | Steady-State (`-runs=10`) | Speed (`×` realtime) | RTF | MaxRSS | Parity vs PyTorch (`modeltests`) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Baseline `cuda` (before FU24) | `199 ms` | `369.6 ms` | — | `212×` | `0.0047` | `1.1 GiB` | `cos=0.9983` |
+| + 1D NLC `col2im` & `im2col_2d_nhwc` (`nograph`) | `158 ms` | `219.6 ms` | — | `357×` | `0.0028` | `884 MiB` | `cos=0.9983` |
+| + 1D `FuseConvBiasAct` (`Bias+Res+LeakyRelu`) | `162 ms` | `199.0 ms` | — | `394×` | `0.0025` | `900 MiB` | `cos=0.9983` |
+| + `ElemVM` Reg8 (`0`-spill `fused_elem_vm_vec_reg8_f32`) | `158 ms` | `195.8 ms` | — | `400×` | `0.0025` | `888 MiB` | `cos=0.9983` |
+| + Zero-im2col `ModuleConv1DTC` (`n32`/`m128n64`) | `148 ms` | `154.8 ms` | — | `506×` | `0.0020` | `956 MiB` | `cos=0.9982` |
+| + `vits` `WithDynamicAxes` + Dynamic Graph Deferral + 2D-only cuDNN (`cuda`) | **`136 ms`** | **`110.3 ms`** | **`92.7 ms`** | **`710×` / `845×`** | **`0.0014` / `0.0012`** | **`852 MiB`** | `cos=0.9982` (`16.4 ms` modeltest) |
+| `cuda:nograph` (after FU24) | **`137 ms`** | **`104.2 ms`** | — | **`752×`** | **`0.0013`** | **`840 MiB`** | `cos=0.9982` |
+| `cuda:notf32` (strict IEEE FP32, after FU24) | **`133 ms`** | **`171.9 ms`** | — | **`456×`** | **`0.0022`** | **`849 MiB`** | **`cos=1.000000`** (`rmse=7e-6`) |
+| *Reference: PyTorch CUDA FP32 (cuDNN)* | *~1.0 s* | *`954 ms`* | — | *`81×`* | *`0.0124`* | *`2.3 GiB`* | *reference* |
+| *Reference: PyTorch CUDA TF32 (cuDNN)* | *~300 ms* | *`282 ms`* | — | *`273×`* | *`0.0037`* | *`2.4 GiB`* | *reference* |
+| *Reference: GoMLX `xla:cuda` (TwoBits TF32)* | *`37.0 s`* | *`109.7 ms`* | — | *`714×`* | *`0.0014`* | *`3.3 GiB`* | *`cos=0.998+`* |
+
+*(Verified with `TestConv1DNLCFastPaths`, `TestElemVMReg8FastPathAndDynamicGraphDeferral`, `ptx_test.go` struct ABI assertions, full `CGO_ENABLED=0 go test ./...` & `go test -race ./...`, and `go-huggingface/modeltests` `facebook-mms-tts-eng` + `baai-bge-small-en-v1.5`.)*
+
+
 
 
 

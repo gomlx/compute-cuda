@@ -109,6 +109,14 @@ __device__ __forceinline__ bool locate_multi_item(
     DEFINE_ELEM_VM_ENTRYPOINTS(SUFFIX, elem_vm_exec_##SUFFIX, elem_vm_exec_vec_##SUFFIX, VEC)
 
 DEFINE_ELEM_VM_ENTRYPOINTS(f32, elem_vm_exec_f32, elem_vm_exec_f32_vec4, 4)
+extern "C" __global__ void fused_elem_vm_vec_reg8_f32(
+    ElemVMProgram prog, ElemVMPtrs ptrs, uint64_t n_vecs
+) {
+    const uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (v >= n_vecs) return;
+    SinglePtrResolver res{ptrs};
+    elem_vm_exec_f32_vec4_reg8(prog, v * 4ULL, res);
+}
 DEFINE_ELEM_VM_ENTRYPOINTS(f64, elem_vm_exec_f64, elem_vm_exec_f64_vec2, 2)
 
 DEFINE_ELEM_VM_SIGNED_INT(i8,  int8_t,  uint8_t,  8,  4)

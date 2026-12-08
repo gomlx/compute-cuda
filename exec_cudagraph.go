@@ -89,6 +89,7 @@ type capturedGraphEntry struct {
 	directInputs     []directInputSlot
 	outputSources    []graphOutSource
 	captureFailures  int
+	seenCount        int
 	disabled         bool
 	lastUsed         uint64
 }
@@ -119,9 +120,16 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 		return
 	}
 	cf.graphCapturable = false
+	cf.hasDynamicShapes = false
 	cf.usesCuBLAS = false
 	cf.usesCuDNN = false
 	cf.neededPTXModules = nil
+	for _, s := range cf.inputShapes {
+		if s.IsDynamic() {
+			cf.hasDynamicShapes = true
+			break
+		}
+	}
 
 	modSet := make(map[string]struct{}, 8)
 	addMod := func(m string) { modSet[m] = struct{}{} }
@@ -226,8 +234,11 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			addMod(ptx.ModuleConvert)
 		case compute.OpTypeConvGeneral:
 			cf.usesCuBLAS = true
-			cf.usesCuDNN = true
+			if node.shape.Rank() == 4 {
+				cf.usesCuDNN = true
+			}
 			addMod(ptx.ModuleConvPoolBN)
+			addMod(ptx.ModuleConv1DTC)
 			addMod(ptx.ModuleShape)
 			addMod(ptx.ModuleConvert)
 			addMod(ptx.ModuleFused)
@@ -384,6 +395,37 @@ func (e *Executable) execWithCUDAGraphInContext(
 		entry.lastUsed = cache.nextSeq()
 		outs, rErr := e.replayCUDAGraphInContext(lane, entry, paramBufs, donate, deviceNum, consumedDonate)
 		return outs, true, rErr
+	}
+
+	// For dynamic-shape executables, defer CUDA Graph capture until a concrete shape key has
+	// been observed at least once before. One-off variable-length inputs (e.g. unpadded TTS
+	// sentences or varying sequence lengths) execute eagerly with zero capture overhead, while
+	// repeated shapes (warmed-up inference, bucketed batches) capture on call #2 and replay on #3+.
+	if e.mainFn.hasDynamicShapes && (entry == nil || entry.seenCount == 0) {
+		if entry == nil {
+			if len(cache.entries) >= maxCachedGraphsPerLane {
+				var lruKey string
+				var lruEntry *capturedGraphEntry
+				for k, old := range cache.entries {
+					if lruEntry == nil || old.lastUsed < lruEntry.lastUsed {
+						lruKey = k
+						lruEntry = old
+					}
+				}
+				if lruEntry != nil {
+					if lruEntry.graphExec != 0 {
+						_ = api.GraphExecDestroy(lruEntry.graphExec)
+						lruEntry.graphExec = 0
+					}
+					delete(cache.entries, lruKey)
+				}
+			}
+			entry = &capturedGraphEntry{}
+			cache.entries[key] = entry
+		}
+		entry.seenCount++
+		entry.lastUsed = cache.nextSeq()
+		return nil, false, nil
 	}
 
 	// Capture or update path:
@@ -596,7 +638,8 @@ func (e *Executable) execWithCUDAGraphInContext(
 			for _, ob := range capOuts {
 				_ = ob.finalizeOnStreamInContextLocked(stream)
 			}
-			neededBytes = alignUp256(capArena.highWater + capArena.highWater/4 + (64 << 10))
+			peak := max(capArena.peakHighWater, capArena.highWater)
+			neededBytes = alignUp256(peak + peak/4 + (64 << 10))
 			continue
 		}
 
@@ -664,7 +707,7 @@ func (e *Executable) execWithCUDAGraphInContext(
 
 		capturedGraph = g
 		outSources = sources
-		finalHighWater = capArena.highWater
+		finalHighWater = max(capArena.peakHighWater, capArena.highWater)
 		break
 	}
 
