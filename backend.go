@@ -23,12 +23,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/profile"
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/compute/support/xsync"
 	"github.com/pkg/errors"
@@ -155,6 +157,10 @@ type Backend struct {
 	useMemPool   bool
 	memPool      driver.MemPool
 	profiler     *opProfiler
+
+	profileSession     atomic.Pointer[profile.Session]
+	compiledExecCount  atomic.Int64
+	annotatedExecCount atomic.Int64
 
 	lifecycle   xsync.Lifecycle
 	execTracker xsync.WeakTracker[Executable]
@@ -384,6 +390,12 @@ func New(config string) (compute.Backend, error) {
 			dtypes.Float64:    true,
 			dtypes.Complex64:  true,
 			dtypes.Complex128: true,
+		},
+		Profiling: compute.ProfilingCapabilities{
+			Annotations:   true,
+			RuntimeToggle: true,
+			OpTimers:      true,
+			Timeline:      true,
 		},
 	}
 

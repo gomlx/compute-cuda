@@ -105,3 +105,8 @@ All CUDA kernels in this repository live under `kernels/gomlx/` and are authored
 
 - Generic backend tests and benchmarks belong in `github.com/gomlx/compute/support/backendtest` (`backendtest.RunAll` and `backendtest.RunAllBenchmarks`), rather than duplicating generic tests inside this repository.
 - Backend tests should gracefully skip missing capabilities or dtypes (`testutil.SkipIfMissing`, `testutil.SkipIfMissingDType`, `testutil.SkipIfMissingDynamicShapes`, or `compute.IsNotImplemented(err)`).
+
+### Profiling (`profile.go`, `builder.go`, `executable.go`, EXPERIMENTAL)
+
+- Implements `compute.Builder.{PushAnnotation,PopAnnotation,CurrentAnnotation}` retaining `irNode.annotations` across compile-time fusion maps (`multiDenseSkipped`, `elemVMSkipped`, `multiSliceSkipped`, `qkvPrepSkipped`, `layerNormSumSkipped`) and `profile.BackendProfiler` (`AttachProfiler`, `DetachProfiler`, `HasAnnotatedExecutables`).
+- Advertises `Capabilities.Profiling = {Annotations: true, RuntimeToggle: true, OpTimers: true, Timeline: true}`. When a `profile.Session` is actively recording, `Executable.Execute()` dynamically bypasses CUDA Graph replay and multi-stream `graphForkScheduler` to bracket each op with GPU stream `cuEventRecord` / `cuEventElapsedTime` (plus a stream-base anchor event for Perfetto timeline offsets), resuming CUDA Graph replay immediately on `Pause()` / `Stop()`.

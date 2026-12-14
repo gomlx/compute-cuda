@@ -1,3 +1,10 @@
+## Unreleased
+
+- 2026-12-14:
+  - **Experimental Profiling & Builder Annotations (`backend.go`, `builder.go`, `executable.go`, `profile.go`):**
+    - Implemented `Builder.{PushAnnotation,PopAnnotation,CurrentAnnotation}` with annotation retention across all compile-time fusion maps (`FusedElemVM`, `FusedMultiDense`, `FusedGatedDense`, `FusedMultiSlice`, `FusedQKVPrep`, `FusedLayerNorm`).
+    - Implemented `profile.BackendProfiler` (`Capabilities.Profiling`: `Annotations`, `RuntimeToggle`, `OpTimers`, `Timeline`) using per-op GPU stream `cuEventRecord` / `cuEventElapsedTime` and a stream-base anchor event for Perfetto timelines, dynamically bypassing CUDA Graph replay while profiling is active and resuming it on `Pause()`/`Stop()`. Verified with `backendtest.TestProfiling` on RTX 5090.
+
 ## v0.1.7 - 2026-12-13
 
 ## Next
