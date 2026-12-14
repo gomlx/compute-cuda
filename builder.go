@@ -11,6 +11,7 @@ import (
 	"github.com/gomlx/compute-cuda/internal/passes"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/notimplemented"
+	"github.com/gomlx/compute/profile"
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/compute/support/sets"
 	"github.com/pkg/errors"
@@ -39,8 +40,9 @@ type irNode struct {
 	data            any              // op-specific immutable parameter struct
 	isMultiOutput   bool             // true for parent node producing multiple outputs
 	multiOutputs    []*irNode        // projection nodes referencing this parent node
-	parentNode      *irNode          // non-nil for projection nodes of a multi-output op
-	outputIdx       int              // output index within parentNode.multiOutputs
+	parentNode      *irNode                  // non-nil for projection nodes of a multi-output op
+	outputIdx       int                      // output index within parentNode.multiOutputs
+	annotations     []profile.NodeAnnotation // Builder annotations attached at node creation & preserved across fusions
 }
 
 // compiledFunc holds compiled execution metadata and VRAM constants for one Function or closure.
@@ -90,8 +92,42 @@ type Builder struct {
 	name      string
 	mainFn    *Function
 	functions []*Function
-	errFn     func(compute.OpType) error
-	compiled  bool
+	errFn           func(compute.OpType) error
+	compiled        bool
+	annotationStack []any
+}
+
+// PushAnnotation implements compute.Builder.
+func (b *Builder) PushAnnotation(annotation any) error {
+	if b.backend.IsFinalized() {
+		return errors.Wrapf(compute.ErrBackendFinalized, "backend %q: PushAnnotation(%q)", BackendName, b.name)
+	}
+	if b.compiled {
+		return errors.Errorf("backend %q: builder %q already compiled", BackendName, b.name)
+	}
+	b.annotationStack = append(b.annotationStack, annotation)
+	return nil
+}
+
+// PopAnnotation implements compute.Builder.
+func (b *Builder) PopAnnotation() error {
+	if b.backend.IsFinalized() {
+		return errors.Wrapf(compute.ErrBackendFinalized, "backend %q: PopAnnotation(%q)", BackendName, b.name)
+	}
+	if len(b.annotationStack) == 0 {
+		return errors.Errorf("backend %q: PopAnnotation(%q): annotation stack is empty", BackendName, b.name)
+	}
+	b.annotationStack[len(b.annotationStack)-1] = nil
+	b.annotationStack = b.annotationStack[:len(b.annotationStack)-1]
+	return nil
+}
+
+// CurrentAnnotation implements compute.Builder.
+func (b *Builder) CurrentAnnotation() any {
+	if b == nil || len(b.annotationStack) == 0 {
+		return nil
+	}
+	return b.annotationStack[len(b.annotationStack)-1]
 }
 
 var _ compute.Builder = (*Builder)(nil)
@@ -597,6 +633,13 @@ func (b *Builder) Compile() (compute.Executable, error) {
 	}
 	exec.hoistConstExprsLocked(mainCF, deviceNum)
 	analyzeCUDAGraphEligibility(mainCF)
+	for _, cf := range allCompiled {
+		mergeCompiledFuncFusionAnnotations(cf)
+	}
+	b.backend.compiledExecCount.Add(1)
+	if hasCompiledAnnotations(allCompiled) {
+		b.backend.annotatedExecCount.Add(1)
+	}
 	exec.trackHandle = b.backend.execTracker.Track(exec)
 	return exec, nil
 }
@@ -804,6 +847,9 @@ func (f *Function) unwrapNode(v compute.Value, op string) (*irNode, error) {
 func (f *Function) addNode(n *irNode) *irNode {
 	n.id = len(f.nodes)
 	n.fn = f
+	if ann := f.builder.CurrentAnnotation(); ann != nil {
+		n.annotations = profile.AppendAnnotation(n.annotations, ann, compute.OpTypeInvalid)
+	}
 	f.nodes = append(f.nodes, n)
 	f.registerDynamicAxes(n)
 	return n

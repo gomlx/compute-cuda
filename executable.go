@@ -3,9 +3,12 @@
 package cudabackend
 
 import (
+	"time"
+
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/profile"
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/compute/support/xsync"
 	"github.com/pkg/errors"
@@ -156,7 +159,22 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 	var outBufs []*Buffer
 	var profSteps []profStep
 	var profStepsPtr *[]profStep
-	if b.profiler != nil {
+	profSess := b.profileSession.Load()
+	var (
+		profTok       profile.ExecToken
+		profRecording bool
+		profStartNs   int64
+		profStartWall time.Time
+		profBaseEv    driver.Event
+	)
+	if profSess != nil {
+		profTok, profRecording = profSess.BeginExecution(e.name)
+		if profRecording {
+			profStartNs = profSess.NowNs()
+			profStartWall = time.Now()
+		}
+	}
+	if b.profiler != nil || profRecording {
 		profStepsPtr = &profSteps
 	}
 	lane := b.acquireExecLane()
@@ -164,7 +182,7 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 	execErr := b.devCtx.WithContext(func() error {
 		stream := lane.stream
 		var err error
-		if b.cfg.useCUDAGraph && b.api.HasGraphAPI() && e.mainFn.graphCapturable && b.profiler == nil {
+		if b.cfg.useCUDAGraph && b.api.HasGraphAPI() && e.mainFn.graphCapturable && b.profiler == nil && !profRecording {
 			var handled bool
 			outBufs, handled, err = e.execWithCUDAGraphInContext(lane, cudaInputs, donate, deviceNum, consumedDonate)
 			if err != nil {
@@ -174,8 +192,20 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 				return b.api.StreamSynchronize(stream)
 			}
 		}
+		if profRecording && profSess.Config().TimelineLevel >= profile.TimelineOps {
+			if ev, evErr := b.api.EventCreate(driver.EventDefault); evErr == nil {
+				if b.api.EventRecord(ev, stream) == nil {
+					profBaseEv = ev
+				} else {
+					_ = b.api.EventDestroy(ev)
+				}
+			}
+		}
 		outBufs, err = e.execFuncInContextWithProf(e.mainFn, cudaInputs, donate, nil, deviceNum, stream, consumedDonate, profStepsPtr)
 		if err != nil {
+			if profBaseEv != 0 {
+				_ = b.api.EventDestroy(profBaseEv)
+			}
 			for _, st := range profSteps {
 				_ = b.api.EventDestroy(st.start)
 				_ = b.api.EventDestroy(st.end)
@@ -183,11 +213,23 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 			return err
 		}
 		if err := b.api.StreamSynchronize(stream); err != nil {
+			if profBaseEv != 0 {
+				_ = b.api.EventDestroy(profBaseEv)
+			}
 			for _, st := range profSteps {
 				_ = b.api.EventDestroy(st.start)
 				_ = b.api.EventDestroy(st.end)
 			}
 			return err
+		}
+		if profRecording {
+			execWall := time.Since(profStartWall)
+			// If b.profiler is also active, let b.profiler destroy the events after reading them.
+			recordCUDAProfStepsToSession(b.api, profSess, e.name, profStartNs, profBaseEv, profSteps, b.profiler == nil)
+			if profBaseEv != 0 {
+				_ = b.api.EventDestroy(profBaseEv)
+			}
+			profSess.EndExecution(profTok, execWall.Nanoseconds(), 0)
 		}
 		if b.profiler != nil && len(profSteps) > 0 {
 			b.profiler.record(b.api, profSteps)
@@ -2117,7 +2159,24 @@ func (e *Executable) execFuncInContextWithProf(
 		if evStart != 0 {
 			if evEnd, evErr := b.api.EventCreate(driver.EventDefault); evErr == nil {
 				if b.api.EventRecord(evEnd, stream) == nil {
-					*profSteps = append(*profSteps, profStep{op: node.opType, start: evStart, end: evEnd})
+					var outBytes int64
+					if node.isMultiOutput {
+						for _, proj := range node.multiOutputs {
+							if pb := nodeBufs[proj.id]; pb != nil {
+								outBytes += pb.shape.ByteSize()
+							}
+						}
+					} else if ob := nodeBufs[node.id]; ob != nil {
+						outBytes = ob.shape.ByteSize()
+					}
+					*profSteps = append(*profSteps, profStep{
+						cf:       cf,
+						nodeID:   node.id,
+						op:       node.opType,
+						outBytes: outBytes,
+						start:    evStart,
+						end:      evEnd,
+					})
 				} else {
 					_ = b.api.EventDestroy(evStart)
 					_ = b.api.EventDestroy(evEnd)
