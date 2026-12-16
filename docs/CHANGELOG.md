@@ -1,3 +1,9 @@
+## Unreleased
+
+- 2026-12-17:
+  - `ops_quant.go`, `exec_quant.go`:
+    - Wired `WeightQuantization.PackedDType` (`Int2`/`Uint2`/`Int4`/`Uint4` packed in `Uint8`) in `FusedQuantizedDense` and `FusedQuantizedDenseVJP`, passing the logical sub-byte dtype into the existing CUDA quantized PTX kernels (`PackedDType_SubByteUint8` compliance tests passing).
+
 ## v0.1.9 - 2026-12-15
 
 ## v0.1.8 - 2026-12-14

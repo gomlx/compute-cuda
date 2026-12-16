@@ -221,7 +221,11 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 	if err != nil {
 		return err
 	}
-	wDT, err := mustQuantDTypeCode("FusedQuantizedDense(w)", wBuf.shape.DType)
+	logicalWDType := wBuf.shape.DType
+	if p.wPackedDType != dtypes.InvalidDType {
+		logicalWDType = p.wPackedDType
+	}
+	wDT, err := mustQuantDTypeCode("FusedQuantizedDense(w)", logicalWDType)
 	if err != nil {
 		return err
 	}
@@ -465,7 +469,7 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 	// Path 3: QuantLinear & QuantNF4 with floating-point X
 	if p.wScheme == compute.QuantLinear && !p.outHasQuant && M == 1 &&
 		K >= 32 && K%32 == 0 && spec.WeightLayout == 1 &&
-		(wBuf.shape.DType == dtypes.Uint4 || wBuf.shape.DType == dtypes.Int4) &&
+		(logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4) &&
 		p.activation.Type != compute.ActivationSwiGLU {
 		if handled, err := e.tryExecLinear4BitM1InContext(xBuf, wBuf, inBufs, p, spec, xPtr, wPtr, wScalePtr, wZPPtr, biasPtr, outPtr, out, xQ8Cached, keepXAux, xQ8Produced, K, N, deviceNum, stream); handled || err != nil {
 			return err
@@ -477,7 +481,7 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 		e.backend.devCtx.Info().SupportsInt8TensorCore() {
 		xDTVal := xBuf.shape.DType
 		outDTVal := out.shape.DType
-		wDTVal := wBuf.shape.DType
+		wDTVal := logicalWDType
 		isFloatX := xDTVal == dtypes.Float32 || xDTVal == dtypes.Float16 || xDTVal == dtypes.BFloat16
 		isFloatOut := outDTVal == dtypes.Float32 || outDTVal == dtypes.Float16 || outDTVal == dtypes.BFloat16
 		isLinearIntW := wDTVal == dtypes.Int8 || wDTVal == dtypes.Uint8 ||
@@ -602,8 +606,12 @@ func (e *Executable) tryExecLinear4BitM1InContext(
 		}
 	}
 
+	logicalWDType := wBuf.shape.DType
+	if p.wPackedDType != dtypes.InvalidDType {
+		logicalWDType = p.wPackedDType
+	}
 	var isSigned uint32
-	if wBuf.shape.DType == dtypes.Int4 {
+	if logicalWDType == dtypes.Int4 {
 		isSigned = 1
 	}
 
@@ -1790,7 +1798,11 @@ func (e *Executable) execFusedQuantizedDenseVJPInContext(
 			cleanupOuts()
 			return nil, err
 		}
-		wDT, err := mustQuantDTypeCode("FusedQuantizedDenseVJP(w)", wBuf.shape.DType)
+		logicalWDType := wBuf.shape.DType
+		if p.wPackedDType != dtypes.InvalidDType {
+			logicalWDType = p.wPackedDType
+		}
+		wDT, err := mustQuantDTypeCode("FusedQuantizedDenseVJP(w)", logicalWDType)
 		if err != nil {
 			cleanupOuts()
 			return nil, err
