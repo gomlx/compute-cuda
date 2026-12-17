@@ -1464,6 +1464,97 @@ func (e *Executable) execReduceWindowInContext(node *irNode, in, out *Buffer, st
 		}
 	}
 
+	// Fast 2D NCHW spatial ReduceWindow (Max / Min / Sum / Product) & warp-collaborative global pooling.
+	if rank == 4 && (out.shape.DType == dtypes.Float32 || out.shape.DType == dtypes.Float64 ||
+		out.shape.DType == dtypes.Float16 || out.shape.DType == dtypes.BFloat16) &&
+		in.shape.Dimensions[0] == out.shape.Dimensions[0] &&
+		in.shape.Dimensions[1] == out.shape.Dimensions[1] {
+		w0, w1, w2, w3 := 1, 1, 1, 1
+		if len(p.windowDimensions) == 4 {
+			w0, w1, w2, w3 = p.windowDimensions[0], p.windowDimensions[1], p.windowDimensions[2], p.windowDimensions[3]
+		}
+		s0, s1, s2, s3 := w0, w1, w2, w3
+		if len(p.strides) == 4 {
+			s0, s1, s2, s3 = p.strides[0], p.strides[1], p.strides[2], p.strides[3]
+		}
+		baseDilOK := true
+		for _, d := range p.inputDilations {
+			if d > 1 {
+				baseDilOK = false
+			}
+		}
+		padBCZero := true
+		var padH, padW int32
+		if len(p.paddings) == 4 {
+			if p.paddings[0][0] != 0 || p.paddings[0][1] != 0 || p.paddings[1][0] != 0 || p.paddings[1][1] != 0 {
+				padBCZero = false
+			}
+			padH = int32(p.paddings[2][0])
+			padW = int32(p.paddings[3][0])
+		}
+		wdH, wdW := 1, 1
+		if len(p.windowDilations) == 4 {
+			if p.windowDilations[2] > 0 {
+				wdH = p.windowDilations[2]
+			}
+			if p.windowDilations[3] > 0 {
+				wdW = p.windowDilations[3]
+			}
+		}
+		if w0 == 1 && w1 == 1 && s0 == 1 && s1 == 1 && baseDilOK && padBCZero {
+			batchC := uint64(out.shape.Dimensions[0]) * uint64(out.shape.Dimensions[1])
+			if batchC <= 0xFFFFFFFF {
+				outH, outW := out.shape.Dimensions[2], out.shape.Dimensions[3]
+				spec2D := ptx.ReduceWindow2DNCHWSpec{
+					BatchC:  uint32(batchC),
+					InH:     uint32(in.shape.Dimensions[2]),
+					InW:     uint32(in.shape.Dimensions[3]),
+					OutH:    uint32(outH),
+					OutW:    uint32(outW),
+					WinH:    uint32(w2),
+					WinW:    uint32(w3),
+					StrideH: uint32(s2),
+					StrideW: uint32(s3),
+					PadH:    padH,
+					PadW:    padW,
+					WinDilH: uint32(wdH),
+					WinDilW: uint32(wdW),
+					Op:      op,
+				}
+				if w2*w3 >= 32 && wdH == 1 && wdW == 1 && outH*outW <= 16 {
+					fnGlob, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, "reduce_window_2d_nchw_global_"+suffix)
+					if err != nil {
+						return err
+					}
+					const warpsPerBlock = 4
+					const blockSize = warpsPerBlock * 32
+					ka := arena.GetKernelArgs()
+					defer arena.PutKernelArgs(ka)
+					ka.PushUint64(uint64(inPtr))
+					ka.PushUint64(uint64(outPtr))
+					ka.PushUint64(total)
+					arena.PushValue(ka, spec2D)
+					err = e.backend.api.LaunchKernel(fnGlob, ptx.Grid1D(total, warpsPerBlock), 1, 1, blockSize, 1, 1, 0, stream, ka.ParamsPtr())
+					runtime.KeepAlive(ka)
+					return err
+				}
+				fn2D, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, "reduce_window_2d_nchw_"+suffix)
+				if err != nil {
+					return err
+				}
+				ka := arena.GetKernelArgs()
+				defer arena.PutKernelArgs(ka)
+				ka.PushUint64(uint64(inPtr))
+				ka.PushUint64(uint64(outPtr))
+				ka.PushUint64(total)
+				arena.PushValue(ka, spec2D)
+				err = e.backend.api.LaunchKernel(fn2D, ptx.Grid1D(total, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				return err
+			}
+		}
+	}
+
 	inStrides := ptx.RowMajorStrides(in.shape.Dimensions)
 	var spec ptx.ReduceWindowSpec
 	spec.Rank = uint32(rank)

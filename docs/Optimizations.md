@@ -1410,6 +1410,24 @@ SafeTensors NHWC/transformer models (`microsoft/resnet-50` `5,293 img/s`, `googl
 | `tasmania-mewc-hgnetv2-b4` | `f32` | 954.5 | 1,423.4 | **2,848.2** | 2.00× | **2.98×** | 2,107.9 | 4,112.6 | **1.35×** | 0.69× |
 | `tasmania-mewc-hgnetv2-b4` | `f16` | 1,125.9 | 1,642.7 | **3,723.7** | 2.27× | **3.31×** | 2,567.5 | 6,243.9 | **1.45×** | 0.60× |
 
+### Step 3: Fast 2D `NCHW` Spatial & Warp-Collaborative Global `ReduceWindow` (`kernels/gomlx/conv_pool_bn.cu`, `exec_conv.go`)
+
+- Added `ReduceWindow2DNCHWSpec` (`56 B`, `internal/ptx/conv_specs.go`) and two zero-div/mod 2D `NCHW` pooling kernel families supporting `Sum`, `Product`, `Max`, and `Min` with exact IEEE NaN propagation across `Float32`, `Float64`, `Float16`, and `BFloat16`:
+  - `reduce_window_2d_nchw_{f32,f64,f16,bf16}`: pre-clamped `[ih_lo, ih_hi) × [iw_lo, iw_hi)` window bounds with zero inner-loop branches and hoisted op dispatch, coalesced along `oW`.
+  - `reduce_window_2d_nchw_global_{f32,f64,f16,bf16}`: warp-collaborative (1 warp = 32 lanes per output, 4 warps/CTA, contiguous-row linear sweep + `__shfl_down_sync`) for global and large-window pooling (`winH*winW >= 32 && outH*outW <= 16`).
+- Verified with `TestReduceWindow2DNCHWFastPaths` (11 cases including NaN propagation, asymmetric padding, dilation, global pooling, and CUDA Graph capture/replay under `CGO_ENABLED=0` and `-race`) and `16/16` ArgMax parity on `PP-OCRv6` and `HGNetV2-B4`.
+
+#### Step 3 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 2 `cuda` | **After Step 3** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | 2,097.6 | **6,561.1** | **3.13×** | **6.00×** | 5,153.4 | 9,117.9 | **1.27×** | 0.72× |
+| `tasmania-mewc-hgnetv2-b4` | `f32` | 954.5 | 2,848.2 | **2,960.1** | 1.04× | **3.10×** | 2,107.9 | 4,112.6 | **1.40×** | 0.72× |
+| `tasmania-mewc-hgnetv2-b4` | `f16` | 1,125.9 | 3,723.7 | **3,918.8** | 1.05× | **3.48×** | 2,567.5 | 6,243.9 | **1.53×** | 0.63× |
+| `mobilenet_v2_1.0_224` | `f32` / `f16` | 2,557 / 2,802 | 8,282 / 8,930 | **8,465 / 9,219** | 1.02–1.03× | **3.31× / 3.29×** | 5,658 / 4,594 | 10,843 / 13,919 | **1.50× / 2.01×** | 0.78× / 0.66× |
+| `mobilenetv3_small_100` | `f32` / `f16` | 6,262 / 6,857 | 14,276 / 14,818 | **14,350 / 15,309** | 1.01–1.03× | **2.29× / 2.23×** | 6,745 / 6,440 | 15,248 / 15,478 | **2.13× / 2.38×** | 0.94× / 0.99× |
+| `mobilenetv4_conv_small` | `f32` / `f16` | 6,056 / 6,809 | 13,802 / 15,345 | **14,101 / 15,808** | 1.02–1.03× | **2.33× / 2.32×** | 8,705 / 8,278 | 15,405 / 16,543 | **1.62× / 1.91×** | 0.92× / 0.96× |
+
 
 
 

@@ -1576,6 +1576,260 @@ extern "C" __global__ void reduce_window_sum_2x2_s2_nhwc_vec4_f32(
 }
 
 // ============================================================================
+// 3b. Fast 2D NCHW Spatial ReduceWindow (Max / Min / Sum / Product) &
+//     Warp-Collaborative Global / Large-Window 2D NCHW ReduceWindow
+// ============================================================================
+
+struct ReduceWindow2DNCHWSpec {
+    uint32_t batch_c;
+    uint32_t in_h;
+    uint32_t in_w;
+    uint32_t out_h;
+    uint32_t out_w;
+    uint32_t win_h;
+    uint32_t win_w;
+    uint32_t stride_h;
+    uint32_t stride_w;
+    int32_t  pad_h;
+    int32_t  pad_w;
+    uint32_t win_dil_h;
+    uint32_t win_dil_w;
+    uint32_t op; // 0=Sum, 1=Product, 2=Max, 3=Min
+};
+
+template <int MODE> struct RW2DTraits;
+template <> struct RW2DTraits<0> { // Float32
+    using T = float;
+    using AccT = float;
+    static __device__ __forceinline__ AccT load(T v) { return v; }
+    static __device__ __forceinline__ T store(AccT v) { return v; }
+    static __device__ __forceinline__ AccT init(uint32_t op) { return rw_init_f32(op); }
+    static __device__ __forceinline__ AccT comb(AccT a, AccT b, uint32_t op) { return rw_comb_f32(a, b, op); }
+    static __device__ __forceinline__ AccT comb_max(AccT a, AccT b) { return (isnan(a) || isnan(b)) ? NAN : (a > b ? a : b); }
+    static __device__ __forceinline__ AccT comb_min(AccT a, AccT b) { return (isnan(a) || isnan(b)) ? NAN : (a < b ? a : b); }
+};
+template <> struct RW2DTraits<1> { // Float64
+    using T = double;
+    using AccT = double;
+    static __device__ __forceinline__ AccT load(T v) { return v; }
+    static __device__ __forceinline__ T store(AccT v) { return v; }
+    static __device__ __forceinline__ AccT init(uint32_t op) { return rw_init_f64(op); }
+    static __device__ __forceinline__ AccT comb(AccT a, AccT b, uint32_t op) { return rw_comb_f64(a, b, op); }
+    static __device__ __forceinline__ AccT comb_max(AccT a, AccT b) { return (isnan(a) || isnan(b)) ? static_cast<double>(NAN) : (a > b ? a : b); }
+    static __device__ __forceinline__ AccT comb_min(AccT a, AccT b) { return (isnan(a) || isnan(b)) ? static_cast<double>(NAN) : (a < b ? a : b); }
+};
+template <> struct RW2DTraits<2> { // Float16
+    using T = uint16_t;
+    using AccT = float;
+    static __device__ __forceinline__ AccT load(T v) { return f16_to_f32(v); }
+    static __device__ __forceinline__ T store(AccT v) { return f32_to_f16(v); }
+    static __device__ __forceinline__ AccT init(uint32_t op) { return rw_init_f32(op); }
+    static __device__ __forceinline__ AccT comb(AccT a, AccT b, uint32_t op) { return rw_comb_f32(a, b, op); }
+    static __device__ __forceinline__ AccT comb_max(AccT a, AccT b) { return (isnan(a) || isnan(b)) ? NAN : (a > b ? a : b); }
+    static __device__ __forceinline__ AccT comb_min(AccT a, AccT b) { return (isnan(a) || isnan(b)) ? NAN : (a < b ? a : b); }
+};
+template <> struct RW2DTraits<3> { // BFloat16
+    using T = uint16_t;
+    using AccT = float;
+    static __device__ __forceinline__ AccT load(T v) { return bf16_to_f32(v); }
+    static __device__ __forceinline__ T store(AccT v) { return f32_to_bf16(v); }
+    static __device__ __forceinline__ AccT init(uint32_t op) { return rw_init_f32(op); }
+    static __device__ __forceinline__ AccT comb(AccT a, AccT b, uint32_t op) { return rw_comb_f32(a, b, op); }
+    static __device__ __forceinline__ AccT comb_max(AccT a, AccT b) { return (isnan(a) || isnan(b)) ? NAN : (a > b ? a : b); }
+    static __device__ __forceinline__ AccT comb_min(AccT a, AccT b) { return (isnan(a) || isnan(b)) ? NAN : (a < b ? a : b); }
+};
+
+template <int MODE>
+__device__ __forceinline__ void reduce_window_2d_nchw_impl(
+    const typename RW2DTraits<MODE>::T* __restrict__ in,
+    typename RW2DTraits<MODE>::T* __restrict__ out,
+    uint64_t total,
+    ReduceWindow2DNCHWSpec s
+) {
+    using Tr = RW2DTraits<MODE>;
+    using AccT = typename Tr::AccT;
+    uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx64 >= total) return;
+    uint32_t ow, oh, bc;
+    if (idx64 <= 0xFFFFFFFFULL) {
+        uint32_t idx = static_cast<uint32_t>(idx64);
+        uint32_t t0 = idx / s.out_w;
+        ow = idx - t0 * s.out_w;
+        bc = t0 / s.out_h;
+        oh = t0 - bc * s.out_h;
+    } else {
+        uint64_t t0 = idx64 / s.out_w;
+        ow = static_cast<uint32_t>(idx64 - t0 * s.out_w);
+        uint64_t bc64 = t0 / s.out_h;
+        bc = static_cast<uint32_t>(bc64);
+        oh = static_cast<uint32_t>(t0 - bc64 * s.out_h);
+    }
+    uint64_t in_plane = static_cast<uint64_t>(bc) * s.in_h * s.in_w;
+    int32_t base_ih = static_cast<int32_t>(oh * s.stride_h) - s.pad_h;
+    int32_t base_iw = static_cast<int32_t>(ow * s.stride_w) - s.pad_w;
+    int32_t in_h_i = static_cast<int32_t>(s.in_h);
+    int32_t in_w_i = static_cast<int32_t>(s.in_w);
+    AccT acc = Tr::init(s.op);
+
+    if (s.win_dil_h == 1U && s.win_dil_w == 1U) {
+        int32_t ih_lo = base_ih > 0 ? base_ih : 0;
+        int32_t ih_hi = base_ih + static_cast<int32_t>(s.win_h);
+        if (ih_hi > in_h_i) ih_hi = in_h_i;
+        int32_t iw_lo = base_iw > 0 ? base_iw : 0;
+        int32_t iw_hi = base_iw + static_cast<int32_t>(s.win_w);
+        if (iw_hi > in_w_i) iw_hi = in_w_i;
+
+        if (s.op == 2U) {
+            for (int32_t ih = ih_lo; ih < ih_hi; ++ih) {
+                const typename Tr::T* row = in + in_plane + static_cast<uint64_t>(ih) * s.in_w;
+                for (int32_t iw = iw_lo; iw < iw_hi; ++iw) {
+                    acc = Tr::comb_max(acc, Tr::load(row[iw]));
+                }
+            }
+        } else if (s.op == 0U) {
+            for (int32_t ih = ih_lo; ih < ih_hi; ++ih) {
+                const typename Tr::T* row = in + in_plane + static_cast<uint64_t>(ih) * s.in_w;
+                for (int32_t iw = iw_lo; iw < iw_hi; ++iw) {
+                    acc += Tr::load(row[iw]);
+                }
+            }
+        } else if (s.op == 3U) {
+            for (int32_t ih = ih_lo; ih < ih_hi; ++ih) {
+                const typename Tr::T* row = in + in_plane + static_cast<uint64_t>(ih) * s.in_w;
+                for (int32_t iw = iw_lo; iw < iw_hi; ++iw) {
+                    acc = Tr::comb_min(acc, Tr::load(row[iw]));
+                }
+            }
+        } else {
+            for (int32_t ih = ih_lo; ih < ih_hi; ++ih) {
+                const typename Tr::T* row = in + in_plane + static_cast<uint64_t>(ih) * s.in_w;
+                for (int32_t iw = iw_lo; iw < iw_hi; ++iw) {
+                    acc *= Tr::load(row[iw]);
+                }
+            }
+        }
+    } else {
+        for (uint32_t wh = 0U; wh < s.win_h; ++wh) {
+            int32_t ih = base_ih + static_cast<int32_t>(wh * s.win_dil_h);
+            if (ih < 0 || ih >= in_h_i) continue;
+            const typename Tr::T* row = in + in_plane + static_cast<uint64_t>(ih) * s.in_w;
+            for (uint32_t ww = 0U; ww < s.win_w; ++ww) {
+                int32_t iw = base_iw + static_cast<int32_t>(ww * s.win_dil_w);
+                if (iw >= 0 && iw < in_w_i) {
+                    acc = Tr::comb(acc, Tr::load(row[iw]), s.op);
+                }
+            }
+        }
+    }
+    out[idx64] = Tr::store(acc);
+}
+
+// Warp-collaborative 2D NCHW spatial ReduceWindow (1 warp = 32 lanes per output element,
+// 4 warps = 128 threads per CTA). Ideal for GlobalAvgPool / GlobalMaxPool and large windows.
+template <int MODE>
+__device__ __forceinline__ void reduce_window_2d_nchw_global_impl(
+    const typename RW2DTraits<MODE>::T* __restrict__ in,
+    typename RW2DTraits<MODE>::T* __restrict__ out,
+    uint64_t total,
+    ReduceWindow2DNCHWSpec s
+) {
+    using Tr = RW2DTraits<MODE>;
+    using AccT = typename Tr::AccT;
+    uint32_t lane = threadIdx.x & 31U;
+    uint64_t idx64 = (static_cast<uint64_t>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (idx64 >= total) return;
+
+    uint32_t ow, oh, bc;
+    if (idx64 <= 0xFFFFFFFFULL) {
+        uint32_t idx = static_cast<uint32_t>(idx64);
+        uint32_t t0 = idx / s.out_w;
+        ow = idx - t0 * s.out_w;
+        bc = t0 / s.out_h;
+        oh = t0 - bc * s.out_h;
+    } else {
+        uint64_t t0 = idx64 / s.out_w;
+        ow = static_cast<uint32_t>(idx64 - t0 * s.out_w);
+        uint64_t bc64 = t0 / s.out_h;
+        bc = static_cast<uint32_t>(bc64);
+        oh = static_cast<uint32_t>(t0 - bc64 * s.out_h);
+    }
+
+    uint64_t in_plane = static_cast<uint64_t>(bc) * s.in_h * s.in_w;
+    int32_t base_ih = static_cast<int32_t>(oh * s.stride_h) - s.pad_h;
+    int32_t base_iw = static_cast<int32_t>(ow * s.stride_w) - s.pad_w;
+    int32_t ih_lo = base_ih > 0 ? base_ih : 0;
+    int32_t ih_hi = base_ih + static_cast<int32_t>(s.win_h);
+    if (ih_hi > static_cast<int32_t>(s.in_h)) ih_hi = static_cast<int32_t>(s.in_h);
+    int32_t iw_lo = base_iw > 0 ? base_iw : 0;
+    int32_t iw_hi = base_iw + static_cast<int32_t>(s.win_w);
+    if (iw_hi > static_cast<int32_t>(s.in_w)) iw_hi = static_cast<int32_t>(s.in_w);
+
+    AccT acc = Tr::init(s.op);
+    if (ih_lo < ih_hi && iw_lo < iw_hi) {
+        uint32_t span_h = static_cast<uint32_t>(ih_hi - ih_lo);
+        uint32_t span_w = static_cast<uint32_t>(iw_hi - iw_lo);
+        if (iw_lo == 0 && span_w == s.in_w) {
+            // Contiguous rows: linear coalesced 32-lane sweep!
+            const typename Tr::T* ptr = in + in_plane + static_cast<uint64_t>(ih_lo) * s.in_w;
+            uint64_t count = static_cast<uint64_t>(span_h) * span_w;
+            if (s.op == 0U) {
+                for (uint64_t i = lane; i < count; i += 32ULL) {
+                    acc += Tr::load(ptr[i]);
+                }
+            } else if (s.op == 2U) {
+                for (uint64_t i = lane; i < count; i += 32ULL) {
+                    acc = Tr::comb_max(acc, Tr::load(ptr[i]));
+                }
+            } else {
+                for (uint64_t i = lane; i < count; i += 32ULL) {
+                    acc = Tr::comb(acc, Tr::load(ptr[i]), s.op);
+                }
+            }
+        } else {
+            uint64_t count = static_cast<uint64_t>(span_h) * span_w;
+            for (uint64_t i = lane; i < count; i += 32ULL) {
+                uint32_t dh = static_cast<uint32_t>(i / span_w);
+                uint32_t dw = static_cast<uint32_t>(i - static_cast<uint64_t>(dh) * span_w);
+                uint64_t off = in_plane + static_cast<uint64_t>(ih_lo + static_cast<int32_t>(dh)) * s.in_w +
+                               static_cast<uint64_t>(iw_lo + static_cast<int32_t>(dw));
+                acc = Tr::comb(acc, Tr::load(in[off]), s.op);
+            }
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        AccT other = __shfl_down_sync(0xFFFFFFFFU, acc, offset);
+        acc = Tr::comb(acc, other, s.op);
+    }
+    if (lane == 0U) {
+        out[idx64] = Tr::store(acc);
+    }
+}
+
+#define DEFINE_REDUCE_WINDOW_2D_NCHW(SUFFIX, MODE)                                                        \
+    extern "C" __global__ void reduce_window_2d_nchw_##SUFFIX(                                            \
+        const RW2DTraits<MODE>::T* __restrict__ in,                                                       \
+        RW2DTraits<MODE>::T* __restrict__ out,                                                            \
+        uint64_t total,                                                                                   \
+        ReduceWindow2DNCHWSpec s                                                                          \
+    ) {                                                                                                   \
+        reduce_window_2d_nchw_impl<MODE>(in, out, total, s);                                              \
+    }                                                                                                     \
+    extern "C" __global__ void reduce_window_2d_nchw_global_##SUFFIX(                                     \
+        const RW2DTraits<MODE>::T* __restrict__ in,                                                       \
+        RW2DTraits<MODE>::T* __restrict__ out,                                                            \
+        uint64_t total,                                                                                   \
+        ReduceWindow2DNCHWSpec s                                                                          \
+    ) {                                                                                                   \
+        reduce_window_2d_nchw_global_impl<MODE>(in, out, total, s);                                       \
+    }
+
+DEFINE_REDUCE_WINDOW_2D_NCHW(f32,  0)
+DEFINE_REDUCE_WINDOW_2D_NCHW(f64,  1)
+DEFINE_REDUCE_WINDOW_2D_NCHW(f16,  2)
+DEFINE_REDUCE_WINDOW_2D_NCHW(bf16, 3)
+
+// ============================================================================
 // 4. SelectAndScatter (Max / Min; ties break to first index; overlapping windows sum)
 // ============================================================================
 
