@@ -181,10 +181,21 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 	defer b.releaseExecLane(lane)
 	execErr := b.devCtx.WithContext(func() error {
 		stream := lane.stream
+		cachedWeights, cwErr := e.resolveCachedWeightsInContext(e.mainFn, cudaInputs, donate, deviceNum, stream)
+		if cwErr != nil {
+			return cwErr
+		}
+		if len(cachedWeights) > 0 {
+			defer func() {
+				for _, cw := range cachedWeights {
+					_ = cw.finalizeOnStreamInContextLocked(stream)
+				}
+			}()
+		}
 		var err error
 		if b.cfg.useCUDAGraph && b.api.HasGraphAPI() && e.mainFn.graphCapturable && b.profiler == nil && !profRecording {
 			var handled bool
-			outBufs, handled, err = e.execWithCUDAGraphInContext(lane, cudaInputs, donate, deviceNum, consumedDonate)
+			outBufs, handled, err = e.execWithCUDAGraphInContext(lane, cudaInputs, donate, cachedWeights, deviceNum, consumedDonate)
 			if err != nil {
 				return err
 			}
@@ -201,7 +212,7 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 				}
 			}
 		}
-		outBufs, err = e.execFuncInContextWithProf(e.mainFn, cudaInputs, donate, nil, deviceNum, stream, consumedDonate, profStepsPtr)
+		outBufs, err = e.execFuncInContextWithProf(e.mainFn, cudaInputs, donate, nil, cachedWeights, deviceNum, stream, consumedDonate, profStepsPtr)
 		if err != nil {
 			if profBaseEv != 0 {
 				_ = b.api.EventDestroy(profBaseEv)
@@ -265,7 +276,7 @@ func (e *Executable) execFuncInContext(
 	if len(consumedDonateOpt) > 0 {
 		consumedDonate = consumedDonateOpt[0]
 	}
-	return e.execFuncInContextWithProf(cf, paramBufs, donate, capturedBufs, deviceNum, stream, consumedDonate, nil)
+	return e.execFuncInContextWithProf(cf, paramBufs, donate, capturedBufs, nil, deviceNum, stream, consumedDonate, nil)
 }
 
 func (e *Executable) execFuncInContextWithProf(
@@ -273,6 +284,7 @@ func (e *Executable) execFuncInContextWithProf(
 	paramBufs []*Buffer,
 	donate []bool,
 	capturedBufs []*Buffer,
+	cachedWeights map[int]*Buffer,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 	consumedDonate []bool,
@@ -347,6 +359,9 @@ func (e *Executable) execFuncInContextWithProf(
 				if pIdx < len(donate) && donate[pIdx] && !consumedDonate[pIdx] && paramBufs[pIdx].isUniquelyOwnedLocked() {
 					adopted, err := paramBufs[pIdx].adoptStorageLocked()
 					if err == nil {
+						if adopted.storage != nil {
+							adopted.storage.version.Add(1)
+						}
 						consumedDonate[pIdx] = true
 						adopted.hasHostScalarInt = false
 						adopted.hasHostScalarBool = false
@@ -407,6 +422,11 @@ func (e *Executable) execFuncInContextWithProf(
 		}
 		if node.isCaptured {
 			nodeBufs[node.id] = capturedBufs[node.captureIdx]
+			owned[node.id] = false
+			continue
+		}
+		if cw, ok := cachedWeights[node.id]; ok {
+			nodeBufs[node.id] = cw
 			owned[node.id] = false
 			continue
 		}

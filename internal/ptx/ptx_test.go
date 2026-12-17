@@ -213,6 +213,9 @@ func TestShapeMultiSpecSizes(t *testing.T) {
 	if sz := unsafe.Sizeof(ptx.ReduceWindow2DNCHWSpec{}); sz != 56 {
 		t.Fatalf("sizeof(ReduceWindow2DNCHWSpec) = %d, want 56", sz)
 	}
+	if sz := unsafe.Sizeof(ptx.ReduceWindow2DNHWCSpec{}); sz != 60 {
+		t.Fatalf("sizeof(ReduceWindow2DNHWCSpec) = %d, want 60", sz)
+	}
 	if sz := unsafe.Sizeof(ptx.Conv1DImplicitGemmSpec{}); sz != 56 {
 		t.Fatalf("sizeof(Conv1DImplicitGemmSpec) = %d, want 56", sz)
 	}

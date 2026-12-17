@@ -13,8 +13,9 @@ import (
 
 type transposeParams struct {
 	permutation []int
-	scaleIdx    int // >0: input index for pre-transpose column scale [cols]
-	resIdx      int // >0: input index for post-transpose residual [outShape]
+	scaleIdx    int  // >0: input index for pre-transpose column scale [cols]
+	resIdx      int  // >0: input index for post-transpose residual [outShape]
+	cacheWeight bool // true: static conv weight transpose eligible for backend caching
 }
 
 // GetPermutation returns the transpose permutation (implements passes.TransposePermInfo).

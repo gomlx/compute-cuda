@@ -31,10 +31,11 @@ func isFusibleForwardConvNode(node *Node) (chanAxis int, ok bool) {
 	}
 	a := p.Axes
 	if rank == 4 {
-		// 2D NHWC [B, H, W, C] with HWIO kernel (standard, depthwise, or grouped).
+		// 2D NHWC [B, H, W, C] with HWIO or OHWI kernel (standard, depthwise, or grouped).
 		if a.InputBatch == 0 && len(a.InputSpatial) == 2 && a.InputSpatial[0] == 1 && a.InputSpatial[1] == 2 && a.InputChannels == 3 &&
 			a.OutputBatch == 0 && len(a.OutputSpatial) == 2 && a.OutputSpatial[0] == 1 && a.OutputSpatial[1] == 2 && a.OutputChannels == 3 &&
-			len(a.KernelSpatial) == 2 && a.KernelSpatial[0] == 0 && a.KernelSpatial[1] == 1 && a.KernelInputChannels == 2 && a.KernelOutputChannels == 3 {
+			((len(a.KernelSpatial) == 2 && a.KernelSpatial[0] == 0 && a.KernelSpatial[1] == 1 && a.KernelInputChannels == 2 && a.KernelOutputChannels == 3) ||
+				(a.KernelOutputChannels == 0 && len(a.KernelSpatial) == 2 && a.KernelSpatial[0] == 1 && a.KernelSpatial[1] == 2 && a.KernelInputChannels == 3)) {
 			if node.Shape.Dimensions[3] <= 0 {
 				return 0, false
 			}
@@ -81,7 +82,11 @@ func extractChannelBias(cand *Node, convShape shapes.Shape, chanAxis int) (*Node
 		if cand.Shape.Rank() != rank || cand.Shape.Dimensions[chanAxis] != cOut {
 			return nil, false
 		}
-		bp := cand.Data.(BroadcastInDimParams)
+		bp, okBP := cand.Data.(BroadcastAxesProvider)
+		if !okBP {
+			return nil, false
+		}
+		bAxes := bp.GetBroadcastAxes()
 		bSrc := cand.Inputs[0]
 		if bSrc.Shape.DType != convShape.DType || bSrc.Shape.IsDynamic() || bSrc.Shape.Size() != cOut {
 			return nil, false
@@ -91,7 +96,7 @@ func extractChannelBias(cand *Node, convShape shapes.Shape, chanAxis int) (*Node
 			if dim == 1 {
 				continue
 			}
-			if dim != cOut || srcAxis >= len(bp.BroadcastAxes) || bp.BroadcastAxes[srcAxis] != chanAxis {
+			if dim != cOut || srcAxis >= len(bAxes) || bAxes[srcAxis] != chanAxis {
 				return nil, false
 			}
 			mappedToChan = true

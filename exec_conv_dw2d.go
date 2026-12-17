@@ -222,48 +222,118 @@ func (e *Executable) tryExecConv2DDepthwiseInContext(
 		return true, err
 	}
 
-	// NHWC path.
-	if dt == dtypes.Float32 && mult == 1 && cOut%4 == 0 &&
-		spec.KChanStride == 1 && spec.KSpHStride%4 == 0 && spec.KSpWStride%4 == 0 &&
-		uint64(inPtr)%16 == 0 && uint64(kPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
-		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, "conv2d_depthwise_nhwc_vec4_f32")
-		if err != nil {
-			return true, err
+	// NHWC path (all kernels apply fused bias/residual/activation/clamp in-register).
+	biasPtr, resPtr, clampMinPtr, clampMaxPtr, err := epBufs.devicePtrsLocked()
+	if err != nil {
+		return true, err
+	}
+	ep := buildConvEpilogueSpec(p, epBufs)
+	aligned16 := uint64(inPtr)%16 == 0 && uint64(kPtr)%16 == 0 && uint64(outPtr)%16 == 0 &&
+		(biasPtr == 0 || uint64(biasPtr)%16 == 0) && (resPtr == 0 || uint64(resPtr)%16 == 0)
+
+	if mult == 1 && spec.KChanStride == 1 && aligned16 {
+		if dt == dtypes.Float32 && cOut%4 == 0 && spec.KSpHStride%4 == 0 && spec.KSpWStride%4 == 0 && oH <= 65535 {
+			cVec := uint64(cOut / 4)
+			wTiles := uint64((oW + 3) / 4)
+			if work := wTiles * cVec; work <= 0xFFFFFFFF {
+				fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, "conv2d_depthwise_nhwc_vec4_f32")
+				if err != nil {
+					return true, err
+				}
+				gridZ := uint32(B)
+				if gridZ > 65535 {
+					gridZ = 65535
+				}
+				ka := arena.GetKernelArgs()
+				defer arena.PutKernelArgs(ka)
+				ka.PushUint64(uint64(inPtr))
+				ka.PushUint64(uint64(kPtr))
+				ka.PushUint64(uint64(biasPtr))
+				ka.PushUint64(uint64(resPtr))
+				ka.PushUint64(uint64(clampMinPtr))
+				ka.PushUint64(uint64(clampMaxPtr))
+				ka.PushUint64(uint64(outPtr))
+				arena.PushValue(ka, spec)
+				arena.PushValue(ka, ep)
+				err = e.backend.api.LaunchKernel(fn, ptx.Grid1D(work, ptx.DefaultBlockSize), uint32(oH), gridZ, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				return true, err
+			}
 		}
-		totalVec := uint64(out.shape.Size() / 4)
-		ka := arena.GetKernelArgs()
-		defer arena.PutKernelArgs(ka)
-		ka.PushUint64(uint64(inPtr))
-		ka.PushUint64(uint64(kPtr))
-		ka.PushUint64(uint64(outPtr))
-		ka.PushUint64(totalVec)
-		arena.PushValue(ka, spec)
-		err = e.backend.api.LaunchKernel(fn, ptx.Grid1D(totalVec, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
-		runtime.KeepAlive(ka)
-		if err != nil {
-			return true, err
+		if (dt == dtypes.Float16 || dt == dtypes.BFloat16) && cOut%8 == 0 && spec.KSpHStride%8 == 0 && spec.KSpWStride%8 == 0 && oH <= 65535 {
+			cVec := uint64(cOut / 8)
+			wTiles := uint64((oW + 1) / 2)
+			if work := wTiles * cVec; work <= 0xFFFFFFFF {
+				kname := "conv2d_depthwise_nhwc_vec8_f16"
+				if dt == dtypes.BFloat16 {
+					kname = "conv2d_depthwise_nhwc_vec8_bf16"
+				}
+				fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, kname)
+				if err != nil {
+					return true, err
+				}
+				gridZ := uint32(B)
+				if gridZ > 65535 {
+					gridZ = 65535
+				}
+				ka := arena.GetKernelArgs()
+				defer arena.PutKernelArgs(ka)
+				ka.PushUint64(uint64(inPtr))
+				ka.PushUint64(uint64(kPtr))
+				ka.PushUint64(uint64(biasPtr))
+				ka.PushUint64(uint64(resPtr))
+				ka.PushUint64(uint64(clampMinPtr))
+				ka.PushUint64(uint64(clampMaxPtr))
+				ka.PushUint64(uint64(outPtr))
+				arena.PushValue(ka, spec)
+				arena.PushValue(ka, ep)
+				err = e.backend.api.LaunchKernel(fn, ptx.Grid1D(work, ptx.DefaultBlockSize), uint32(oH), gridZ, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				return true, err
+			}
 		}
-	} else {
-		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, "conv2d_depthwise_nhwc_"+suffix)
-		if err != nil {
-			return true, err
-		}
-		total := uint64(out.shape.Size())
-		ka := arena.GetKernelArgs()
-		defer arena.PutKernelArgs(ka)
-		ka.PushUint64(uint64(inPtr))
-		ka.PushUint64(uint64(kPtr))
-		ka.PushUint64(uint64(outPtr))
-		ka.PushUint64(total)
-		arena.PushValue(ka, spec)
-		err = e.backend.api.LaunchKernel(fn, ptx.Grid1D(total, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
-		runtime.KeepAlive(ka)
-		if err != nil {
+		if dt == dtypes.Float64 && cOut%2 == 0 && spec.KSpHStride%2 == 0 && spec.KSpWStride%2 == 0 {
+			fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, "conv2d_depthwise_nhwc_vec2_f64")
+			if err != nil {
+				return true, err
+			}
+			totalVec := uint64(out.shape.Size() / 2)
+			ka := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka)
+			ka.PushUint64(uint64(inPtr))
+			ka.PushUint64(uint64(kPtr))
+			ka.PushUint64(uint64(biasPtr))
+			ka.PushUint64(uint64(resPtr))
+			ka.PushUint64(uint64(clampMinPtr))
+			ka.PushUint64(uint64(clampMaxPtr))
+			ka.PushUint64(uint64(outPtr))
+			ka.PushUint64(totalVec)
+			arena.PushValue(ka, spec)
+			arena.PushValue(ka, ep)
+			err = e.backend.api.LaunchKernel(fn, ptx.Grid1D(totalVec, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
 			return true, err
 		}
 	}
-	if hasConvEpilogue(p, epBufs) {
-		return true, e.launchConvEpilogueInContext(p, out, epBufs, stream)
+
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, "conv2d_depthwise_nhwc_"+suffix)
+	if err != nil {
+		return true, err
 	}
-	return true, nil
+	total := uint64(out.shape.Size())
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(inPtr))
+	ka.PushUint64(uint64(kPtr))
+	ka.PushUint64(uint64(biasPtr))
+	ka.PushUint64(uint64(resPtr))
+	ka.PushUint64(uint64(clampMinPtr))
+	ka.PushUint64(uint64(clampMaxPtr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(total)
+	arena.PushValue(ka, spec)
+	arena.PushValue(ka, ep)
+	err = e.backend.api.LaunchKernel(fn, ptx.Grid1D(total, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return true, err
 }

@@ -238,6 +238,66 @@ func (e *Executable) execReduceInContext(node *irNode, in, out *Buffer, stream d
 
 	isTrailingContig := spec.RedRank == 1 && spec.RedInStrides[0] == 1
 	dt := out.shape.DType
+
+	// Fast 2D block-collaborative middle-axis float reduction [B, Red, C] -> [B, C]
+	// (e.g. NHWC GlobalAvgPool ReduceSum/Max over spatial axes [1, 2]): reuses the 128-bit
+	// coalesced reduce_window_2d_nhwc_global_* kernels (32 spatial workers per channel vector).
+	if opCode <= 3 && spec.RedRank == 1 && spec.OutRank == 2 &&
+		spec.OutInStrides[1] == 1 && spec.RedInStrides[0] == spec.OutDims[1] &&
+		spec.OutInStrides[0] == spec.RedDims[0]*spec.OutDims[1] &&
+		spec.RedDims[0] >= 16 && spec.RedDims[0] <= 0xFFFFFFFF &&
+		spec.OutDims[0] <= 0xFFFFFFFF && spec.OutDims[1] <= 0xFFFFFFFF &&
+		(dt == dtypes.Float32 || dt == dtypes.Float64 || dt == dtypes.Float16 || dt == dtypes.BFloat16) {
+		B := uint32(spec.OutDims[0])
+		C := uint32(spec.OutDims[1])
+		redN := uint32(spec.RedDims[0])
+		rwSpec := ptx.ReduceWindow2DNHWCSpec{
+			Batch:    B,
+			Channels: C,
+			InH:      1,
+			InW:      redN,
+			OutH:     1,
+			OutW:     1,
+			WinH:     1,
+			WinW:     redN,
+			StrideH:  1,
+			StrideW:  1,
+			WinDilH:  1,
+			WinDilW:  1,
+			Op:       opCode,
+		}
+		kname := "reduce_window_2d_nhwc_global_" + suffix
+		cCount := uint64(C)
+		if uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
+			if dt == dtypes.Float32 && C%4 == 0 {
+				kname = "reduce_window_2d_nhwc_global_vec4_f32"
+				cCount = uint64(C / 4)
+			} else if dt == dtypes.Float16 && C%8 == 0 {
+				kname = "reduce_window_2d_nhwc_global_vec8_f16"
+				cCount = uint64(C / 8)
+			} else if dt == dtypes.BFloat16 && C%8 == 0 {
+				kname = "reduce_window_2d_nhwc_global_vec8_bf16"
+				cCount = uint64(C / 8)
+			}
+		}
+		fnGlob, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, kname)
+		if err != nil {
+			return err
+		}
+		gridX := uint32((cCount + 7) / 8)
+		gridY := B
+		if gridY > 65535 {
+			gridY = 65535
+		}
+		ka := arena.GetKernelArgs()
+		defer arena.PutKernelArgs(ka)
+		ka.PushUint64(uint64(inPtr))
+		ka.PushUint64(uint64(outPtr))
+		arena.PushValue(ka, rwSpec)
+		err = e.backend.api.LaunchKernel(fnGlob, gridX, gridY, 1, 8, 32, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
 	hasSmall := dt == dtypes.Float32 || dt == dtypes.Float64 || dt == dtypes.Float16 || dt == dtypes.BFloat16
 	hasWarp := dt == dtypes.Float32 || dt == dtypes.Float16 || dt == dtypes.BFloat16
 

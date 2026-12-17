@@ -74,6 +74,7 @@ type compiledFunc struct {
 	qkvPrepSkipped      map[int]int
 	layerNormSumSkipped map[int]int
 	mergedWeights       map[int]*Buffer
+	cachedWeightNodes   []int
 	constHoisted        []bool
 
 	// Compile-time CUDA Graph capture metadata.
@@ -343,6 +344,9 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		}
 	}
 
+	// Convert float 2D NCHW vision trunks to NHWC layout before downstream fusion passes.
+	convertNCHWToNHWCPass(fn, &live, &isOutput, outputIDs)
+
 	// Run registered compile-time IR pattern-matching / fusion passes in priority order.
 	optState := &passes.State{
 		Live:     live,
@@ -547,6 +551,18 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		constBufs[node.id] = cb
 	}
 
+	var cachedWeightNodes []int
+	for id, node := range fn.nodes {
+		if !live[id] || isOutput[id] || node.opType != compute.OpTypeTranspose || len(node.inputs) != 1 {
+			continue
+		}
+		if tp, ok := node.data.(transposeParams); ok && tp.cacheWeight &&
+			node.inputs[0].opType == compute.OpTypeParameter && len(tp.permutation) == 4 &&
+			!node.inputs[0].shape.IsDynamic() {
+			cachedWeightNodes = append(cachedWeightNodes, id)
+		}
+	}
+
 	cf := &compiledFunc{
 		fn:                  fn,
 		name:                fn.name,
@@ -574,6 +590,7 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		fusedQKVPrep:        optState.FusedQKVPrep,
 		qkvPrepSkipped:      optState.QKVPrepSkipped,
 		layerNormSumSkipped: optState.LayerNormSumSkipped,
+		cachedWeightNodes:   cachedWeightNodes,
 		constHoisted:        make([]bool, len(fn.nodes)),
 	}
 	if err := b.backend.prepareMergedWeightsLocked(cf, deviceNum); err != nil {

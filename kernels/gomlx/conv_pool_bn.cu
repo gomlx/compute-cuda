@@ -1093,14 +1093,19 @@ DEFINE_CONV2D_DW_NCHW(f16,  2)
 DEFINE_CONV2D_DW_NCHW(bf16, 3)
 DEFINE_CONV2D_DW_NCHW(i32,  4)
 
-// Coalesced 2D NHWC depthwise kernels (adjacent threads process adjacent channels).
+// Coalesced 2D NHWC depthwise kernels (adjacent threads process adjacent channels, with fused epilogue).
 template <int MODE>
 __device__ __forceinline__ void conv2d_depthwise_nhwc_impl(
     const typename DW2DTraits<MODE>::T* __restrict__ in,
     const typename DW2DTraits<MODE>::T* __restrict__ kernel,
+    const typename DW2DTraits<MODE>::T* __restrict__ bias,
+    const typename DW2DTraits<MODE>::T* __restrict__ res,
+    const typename DW2DTraits<MODE>::T* __restrict__ clamp_min,
+    const typename DW2DTraits<MODE>::T* __restrict__ clamp_max,
     typename DW2DTraits<MODE>::T* __restrict__ out,
     uint64_t total,
-    Conv2DDepthwiseSpec s
+    Conv2DDepthwiseSpec s,
+    ConvEpilogueSpec ep
 ) {
     using Tr = DW2DTraits<MODE>;
     using AccT = typename Tr::AccT;
@@ -1147,6 +1152,12 @@ __device__ __forceinline__ void conv2d_depthwise_nhwc_impl(
             }
         }
     }
+    if ((ep.flags != 0U) || (ep.act != 0U)) {
+        AccT bval = (ep.flags & CONV_EP_BIAS) ? Tr::load(bias[co]) : Tr::zero();
+        AccT cmin = (ep.flags & CONV_EP_CLAMP) ? Tr::load(clamp_min[0]) : Tr::zero();
+        AccT cmax = (ep.flags & CONV_EP_CLAMP) ? Tr::load(clamp_max[0]) : Tr::zero();
+        acc = DW2DEpilogue<MODE>::apply(acc, bval, res, idx64, cmin, cmax, ep);
+    }
     out[idx64] = Tr::store(acc);
 }
 
@@ -1154,11 +1165,16 @@ __device__ __forceinline__ void conv2d_depthwise_nhwc_impl(
     extern "C" __global__ void conv2d_depthwise_nhwc_##SUFFIX(                                            \
         const DW2DTraits<MODE>::T* __restrict__ in,                                                       \
         const DW2DTraits<MODE>::T* __restrict__ kernel,                                                   \
+        const DW2DTraits<MODE>::T* __restrict__ bias,                                                     \
+        const DW2DTraits<MODE>::T* __restrict__ res,                                                      \
+        const DW2DTraits<MODE>::T* __restrict__ clamp_min,                                                \
+        const DW2DTraits<MODE>::T* __restrict__ clamp_max,                                                \
         DW2DTraits<MODE>::T* __restrict__ out,                                                            \
         uint64_t total,                                                                                   \
-        Conv2DDepthwiseSpec s                                                                             \
+        Conv2DDepthwiseSpec s,                                                                            \
+        ConvEpilogueSpec ep                                                                               \
     ) {                                                                                                   \
-        conv2d_depthwise_nhwc_impl<MODE>(in, kernel, out, total, s);                                      \
+        conv2d_depthwise_nhwc_impl<MODE>(in, kernel, bias, res, clamp_min, clamp_max, out, total, s, ep);  \
     }
 
 DEFINE_CONV2D_DW_NHWC(f32,  0)
@@ -1167,19 +1183,352 @@ DEFINE_CONV2D_DW_NHWC(f16,  2)
 DEFINE_CONV2D_DW_NHWC(bf16, 3)
 DEFINE_CONV2D_DW_NHWC(i32,  4)
 
-// 128-bit vectorized NHWC Float32 2D depthwise (mult == 1, c_out % 4 == 0, k_chan_stride == 1).
+__device__ __forceinline__ float4 dw2d_load_f4_or_zero(const float4* __restrict__ row, int32_t iw, int32_t in_w_i, uint32_t c_vec) {
+    if (iw >= 0 && iw < in_w_i) {
+        return row[static_cast<uint64_t>(iw) * c_vec];
+    }
+    return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+__device__ __forceinline__ uint4 dw2d_load_u4_or_zero(const uint4* __restrict__ row, int32_t iw, int32_t in_w_i, uint32_t c_vec) {
+    if (iw >= 0 && iw < in_w_i) {
+        return row[static_cast<uint64_t>(iw) * c_vec];
+    }
+    return make_uint4(0U, 0U, 0U, 0U);
+}
+
+// 128-bit vectorized NHWC Float32 2D depthwise with R=4 horizontal sliding-window register reuse
+// and fused in-register bias/residual/activation/clamp epilogue.
+// Launch with gridDim = (((w_tiles * c_vec) + 255) / 256, out_h, min(batch, 65535)), blockDim = (256, 1, 1).
 extern "C" __global__ void conv2d_depthwise_nhwc_vec4_f32(
     const float4* __restrict__ in,
     const float4* __restrict__ kernel,
+    const float4* __restrict__ bias,
+    const float4* __restrict__ res,
+    const float* __restrict__ clamp_min,
+    const float* __restrict__ clamp_max,
     float4* __restrict__ out,
+    Conv2DDepthwiseSpec s,
+    ConvEpilogueSpec ep
+) {
+    uint32_t c_vec = s.c_out >> 2;
+    uint32_t w_tiles = (s.out_w + 3U) >> 2;
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= w_tiles * c_vec) return;
+    uint32_t ow_tile = tid / c_vec;
+    uint32_t c = tid - ow_tile * c_vec;
+    uint32_t ow0 = ow_tile << 2;
+    uint32_t oh = blockIdx.y;
+    uint64_t k_h_vec = s.k_sp_h_stride >> 2;
+    uint64_t k_w_vec = s.k_sp_w_stride >> 2;
+    uint64_t in_row_stride = static_cast<uint64_t>(s.in_w) * c_vec;
+    uint64_t in_batch_stride = static_cast<uint64_t>(s.in_h) * in_row_stride;
+    uint64_t out_row_stride = static_cast<uint64_t>(s.out_w) * c_vec;
+    uint64_t out_batch_stride = static_cast<uint64_t>(s.out_h) * out_row_stride;
+    int32_t base_ih = static_cast<int32_t>(oh * s.stride_h) - s.pad_h;
+    int32_t in_h_i = static_cast<int32_t>(s.in_h);
+    int32_t in_w_i = static_cast<int32_t>(s.in_w);
+    bool has_ep = (ep.flags != 0U) || (ep.act != 0U);
+    float4 bv = (ep.flags & CONV_EP_BIAS) ? bias[c] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float cmin = (ep.flags & CONV_EP_CLAMP) ? clamp_min[0] : 0.0f;
+    float cmax = (ep.flags & CONV_EP_CLAMP) ? clamp_max[0] : 0.0f;
+
+    for (uint32_t b = blockIdx.z; b < s.batch; b += gridDim.z) {
+        uint64_t in_batch_base = static_cast<uint64_t>(b) * in_batch_stride + c;
+        float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 acc1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 acc2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 acc3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+        if (s.stride_w == 1U && s.k_dil_w == 1U && ow0 + 3U < s.out_w) {
+            int32_t iw_base = static_cast<int32_t>(ow0) - s.pad_w;
+            for (uint32_t kh = 0U; kh < s.k_h; ++kh) {
+                int32_t ih = base_ih + static_cast<int32_t>(kh * s.k_dil_h);
+                if (ih < 0 || ih >= in_h_i) continue;
+                const float4* in_row = in + in_batch_base + static_cast<uint64_t>(ih) * in_row_stride;
+                const float4* k_row = kernel + static_cast<uint64_t>(kh) * k_h_vec + c;
+                float4 x0 = dw2d_load_f4_or_zero(in_row, iw_base + 0, in_w_i, c_vec);
+                float4 x1 = dw2d_load_f4_or_zero(in_row, iw_base + 1, in_w_i, c_vec);
+                float4 x2 = dw2d_load_f4_or_zero(in_row, iw_base + 2, in_w_i, c_vec);
+                for (uint32_t kw = 0U; kw < s.k_w; ++kw) {
+                    float4 x3 = dw2d_load_f4_or_zero(in_row, iw_base + static_cast<int32_t>(kw) + 3, in_w_i, c_vec);
+                    float4 kv = k_row[static_cast<uint64_t>(kw) * k_w_vec];
+                    acc0.x = fmaf(x0.x, kv.x, acc0.x); acc0.y = fmaf(x0.y, kv.y, acc0.y);
+                    acc0.z = fmaf(x0.z, kv.z, acc0.z); acc0.w = fmaf(x0.w, kv.w, acc0.w);
+                    acc1.x = fmaf(x1.x, kv.x, acc1.x); acc1.y = fmaf(x1.y, kv.y, acc1.y);
+                    acc1.z = fmaf(x1.z, kv.z, acc1.z); acc1.w = fmaf(x1.w, kv.w, acc1.w);
+                    acc2.x = fmaf(x2.x, kv.x, acc2.x); acc2.y = fmaf(x2.y, kv.y, acc2.y);
+                    acc2.z = fmaf(x2.z, kv.z, acc2.z); acc2.w = fmaf(x2.w, kv.w, acc2.w);
+                    acc3.x = fmaf(x3.x, kv.x, acc3.x); acc3.y = fmaf(x3.y, kv.y, acc3.y);
+                    acc3.z = fmaf(x3.z, kv.z, acc3.z); acc3.w = fmaf(x3.w, kv.w, acc3.w);
+                    x0 = x1; x1 = x2; x2 = x3;
+                }
+            }
+        } else {
+            int32_t iw0 = static_cast<int32_t>(ow0 * s.stride_w) - s.pad_w;
+            int32_t sw = static_cast<int32_t>(s.stride_w);
+            bool ok1 = (ow0 + 1U < s.out_w);
+            bool ok2 = (ow0 + 2U < s.out_w);
+            bool ok3 = (ow0 + 3U < s.out_w);
+            for (uint32_t kh = 0U; kh < s.k_h; ++kh) {
+                int32_t ih = base_ih + static_cast<int32_t>(kh * s.k_dil_h);
+                if (ih < 0 || ih >= in_h_i) continue;
+                const float4* in_row = in + in_batch_base + static_cast<uint64_t>(ih) * in_row_stride;
+                const float4* k_row = kernel + static_cast<uint64_t>(kh) * k_h_vec + c;
+                for (uint32_t kw = 0U; kw < s.k_w; ++kw) {
+                    int32_t kw_off = static_cast<int32_t>(kw * s.k_dil_w);
+                    float4 kv = k_row[static_cast<uint64_t>(kw) * k_w_vec];
+                    int32_t p0 = iw0 + kw_off;
+                    if (p0 >= 0 && p0 < in_w_i) {
+                        float4 iv = in_row[static_cast<uint64_t>(p0) * c_vec];
+                        acc0.x = fmaf(iv.x, kv.x, acc0.x); acc0.y = fmaf(iv.y, kv.y, acc0.y);
+                        acc0.z = fmaf(iv.z, kv.z, acc0.z); acc0.w = fmaf(iv.w, kv.w, acc0.w);
+                    }
+                    if (ok1) {
+                        int32_t p1 = iw0 + sw + kw_off;
+                        if (p1 >= 0 && p1 < in_w_i) {
+                            float4 iv = in_row[static_cast<uint64_t>(p1) * c_vec];
+                            acc1.x = fmaf(iv.x, kv.x, acc1.x); acc1.y = fmaf(iv.y, kv.y, acc1.y);
+                            acc1.z = fmaf(iv.z, kv.z, acc1.z); acc1.w = fmaf(iv.w, kv.w, acc1.w);
+                        }
+                    }
+                    if (ok2) {
+                        int32_t p2 = iw0 + 2 * sw + kw_off;
+                        if (p2 >= 0 && p2 < in_w_i) {
+                            float4 iv = in_row[static_cast<uint64_t>(p2) * c_vec];
+                            acc2.x = fmaf(iv.x, kv.x, acc2.x); acc2.y = fmaf(iv.y, kv.y, acc2.y);
+                            acc2.z = fmaf(iv.z, kv.z, acc2.z); acc2.w = fmaf(iv.w, kv.w, acc2.w);
+                        }
+                    }
+                    if (ok3) {
+                        int32_t p3 = iw0 + 3 * sw + kw_off;
+                        if (p3 >= 0 && p3 < in_w_i) {
+                            float4 iv = in_row[static_cast<uint64_t>(p3) * c_vec];
+                            acc3.x = fmaf(iv.x, kv.x, acc3.x); acc3.y = fmaf(iv.y, kv.y, acc3.y);
+                            acc3.z = fmaf(iv.z, kv.z, acc3.z); acc3.w = fmaf(iv.w, kv.w, acc3.w);
+                        }
+                    }
+                }
+            }
+        }
+
+        uint64_t out_row = static_cast<uint64_t>(b) * out_batch_stride + static_cast<uint64_t>(oh) * out_row_stride + c;
+        float4 accs[4] = {acc0, acc1, acc2, acc3};
+        #pragma unroll
+        for (uint32_t r = 0U; r < 4U; ++r) {
+            uint32_t ow = ow0 + r;
+            if (ow < s.out_w) {
+                uint64_t pos = out_row + static_cast<uint64_t>(ow) * c_vec;
+                float4 v = accs[r];
+                if (has_ep) {
+                    if (ep.flags & CONV_EP_BIAS) {
+                        v.x += bv.x; v.y += bv.y; v.z += bv.z; v.w += bv.w;
+                    }
+                    if (ep.flags & CONV_EP_RES) {
+                        float4 rv = res[pos];
+                        v.x += rv.x; v.y += rv.y; v.z += rv.z; v.w += rv.w;
+                    }
+                    v.x = conv_ep_act_clamp_f32(v.x, cmin, cmax, ep);
+                    v.y = conv_ep_act_clamp_f32(v.y, cmin, cmax, ep);
+                    v.z = conv_ep_act_clamp_f32(v.z, cmin, cmax, ep);
+                    v.w = conv_ep_act_clamp_f32(v.w, cmin, cmax, ep);
+                }
+                out[pos] = v;
+            }
+        }
+    }
+}
+
+// 128-bit vectorized NHWC Float16 / BFloat16 2D depthwise with R=2 horizontal sliding-window
+// register reuse and fused in-register bias/residual/activation/clamp epilogue.
+// Launch with gridDim = (((w_tiles * c_vec) + 255) / 256, out_h, min(batch, 65535)), blockDim = (256, 1, 1).
+template <bool IS_BF16>
+__device__ __forceinline__ void conv2d_depthwise_nhwc_vec8_half_impl(
+    const uint4* __restrict__ in,
+    const uint4* __restrict__ kernel,
+    const uint4* __restrict__ bias,
+    const uint4* __restrict__ res,
+    const uint16_t* __restrict__ clamp_min,
+    const uint16_t* __restrict__ clamp_max,
+    uint4* __restrict__ out,
+    Conv2DDepthwiseSpec s,
+    ConvEpilogueSpec ep
+) {
+    uint32_t c_vec = s.c_out >> 3;
+    uint32_t w_tiles = (s.out_w + 1U) >> 1;
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= w_tiles * c_vec) return;
+    uint32_t ow_tile = tid / c_vec;
+    uint32_t c = tid - ow_tile * c_vec;
+    uint32_t ow0 = ow_tile << 1;
+    uint32_t oh = blockIdx.y;
+    uint64_t k_h_vec = s.k_sp_h_stride >> 3;
+    uint64_t k_w_vec = s.k_sp_w_stride >> 3;
+    uint64_t in_row_stride = static_cast<uint64_t>(s.in_w) * c_vec;
+    uint64_t in_batch_stride = static_cast<uint64_t>(s.in_h) * in_row_stride;
+    uint64_t out_row_stride = static_cast<uint64_t>(s.out_w) * c_vec;
+    uint64_t out_batch_stride = static_cast<uint64_t>(s.out_h) * out_row_stride;
+    int32_t base_ih = static_cast<int32_t>(oh * s.stride_h) - s.pad_h;
+    int32_t in_h_i = static_cast<int32_t>(s.in_h);
+    int32_t in_w_i = static_cast<int32_t>(s.in_w);
+    bool has_ep = (ep.flags != 0U) || (ep.act != 0U);
+    float bv[8];
+    if (ep.flags & CONV_EP_BIAS) {
+        uint4 b_raw = bias[c];
+        const uint16_t* bp = reinterpret_cast<const uint16_t*>(&b_raw);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) bv[j] = IS_BF16 ? bf16_to_f32(bp[j]) : f16_to_f32(bp[j]);
+    }
+    float cmin = (ep.flags & CONV_EP_CLAMP) ? (IS_BF16 ? bf16_to_f32(clamp_min[0]) : f16_to_f32(clamp_min[0])) : 0.0f;
+    float cmax = (ep.flags & CONV_EP_CLAMP) ? (IS_BF16 ? bf16_to_f32(clamp_max[0]) : f16_to_f32(clamp_max[0])) : 0.0f;
+
+    for (uint32_t b = blockIdx.z; b < s.batch; b += gridDim.z) {
+        uint64_t in_batch_base = static_cast<uint64_t>(b) * in_batch_stride + c;
+        float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        if (s.stride_w == 1U && s.k_dil_w == 1U && ow0 + 1U < s.out_w) {
+            int32_t iw_base = static_cast<int32_t>(ow0) - s.pad_w;
+            for (uint32_t kh = 0U; kh < s.k_h; ++kh) {
+                int32_t ih = base_ih + static_cast<int32_t>(kh * s.k_dil_h);
+                if (ih < 0 || ih >= in_h_i) continue;
+                const uint4* in_row = in + in_batch_base + static_cast<uint64_t>(ih) * in_row_stride;
+                const uint4* k_row = kernel + static_cast<uint64_t>(kh) * k_h_vec + c;
+                uint4 x0 = dw2d_load_u4_or_zero(in_row, iw_base, in_w_i, c_vec);
+                for (uint32_t kw = 0U; kw < s.k_w; ++kw) {
+                    uint4 x1 = dw2d_load_u4_or_zero(in_row, iw_base + static_cast<int32_t>(kw) + 1, in_w_i, c_vec);
+                    uint4 kv = k_row[static_cast<uint64_t>(kw) * k_w_vec];
+                    const uint16_t* p0 = reinterpret_cast<const uint16_t*>(&x0);
+                    const uint16_t* p1 = reinterpret_cast<const uint16_t*>(&x1);
+                    const uint16_t* kp = reinterpret_cast<const uint16_t*>(&kv);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        float kf = IS_BF16 ? bf16_to_f32(kp[j]) : f16_to_f32(kp[j]);
+                        float v0 = IS_BF16 ? bf16_to_f32(p0[j]) : f16_to_f32(p0[j]);
+                        float v1 = IS_BF16 ? bf16_to_f32(p1[j]) : f16_to_f32(p1[j]);
+                        acc0[j] = fmaf(v0, kf, acc0[j]);
+                        acc1[j] = fmaf(v1, kf, acc1[j]);
+                    }
+                    x0 = x1;
+                }
+            }
+        } else {
+            int32_t iw0 = static_cast<int32_t>(ow0 * s.stride_w) - s.pad_w;
+            int32_t sw = static_cast<int32_t>(s.stride_w);
+            bool ok1 = (ow0 + 1U < s.out_w);
+            for (uint32_t kh = 0U; kh < s.k_h; ++kh) {
+                int32_t ih = base_ih + static_cast<int32_t>(kh * s.k_dil_h);
+                if (ih < 0 || ih >= in_h_i) continue;
+                const uint4* in_row = in + in_batch_base + static_cast<uint64_t>(ih) * in_row_stride;
+                const uint4* k_row = kernel + static_cast<uint64_t>(kh) * k_h_vec + c;
+                for (uint32_t kw = 0U; kw < s.k_w; ++kw) {
+                    int32_t kw_off = static_cast<int32_t>(kw * s.k_dil_w);
+                    uint4 kv = k_row[static_cast<uint64_t>(kw) * k_w_vec];
+                    const uint16_t* kp = reinterpret_cast<const uint16_t*>(&kv);
+                    int32_t p0 = iw0 + kw_off;
+                    if (p0 >= 0 && p0 < in_w_i) {
+                        uint4 iv = in_row[static_cast<uint64_t>(p0) * c_vec];
+                        const uint16_t* ip = reinterpret_cast<const uint16_t*>(&iv);
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            float kf = IS_BF16 ? bf16_to_f32(kp[j]) : f16_to_f32(kp[j]);
+                            float vf = IS_BF16 ? bf16_to_f32(ip[j]) : f16_to_f32(ip[j]);
+                            acc0[j] = fmaf(vf, kf, acc0[j]);
+                        }
+                    }
+                    if (ok1) {
+                        int32_t p1 = iw0 + sw + kw_off;
+                        if (p1 >= 0 && p1 < in_w_i) {
+                            uint4 iv = in_row[static_cast<uint64_t>(p1) * c_vec];
+                            const uint16_t* ip = reinterpret_cast<const uint16_t*>(&iv);
+                            #pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                float kf = IS_BF16 ? bf16_to_f32(kp[j]) : f16_to_f32(kp[j]);
+                                float vf = IS_BF16 ? bf16_to_f32(ip[j]) : f16_to_f32(ip[j]);
+                                acc1[j] = fmaf(vf, kf, acc1[j]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        uint64_t out_row = static_cast<uint64_t>(b) * out_batch_stride + static_cast<uint64_t>(oh) * out_row_stride + c;
+        {
+            uint64_t pos0 = out_row + static_cast<uint64_t>(ow0) * c_vec;
+            uint4 r_raw = (ep.flags & CONV_EP_RES) ? res[pos0] : make_uint4(0U, 0U, 0U, 0U);
+            const uint16_t* rp = reinterpret_cast<const uint16_t*>(&r_raw);
+            uint4 ov;
+            uint16_t* op = reinterpret_cast<uint16_t*>(&ov);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float v = acc0[j];
+                if (has_ep) {
+                    if (ep.flags & CONV_EP_BIAS) v += bv[j];
+                    if (ep.flags & CONV_EP_RES) v += IS_BF16 ? bf16_to_f32(rp[j]) : f16_to_f32(rp[j]);
+                    v = conv_ep_act_clamp_f32(v, cmin, cmax, ep);
+                }
+                op[j] = IS_BF16 ? f32_to_bf16(v) : f32_to_f16(v);
+            }
+            out[pos0] = ov;
+        }
+        if (ow0 + 1U < s.out_w) {
+            uint64_t pos1 = out_row + static_cast<uint64_t>(ow0 + 1U) * c_vec;
+            uint4 r_raw = (ep.flags & CONV_EP_RES) ? res[pos1] : make_uint4(0U, 0U, 0U, 0U);
+            const uint16_t* rp = reinterpret_cast<const uint16_t*>(&r_raw);
+            uint4 ov;
+            uint16_t* op = reinterpret_cast<uint16_t*>(&ov);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float v = acc1[j];
+                if (has_ep) {
+                    if (ep.flags & CONV_EP_BIAS) v += bv[j];
+                    if (ep.flags & CONV_EP_RES) v += IS_BF16 ? bf16_to_f32(rp[j]) : f16_to_f32(rp[j]);
+                    v = conv_ep_act_clamp_f32(v, cmin, cmax, ep);
+                }
+                op[j] = IS_BF16 ? f32_to_bf16(v) : f32_to_f16(v);
+            }
+            out[pos1] = ov;
+        }
+    }
+}
+
+extern "C" __global__ void conv2d_depthwise_nhwc_vec8_f16(
+    const uint4* __restrict__ in, const uint4* __restrict__ kernel,
+    const uint4* __restrict__ bias, const uint4* __restrict__ res,
+    const uint16_t* __restrict__ clamp_min, const uint16_t* __restrict__ clamp_max,
+    uint4* __restrict__ out, Conv2DDepthwiseSpec s, ConvEpilogueSpec ep
+) {
+    conv2d_depthwise_nhwc_vec8_half_impl<false>(in, kernel, bias, res, clamp_min, clamp_max, out, s, ep);
+}
+
+extern "C" __global__ void conv2d_depthwise_nhwc_vec8_bf16(
+    const uint4* __restrict__ in, const uint4* __restrict__ kernel,
+    const uint4* __restrict__ bias, const uint4* __restrict__ res,
+    const uint16_t* __restrict__ clamp_min, const uint16_t* __restrict__ clamp_max,
+    uint4* __restrict__ out, Conv2DDepthwiseSpec s, ConvEpilogueSpec ep
+) {
+    conv2d_depthwise_nhwc_vec8_half_impl<true>(in, kernel, bias, res, clamp_min, clamp_max, out, s, ep);
+}
+
+// 128-bit vectorized NHWC Float64 2D depthwise with fused epilogue.
+extern "C" __global__ void conv2d_depthwise_nhwc_vec2_f64(
+    const double2* __restrict__ in,
+    const double2* __restrict__ kernel,
+    const double2* __restrict__ bias,
+    const double2* __restrict__ res,
+    const double* __restrict__ clamp_min,
+    const double* __restrict__ clamp_max,
+    double2* __restrict__ out,
     uint64_t total_vec,
-    Conv2DDepthwiseSpec s
+    Conv2DDepthwiseSpec s,
+    ConvEpilogueSpec ep
 ) {
     uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx64 >= total_vec) return;
-    uint32_t c_vec = s.c_out >> 2;
-    uint64_t k_h_vec = s.k_sp_h_stride >> 2;
-    uint64_t k_w_vec = s.k_sp_w_stride >> 2;
+    uint32_t c_vec = s.c_out >> 1;
+    uint64_t k_h_vec = s.k_sp_h_stride >> 1;
+    uint64_t k_w_vec = s.k_sp_w_stride >> 1;
     uint32_t c, ow, oh, b;
     if (idx64 <= 0xFFFFFFFFULL) {
         uint32_t idx = static_cast<uint32_t>(idx64);
@@ -1204,7 +1553,7 @@ extern "C" __global__ void conv2d_depthwise_nhwc_vec4_f32(
     int32_t base_iw = static_cast<int32_t>(ow * s.stride_w) - s.pad_w;
     int32_t in_h_i = static_cast<int32_t>(s.in_h);
     int32_t in_w_i = static_cast<int32_t>(s.in_w);
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    double a0 = 0.0, a1 = 0.0;
     for (uint32_t kh = 0U; kh < s.k_h; ++kh) {
         int32_t ih = base_ih + static_cast<int32_t>(kh * s.k_dil_h);
         if (ih < 0 || ih >= in_h_i) continue;
@@ -1213,16 +1562,22 @@ extern "C" __global__ void conv2d_depthwise_nhwc_vec4_f32(
         for (uint32_t kw = 0U; kw < s.k_w; ++kw) {
             int32_t iw = base_iw + static_cast<int32_t>(kw * s.k_dil_w);
             if (iw >= 0 && iw < in_w_i) {
-                float4 iv = in[in_row + static_cast<uint64_t>(iw) * c_vec];
-                float4 kv = kernel[k_row + static_cast<uint64_t>(kw) * k_w_vec];
-                a0 = fmaf(iv.x, kv.x, a0);
-                a1 = fmaf(iv.y, kv.y, a1);
-                a2 = fmaf(iv.z, kv.z, a2);
-                a3 = fmaf(iv.w, kv.w, a3);
+                double2 iv = in[in_row + static_cast<uint64_t>(iw) * c_vec];
+                double2 kv = kernel[k_row + static_cast<uint64_t>(kw) * k_w_vec];
+                a0 = fma(iv.x, kv.x, a0);
+                a1 = fma(iv.y, kv.y, a1);
             }
         }
     }
-    out[idx64] = make_float4(a0, a1, a2, a3);
+    if ((ep.flags != 0U) || (ep.act != 0U)) {
+        if (ep.flags & CONV_EP_BIAS) { double2 bv = bias[c]; a0 += bv.x; a1 += bv.y; }
+        if (ep.flags & CONV_EP_RES) { double2 rv = res[idx64]; a0 += rv.x; a1 += rv.y; }
+        double cmin = (ep.flags & CONV_EP_CLAMP) ? clamp_min[0] : 0.0;
+        double cmax = (ep.flags & CONV_EP_CLAMP) ? clamp_max[0] : 0.0;
+        a0 = conv_ep_act_clamp_f64(a0, cmin, cmax, ep);
+        a1 = conv_ep_act_clamp_f64(a1, cmin, cmax, ep);
+    }
+    out[idx64] = make_double2(a0, a1);
 }
 
 // Direct shared-memory 3x3 stride-1 pad-1 NHWC Float32 forward convolution for small C_in <= 4
@@ -1920,6 +2275,536 @@ DEFINE_REDUCE_WINDOW_2D_NCHW(f32,  0)
 DEFINE_REDUCE_WINDOW_2D_NCHW(f64,  1)
 DEFINE_REDUCE_WINDOW_2D_NCHW(f16,  2)
 DEFINE_REDUCE_WINDOW_2D_NCHW(bf16, 3)
+
+// ============================================================================
+// 3c. Fast 2D NHWC Spatial & Global ReduceWindow (Max / Min / Sum / Product)
+//     Adjacent threads process adjacent channels for 100% coalesced reads/writes
+//     with 128-bit vectorized paths for F32 (vec4) and F16/BF16 (vec8).
+// ============================================================================
+
+struct ReduceWindow2DNHWCSpec {
+    uint32_t batch;
+    uint32_t channels;
+    uint32_t in_h;
+    uint32_t in_w;
+    uint32_t out_h;
+    uint32_t out_w;
+    uint32_t win_h;
+    uint32_t win_w;
+    uint32_t stride_h;
+    uint32_t stride_w;
+    int32_t  pad_h;
+    int32_t  pad_w;
+    uint32_t win_dil_h;
+    uint32_t win_dil_w;
+    uint32_t op; // 0=Sum, 1=Product, 2=Max, 3=Min
+};
+
+template <int MODE>
+__device__ __forceinline__ void reduce_window_2d_nhwc_impl(
+    const typename RW2DTraits<MODE>::T* __restrict__ in,
+    typename RW2DTraits<MODE>::T* __restrict__ out,
+    uint64_t total,
+    ReduceWindow2DNHWCSpec s
+) {
+    using Tr = RW2DTraits<MODE>;
+    using AccT = typename Tr::AccT;
+    uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx64 >= total) return;
+    uint32_t c, ow, oh, b;
+    if (idx64 <= 0xFFFFFFFFULL) {
+        uint32_t idx = static_cast<uint32_t>(idx64);
+        uint32_t t0 = idx / s.channels;
+        c = idx - t0 * s.channels;
+        uint32_t t1 = t0 / s.out_w;
+        ow = t0 - t1 * s.out_w;
+        b = t1 / s.out_h;
+        oh = t1 - b * s.out_h;
+    } else {
+        uint64_t t0 = idx64 / s.channels;
+        c = static_cast<uint32_t>(idx64 - t0 * s.channels);
+        uint64_t t1 = t0 / s.out_w;
+        ow = static_cast<uint32_t>(t0 - t1 * s.out_w);
+        uint64_t b64 = t1 / s.out_h;
+        b = static_cast<uint32_t>(b64);
+        oh = static_cast<uint32_t>(t1 - b64 * s.out_h);
+    }
+    uint64_t in_batch_base = static_cast<uint64_t>(b) * s.in_h * s.in_w * s.channels + c;
+    uint64_t in_row_stride = static_cast<uint64_t>(s.in_w) * s.channels;
+    int32_t base_ih = static_cast<int32_t>(oh * s.stride_h) - s.pad_h;
+    int32_t base_iw = static_cast<int32_t>(ow * s.stride_w) - s.pad_w;
+    int32_t in_h_i = static_cast<int32_t>(s.in_h);
+    int32_t in_w_i = static_cast<int32_t>(s.in_w);
+    AccT acc = Tr::init(s.op);
+    if (s.win_dil_h == 1U && s.win_dil_w == 1U) {
+        int32_t ih_lo = base_ih > 0 ? base_ih : 0;
+        int32_t ih_hi = base_ih + static_cast<int32_t>(s.win_h);
+        if (ih_hi > in_h_i) ih_hi = in_h_i;
+        int32_t iw_lo = base_iw > 0 ? base_iw : 0;
+        int32_t iw_hi = base_iw + static_cast<int32_t>(s.win_w);
+        if (iw_hi > in_w_i) iw_hi = in_w_i;
+        for (int32_t ih = ih_lo; ih < ih_hi; ++ih) {
+            uint64_t row = in_batch_base + static_cast<uint64_t>(ih) * in_row_stride;
+            for (int32_t iw = iw_lo; iw < iw_hi; ++iw) {
+                acc = Tr::comb(acc, Tr::load(in[row + static_cast<uint64_t>(iw) * s.channels]), s.op);
+            }
+        }
+    } else {
+        for (uint32_t wh = 0U; wh < s.win_h; ++wh) {
+            int32_t ih = base_ih + static_cast<int32_t>(wh * s.win_dil_h);
+            if (ih < 0 || ih >= in_h_i) continue;
+            uint64_t row = in_batch_base + static_cast<uint64_t>(ih) * in_row_stride;
+            for (uint32_t ww = 0U; ww < s.win_w; ++ww) {
+                int32_t iw = base_iw + static_cast<int32_t>(ww * s.win_dil_w);
+                if (iw >= 0 && iw < in_w_i) {
+                    acc = Tr::comb(acc, Tr::load(in[row + static_cast<uint64_t>(iw) * s.channels]), s.op);
+                }
+            }
+        }
+    }
+    out[idx64] = Tr::store(acc);
+}
+
+#define DEFINE_REDUCE_WINDOW_2D_NHWC(SUFFIX, MODE)                                                        \
+    extern "C" __global__ void reduce_window_2d_nhwc_##SUFFIX(                                            \
+        const RW2DTraits<MODE>::T* __restrict__ in,                                                       \
+        RW2DTraits<MODE>::T* __restrict__ out,                                                            \
+        uint64_t total,                                                                                   \
+        ReduceWindow2DNHWCSpec s                                                                          \
+    ) {                                                                                                   \
+        reduce_window_2d_nhwc_impl<MODE>(in, out, total, s);                                              \
+    }
+
+DEFINE_REDUCE_WINDOW_2D_NHWC(f32,  0)
+DEFINE_REDUCE_WINDOW_2D_NHWC(f64,  1)
+DEFINE_REDUCE_WINDOW_2D_NHWC(f16,  2)
+DEFINE_REDUCE_WINDOW_2D_NHWC(bf16, 3)
+
+extern "C" __global__ void reduce_window_2d_nhwc_vec4_f32(
+    const float4* __restrict__ in,
+    float4* __restrict__ out,
+    uint64_t total_vec,
+    ReduceWindow2DNHWCSpec s
+) {
+    uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx64 >= total_vec) return;
+    uint32_t c_vec = s.channels >> 2;
+    uint32_t c, ow, oh, b;
+    if (idx64 <= 0xFFFFFFFFULL) {
+        uint32_t idx = static_cast<uint32_t>(idx64);
+        uint32_t t0 = idx / c_vec;
+        c = idx - t0 * c_vec;
+        uint32_t t1 = t0 / s.out_w;
+        ow = t0 - t1 * s.out_w;
+        b = t1 / s.out_h;
+        oh = t1 - b * s.out_h;
+    } else {
+        uint64_t t0 = idx64 / c_vec;
+        c = static_cast<uint32_t>(idx64 - t0 * c_vec);
+        uint64_t t1 = t0 / s.out_w;
+        ow = static_cast<uint32_t>(t0 - t1 * s.out_w);
+        uint64_t b64 = t1 / s.out_h;
+        b = static_cast<uint32_t>(b64);
+        oh = static_cast<uint32_t>(t1 - b64 * s.out_h);
+    }
+    uint64_t in_batch_base = static_cast<uint64_t>(b) * s.in_h * s.in_w * c_vec + c;
+    uint64_t in_row_stride = static_cast<uint64_t>(s.in_w) * c_vec;
+    int32_t base_ih = static_cast<int32_t>(oh * s.stride_h) - s.pad_h;
+    int32_t base_iw = static_cast<int32_t>(ow * s.stride_w) - s.pad_w;
+    int32_t in_h_i = static_cast<int32_t>(s.in_h);
+    int32_t in_w_i = static_cast<int32_t>(s.in_w);
+    float init_v = rw_init_f32(s.op);
+    float a0 = init_v, a1 = init_v, a2 = init_v, a3 = init_v;
+    if (s.win_dil_h == 1U && s.win_dil_w == 1U) {
+        int32_t ih_lo = base_ih > 0 ? base_ih : 0;
+        int32_t ih_hi = base_ih + static_cast<int32_t>(s.win_h);
+        if (ih_hi > in_h_i) ih_hi = in_h_i;
+        int32_t iw_lo = base_iw > 0 ? base_iw : 0;
+        int32_t iw_hi = base_iw + static_cast<int32_t>(s.win_w);
+        if (iw_hi > in_w_i) iw_hi = in_w_i;
+        if (s.op == 2U) {
+            for (int32_t ih = ih_lo; ih < ih_hi; ++ih) {
+                uint64_t row = in_batch_base + static_cast<uint64_t>(ih) * in_row_stride;
+                for (int32_t iw = iw_lo; iw < iw_hi; ++iw) {
+                    float4 v = in[row + static_cast<uint64_t>(iw) * c_vec];
+                    a0 = fmax_nan_f32(a0, v.x); a1 = fmax_nan_f32(a1, v.y);
+                    a2 = fmax_nan_f32(a2, v.z); a3 = fmax_nan_f32(a3, v.w);
+                }
+            }
+        } else if (s.op == 0U) {
+            for (int32_t ih = ih_lo; ih < ih_hi; ++ih) {
+                uint64_t row = in_batch_base + static_cast<uint64_t>(ih) * in_row_stride;
+                for (int32_t iw = iw_lo; iw < iw_hi; ++iw) {
+                    float4 v = in[row + static_cast<uint64_t>(iw) * c_vec];
+                    a0 += v.x; a1 += v.y; a2 += v.z; a3 += v.w;
+                }
+            }
+        } else {
+            for (int32_t ih = ih_lo; ih < ih_hi; ++ih) {
+                uint64_t row = in_batch_base + static_cast<uint64_t>(ih) * in_row_stride;
+                for (int32_t iw = iw_lo; iw < iw_hi; ++iw) {
+                    float4 v = in[row + static_cast<uint64_t>(iw) * c_vec];
+                    a0 = rw_comb_f32(a0, v.x, s.op); a1 = rw_comb_f32(a1, v.y, s.op);
+                    a2 = rw_comb_f32(a2, v.z, s.op); a3 = rw_comb_f32(a3, v.w, s.op);
+                }
+            }
+        }
+    } else {
+        for (uint32_t wh = 0U; wh < s.win_h; ++wh) {
+            int32_t ih = base_ih + static_cast<int32_t>(wh * s.win_dil_h);
+            if (ih < 0 || ih >= in_h_i) continue;
+            uint64_t row = in_batch_base + static_cast<uint64_t>(ih) * in_row_stride;
+            for (uint32_t ww = 0U; ww < s.win_w; ++ww) {
+                int32_t iw = base_iw + static_cast<int32_t>(ww * s.win_dil_w);
+                if (iw >= 0 && iw < in_w_i) {
+                    float4 v = in[row + static_cast<uint64_t>(iw) * c_vec];
+                    a0 = rw_comb_f32(a0, v.x, s.op); a1 = rw_comb_f32(a1, v.y, s.op);
+                    a2 = rw_comb_f32(a2, v.z, s.op); a3 = rw_comb_f32(a3, v.w, s.op);
+                }
+            }
+        }
+    }
+    out[idx64] = make_float4(a0, a1, a2, a3);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void reduce_window_2d_nhwc_vec8_half_impl(
+    const uint4* __restrict__ in,
+    uint4* __restrict__ out,
+    uint64_t total_vec,
+    ReduceWindow2DNHWCSpec s
+) {
+    uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx64 >= total_vec) return;
+    uint32_t c_vec = s.channels >> 3;
+    uint32_t c, ow, oh, b;
+    if (idx64 <= 0xFFFFFFFFULL) {
+        uint32_t idx = static_cast<uint32_t>(idx64);
+        uint32_t t0 = idx / c_vec;
+        c = idx - t0 * c_vec;
+        uint32_t t1 = t0 / s.out_w;
+        ow = t0 - t1 * s.out_w;
+        b = t1 / s.out_h;
+        oh = t1 - b * s.out_h;
+    } else {
+        uint64_t t0 = idx64 / c_vec;
+        c = static_cast<uint32_t>(idx64 - t0 * c_vec);
+        uint64_t t1 = t0 / s.out_w;
+        ow = static_cast<uint32_t>(t0 - t1 * s.out_w);
+        uint64_t b64 = t1 / s.out_h;
+        b = static_cast<uint32_t>(b64);
+        oh = static_cast<uint32_t>(t1 - b64 * s.out_h);
+    }
+    uint64_t in_batch_base = static_cast<uint64_t>(b) * s.in_h * s.in_w * c_vec + c;
+    uint64_t in_row_stride = static_cast<uint64_t>(s.in_w) * c_vec;
+    int32_t base_ih = static_cast<int32_t>(oh * s.stride_h) - s.pad_h;
+    int32_t base_iw = static_cast<int32_t>(ow * s.stride_w) - s.pad_w;
+    int32_t in_h_i = static_cast<int32_t>(s.in_h);
+    int32_t in_w_i = static_cast<int32_t>(s.in_w);
+    float init_v = rw_init_f32(s.op);
+    float acc[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = init_v;
+    if (s.win_dil_h == 1U && s.win_dil_w == 1U) {
+        int32_t ih_lo = base_ih > 0 ? base_ih : 0;
+        int32_t ih_hi = base_ih + static_cast<int32_t>(s.win_h);
+        if (ih_hi > in_h_i) ih_hi = in_h_i;
+        int32_t iw_lo = base_iw > 0 ? base_iw : 0;
+        int32_t iw_hi = base_iw + static_cast<int32_t>(s.win_w);
+        if (iw_hi > in_w_i) iw_hi = in_w_i;
+        for (int32_t ih = ih_lo; ih < ih_hi; ++ih) {
+            uint64_t row = in_batch_base + static_cast<uint64_t>(ih) * in_row_stride;
+            for (int32_t iw = iw_lo; iw < iw_hi; ++iw) {
+                uint4 raw = in[row + static_cast<uint64_t>(iw) * c_vec];
+                const uint16_t* p = reinterpret_cast<const uint16_t*>(&raw);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float vf = IS_BF16 ? bf16_to_f32(p[j]) : f16_to_f32(p[j]);
+                    acc[j] = rw_comb_f32(acc[j], vf, s.op);
+                }
+            }
+        }
+    } else {
+        for (uint32_t wh = 0U; wh < s.win_h; ++wh) {
+            int32_t ih = base_ih + static_cast<int32_t>(wh * s.win_dil_h);
+            if (ih < 0 || ih >= in_h_i) continue;
+            uint64_t row = in_batch_base + static_cast<uint64_t>(ih) * in_row_stride;
+            for (uint32_t ww = 0U; ww < s.win_w; ++ww) {
+                int32_t iw = base_iw + static_cast<int32_t>(ww * s.win_dil_w);
+                if (iw >= 0 && iw < in_w_i) {
+                    uint4 raw = in[row + static_cast<uint64_t>(iw) * c_vec];
+                    const uint16_t* p = reinterpret_cast<const uint16_t*>(&raw);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        float vf = IS_BF16 ? bf16_to_f32(p[j]) : f16_to_f32(p[j]);
+                        acc[j] = rw_comb_f32(acc[j], vf, s.op);
+                    }
+                }
+            }
+        }
+    }
+    uint4 ov;
+    uint16_t* op = reinterpret_cast<uint16_t*>(&ov);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        op[j] = IS_BF16 ? f32_to_bf16(acc[j]) : f32_to_f16(acc[j]);
+    }
+    out[idx64] = ov;
+}
+
+extern "C" __global__ void reduce_window_2d_nhwc_vec8_f16(
+    const uint4* __restrict__ in, uint4* __restrict__ out, uint64_t total_vec, ReduceWindow2DNHWCSpec s
+) {
+    reduce_window_2d_nhwc_vec8_half_impl<false>(in, out, total_vec, s);
+}
+
+extern "C" __global__ void reduce_window_2d_nhwc_vec8_bf16(
+    const uint4* __restrict__ in, uint4* __restrict__ out, uint64_t total_vec, ReduceWindow2DNHWCSpec s
+) {
+    reduce_window_2d_nhwc_vec8_half_impl<true>(in, out, total_vec, s);
+}
+
+// 2D block-collaborative global (out_h == 1, out_w == 1) NHWC ReduceWindow:
+// blockDim = (8, 32, 1), gridDim = ((c_count + 7) / 8, min(batch, 65535), 1).
+// tx in [0..7] sweeps adjacent channels (100% coalesced), ty in [0..31] splits H*W across 32 workers.
+template <int MODE>
+__device__ __forceinline__ void reduce_window_2d_nhwc_global_impl(
+    const typename RW2DTraits<MODE>::T* __restrict__ in,
+    typename RW2DTraits<MODE>::T* __restrict__ out,
+    ReduceWindow2DNHWCSpec s
+) {
+    using Tr = RW2DTraits<MODE>;
+    using AccT = typename Tr::AccT;
+    __shared__ AccT smem[32][8];
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t c = blockIdx.x * 8U + tx;
+    int32_t in_h_i = static_cast<int32_t>(s.in_h);
+    int32_t in_w_i = static_cast<int32_t>(s.in_w);
+    int32_t ih_lo = (-s.pad_h) > 0 ? (-s.pad_h) : 0;
+    int32_t ih_hi = (-s.pad_h) + static_cast<int32_t>(s.win_h);
+    if (ih_hi > in_h_i) ih_hi = in_h_i;
+    int32_t iw_lo = (-s.pad_w) > 0 ? (-s.pad_w) : 0;
+    int32_t iw_hi = (-s.pad_w) + static_cast<int32_t>(s.win_w);
+    if (iw_hi > in_w_i) iw_hi = in_w_i;
+    uint32_t span_h = (ih_hi > ih_lo) ? static_cast<uint32_t>(ih_hi - ih_lo) : 0U;
+    uint32_t span_w = (iw_hi > iw_lo) ? static_cast<uint32_t>(iw_hi - iw_lo) : 0U;
+    uint32_t span_hw = span_h * span_w;
+    bool full_plane = (ih_lo == 0 && iw_lo == 0 && span_h == s.in_h && span_w == s.in_w);
+    uint64_t in_batch_stride = static_cast<uint64_t>(s.in_h) * s.in_w * s.channels;
+
+    for (uint32_t b = blockIdx.y; b < s.batch; b += gridDim.y) {
+        AccT acc = Tr::init(s.op);
+        if (c < s.channels && span_hw > 0U) {
+            uint64_t base = static_cast<uint64_t>(b) * in_batch_stride + c;
+            if (full_plane) {
+                for (uint32_t i = ty; i < span_hw; i += 32U) {
+                    acc = Tr::comb(acc, Tr::load(in[base + static_cast<uint64_t>(i) * s.channels]), s.op);
+                }
+            } else {
+                for (uint32_t i = ty; i < span_hw; i += 32U) {
+                    uint32_t dh = i / span_w;
+                    uint32_t dw = i - dh * span_w;
+                    uint64_t pix = static_cast<uint64_t>(ih_lo + static_cast<int32_t>(dh)) * s.in_w +
+                                   static_cast<uint64_t>(iw_lo + static_cast<int32_t>(dw));
+                    acc = Tr::comb(acc, Tr::load(in[base + pix * s.channels]), s.op);
+                }
+            }
+        }
+        smem[ty][tx] = acc;
+        __syncthreads();
+        for (uint32_t st = 16U; st > 0U; st >>= 1) {
+            if (ty < st) {
+                smem[ty][tx] = Tr::comb(smem[ty][tx], smem[ty + st][tx], s.op);
+            }
+            __syncthreads();
+        }
+        if (ty == 0U && c < s.channels) {
+            out[static_cast<uint64_t>(b) * s.channels + c] = Tr::store(smem[0][tx]);
+        }
+        if (b + gridDim.y < s.batch) {
+            __syncthreads();
+        }
+    }
+}
+
+#define DEFINE_REDUCE_WINDOW_2D_NHWC_GLOBAL(SUFFIX, MODE)                                                 \
+    extern "C" __global__ void reduce_window_2d_nhwc_global_##SUFFIX(                                     \
+        const RW2DTraits<MODE>::T* __restrict__ in,                                                       \
+        RW2DTraits<MODE>::T* __restrict__ out,                                                            \
+        ReduceWindow2DNHWCSpec s                                                                          \
+    ) {                                                                                                   \
+        reduce_window_2d_nhwc_global_impl<MODE>(in, out, s);                                              \
+    }
+
+DEFINE_REDUCE_WINDOW_2D_NHWC_GLOBAL(f32,  0)
+DEFINE_REDUCE_WINDOW_2D_NHWC_GLOBAL(f64,  1)
+DEFINE_REDUCE_WINDOW_2D_NHWC_GLOBAL(f16,  2)
+DEFINE_REDUCE_WINDOW_2D_NHWC_GLOBAL(bf16, 3)
+
+extern "C" __global__ void reduce_window_2d_nhwc_global_vec4_f32(
+    const float4* __restrict__ in,
+    float4* __restrict__ out,
+    ReduceWindow2DNHWCSpec s
+) {
+    __shared__ float4 smem[32][8];
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t c_vec = s.channels >> 2;
+    uint32_t c = blockIdx.x * 8U + tx;
+    int32_t in_h_i = static_cast<int32_t>(s.in_h);
+    int32_t in_w_i = static_cast<int32_t>(s.in_w);
+    int32_t ih_lo = (-s.pad_h) > 0 ? (-s.pad_h) : 0;
+    int32_t ih_hi = (-s.pad_h) + static_cast<int32_t>(s.win_h);
+    if (ih_hi > in_h_i) ih_hi = in_h_i;
+    int32_t iw_lo = (-s.pad_w) > 0 ? (-s.pad_w) : 0;
+    int32_t iw_hi = (-s.pad_w) + static_cast<int32_t>(s.win_w);
+    if (iw_hi > in_w_i) iw_hi = in_w_i;
+    uint32_t span_h = (ih_hi > ih_lo) ? static_cast<uint32_t>(ih_hi - ih_lo) : 0U;
+    uint32_t span_w = (iw_hi > iw_lo) ? static_cast<uint32_t>(iw_hi - iw_lo) : 0U;
+    uint32_t span_hw = span_h * span_w;
+    bool full_plane = (ih_lo == 0 && iw_lo == 0 && span_h == s.in_h && span_w == s.in_w);
+    uint64_t in_batch_stride = static_cast<uint64_t>(s.in_h) * s.in_w * c_vec;
+    float init_v = rw_init_f32(s.op);
+
+    for (uint32_t b = blockIdx.y; b < s.batch; b += gridDim.y) {
+        float4 acc = make_float4(init_v, init_v, init_v, init_v);
+        if (c < c_vec && span_hw > 0U) {
+            uint64_t base = static_cast<uint64_t>(b) * in_batch_stride + c;
+            if (full_plane && s.op == 0U) {
+                for (uint32_t i = ty; i < span_hw; i += 32U) {
+                    float4 v = in[base + static_cast<uint64_t>(i) * c_vec];
+                    acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+                }
+            } else if (full_plane && s.op == 2U) {
+                for (uint32_t i = ty; i < span_hw; i += 32U) {
+                    float4 v = in[base + static_cast<uint64_t>(i) * c_vec];
+                    acc.x = fmax_nan_f32(acc.x, v.x); acc.y = fmax_nan_f32(acc.y, v.y);
+                    acc.z = fmax_nan_f32(acc.z, v.z); acc.w = fmax_nan_f32(acc.w, v.w);
+                }
+            } else {
+                for (uint32_t i = ty; i < span_hw; i += 32U) {
+                    uint64_t pix = i;
+                    if (!full_plane) {
+                        uint32_t dh = i / span_w;
+                        uint32_t dw = i - dh * span_w;
+                        pix = static_cast<uint64_t>(ih_lo + static_cast<int32_t>(dh)) * s.in_w +
+                              static_cast<uint64_t>(iw_lo + static_cast<int32_t>(dw));
+                    }
+                    float4 v = in[base + pix * c_vec];
+                    acc.x = rw_comb_f32(acc.x, v.x, s.op); acc.y = rw_comb_f32(acc.y, v.y, s.op);
+                    acc.z = rw_comb_f32(acc.z, v.z, s.op); acc.w = rw_comb_f32(acc.w, v.w, s.op);
+                }
+            }
+        }
+        smem[ty][tx] = acc;
+        __syncthreads();
+        for (uint32_t st = 16U; st > 0U; st >>= 1) {
+            if (ty < st) {
+                float4 a = smem[ty][tx];
+                float4 o = smem[ty + st][tx];
+                a.x = rw_comb_f32(a.x, o.x, s.op); a.y = rw_comb_f32(a.y, o.y, s.op);
+                a.z = rw_comb_f32(a.z, o.z, s.op); a.w = rw_comb_f32(a.w, o.w, s.op);
+                smem[ty][tx] = a;
+            }
+            __syncthreads();
+        }
+        if (ty == 0U && c < c_vec) {
+            out[static_cast<uint64_t>(b) * c_vec + c] = smem[0][tx];
+        }
+        if (b + gridDim.y < s.batch) {
+            __syncthreads();
+        }
+    }
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void reduce_window_2d_nhwc_global_vec8_half_impl(
+    const uint4* __restrict__ in,
+    uint4* __restrict__ out,
+    ReduceWindow2DNHWCSpec s
+) {
+    __shared__ float smem[32][8][8];
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t c_vec = s.channels >> 3;
+    uint32_t c = blockIdx.x * 8U + tx;
+    int32_t in_h_i = static_cast<int32_t>(s.in_h);
+    int32_t in_w_i = static_cast<int32_t>(s.in_w);
+    int32_t ih_lo = (-s.pad_h) > 0 ? (-s.pad_h) : 0;
+    int32_t ih_hi = (-s.pad_h) + static_cast<int32_t>(s.win_h);
+    if (ih_hi > in_h_i) ih_hi = in_h_i;
+    int32_t iw_lo = (-s.pad_w) > 0 ? (-s.pad_w) : 0;
+    int32_t iw_hi = (-s.pad_w) + static_cast<int32_t>(s.win_w);
+    if (iw_hi > in_w_i) iw_hi = in_w_i;
+    uint32_t span_h = (ih_hi > ih_lo) ? static_cast<uint32_t>(ih_hi - ih_lo) : 0U;
+    uint32_t span_w = (iw_hi > iw_lo) ? static_cast<uint32_t>(iw_hi - iw_lo) : 0U;
+    uint32_t span_hw = span_h * span_w;
+    bool full_plane = (ih_lo == 0 && iw_lo == 0 && span_h == s.in_h && span_w == s.in_w);
+    uint64_t in_batch_stride = static_cast<uint64_t>(s.in_h) * s.in_w * c_vec;
+    float init_v = rw_init_f32(s.op);
+
+    for (uint32_t b = blockIdx.y; b < s.batch; b += gridDim.y) {
+        float acc[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] = init_v;
+        if (c < c_vec && span_hw > 0U) {
+            uint64_t base = static_cast<uint64_t>(b) * in_batch_stride + c;
+            for (uint32_t i = ty; i < span_hw; i += 32U) {
+                uint64_t pix = i;
+                if (!full_plane) {
+                    uint32_t dh = i / span_w;
+                    uint32_t dw = i - dh * span_w;
+                    pix = static_cast<uint64_t>(ih_lo + static_cast<int32_t>(dh)) * s.in_w +
+                          static_cast<uint64_t>(iw_lo + static_cast<int32_t>(dw));
+                }
+                uint4 raw = in[base + pix * c_vec];
+                const uint16_t* p = reinterpret_cast<const uint16_t*>(&raw);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float vf = IS_BF16 ? bf16_to_f32(p[j]) : f16_to_f32(p[j]);
+                    acc[j] = rw_comb_f32(acc[j], vf, s.op);
+                }
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) smem[ty][tx][j] = acc[j];
+        __syncthreads();
+        for (uint32_t st = 16U; st > 0U; st >>= 1) {
+            if (ty < st) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    smem[ty][tx][j] = rw_comb_f32(smem[ty][tx][j], smem[ty + st][tx][j], s.op);
+                }
+            }
+            __syncthreads();
+        }
+        if (ty == 0U && c < c_vec) {
+            uint4 ov;
+            uint16_t* op = reinterpret_cast<uint16_t*>(&ov);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                op[j] = IS_BF16 ? f32_to_bf16(smem[0][tx][j]) : f32_to_f16(smem[0][tx][j]);
+            }
+            out[static_cast<uint64_t>(b) * c_vec + c] = ov;
+        }
+        if (b + gridDim.y < s.batch) {
+            __syncthreads();
+        }
+    }
+}
+
+extern "C" __global__ void reduce_window_2d_nhwc_global_vec8_f16(
+    const uint4* __restrict__ in, uint4* __restrict__ out, ReduceWindow2DNHWCSpec s
+) {
+    reduce_window_2d_nhwc_global_vec8_half_impl<false>(in, out, s);
+}
+
+extern "C" __global__ void reduce_window_2d_nhwc_global_vec8_bf16(
+    const uint4* __restrict__ in, uint4* __restrict__ out, ReduceWindow2DNHWCSpec s
+) {
+    reduce_window_2d_nhwc_global_vec8_half_impl<true>(in, out, s);
+}
 
 // ============================================================================
 // 4. SelectAndScatter (Max / Min; ties break to first index; overlapping windows sum)

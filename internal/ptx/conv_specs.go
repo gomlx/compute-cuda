@@ -211,6 +211,25 @@ type ReduceWindow2DNCHWSpec struct {
 	Op      uint32
 }
 
+// ReduceWindow2DNHWCSpec matches struct ReduceWindow2DNHWCSpec in kernels/gomlx/conv_pool_bn.cu (60 bytes).
+type ReduceWindow2DNHWCSpec struct {
+	Batch    uint32
+	Channels uint32
+	InH      uint32
+	InW      uint32
+	OutH     uint32
+	OutW     uint32
+	WinH     uint32
+	WinW     uint32
+	StrideH  uint32
+	StrideW  uint32
+	PadH     int32
+	PadW     int32
+	WinDilH  uint32
+	WinDilW  uint32
+	Op       uint32
+}
+
 // SelectAndScatterSpec matches struct SelectAndScatterSpec in kernels/gomlx/conv_pool_bn.cu.
 type SelectAndScatterSpec struct {
 	SrcDims   [MaxBroadcastRank]uint64

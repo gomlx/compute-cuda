@@ -1623,6 +1623,40 @@ After Step 10, `"cuda"` beats `"onnx:cuda"` on **all 34 out of 34** benchmark ca
 
 After Step 14, `"cuda"` beats `"onnx:cuda"` on all **34/34** cases by **`1.10×` to `9.08×`**.
 
+### Step 15: Whole-Graph `NCHW → NHWC` Layout Propagation with Native `OHWI`/`NHWC` Kernels & Cached Weight Transposition (`layout_opt.go`, `weight_cache.go`, `kernels/gomlx/conv_pool_bn.cu`, `exec_{conv,conv_dw2d,cudnn,reduce,cudagraph}.go`, `const_hoist.go`, `internal/passes/fuse_{conv_bias_act,layernorm_residual}.go`, `layout_opt_test.go`)
+
+- **Motivation:** After Step 14, the remaining `xla:cuda` gaps (`HGNetV2-B4:f16` `0.76×`, `HGNetV2-B4:f32` `0.86×`, `MobileNetV2:f16` `0.98×`, `PP-OCRv6:f32` `0.95×`, `ConvNeXt-Tiny`) all stemmed from executing ONNX vision models in `NCHW` (`OIHW` filters), whereas `xla:cuda` runs a whole-network `NCHW → NHWC` layout assignment pass. Microbenchmarks on RTX 5090 confirmed `NHWC` `1×1` single `cuBLASLt` GEMMs (with fused Bias+ReLU) are `1.13–1.69×` faster than `NCHW` strided-batched GEMMs and `cuDNN TensorNHWC` `3×3` convs are `1.21–1.36×` faster than `TensorNCHW`.
+- **Whole-Graph Layout Pass (`layout_opt.go`, `builder.go`):**
+  - Added `convertNCHWToNHWCPass` running right before `runGraphPasses` on functions with `>= 4` eligible float 2D `NCHW`/`OIHW` forward convolutions (skipping single-conv ViTs and `Int32` `ConvInteger` models).
+  - Propagates `NHWC` across pointwise unary/multiary ops (zero-copy reshaping `[1, C, 1, 1]`/`[C, 1, 1]` to `[1, 1, 1, C]`), `Concatenate` (`axis 1→3`), `Pad`/`DynamicPad`, `ReduceWindow`, `FusedLayerNorm` (`axis 1→3`, converting middle-axis NCHW LayerNorm into trailing-axis register-cached LayerNorm), `Slice`, single-axis spatial `Gather` (`PP-OCRv6` `Resize`), `BroadcastInDim`/`DynamicBroadcastInDim`, `DynamicDimensionSize`, `[B, C, 1, 1] ↔ [B, C]` zero-copy `Reshape`s, and order-preserving `Reduce*` (`axes=[2,3] → [1,2]`).
+  - Cancels `NCHW ↔ NHWC` `Transpose` pairs directly (eliminating all 36 mid-graph transposes in `ConvNeXt-Tiny`).
+  - Converts standard/grouped conv kernels to cuDNN/cuBLASLt-native **`OHWI`** (`[C_out, kH, kW, C_in/g]`, zero-copy `Reshape` for `1×1` pointwise!) and depthwise conv kernels to **`HWIO`** (`[kH, kW, 1, C_out]`, `KChanStride == 1`).
+- **Zero-Runtime-Cost Weight Caching (`weight_cache.go`, `const_hoist.go`, `buffer.go`, `backend.go`, `executable.go`, `exec_cudagraph.go`):**
+  - Added `Backend.transposedWeights` keyed by `(storage, byteOffset, storage.version, perm)` for non-donated `Parameter` conv weights, resolved outside CUDA Graph capture (zero transpose nodes in captured graphs, automatic eviction via `hasTransposedCache` atomic fast-path when original weight buffers are finalized, and version invalidation on donated in-place reuse).
+  - Raised compile-time hoisting caps in `const_hoist.go` for `cacheWeight` constant weight transposes (`16 MiB` single / `128 MiB` total) so all ONNX `SharedConstant` conv filters transpose once at compile time.
+- **Fast `NHWC` Kernels & Fusion Upgrades:**
+  - **2D `NHWC` `OHWI` `ConvGeneral` (`exec_conv.go`, `exec_cudnn.go`, `internal/passes/fuse_conv_bias_act.go`):** zero-copy `1×1` `cuBLASLt` `TN` GEMM with fused Bias+ReLU/GELU, zero-filter-transpose `cuDNN TensorNHWC` (supporting grouped convs `gc >= 1` with no `20 MiB` floor when filter transpose is identity), `im2col_2d_nhwc` `TN` GEMM fallback, and `OHWI` matching in `FuseConvBiasAct`.
+  - **2D `NHWC` Depthwise (`kernels/gomlx/conv_pool_bn.cu`, `exec_conv_dw2d.go`):** upgraded all `conv2d_depthwise_nhwc*` kernels with in-register fused `ConvEpilogueSpec` (`bias`/`res`/`act`/`clamp`), 128-bit `R=4` horizontal sliding-window `conv2d_depthwise_nhwc_vec4_f32`, `R=2` horizontal sliding-window `conv2d_depthwise_nhwc_vec8_{f16,bf16}`, and `conv2d_depthwise_nhwc_vec2_f64` (all 0 spills).
+  - **2D `NHWC` Spatial & Global `ReduceWindow` + Middle-Axis `[B, Red, C]` `Reduce*` (`kernels/gomlx/conv_pool_bn.cu`, `exec_conv.go`, `exec_reduce.go`):** added coalesced 128-bit `reduce_window_2d_nhwc[_vec4_f32|_vec8_{f16,bf16}|*]` plus 2D `(8, 32)` block-collaborative `reduce_window_2d_nhwc_global_*` kernels (splitting `H*W` across 32 threads per channel vector — fixed an initial `PP-OCRv6` `ReduceWindow` bottleneck `0.54 → 0.06 ms`, `+28.1%` recovery!), reused directly by middle-axis float `[B, Red, C]` reductions in `exec_reduce.go`.
+  - **Decomposed LayerNorm Affine Fusion (`internal/passes/fuse_layernorm_residual.go`):** folded single-axis `FusedLayerNorm(gamma=nil, beta=nil) -> Mul(scale) [+ Add(bias)]` directly into `FusedLayerNorm(gamma=scale, beta=bias)` (eliminating all 4 stem/downsampler affine `Mul+Add` pairs in `ConvNeXt-Tiny`).
+- Verified with `TestNHWCConvDepthwiseAndReduceF16Parity`, `TestNHWCReduceWindowSpatialAndGlobal`, and `TestConvertNCHWToNHWCEndToEndAndWeightCache` (verifying transpose cancellation, cached weight eviction, post-swap parity, and CUDA Graph capture/replay under `CGO_ENABLED=0` and `-race`) plus 12-case end-to-end parity across all 7 converted CNN models.
+
+#### Step 15 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 14 `cuda` | **After Step 15** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `tasmania-mewc-hgnetv2-b4` | `f16` | 1,125.9 | 4,753.6 | **6,694.5** | **1.41×** | **5.95×** | 2,567.5 | 6,243.9 | **2.61×** | **1.07×** |
+| `tasmania-mewc-hgnetv2-b4` | `f32` | 954.5 | 3,549.5 | **4,201.0** | **1.18×** | **4.40×** | 2,107.9 | 4,112.6 | **1.99×** | **1.02×** |
+| `mobilenetv4_conv_small` | `f32` / `q4` / `bnb4` | 6,056 | 15,854–15,869 | **17,708–17,772** | **1.12×** | **2.92–2.93×** | 8,593–8,705 | 15,405–17,390 | **2.04–2.07×** | **1.02–1.15×** |
+| `mobilenetv4_conv_small` | `f16` | 6,809.3 | 17,861.3 | **19,633.9** | **1.10×** | **2.88×** | 8,277.8 | 16,542.5 | **2.37×** | **1.19×** |
+| `resnet-50` | `f32` | 5,293.0 | 5,365.3 | **5,584.0** | **1.04×** | **1.05×** | 2,784.9 | 5,031.2 | **2.01×** | **1.11×** |
+| `mobilenet_v2_1.0_224` | `f16` | 2,801.6 | 13,609.1 | **13,974.6** | **1.03×** | **4.99×** | 4,593.9 | 13,919.0 | **3.04×** | **1.00×** |
+| `mobilenet_v2_1.0_224` | `f32` / `q4` / `bnb4` | 2,560 | 11,628–11,646 | **11,936–11,940** | **1.03×** | **4.65–4.67×** | 5,658–5,727 | 10,530–10,924 | **2.08–2.11×** | **1.09–1.13×** |
+| `convnext-tiny-224` | `q4` / `bnb4` | 52 / 83 | 4,409 / 4,181 | **4,442 / 4,215** | 1.01× | **85.8× / 50.7×** | 2,738 / 2,797 | 4,603 / 4,569 | **1.62× / 1.51×** | 0.96× / 0.92× |
+
+After Step 15, `"cuda"` beats `"onnx:cuda"` on all **34/34** cases (`1.10×–9.13×`) and beats or matches `"xla:cuda"` on **17/22** non-error cases (now including `HGNetV2-B4` `f32`/`f16`, `MobileNetV2:f16`, and `MobileNetV4-Small:q4`). Note: on `MobileNetV3-Small` (a tiny `0.9 ms` model dominated by 9 small SE blocks), the single `[16, 3, 224, 224]` input transpose adds ~`45 µs`, settling at `16,121–17,289 img/s` (still **1.06–1.12×** faster than `xla:cuda` and **2.39–2.68×** faster than `onnx:cuda`).
+
+
 
 
 

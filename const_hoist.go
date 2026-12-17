@@ -188,7 +188,15 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 		if node.opType == compute.OpTypeFusedLayerNorm && node.data.(fusedLayerNormParams).ResidualMode == layerNormResidualPreWriteSum {
 			continue
 		}
-		if node.shape.ByteSize() > passes.MaxHoistSingleTensorBytes {
+		maxSingle := int64(passes.MaxHoistSingleTensorBytes)
+		if node.opType == compute.OpTypeTranspose {
+			if tp, ok := node.data.(transposeParams); ok && tp.cacheWeight {
+				// Pre-transposed conv filter weights (e.g. OIHW -> OHWI/HWIO) are compact,
+				// immutable model weights rather than expanded broadcasts; allow up to 16 MiB.
+				maxSingle = 16 << 20
+			}
+		}
+		if node.shape.ByteSize() > maxSingle {
 			continue
 		}
 		allConst := true
@@ -231,15 +239,26 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 
 	var boundaryIDs []int
 	var totalBytes int64
+	var weightBytes int64
+	const maxHoistWeightTotalBytes int64 = 128 << 20
 	for id, b := range isBoundary {
 		if !b {
 			continue
 		}
-		sz := cf.nodes[id].shape.ByteSize()
-		if totalBytes+sz > passes.MaxHoistTotalBytes {
-			continue
+		node := cf.nodes[id]
+		sz := node.shape.ByteSize()
+		isWt := node.opType == compute.OpTypeTranspose && node.data.(transposeParams).cacheWeight
+		if isWt {
+			if weightBytes+sz > maxHoistWeightTotalBytes {
+				continue
+			}
+			weightBytes += sz
+		} else {
+			if totalBytes+sz > passes.MaxHoistTotalBytes {
+				continue
+			}
+			totalBytes += sz
 		}
-		totalBytes += sz
 		boundaryIDs = append(boundaryIDs, id)
 	}
 	if len(boundaryIDs) == 0 {

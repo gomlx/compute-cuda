@@ -955,12 +955,16 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) (bool, error) {
-	if out.shape.Rank() != 4 || p.ChannelGroupCount != 1 || p.BatchGroupCount != 1 {
+	if out.shape.Rank() != 4 || p.BatchGroupCount != 1 {
 		return false, nil
+	}
+	gc := p.ChannelGroupCount
+	if gc < 1 {
+		gc = 1
 	}
 	dt := out.shape.DType
 	elemBytes := dt.Size()
-	if elemBytes != 2 && elemBytes != 4 {
+	if elemBytes != 2 && elemBytes != 4 && elemBytes != 8 {
 		return false, nil
 	}
 	axes := p.Axes
@@ -984,25 +988,31 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 	inDilH, inDilW := getU32(p.InputDilations, 0, 1), getU32(p.InputDilations, 1, 1)
 	kDilH, kDilW := getU32(p.KernelDilations, 0, 1), getU32(p.KernelDilations, 1, 1)
 
-	// Pattern 1: NHWC input -> NHWC output with spatial-first kernel [kH, kW, C_in/C_out, C_out/C_in].
+	// Pattern 1: NHWC input -> NHWC output with HWIO, HWOI, or cuDNN-native OHWI kernel.
 	isNHWCIn := axes.InputBatch == 0 && axes.InputSpatial[0] == 1 && axes.InputSpatial[1] == 2 && axes.InputChannels == 3
 	isNHWCOut := axes.OutputBatch == 0 && axes.OutputSpatial[0] == 1 && axes.OutputSpatial[1] == 2 && axes.OutputChannels == 3
 	isHWIO := axes.KernelSpatial[0] == 0 && axes.KernelSpatial[1] == 1 && axes.KernelInputChannels == 2 && axes.KernelOutputChannels == 3
 	isHWOI := axes.KernelSpatial[0] == 0 && axes.KernelSpatial[1] == 1 && axes.KernelOutputChannels == 2 && axes.KernelInputChannels == 3
-	if isNHWCIn && isNHWCOut && (isHWIO || isHWOI) {
+	isOHWI := axes.KernelOutputChannels == 0 && axes.KernelSpatial[0] == 1 && axes.KernelSpatial[1] == 2 && axes.KernelInputChannels == 3
+	if isNHWCIn && isNHWCOut && (isHWIO || isHWOI || isOHWI) {
 		B := input.shape.Dimensions[0]
 		iH, iW, cIn := input.shape.Dimensions[1], input.shape.Dimensions[2], input.shape.Dimensions[3]
 		oH, oW, cOut := out.shape.Dimensions[1], out.shape.Dimensions[2], out.shape.Dimensions[3]
-		kH, kW := kernel.shape.Dimensions[0], kernel.shape.Dimensions[1]
+		var kH, kW int
+		if isOHWI {
+			kH, kW = kernel.shape.Dimensions[1], kernel.shape.Dimensions[2]
+		} else {
+			kH, kW = kernel.shape.Dimensions[0], kernel.shape.Dimensions[1]
+		}
 
 		// Zero-copy 1x1 stride-1 pad-0 NHWC pointwise convolution: direct cuBLASLt/cuBLAS GEMM
-		// on input[B*H*W, C_in] @ kernel[C_in, C_out] with zero im2col!
-		if kH == 1 && kW == 1 && sH == 1 && sW == 1 && padH == 0 && padW == 0 &&
+		// on input[B*H*W, C_in] @ op(kernel) with zero im2col!
+		if gc == 1 && kH == 1 && kW == 1 && sH == 1 && sW == 1 && padH == 0 && padW == 0 &&
 			inDilH == 1 && inDilW == 1 && kDilH == 1 && kDilW == 1 && iH == oH && iW == oW {
 			M := B * oH * oW
 			K := cIn
 			N := cOut
-			rhsTrans := isHWOI
+			rhsTrans := isHWOI || isOHWI
 			if epBufs.res == nil && !epBufs.hasClamp() && (epBufs.bias != nil || p.Activation != compute.ActivationNone) {
 				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(input, kernel, out, epBufs.bias, M, N, K, false, rhsTrans, accDT, p.Activation, stream); err != nil {
 					return true, err
@@ -1017,7 +1027,7 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 		}
 
 		// Direct shared-memory 3x3 stride-1 pad-1 kernel for small C_in (zero im2col!).
-		if epBufs.res == nil && !epBufs.hasClamp() && isHWIO && kH == 3 && kW == 3 && sH == 1 && sW == 1 &&
+		if gc == 1 && epBufs.res == nil && !epBufs.hasClamp() && isHWIO && kH == 3 && kW == 3 && sH == 1 && sW == 1 &&
 			inDilH == 1 && inDilW == 1 && kDilH == 1 && kDilW == 1 &&
 			iH == oH && iW == oW && padH == 1 && padW == 1 &&
 			len(p.Paddings) >= 2 && p.Paddings[0][1] == 1 && p.Paddings[1][1] == 1 {
@@ -1027,8 +1037,13 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 		}
 
 		// Optional cuDNN implicit-GEMM / Tensor Core 2D NHWC convolution (zero im2col!).
-		if handled, err := e.tryExecCuDNNConv2DFwdInContext(p, input, kernel, epBufs, out, isHWOI, deviceNum, stream); err != nil || handled {
-			return true, err
+		if gc == 1 || isOHWI {
+			if handled, err := e.tryExecCuDNNConv2DFwdInContext(p, input, kernel, epBufs, out, isHWOI, isOHWI, deviceNum, stream); err != nil || handled {
+				return true, err
+			}
+		}
+		if gc != 1 || (elemBytes != 2 && elemBytes != 4) {
+			return false, nil
 		}
 
 		M := B * oH * oW
@@ -1055,7 +1070,7 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 		}
 
 		wBuf := kernel
-		rhsTrans := false
+		rhsTrans := isOHWI
 		if isHWOI {
 			// dInput: kernel is [kH, kW, C_out, C_in] -> transpose tiny kernel to [kH, kW, C_in, C_out] = [K, N].
 			kPerm := []int{0, 1, 3, 2}
@@ -1079,6 +1094,9 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 			return true, err
 		}
 		return true, e.launchConvEpilogueInContext(p, out, epBufs, stream)
+	}
+	if gc != 1 || (elemBytes != 2 && elemBytes != 4) {
+		return false, nil
 	}
 
 	// Pattern 2: 2D NHWC weight gradient (dKernel):
@@ -1504,6 +1522,128 @@ func (e *Executable) execReduceWindowInContext(node *irNode, in, out *Buffer, st
 			ka.PushUint32(uint32(out.shape.Dimensions[2]))
 			ka.PushUint32(uint32(in.shape.Dimensions[3] / 4))
 			err = e.backend.api.LaunchKernel(fnFast, ptx.Grid1D(uint64(totalVec4), ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return err
+		}
+	}
+
+	// Fast 2D NHWC spatial ReduceWindow (Max / Min / Sum / Product) with 128-bit coalesced channel vectorization.
+	if rank == 4 && (out.shape.DType == dtypes.Float32 || out.shape.DType == dtypes.Float64 ||
+		out.shape.DType == dtypes.Float16 || out.shape.DType == dtypes.BFloat16) &&
+		in.shape.Dimensions[0] == out.shape.Dimensions[0] &&
+		in.shape.Dimensions[3] == out.shape.Dimensions[3] {
+		w0, w1, w2, w3 := 1, 1, 1, 1
+		if len(p.windowDimensions) == 4 {
+			w0, w1, w2, w3 = p.windowDimensions[0], p.windowDimensions[1], p.windowDimensions[2], p.windowDimensions[3]
+		}
+		s0, s1, s2, s3 := w0, w1, w2, w3
+		if len(p.strides) == 4 {
+			s0, s1, s2, s3 = p.strides[0], p.strides[1], p.strides[2], p.strides[3]
+		}
+		baseDilOK := true
+		for _, d := range p.inputDilations {
+			if d > 1 {
+				baseDilOK = false
+			}
+		}
+		padBCZero := true
+		var padH, padW int32
+		if len(p.paddings) == 4 {
+			if p.paddings[0][0] != 0 || p.paddings[0][1] != 0 || p.paddings[3][0] != 0 || p.paddings[3][1] != 0 {
+				padBCZero = false
+			}
+			padH = int32(p.paddings[1][0])
+			padW = int32(p.paddings[2][0])
+		}
+		wdH, wdW := 1, 1
+		if len(p.windowDilations) == 4 {
+			if p.windowDilations[1] > 0 {
+				wdH = p.windowDilations[1]
+			}
+			if p.windowDilations[2] > 0 {
+				wdW = p.windowDilations[2]
+			}
+		}
+		if w0 == 1 && w3 == 1 && s0 == 1 && s3 == 1 && (w1 > 1 || w2 > 1 || s1 > 1 || s2 > 1 || padH != 0 || padW != 0) && baseDilOK && padBCZero {
+			C := out.shape.Dimensions[3]
+			oH, oW := out.shape.Dimensions[1], out.shape.Dimensions[2]
+			spec2D := ptx.ReduceWindow2DNHWCSpec{
+				Batch:    uint32(out.shape.Dimensions[0]),
+				Channels: uint32(C),
+				InH:      uint32(in.shape.Dimensions[1]),
+				InW:      uint32(in.shape.Dimensions[2]),
+				OutH:     uint32(oH),
+				OutW:     uint32(oW),
+				WinH:     uint32(w1),
+				WinW:     uint32(w2),
+				StrideH:  uint32(s1),
+				StrideW:  uint32(s2),
+				PadH:     padH,
+				PadW:     padW,
+				WinDilH:  uint32(wdH),
+				WinDilW:  uint32(wdW),
+				Op:       op,
+			}
+			// 2D block-collaborative global spatial pool (oH==1 && oW==1 && window >= 32):
+			// splits H*W across 32 threads per channel vector for high SM occupancy.
+			if oH == 1 && oW == 1 && wdH == 1 && wdW == 1 && w1*w2 >= 32 {
+				kname := "reduce_window_2d_nhwc_global_" + suffix
+				cCount := uint64(C)
+				if uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
+					if out.shape.DType == dtypes.Float32 && C%4 == 0 {
+						kname = "reduce_window_2d_nhwc_global_vec4_f32"
+						cCount = uint64(C / 4)
+					} else if out.shape.DType == dtypes.Float16 && C%8 == 0 {
+						kname = "reduce_window_2d_nhwc_global_vec8_f16"
+						cCount = uint64(C / 8)
+					} else if out.shape.DType == dtypes.BFloat16 && C%8 == 0 {
+						kname = "reduce_window_2d_nhwc_global_vec8_bf16"
+						cCount = uint64(C / 8)
+					}
+				}
+				fnGlob, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, kname)
+				if err != nil {
+					return err
+				}
+				gridX := uint32((cCount + 7) / 8)
+				gridY := uint32(out.shape.Dimensions[0])
+				if gridY > 65535 {
+					gridY = 65535
+				}
+				ka := arena.GetKernelArgs()
+				defer arena.PutKernelArgs(ka)
+				ka.PushUint64(uint64(inPtr))
+				ka.PushUint64(uint64(outPtr))
+				arena.PushValue(ka, spec2D)
+				err = e.backend.api.LaunchKernel(fnGlob, gridX, gridY, 1, 8, 32, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				return err
+			}
+			kname := "reduce_window_2d_nhwc_" + suffix
+			launchTotal := total
+			if uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
+				if out.shape.DType == dtypes.Float32 && C%4 == 0 {
+					kname = "reduce_window_2d_nhwc_vec4_f32"
+					launchTotal = total / 4
+				} else if out.shape.DType == dtypes.Float16 && C%8 == 0 {
+					kname = "reduce_window_2d_nhwc_vec8_f16"
+					launchTotal = total / 8
+				} else if out.shape.DType == dtypes.BFloat16 && C%8 == 0 {
+					kname = "reduce_window_2d_nhwc_vec8_bf16"
+					launchTotal = total / 8
+				}
+			}
+			fn2D, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, kname)
+			if err != nil {
+				return err
+			}
+			ka := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka)
+			ka.PushUint64(uint64(inPtr))
+			ka.PushUint64(uint64(outPtr))
+			ka.PushUint64(launchTotal)
+			arena.PushValue(ka, spec2D)
+			err = e.backend.api.LaunchKernel(fn2D, ptx.Grid1D(launchTotal, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 			runtime.KeepAlive(ka)
 			return err
 		}

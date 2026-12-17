@@ -63,6 +63,11 @@ type directInputSlot struct {
 	ptr      driver.DevicePtr
 }
 
+type cachedWeightSlot struct {
+	nodeID int
+	ptr    driver.DevicePtr
+}
+
 type graphOutSourceKind uint8
 
 const (
@@ -89,9 +94,10 @@ type capturedGraphEntry struct {
 	neededArenaBytes uintptr
 	stagedPrefix     uintptr
 	stagedParams     map[int]bool // parameter indices promoted to fixed arena staging slots
-	stagedInputs     []stagedInputSlot
-	directInputs     []directInputSlot
-	outputSources    []graphOutSource
+	stagedInputs      []stagedInputSlot
+	directInputs      []directInputSlot
+	cachedWeightSlots []cachedWeightSlot
+	outputSources     []graphOutSource
 	captureFailures  int
 	seenCount        int
 	disabled         bool
@@ -106,10 +112,23 @@ func isPreStagedInput(buf *Buffer, byteSize uintptr) bool {
 	return dt == dtypes.Bool || dt.IsInt()
 }
 
-func (e *capturedGraphEntry) directPtrsMatch(paramBufs []*Buffer) bool {
+func (e *capturedGraphEntry) directPtrsMatch(paramBufs []*Buffer, cachedWeights map[int]*Buffer) bool {
 	for _, di := range e.directInputs {
 		ptr, err := paramBufs[di.paramIdx].devicePtrLocked()
 		if err != nil || ptr != di.ptr {
+			return false
+		}
+	}
+	if len(e.cachedWeightSlots) != len(cachedWeights) {
+		return false
+	}
+	for _, cw := range e.cachedWeightSlots {
+		buf, ok := cachedWeights[cw.nodeID]
+		if !ok {
+			return false
+		}
+		ptr, err := buf.devicePtrLocked()
+		if err != nil || ptr != cw.ptr {
 			return false
 		}
 	}
@@ -283,8 +302,10 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			compute.OpTypeDynamicSlice, compute.OpTypeDynamicUpdateSlice,
 			compute.OpTypeDynamicShape, compute.OpTypeDynamicDimensionSize:
 			addMod(ptx.ModuleShape)
-		case compute.OpTypeReduceSum, compute.OpTypeReduceProduct, compute.OpTypeReduceMax, compute.OpTypeReduceMin,
-			compute.OpTypeReduceBitwiseAnd, compute.OpTypeReduceBitwiseOr, compute.OpTypeReduceBitwiseXor,
+		case compute.OpTypeReduceSum, compute.OpTypeReduceProduct, compute.OpTypeReduceMax, compute.OpTypeReduceMin:
+			addMod(ptx.ModuleReduce)
+			addMod(ptx.ModuleConvPoolBN)
+		case compute.OpTypeReduceBitwiseAnd, compute.OpTypeReduceBitwiseOr, compute.OpTypeReduceBitwiseXor,
 			compute.OpTypeReduceLogicalAnd, compute.OpTypeReduceLogicalOr, compute.OpTypeReduceLogicalXor,
 			compute.OpTypeArgMinMax, compute.OpTypeCumSum, compute.OpTypeCumMax, compute.OpTypeRNGBitGenerator:
 			addMod(ptx.ModuleReduce)
@@ -376,6 +397,7 @@ func (e *Executable) execWithCUDAGraphInContext(
 	lane *execLane,
 	paramBufs []*Buffer,
 	donate []bool,
+	cachedWeights map[int]*Buffer,
 	deviceNum compute.DeviceNum,
 	consumedDonate []bool,
 ) (outBufs []*Buffer, handled bool, err error) {
@@ -396,7 +418,7 @@ func (e *Executable) execWithCUDAGraphInContext(
 	}
 
 	// Fast path: cache hit with valid arena generation and matching direct input pointers!
-	if entry != nil && entry.graphExec != 0 && entry.arenaGen == lane.graphArenaGen && entry.directPtrsMatch(paramBufs) {
+	if entry != nil && entry.graphExec != 0 && entry.arenaGen == lane.graphArenaGen && entry.directPtrsMatch(paramBufs, cachedWeights) {
 		entry.lastUsed = cache.nextSeq()
 		outs, rErr := e.replayCUDAGraphInContext(lane, entry, paramBufs, donate, deviceNum, consumedDonate)
 		return outs, true, rErr
@@ -550,6 +572,7 @@ func (e *Executable) execWithCUDAGraphInContext(
 
 	var capturedGraph driver.Graph
 	var outSources []graphOutSource
+	var capturedCWSlots []cachedWeightSlot
 	var arenaGen uint64
 	var finalHighWater uintptr
 
@@ -617,6 +640,29 @@ func (e *Executable) execWithCUDAGraphInContext(
 			}
 		}
 
+		var captureCachedWeights map[int]*Buffer
+		var cwSlots []cachedWeightSlot
+		if len(cachedWeights) > 0 {
+			captureCachedWeights = make(map[int]*Buffer, len(cachedWeights))
+			cwSlots = make([]cachedWeightSlot, 0, len(cachedWeights))
+			for nodeID, cw := range cachedWeights {
+				ptr, pErr := cw.devicePtrLocked()
+				if pErr != nil {
+					continue
+				}
+				cwSlots = append(cwSlots, cachedWeightSlot{nodeID: nodeID, ptr: ptr})
+				st := &bufferStorage{
+					backend:    b,
+					deviceNum:  deviceNum,
+					byteSize:   uintptr(cw.shape.ByteSize()),
+					ptr:        ptr,
+					arenaOwned: true, // NEVER calls cuMemFree on backend-cached weight
+				}
+				st.refs.Store(1)
+				captureCachedWeights[nodeID] = &Buffer{backend: b, shape: cw.shape.Clone(), deviceNum: deviceNum, storage: st}
+			}
+		}
+
 		capArena := newGraphCaptureArena(arenaPtr, lane.graphArenaCap, stagedPrefix)
 		capConsumed := make([]bool, len(paramBufs))
 
@@ -625,7 +671,7 @@ func (e *Executable) execWithCUDAGraphInContext(
 			return nil, false, nil
 		}
 		lane.activeArena = capArena
-		capOuts, capErr := e.execFuncInContextWithProf(e.mainFn, captureParams, captureDonate, nil, deviceNum, stream, capConsumed, nil)
+		capOuts, capErr := e.execFuncInContextWithProf(e.mainFn, captureParams, captureDonate, nil, captureCachedWeights, deviceNum, stream, capConsumed, nil)
 		lane.activeArena = nil
 
 		g, endErr := api.StreamEndCapture(stream)
@@ -719,6 +765,7 @@ func (e *Executable) execWithCUDAGraphInContext(
 
 		capturedGraph = g
 		outSources = sources
+		capturedCWSlots = cwSlots
 		finalHighWater = max(capArena.peakHighWater, capArena.highWater)
 		break
 	}
@@ -781,6 +828,7 @@ func (e *Executable) execWithCUDAGraphInContext(
 	entry.stagedParams = stagedParams
 	entry.stagedInputs = stagedInputs
 	entry.directInputs = directInputs
+	entry.cachedWeightSlots = capturedCWSlots
 	entry.outputSources = outSources
 	entry.captureFailures = 0
 

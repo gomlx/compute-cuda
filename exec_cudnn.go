@@ -74,7 +74,7 @@ func (e *Executable) tryExecCuDNNConv2DFwdInContext(
 	input, kernel *Buffer,
 	epBufs convEpilogueBufs,
 	out *Buffer,
-	isHWOI bool,
+	isHWOI, isOHWI bool,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) (bool, error) {
@@ -104,11 +104,17 @@ func (e *Executable) tryExecCuDNNConv2DFwdInContext(
 	B := input.shape.Dimensions[0]
 	iH, iW, cIn := input.shape.Dimensions[1], input.shape.Dimensions[2], input.shape.Dimensions[3]
 	oH, oW, cOut := out.shape.Dimensions[1], out.shape.Dimensions[2], out.shape.Dimensions[3]
-	kH, kW := kernel.shape.Dimensions[0], kernel.shape.Dimensions[1]
-
-	kPerm := []int{3, 0, 1, 2}
-	if isHWOI {
-		kPerm = []int{2, 0, 1, 3}
+	var kH, kW int
+	var kPerm []int
+	if isOHWI {
+		kH, kW = kernel.shape.Dimensions[1], kernel.shape.Dimensions[2]
+		kPerm = []int{0, 1, 2, 3}
+	} else {
+		kH, kW = kernel.shape.Dimensions[0], kernel.shape.Dimensions[1]
+		kPerm = []int{3, 0, 1, 2}
+		if isHWOI {
+			kPerm = []int{2, 0, 1, 3}
+		}
 	}
 	return e.tryExecCuDNNConvFwdNHWCInContext(
 		p, input, kernel, epBufs, out,
@@ -186,8 +192,13 @@ func (e *Executable) tryExecCuDNNConvFwdNHWCInContext(
 		return false, nil
 	}
 
-	im2colBytes := int64(B) * int64(oH) * int64(oW) * int64(kH) * int64(kW) * int64(cIn) * int64(dt.Size())
-	if im2colBytes < cudnnMinIm2ColBytes {
+	zeroFilterTranspose := isIdentityPermIgnoringOnes(kernel.shape.Dimensions, kPerm)
+	gc := p.ChannelGroupCount
+	if gc < 1 {
+		gc = 1
+	}
+	im2colBytes := int64(B) * int64(oH) * int64(oW) * int64(kH) * int64(kW) * int64(cIn/gc) * int64(dt.Size())
+	if !zeroFilterTranspose && im2colBytes < cudnnMinIm2ColBytes {
 		return false, nil
 	}
 
@@ -214,6 +225,7 @@ func (e *Executable) tryExecCuDNNConvFwdNHWCInContext(
 		DataType:    cudnnDT,
 		ComputeType: computeDT,
 		MathType:    e.cudnnMathType(dt),
+		Groups:      int32(gc),
 		B:           int32(B),
 		InH:         int32(iH),
 		InW:         int32(iW),
