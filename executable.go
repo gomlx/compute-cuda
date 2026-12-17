@@ -316,9 +316,13 @@ func (e *Executable) execFuncInContextWithProf(
 		consumedDonate = make([]bool, len(paramBufs))
 	}
 	var forkSched *graphForkScheduler
+	var quantPrefetch *quantDequantPrefetcher
 	if profSteps == nil {
 		if lane := b.laneForStream(baseStream); lane != nil && lane.activeArena != nil {
 			forkSched = newGraphForkScheduler(b, lane, cf, baseStream, len(paramBufs))
+			if forkSched == nil {
+				quantPrefetch = newQuantDequantPrefetcher(b, lane, cf, donate, deviceNum, baseStream)
+			}
 		}
 	}
 	curStreamIdx := 0
@@ -340,6 +344,9 @@ func (e *Executable) execFuncInContextWithProf(
 	}
 
 	cleanupOnErr := func() {
+		if quantPrefetch != nil {
+			_ = quantPrefetch.finish(baseStream)
+		}
 		freeCastCache()
 		for id, buf := range nodeBufs {
 			if buf != nil && owned[id] {
@@ -2186,7 +2193,11 @@ func (e *Executable) execFuncInContextWithProf(
 				xQ8Cached = q8QuantCache[xNodeID]
 			}
 			var xBF16Produced, xQ8Produced *Buffer
-			if err = e.execFusedQuantizedDenseInContext(node, inBufs, cf.scaledDenseBias[node.id], cf.quantColScaleSafe[node.id], outBuf, xBF16Cached, xQ8Cached, cf.lastUse[xNodeID] > step, &xBF16Produced, &xQ8Produced, deviceNum, stream); err != nil {
+			var qp *quantDequantPrefetcher
+			if quantPrefetch != nil && quantPrefetch.isNodeEligible(node.id) {
+				qp = quantPrefetch
+			}
+			if err = e.execFusedQuantizedDenseInContext(node, inBufs, cf.scaledDenseBias[node.id], cf.quantColScaleSafe[node.id], outBuf, xBF16Cached, xQ8Cached, cf.lastUse[xNodeID] > step, &xBF16Produced, &xQ8Produced, qp, deviceNum, stream); err != nil {
 				if xBF16Produced != nil {
 					_ = xBF16Produced.finalizeOnStreamInContextLocked(stream)
 				}
@@ -2295,6 +2306,12 @@ func (e *Executable) execFuncInContextWithProf(
 	stream = baseStream
 	if forkSched != nil {
 		if err := forkSched.joinAll(); err != nil {
+			cleanupOnErr()
+			return nil, err
+		}
+	}
+	if quantPrefetch != nil {
+		if err := quantPrefetch.finish(baseStream); err != nil {
 			cleanupOnErr()
 			return nil, err
 		}

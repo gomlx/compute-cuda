@@ -1771,6 +1771,29 @@ What was implemented:
 
 After Step 19, `"cuda"` beats `"onnx:cuda"` on **34/34** cases (`1.11×–9.10×`) and beats `"xla:cuda"` on **21/22** non-error cases (`1.01×–1.20×`, including `PP-OCRv6:f32`), leaving only **`ConvNeXt-Tiny:q4f16`** (`7,075` vs `7,159`, `26 µs/batch` gap) for a 22/22 sweep!
 
+#### Step 20: Double-Buffered Multi-Stream CUDA Graph Weight-Dequantization Prefetcher (`quantDequantPrefetcher`)
+
+Profiling `ConvNeXt-Tiny:q4f16` (`7,075 img/s`, `2.261 ms/batch`) vs `ConvNeXt-Tiny:f16` (`7,570 img/s`, `2.113 ms/batch`) showed a `148 µs/batch` gap across the 36 `FusedQuantizedDense` layers — spent serially running `quant_dequant_4bit_vec_to_float` on stream 0 immediately before each `cuBLASLt` Tensor Core GEMM. Because quantized weights, scales, zero-points, and column scales are graph-entry constants/parameters with zero dependency on activations, every weight dequantization can run asynchronously ahead of time inside the captured CUDA Graph DAG.
+
+What was implemented (`exec_quant_dequant_gemm.go`, `exec_quant.go`, `exec_multidense.go`, `executable.go`, `exec_cudagraph.go`, `graph_arena.go`, `quant_dequant_gemm_test.go`):
+1. **Double-Buffered Arena Ring (`quantDequantPrefetcher`):**
+   - During CUDA Graph capture when `graphForkScheduler` is inactive (`forkSched == nil`), scans `cf.nodes` for `QuantLinear` / `QuantNF4` `FusedQuantizedDense` layers (`M >= 8` or dynamic) whose weight inputs (`w`, `wScale`, optional `wZP`, optional `colScale`) are immutable graph-entry constants, hoisted constants, or non-donated parameters (unwrapping zero-copy views) with `wDeqBytes <= 32 MiB`.
+   - Allocates two virgin arena slots `slots[0..1]` at `t = 0` (before step 0, preventing any arena address overlap with stream-0 intermediates) and joins `deqStream = lane.forkStreams[0]` into the CUDA Graph capture via `startEvt` at `t = 0` (rejoining via `endEvt` in `finish()` before `StreamEndCapture`).
+   - For layer `k` (`slot = k & 1`): `deqStream` waits on `gemmDoneEvt[slot]` (for `k >= 2`, WAR safety) before writing `quant_dequant_*` into `slots[slot]` and recording `deqReadyEvt[slot]`. Meanwhile stream 0 runs any activation dequantization/cast/bias prep, waits on `deqReadyEvt[slot]` (RAW safety) right before the `cuBLASLt`/`cuBLAS` GEMM, and records `gemmDoneEvt[slot]` immediately after the GEMM completes.
+   - This overlaps `dequant(W_0)` and `dequant(W_1)` with the stem conv / `DWConv` / `LayerNorm`, and overlaps `dequant(W_{k+2})` with `GEMM_{k+1}` + `DWConv` + `LayerNorm` across the entire network.
+2. **Verification:** Added `TestQuantDequantPrefetchMultiLayerCUDAGraph` (5-layer stacked 4-bit `FusedQuantizedDense` with GELU + residuals across `Float16` and `Float32`, verifying CUDA Graph capture + multi-input replay parity vs eager `cuda:nograph`). Both `CGO_ENABLED=0 go test -count=1 ./...` and `go test -race -count=1 ./...` pass; end-to-end parity verified (`ConvNeXt-Tiny:q4f16` `16/16` vs `go`, `q4` and `bnb4` `16/16` vs `xla:cuda`).
+
+| Model | DType | Baseline `cuda` | Step 19 `cuda` | **After Step 20** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `convnext-tiny-224` | `q4f16` | 51.5 | 7,075.4 | **7,281.2** | **1.03×** | **141.38×** | 4,323.9 | 7,158.6 | **1.68×** | **1.02×** |
+| `convnext-tiny-224` | `q4` | 51.8 | 4,782.4 | **4,860.5** | **1.02×** | **93.83×** | 2,737.8 | 4,603.1 | **1.78×** | **1.06×** |
+| `convnext-tiny-224` | `bnb4` | 83.1 | 4,764.2 | **4,806.2** | **1.01×** | **57.84×** | 2,796.9 | 4,569.1 | **1.72×** | **1.05×** |
+| `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32–38 | 2,017–2,035 | **2,024–2,041** | **1.00×** | **53.85–63.50×** | 223–235 | error | **8.67–9.14×** | — |
+
+#### Final Standings After Step 20 (All 34 Benchmark Cases)
+
+`"cuda"` now beats **`"onnx:cuda"` on 34/34 cases (`1.11×–9.14×`)** AND beats **`"xla:cuda"` on ALL 22/22 non-error cases (`1.01×–1.21×`)** (while `xla:cuda` fails on all 12 `q8`/`int8`/`uint8` models), achieving up to **`141.4×`** speedup over the initial `"cuda"` baseline.
+
 
 
 

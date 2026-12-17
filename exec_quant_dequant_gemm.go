@@ -14,6 +14,260 @@ import (
 	"github.com/gomlx/compute/shapes"
 )
 
+const maxQuantPrefetchSlotBytes = 32 << 20
+
+// quantDequantPrefetcher pipelines static-weight QuantLinear / QuantNF4 weight dequantization
+// onto an auxiliary CUDA stream (lane.forkStreams[0]) during CUDA Graph capture using a
+// double-buffered 2-slot arena ring (slots[0..1]). Because quantized weights, scales,
+// zero-points, and column scales are graph-entry constants/parameters independent of
+// activations, dequantizing W_{k+1} overlaps with cuBLASLt GEMM_k / DWConv / LayerNorm on
+// stream 0 inside the captured CUgraph DAG.
+//
+// Synchronization invariants:
+//   - slots[0..1] are allocated from the capture arena at t=0 (before step 0) and kept live
+//     until finish(), guaranteeing zero address overlap with stream-0 intermediates.
+//   - deqStream joins capture via startEvt recorded at t=0 on baseStream and rejoins
+//     baseStream via endEvt in finish() before StreamEndCapture.
+//   - RAW: stream 0 waits on deqReadyEvt[slot] before launching the GEMM reading slots[slot].
+//   - WAR: deqStream waits on gemmDoneEvt[slot] before overwriting slots[slot] for layer k+2.
+type quantDequantPrefetcher struct {
+	api         *driver.API
+	deqStream   driver.Stream
+	startEvt    driver.Event
+	deqReadyEvt [2]driver.Event
+	gemmDoneEvt [2]driver.Event
+	endEvt      driver.Event
+
+	slots        [2]*Buffer
+	slotBytes    uintptr
+	slotUsed     [2]bool
+	count        int
+	eligible     []bool
+	finished     bool
+}
+
+func isStaticWeightInputAtEntry(cf *compiledFunc, node *irNode, donate []bool) bool {
+	cur := node
+	for range 4 {
+		if cur == nil {
+			return false
+		}
+		if cur.opType == compute.OpTypeConstant || (len(cf.constHoisted) > cur.id && cf.constHoisted[cur.id]) {
+			return true
+		}
+		if cur.opType == compute.OpTypeParameter {
+			if cur.paramIdx >= 0 && cur.paramIdx < len(donate) && donate[cur.paramIdx] {
+				return false
+			}
+			return true
+		}
+		if isZeroCopyViewOp(cur.opType) && len(cur.inputs) == 1 {
+			cur = cur.inputs[0]
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+func quantDequantWorkDT(b *Backend, node *irNode, p fusedQuantizedDenseParams) dtypes.DType {
+	outDT := node.shape.DType
+	workDT := outDT
+	if !p.xHasQuant && len(node.inputs) > 0 && node.inputs[0].shape.DType != outDT {
+		workDT = node.inputs[0].shape.DType
+	}
+	if workDT == dtypes.BFloat16 && !b.devCtx.Info().SupportsNativeBF16() {
+		workDT = dtypes.Float32
+	}
+	if p.xHasQuant {
+		workDT = dtypes.Float32
+	}
+	return workDT
+}
+
+func hasQuantDequantPrefetchCandidate(cf *compiledFunc) bool {
+	for id, node := range cf.nodes {
+		if !cf.live[id] || node.opType != compute.OpTypeFusedQuantizedDense {
+			continue
+		}
+		if _, isMD := cf.fusedMultiDense[id]; isMD {
+			continue
+		}
+		if _, skipped := cf.multiDenseSkipped[id]; skipped {
+			continue
+		}
+		p, ok := node.data.(fusedQuantizedDenseParams)
+		if !ok || (p.wScheme != compute.QuantLinear && p.wScheme != compute.QuantNF4) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func newQuantDequantPrefetcher(
+	b *Backend,
+	lane *execLane,
+	cf *compiledFunc,
+	donate []bool,
+	deviceNum compute.DeviceNum,
+	baseStream driver.Stream,
+) *quantDequantPrefetcher {
+	if lane == nil || lane.activeArena == nil || len(lane.forkStreams) < 1 || len(lane.forkEvents) < 6 {
+		return nil
+	}
+	var eligible []bool
+	var maxSlotBytes uintptr
+	eligibleCount := 0
+
+	for id, node := range cf.nodes {
+		if !cf.live[id] || node.opType != compute.OpTypeFusedQuantizedDense || len(node.inputs) < 2 {
+			continue
+		}
+		if _, isMD := cf.fusedMultiDense[id]; isMD {
+			continue
+		}
+		if _, skipped := cf.multiDenseSkipped[id]; skipped {
+			continue
+		}
+		p, ok := node.data.(fusedQuantizedDenseParams)
+		if !ok || (p.wScheme != compute.QuantLinear && p.wScheme != compute.QuantNF4) {
+			continue
+		}
+		if p.info.K <= 0 || p.info.N <= 0 {
+			continue
+		}
+		// Skip static M < 8 nodes (e.g. M=1 LLM decode, which uses specialized MMVQ kernels).
+		xShape := node.inputs[0].shape
+		if !xShape.IsDynamic() && xShape.Size()/p.info.K < 8 {
+			continue
+		}
+		if !isStaticWeightInputAtEntry(cf, node.inputs[1], donate) {
+			continue
+		}
+		if p.wScaleIdx >= 0 && !isStaticWeightInputAtEntry(cf, node.inputs[p.wScaleIdx], donate) {
+			continue
+		}
+		if p.wZPIdx >= 0 && !isStaticWeightInputAtEntry(cf, node.inputs[p.wZPIdx], donate) {
+			continue
+		}
+		if p.colScaleIdx >= 0 && !isStaticWeightInputAtEntry(cf, node.inputs[p.colScaleIdx], donate) {
+			continue
+		}
+		workDT := quantDequantWorkDT(b, node, p)
+		wBytes := uintptr(p.info.K) * uintptr(p.info.N) * uintptr(workDT.Size())
+		if wBytes == 0 || wBytes > maxQuantPrefetchSlotBytes {
+			continue
+		}
+		if eligible == nil {
+			eligible = make([]bool, len(cf.nodes))
+		}
+		eligible[id] = true
+		eligibleCount++
+		if wBytes > maxSlotBytes {
+			maxSlotBytes = wBytes
+		}
+	}
+	if eligibleCount == 0 || maxSlotBytes == 0 {
+		return nil
+	}
+
+	slotShape := shapes.Make(dtypes.Uint8, int(maxSlotBytes))
+	slot0, err := b.newExecBufferOnStreamInContextLocked(deviceNum, slotShape, baseStream)
+	if err != nil {
+		return nil
+	}
+	slot1, err := b.newExecBufferOnStreamInContextLocked(deviceNum, slotShape, baseStream)
+	if err != nil {
+		_ = slot0.finalizeOnStreamInContextLocked(baseStream)
+		return nil
+	}
+	deqStream := lane.forkStreams[0]
+	startEvt := lane.forkEvents[0]
+	if err := b.api.EventRecord(startEvt, baseStream); err != nil {
+		_ = slot0.finalizeOnStreamInContextLocked(baseStream)
+		_ = slot1.finalizeOnStreamInContextLocked(baseStream)
+		return nil
+	}
+	if err := b.api.StreamWaitEvent(deqStream, startEvt); err != nil {
+		_ = slot0.finalizeOnStreamInContextLocked(baseStream)
+		_ = slot1.finalizeOnStreamInContextLocked(baseStream)
+		return nil
+	}
+	return &quantDequantPrefetcher{
+		api:         b.api,
+		deqStream:   deqStream,
+		startEvt:    startEvt,
+		deqReadyEvt: [2]driver.Event{lane.forkEvents[1], lane.forkEvents[2]},
+		gemmDoneEvt: [2]driver.Event{lane.forkEvents[3], lane.forkEvents[4]},
+		endEvt:      lane.forkEvents[5],
+		slots:       [2]*Buffer{slot0, slot1},
+		slotBytes:   maxSlotBytes,
+		eligible:    eligible,
+	}
+}
+
+func (qp *quantDequantPrefetcher) isNodeEligible(nodeID int) bool {
+	return qp != nil && nodeID >= 0 && nodeID < len(qp.eligible) && qp.eligible[nodeID]
+}
+
+func (qp *quantDequantPrefetcher) beginDequant(wDeqShape shapes.Shape) (wDeq *Buffer, slotIdx int, deqStream driver.Stream, ok bool, err error) {
+	if qp == nil || qp.finished || uintptr(wDeqShape.ByteSize()) > qp.slotBytes {
+		return nil, 0, 0, false, nil
+	}
+	slotIdx = qp.count & 1
+	if qp.slotUsed[slotIdx] {
+		if err := qp.api.StreamWaitEvent(qp.deqStream, qp.gemmDoneEvt[slotIdx]); err != nil {
+			return nil, 0, 0, false, err
+		}
+	}
+	view, err := qp.slots[slotIdx].aliasWithShapeOffsetLocked(wDeqShape, 0, false)
+	if err != nil {
+		return nil, 0, 0, false, err
+	}
+	return view, slotIdx, qp.deqStream, true, nil
+}
+
+func (qp *quantDequantPrefetcher) afterDequant(slotIdx int) error {
+	return qp.api.EventRecord(qp.deqReadyEvt[slotIdx], qp.deqStream)
+}
+
+func (qp *quantDequantPrefetcher) waitDequantOnMain(slotIdx int, mainStream driver.Stream) error {
+	return qp.api.StreamWaitEvent(mainStream, qp.deqReadyEvt[slotIdx])
+}
+
+func (qp *quantDequantPrefetcher) afterGemm(slotIdx int, mainStream driver.Stream) error {
+	if err := qp.api.EventRecord(qp.gemmDoneEvt[slotIdx], mainStream); err != nil {
+		return err
+	}
+	qp.slotUsed[slotIdx] = true
+	qp.count++
+	return nil
+}
+
+func (qp *quantDequantPrefetcher) finish(mainStream driver.Stream) error {
+	if qp == nil || qp.finished {
+		return nil
+	}
+	qp.finished = true
+	var firstErr error
+	if err := qp.api.EventRecord(qp.endEvt, qp.deqStream); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if err := qp.api.StreamWaitEvent(mainStream, qp.endEvt); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	for i := range qp.slots {
+		if qp.slots[i] != nil {
+			if err := qp.slots[i].finalizeOnStreamInContextLocked(mainStream); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			qp.slots[i] = nil
+		}
+	}
+	return firstErr
+}
+
 func quantBlockColShift(rowBlk, colBlk, cols uint64) uint32 {
 	if rowBlk != 1 {
 		return 0xFF
@@ -41,6 +295,7 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 	spec ptx.QuantDenseSpec,
 	xPtr, wPtr, wScalePtr, wZPPtr, xScalePtr, xZPPtr driver.DevicePtr,
 	M, K, N uint64,
+	prefetcher *quantDequantPrefetcher,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) error {
@@ -89,14 +344,33 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 	}
 
 	// 1. Dequantize W into workDT preserving WeightLayout (zero transpose), with optional colScale folding.
+	//    When capturing a CUDA Graph with static weights, run dequantization on prefetcher.deqStream
+	//    into a double-buffered arena slot so W_{k+1} overlaps with GEMM_k / preceding ops on stream 0.
 	rhsTrans := spec.WeightLayout != 0
 	wDeqShape := shapes.Make(workDT, int(K), int(N))
 	if rhsTrans {
 		wDeqShape = shapes.Make(workDT, int(N), int(K))
 	}
-	wDeq, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, wDeqShape, stream)
-	if err != nil {
-		return err
+	var wDeq *Buffer
+	deqStream := stream
+	prefetched := false
+	prefetchSlot := 0
+	if prefetcher != nil {
+		var ok bool
+		wDeq, prefetchSlot, deqStream, ok, err = prefetcher.beginDequant(wDeqShape)
+		if err != nil {
+			return err
+		}
+		if ok {
+			prefetched = true
+		}
+	}
+	if !prefetched {
+		deqStream = stream
+		wDeq, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, wDeqShape, stream)
+		if err != nil {
+			return err
+		}
 	}
 	temps = append(temps, wDeq)
 	wDeqPtr, err := wDeq.devicePtrLocked()
@@ -149,7 +423,7 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 		kaW.PushUint32(uint32(cols8Shift))
 		kaW.PushUint32(wsColShift)
 		kaW.PushUint32(wzColShift)
-		err = e.backend.api.LaunchKernel(fnDeqW, ptx.Grid1D(uint64(totalVec8), ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, kaW.ParamsPtr())
+		err = e.backend.api.LaunchKernel(fnDeqW, ptx.Grid1D(uint64(totalVec8), ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, deqStream, kaW.ParamsPtr())
 		runtime.KeepAlive(kaW)
 		arena.PutKernelArgs(kaW)
 		if err != nil {
@@ -169,10 +443,15 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 		arena.PushValue(kaW, spec)
 		kaW.PushUint32(workDTCode)
 		kaW.PushUint32(colScaleDT)
-		err = e.backend.api.LaunchKernel(fnDeqW, ptx.Grid1D(wTotal, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, kaW.ParamsPtr())
+		err = e.backend.api.LaunchKernel(fnDeqW, ptx.Grid1D(wTotal, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, deqStream, kaW.ParamsPtr())
 		runtime.KeepAlive(kaW)
 		arena.PutKernelArgs(kaW)
 		if err != nil {
+			return err
+		}
+	}
+	if prefetched {
+		if err := prefetcher.afterDequant(prefetchSlot); err != nil {
 			return err
 		}
 	}
@@ -296,7 +575,19 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 		return nil
 	}
 
-	// 3. Run cuBLASLt Tensor Core GEMM + fused Bias/Residual/ReLU/GELU epilogue when supported.
+	// 3. Wait for async weight dequantization (if prefetched) right before GEMM, then run
+	//    cuBLASLt Tensor Core GEMM + fused Bias/Residual/ReLU/GELU epilogue when supported.
+	if prefetched {
+		if err := prefetcher.waitDequantOnMain(prefetchSlot, stream); err != nil {
+			return err
+		}
+	}
+	markGemmDone := func() error {
+		if prefetched {
+			return prefetcher.afterGemm(prefetchSlot, stream)
+		}
+		return nil
+	}
 	if biasBuf != nil || gemmResBuf != nil || p.activation.Type != compute.ActivationNone {
 		handled, err := e.tryExecCuBLASLtGemmEpilogueInContext(
 			aBuf, wDeq, cBuf, biasBuf, gemmResBuf,
@@ -309,6 +600,9 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 			return err
 		}
 		if handled {
+			if err := markGemmDone(); err != nil {
+				return err
+			}
 			return finishPost()
 		}
 		if (biasBuf != nil || gemmResBuf != nil) && p.activation.Type != compute.ActivationNone {
@@ -323,6 +617,9 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 				return err
 			}
 			if handledBias {
+				if err := markGemmDone(); err != nil {
+					return err
+				}
 				if err := e.execFusedActivationCfgInContext(p.activation, cBuf, cBuf, stream); err != nil {
 					return err
 				}
@@ -333,6 +630,9 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 
 	// Fallback: cuBLAS GEMM + fused_bias_act[_res].
 	if err := e.execCuBLASGemmInContext(aBuf, wDeq, cBuf, 1, int(M), int(N), int(K), false, rhsTrans, dtypes.Float32, stream); err != nil {
+		return err
+	}
+	if err := markGemmDone(); err != nil {
 		return err
 	}
 	if biasBuf != nil || gemmResBuf != nil || p.activation.Type != compute.ActivationNone {

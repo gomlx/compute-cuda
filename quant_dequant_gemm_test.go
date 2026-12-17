@@ -482,3 +482,167 @@ func TestPreQuantizedXLargeMDequantGemm(t *testing.T) {
 		})
 	}
 }
+
+// TestQuantDequantPrefetchMultiLayerCUDAGraph verifies the double-buffered CUDA Graph
+// weight-dequantization prefetcher (quantDequantPrefetcher) across a 5-layer stacked
+// FusedQuantizedDense network (wrapping around the 2-slot ring multiple times) against
+// eager cuda:nograph execution.
+func TestQuantDequantPrefetchMultiLayerCUDAGraph(t *testing.T) {
+	bGraph, err := New("notf32")
+	if err != nil {
+		t.Skipf("CUDA backend unavailable: %v", err)
+	}
+	defer bGraph.Finalize()
+
+	bEager, err := New("notf32,nograph")
+	if err != nil {
+		t.Fatalf("New(notf32,nograph): %v", err)
+	}
+	defer bEager.Finalize()
+
+	const (
+		numLayers = 5
+		M         = 32
+		D         = 64
+		blk       = 32
+	)
+
+	build := func(b compute.Backend, dt dtypes.DType) (compute.Executable, []compute.Buffer) {
+		builder := b.Builder("quant_prefetch_" + dt.String())
+		f := builder.Main()
+		x, _ := f.Parameter("x", shapes.Make(dt, M, D), nil)
+		var bufs []compute.Buffer
+		makeF := func(seed, n int, scale float64) []float64 {
+			v := make([]float64, n)
+			for i := range v {
+				v[i] = float64(((i*17+seed)%19)-9) * scale
+			}
+			return v
+		}
+		bufs = append(bufs, makeTypedConvBuf(t, b, dt, makeF(1, M*D, 0.05), M, D))
+
+		cur := x
+		for layer := range numLayers {
+			pw, _ := f.Parameter("w", shapes.Make(dtypes.Uint8, D, D/2), nil)
+			ps, _ := f.Parameter("ws", shapes.Make(dt, D, D/blk), nil)
+			pzp, _ := f.Parameter("wzp", shapes.Make(dtypes.Uint8, D, D/blk), nil)
+			pb, _ := f.Parameter("b", shapes.Make(dt, D), nil)
+
+			wPacked := make([]uint8, D*(D/2))
+			for i := range wPacked {
+				lo := uint8((i*7 + layer*3) % 16)
+				hi := uint8((i*11 + layer*5 + 1) % 16)
+				wPacked[i] = lo | (hi << 4)
+			}
+			bw, err := b.BufferFromFlatData(0, wPacked, shapes.Make(dtypes.Uint8, D, D/2))
+			if err != nil {
+				t.Fatalf("BufferFromFlatData w: %+v", err)
+			}
+			bs := makeTypedConvBuf(t, b, dt, makeF(10+layer, D*(D/blk), 0.02), D, D/blk)
+			zpData := make([]uint8, D*(D/blk))
+			for i := range zpData {
+				zpData[i] = uint8(6 + (i+layer)%4)
+			}
+			bzp, err := b.BufferFromFlatData(0, zpData, shapes.Make(dtypes.Uint8, D, D/blk))
+			if err != nil {
+				t.Fatalf("BufferFromFlatData zp: %+v", err)
+			}
+			bb := makeTypedConvBuf(t, b, dt, makeF(30+layer, D, 0.03), D)
+			bufs = append(bufs, bw, bs, bzp, bb)
+
+			qCfg := &compute.Quantization{
+				Scheme:      compute.QuantLinear,
+				Scale:       ps,
+				ZeroPoint:   pzp,
+				BlockAxis:   1,
+				BlockSize:   blk,
+				PackedDType: dtypes.Uint4,
+			}
+			act := compute.ActivationGelu
+			if layer == numLayers-1 {
+				act = compute.ActivationNone
+			}
+			y, err := f.FusedQuantizedDense(cur, pw, pb, compute.FusedQuantizedDenseConfig{
+				WeightLayout:       compute.DenseLayoutOutputsInput,
+				WeightQuantization: qCfg,
+				Activation:         compute.ActivationConfig{Type: act},
+			})
+			if err != nil {
+				t.Fatalf("layer %d FusedQuantizedDense: %+v", layer, err)
+			}
+			// Add residual on even layers to exercise cuBLASLt beta=1.0 + prefetch ring.
+			if layer%2 == 1 {
+				y, err = f.Add(y, cur)
+				if err != nil {
+					t.Fatalf("layer %d Add residual: %+v", layer, err)
+				}
+			}
+			cur = y
+		}
+		if err := f.Return([]compute.Value{cur}, nil); err != nil {
+			t.Fatalf("Return: %+v", err)
+		}
+		exec, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		return exec, bufs
+	}
+
+	for _, dt := range []dtypes.DType{dtypes.Float16, dtypes.Float32} {
+		t.Run(dt.String(), func(t *testing.T) {
+			execG, bufsG := build(bGraph, dt)
+			defer execG.Finalize()
+			defer func() {
+				for _, buf := range bufsG {
+					_ = buf.Finalize()
+				}
+			}()
+
+			execE, bufsE := build(bEager, dt)
+			defer execE.Finalize()
+			defer func() {
+				for _, buf := range bufsE {
+					_ = buf.Finalize()
+				}
+			}()
+
+			// Run 3 times on graph backend (capture + 2 replays, including swapping input x).
+			for run := range 3 {
+				if run == 2 {
+					vals := make([]float64, M*D)
+					for i := range vals {
+						vals[i] = float64(((i*23+99)%17)-8) * 0.04
+					}
+					_ = bufsG[0].Finalize()
+					_ = bufsE[0].Finalize()
+					bufsG[0] = makeTypedConvBuf(t, bGraph, dt, vals, M, D)
+					bufsE[0] = makeTypedConvBuf(t, bEager, dt, vals, M, D)
+				}
+				outsE, err := execE.Execute(bufsE, nil, 0)
+				if err != nil {
+					t.Fatalf("run %d eager Execute: %+v", run, err)
+				}
+				want := readTypedConvBufF64(t, outsE[0])
+				_ = outsE[0].Finalize()
+
+				outsG, err := execG.Execute(bufsG, nil, 0)
+				if err != nil {
+					t.Fatalf("run %d graph Execute: %+v", run, err)
+				}
+				got := readTypedConvBufF64(t, outsG[0])
+				_ = outsG[0].Finalize()
+
+				var maxDiff float64
+				for i := range want {
+					if d := math.Abs(got[i] - want[i]); d > maxDiff {
+						maxDiff = d
+					}
+				}
+				if maxDiff > 1e-5 {
+					t.Fatalf("run %d graph prefetch vs eager maxDiff=%g > 1e-5", run, maxDiff)
+				}
+			}
+		})
+	}
+}

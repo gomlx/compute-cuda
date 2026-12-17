@@ -556,9 +556,9 @@ func (e *Executable) execWithCUDAGraphInContext(
 		_, _, _, _ = lane.initCuDNNInContext()
 	}
 	// Pre-create auxiliary fork streams/events outside capture so multi-stream DAG capture
-	// can fork independent pure-PTX tail chains (e.g. AdamW + EMA updates) and ConvGeneral
-	// dKernel ops across SMs.
-	if len(e.mainFn.nodes) >= minForkEligibleNodes {
+	// can fork independent pure-PTX tail chains (e.g. AdamW + EMA updates), ConvGeneral
+	// dKernel ops, and double-buffered quantized weight dequantization across SMs.
+	if len(e.mainFn.nodes) >= minForkEligibleNodes || hasQuantDequantPrefetchCandidate(e.mainFn) {
 		if err := lane.initGraphForkStreamsInContext(); err == nil && e.mainFn.usesCuDNN {
 			lane.initBwdHandlesForCaptureInContext(b.cfg.useCuDNN)
 		}

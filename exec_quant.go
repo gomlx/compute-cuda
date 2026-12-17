@@ -166,6 +166,7 @@ func (e *Executable) execFusedQuantizedDenseInContext(
 	keepXAux bool,
 	xBF16Produced **Buffer,
 	xQ8Produced **Buffer,
+	prefetcher *quantDequantPrefetcher,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) error {
@@ -179,12 +180,12 @@ func (e *Executable) execFusedQuantizedDenseInContext(
 		}
 		beta := p.activation.EffectiveBeta()
 		p.activation = compute.ActivationConfig{Type: compute.ActivationNone}
-		if err := e.execFusedQuantizedDenseCoreInContext(p, inBufs, scaledBias, colScaleFoldSafe, out, xBF16Cached, xQ8Cached, keepXAux, xBF16Produced, xQ8Produced, deviceNum, stream); err != nil {
+		if err := e.execFusedQuantizedDenseCoreInContext(p, inBufs, scaledBias, colScaleFoldSafe, out, xBF16Cached, xQ8Cached, keepXAux, xBF16Produced, xQ8Produced, prefetcher, deviceNum, stream); err != nil {
 			return err
 		}
 		return e.execFusedSoftplusInContext(out, out, beta, stream)
 	}
-	return e.execFusedQuantizedDenseCoreInContext(p, inBufs, scaledBias, colScaleFoldSafe, out, xBF16Cached, xQ8Cached, keepXAux, xBF16Produced, xQ8Produced, deviceNum, stream)
+	return e.execFusedQuantizedDenseCoreInContext(p, inBufs, scaledBias, colScaleFoldSafe, out, xBF16Cached, xQ8Cached, keepXAux, xBF16Produced, xQ8Produced, prefetcher, deviceNum, stream)
 }
 
 func (e *Executable) execFusedQuantizedDenseCoreInContext(
@@ -198,6 +199,7 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 	keepXAux bool,
 	xBF16Produced **Buffer,
 	xQ8Produced **Buffer,
+	prefetcher *quantDequantPrefetcher,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) error {
@@ -452,7 +454,7 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 		isFloatOut := outDTVal == dtypes.Float32 || outDTVal == dtypes.Float16 || outDTVal == dtypes.BFloat16
 		if !p.outHasQuant && spec.BiasIsI32 == 0 && (M >= 8 || p.colScaleIdx >= 0 || p.residualIdx >= 0) && isFloatOut &&
 			p.activation.Type != compute.ActivationSwiGLU {
-			return e.execLinearNF4DequantGemmInContext(p, xBuf, inBufs, scaledBias, colScaleFoldSafe, out, spec, xPtr, wPtr, wScalePtr, wZPPtr, xScalePtr, xZPPtr, M, K, N, deviceNum, stream)
+			return e.execLinearNF4DequantGemmInContext(p, xBuf, inBufs, scaledBias, colScaleFoldSafe, out, spec, xPtr, wPtr, wScalePtr, wZPPtr, xScalePtr, xZPPtr, M, K, N, prefetcher, deviceNum, stream)
 		}
 		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, "quant_dense_linear_prequant")
 		if err != nil {
@@ -536,7 +538,7 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 		isFloatOut := outDTVal == dtypes.Float32 || outDTVal == dtypes.Float16 || outDTVal == dtypes.BFloat16
 		if !p.outHasQuant && spec.BiasIsI32 == 0 && (M >= 8 || hasScaleOrRes) && isFloatX && isFloatOut &&
 			p.activation.Type != compute.ActivationSwiGLU {
-			return e.execLinearNF4DequantGemmInContext(p, xBuf, inBufs, scaledBias, colScaleFoldSafe, out, spec, xPtr, wPtr, wScalePtr, wZPPtr, xScalePtr, xZPPtr, M, K, N, deviceNum, stream)
+			return e.execLinearNF4DequantGemmInContext(p, xBuf, inBufs, scaledBias, colScaleFoldSafe, out, spec, xPtr, wPtr, wScalePtr, wZPPtr, xScalePtr, xZPPtr, M, K, N, prefetcher, deviceNum, stream)
 		}
 	}
 
@@ -899,7 +901,7 @@ func (e *Executable) execFusedMultiLinear4BitInContext(
 		copy(memInBufs[1:], inBufs[1+i*perMember:1+(i+1)*perMember])
 		var prodBF16, prodQ8 *Buffer
 		wantKeep := keepXAux || i+1 < count
-		if err := e.execFusedQuantizedDenseInContext(cf.nodes[memID], memInBufs, nil, false, outBufs[i], curBF16, curQ8, wantKeep, &prodBF16, &prodQ8, deviceNum, stream); err != nil {
+		if err := e.execFusedQuantizedDenseInContext(cf.nodes[memID], memInBufs, nil, false, outBufs[i], curBF16, curQ8, wantKeep, &prodBF16, &prodQ8, nil, deviceNum, stream); err != nil {
 			if prodBF16 != nil {
 				_ = prodBF16.finalizeOnStreamInContextLocked(stream)
 			}

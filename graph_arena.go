@@ -373,8 +373,9 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 			// BF16/FP32 dequantized weight scratch [N, K] + Split-K partial buffer (up to 32 MiB) + x aux/dequant.
 			wShape := node.inputs[1].shape
 			if wShape.Rank() == 2 && !wShape.IsDynamic() {
-				// Worst-case 8x expansion from packed 4-bit (Uint8 half-width) to Float32.
-				scratch = alignUp256(uintptr(wShape.ByteSize()) * 8)
+				// Worst-case 8x expansion from packed 4-bit (Uint8 half-width) to Float32,
+				// x2 for the double-buffered CUDA Graph dequantization prefetch ring.
+				scratch = alignUp256(uintptr(wShape.ByteSize())*8) * 2
 			}
 			if qp, ok := node.data.(fusedQuantizedDenseParams); ok && qp.xHasQuant {
 				// Pre-quantized Int8/Uint8 X dequantized to Float32 (4x expansion).
