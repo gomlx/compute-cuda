@@ -4,6 +4,7 @@ package cudabackend
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"slices"
 
@@ -1031,6 +1032,116 @@ func isContiguousAxis0Gather(p gatherParams, opShape, idxShape, outShape shapes.
 	return innerElems, int64(opShape.Dimensions[0] - ss0), true
 }
 
+// matchSingleAxisGather recognizes single-axis gathers of the form
+// operand[Outer, OpAxisDim, Inner], indices[NumIdx] -> out[Outer, NumIdx, Inner]
+// (covering GatherAxis along any axis such as ONNX Resize H/W gathers, token/embedding
+// lookups along axis 0, and KV-cache indexing).
+func matchSingleAxisGather(
+	p gatherParams,
+	opShape, idxShape, outShape shapes.Shape,
+) (outer, opAxisDim, numIdx, inner uint64, ok bool) {
+	opRank := opShape.Rank()
+	idxRank := idxShape.Rank()
+	outRank := outShape.Rank()
+	if opRank == 0 || len(p.startIndexMap) != 1 || len(p.collapsedSliceAxes) != 1 || len(p.sliceSizes) != opRank {
+		return 0, 0, 0, 0, false
+	}
+	axis := p.startIndexMap[0]
+	if axis < 0 || axis >= opRank || p.collapsedSliceAxes[0] != axis {
+		return 0, 0, 0, 0, false
+	}
+	if p.indexVectorAxis < 0 || p.indexVectorAxis > idxRank {
+		return 0, 0, 0, 0, false
+	}
+	if p.indexVectorAxis < idxRank && idxShape.Dimensions[p.indexVectorAxis] != 1 {
+		return 0, 0, 0, 0, false
+	}
+	if len(p.offsetOutputAxes) != opRank-1 {
+		return 0, 0, 0, 0, false
+	}
+	for d := range opRank {
+		ss := p.sliceSizes[d]
+		if ss == shapes.DynamicDim {
+			ss = opShape.Dimensions[d]
+		}
+		if d == axis {
+			if ss != 1 {
+				return 0, 0, 0, 0, false
+			}
+		} else if ss != opShape.Dimensions[d] {
+			return 0, 0, 0, 0, false
+		}
+	}
+
+	// Verify that non-trivial outer axes appear in ascending order before all non-trivial
+	// index batch axes, and non-trivial inner axes appear in ascending order after them.
+	var isOffsetOut [ptx.MaxBroadcastRank]bool
+	for _, oa := range p.offsetOutputAxes {
+		if oa < 0 || oa >= outRank {
+			return 0, 0, 0, 0, false
+		}
+		isOffsetOut[oa] = true
+	}
+	firstBatchOut := outRank
+	lastBatchOut := -1
+	for d := range outRank {
+		if !isOffsetOut[d] && outShape.Dimensions[d] > 1 {
+			if d < firstBatchOut {
+				firstBatchOut = d
+			}
+			if d > lastBatchOut {
+				lastBatchOut = d
+			}
+		}
+	}
+	prevOuterOut := -1
+	firstInnerOut := outRank
+	prevInnerOut := -1
+	k := 0
+	for d := range opRank {
+		if d == axis {
+			continue
+		}
+		outAxis := p.offsetOutputAxes[k]
+		k++
+		if opShape.Dimensions[d] <= 1 {
+			continue
+		}
+		if d < axis {
+			if outAxis <= prevOuterOut || outAxis >= firstBatchOut {
+				return 0, 0, 0, 0, false
+			}
+			prevOuterOut = outAxis
+		} else {
+			if outAxis <= prevInnerOut || outAxis <= lastBatchOut {
+				return 0, 0, 0, 0, false
+			}
+			if firstInnerOut == outRank {
+				firstInnerOut = outAxis
+			}
+			prevInnerOut = outAxis
+		}
+	}
+	if prevOuterOut >= firstInnerOut {
+		return 0, 0, 0, 0, false
+	}
+
+	outer = 1
+	for d := range axis {
+		outer *= uint64(opShape.Dimensions[d])
+	}
+	opAxisDim = uint64(opShape.Dimensions[axis])
+	numIdx = uint64(idxShape.Size())
+	inner = 1
+	for d := axis + 1; d < opRank; d++ {
+		inner *= uint64(opShape.Dimensions[d])
+	}
+	if opAxisDim == 0 || numIdx == 0 || outer*numIdx*inner != uint64(outShape.Size()) {
+		return 0, 0, 0, 0, false
+	}
+	return outer, opAxisDim, numIdx, inner, true
+}
+
 func (e *Executable) execGatherInContext(node *irNode, operand, startIndices, out *Buffer, stream driver.Stream) error {
 	n := uint64(out.shape.Size())
 	if n == 0 {
@@ -1096,6 +1207,53 @@ func (e *Executable) execGatherInContext(node *irNode, operand, startIndices, ou
 		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 		runtime.KeepAlive(ka)
 		return err
+	}
+
+	// Fast single-axis Gather (GatherAxis along any axis, embedding lookups, ONNX Resize H/W gathers)
+	// with 32-bit magic division and up to 128-bit coalesced vectorization along Inner.
+	if outer, opAxisDim, numIdx, inner, fastOK := matchSingleAxisGather(p, operand.shape, startIndices.shape, out.shape); fastOK {
+		elemBytes := out.shape.DType.Size()
+		vecBytes := elemBytes
+		for _, targetBytes := range [4]int{16, 8, 4, 2} {
+			if targetBytes <= elemBytes || targetBytes%elemBytes != 0 {
+				continue
+			}
+			vec := uint64(targetBytes / elemBytes)
+			if uint64(opPtr)%uint64(targetBytes) == 0 && uint64(outPtr)%uint64(targetBytes) == 0 &&
+				inner%vec == 0 {
+				vecBytes = targetBytes
+				break
+			}
+		}
+		vec := uint64(vecBytes / elemBytes)
+		innerVec := inner / vec
+		total := outer * numIdx * innerVec
+		if total <= math.MaxUint32 && opAxisDim <= math.MaxUint32 && numIdx <= math.MaxUint32 && innerVec <= math.MaxUint32 {
+			fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, fmt.Sprintf("gather_axis_b%d", vecBytes))
+			if err != nil {
+				return err
+			}
+			mulInner, shiftInner := ptx.MagicDivU32(uint32(innerVec))
+			mulNumIdx, shiftNumIdx := ptx.MagicDivU32(uint32(numIdx))
+			ka := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka)
+			ka.PushUint64(uint64(opPtr))
+			ka.PushUint64(uint64(idxPtr))
+			ka.PushUint64(uint64(outPtr))
+			ka.PushUint32(uint32(total))
+			ka.PushUint32(uint32(opAxisDim))
+			ka.PushUint32(uint32(numIdx))
+			ka.PushUint32(uint32(innerVec))
+			ka.PushUint32(mulInner)
+			ka.PushUint32(uint32(shiftInner))
+			ka.PushUint32(mulNumIdx)
+			ka.PushUint32(uint32(shiftNumIdx))
+			ka.PushUint32(idxDT)
+			grid := ptx.Grid1D(total, ptx.DefaultBlockSize)
+			err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return err
+		}
 	}
 
 	opStrides := ptx.RowMajorStrides(operand.shape.Dimensions)

@@ -471,6 +471,55 @@ DEFINE_GATHER_AXIS0_KERNEL(4, uint32_t)
 DEFINE_GATHER_AXIS0_KERNEL(8, uint64_t)
 DEFINE_GATHER_AXIS0_KERNEL(16, double2)
 
+__device__ __forceinline__ uint32_t shape_fast_div_u32(uint32_t n, uint32_t mul, uint32_t shift) {
+    if (shift == 0) return n;
+    uint32_t hi = __umulhi(mul, n);
+    return (hi + ((n - hi) >> 1)) >> (shift - 1);
+}
+
+// Fast single-axis Gather: operand[Outer, OpAxisDim, Inner], indices[NumIdx] -> out[Outer, NumIdx, Inner].
+// Uses 32-bit Barrett/magic division (zero hardware integer divides) and 16/8/4/2/1-byte coalesced
+// vectorized transfers along contiguous Inner, accelerating GatherAxis (ONNX Resize H/W gathers,
+// token/embedding lookups, KV-cache indexing) across all 15 GoMLX dtypes.
+#define DEFINE_GATHER_AXIS_KERNEL(BYTES, T)                                                                      \
+    extern "C" __global__ void gather_axis_b##BYTES(                                                             \
+        const T* __restrict__ operand,                                                                           \
+        const void* __restrict__ start_indices,                                                                  \
+        T* __restrict__ out,                                                                                     \
+        uint32_t total,                                                                                          \
+        uint32_t op_axis_dim,                                                                                    \
+        uint32_t num_idx,                                                                                        \
+        uint32_t inner_vec,                                                                                      \
+        uint32_t mul_inner, uint32_t shift_inner,                                                                \
+        uint32_t mul_num_idx, uint32_t shift_num_idx,                                                            \
+        uint32_t idx_dt                                                                                          \
+    ) {                                                                                                          \
+        uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;                                                    \
+        if (tid >= total) return;                                                                                \
+        uint32_t row, iv;                                                                                        \
+        if (inner_vec == 1) {                                                                                    \
+            row = tid;                                                                                           \
+            iv = 0;                                                                                              \
+        } else {                                                                                                 \
+            row = shape_fast_div_u32(tid, mul_inner, shift_inner);                                               \
+            iv = tid - row * inner_vec;                                                                          \
+        }                                                                                                        \
+        uint32_t o = shape_fast_div_u32(row, mul_num_idx, shift_num_idx);                                        \
+        uint32_t k = row - o * num_idx;                                                                          \
+        int64_t raw = load_index_at(start_indices, static_cast<uint64_t>(k), idx_dt);                            \
+        int64_t max_start = static_cast<int64_t>(op_axis_dim - 1);                                               \
+        if (raw < 0) raw = 0;                                                                                    \
+        if (raw > max_start) raw = max_start;                                                                    \
+        uint64_t op_off = (static_cast<uint64_t>(o) * op_axis_dim + static_cast<uint64_t>(raw)) * inner_vec + iv;\
+        out[tid] = operand[op_off];                                                                              \
+    }
+
+DEFINE_GATHER_AXIS_KERNEL(1, uint8_t)
+DEFINE_GATHER_AXIS_KERNEL(2, uint16_t)
+DEFINE_GATHER_AXIS_KERNEL(4, uint32_t)
+DEFINE_GATHER_AXIS_KERNEL(8, uint64_t)
+DEFINE_GATHER_AXIS_KERNEL(16, double2)
+
 // ============================================================================
 // 5. Scatter (Sum / Max / Min with full atomic safety across all dtypes)
 // ============================================================================

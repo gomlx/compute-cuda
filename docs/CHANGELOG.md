@@ -1,6 +1,9 @@
 ## Unreleased
 
 - 2026-12-17:
+  - **Fast Single-Axis `Gather` (`kernels/gomlx/shape.cu`, `internal/ptx/gen_shape.ptx`, `exec_shape.go`, `gather_axis_test.go`):**
+    - Added `matchSingleAxisGather` and `gather_axis_b{1,2,4,8,16}` kernels with 32-bit magic division (`ptx.MagicDivU32`) and up to 128-bit coalesced vectorization along `Inner` across all 15 GoMLX dtypes and all integer index dtypes, accelerating `GatherAxis` (ONNX `Resize` H/W gathers, embedding lookups, KV-cache indexing).
+    - Cuts `Gather` latency `4.34×` (`26.9 → 6.2 µs/op`) and lifts `PP-OCRv6_small_det_onnx:f32` **`+12.4%`** (`7,435 → 8,357 img/s`, **`7.64×`** vs baseline, **`1.62×`** vs `onnx:cuda`, `0.92×` of `xla:cuda`; documented in `docs/Optimizations.md` Follow-Up 25 Step 11).
   - **`FusedElemVM` Float-Scalar Cluster Fusion & `Round` Nearest-Even Fix (`internal/passes/{elem_vm_ops,fuse_elem_vm}.go`, `exec_elem_vm.go`, `kernels/gomlx/{unary.cu,elem_vm_core.cuh}`, `internal/ptx/gen_{unary,elem_vm,elem_vm_reduce}.ptx`, `elem_vm_dtypes_test.go`):**
     - Enabled `FuseElementwiseSubgraphs` to fuse float-domain scalar chains (such as `DynamicQuantizeLinear` scale/zero-point math with internal `Equal`+`Where` guards) while continuing to exclude escaping `Bool`/`Int` scalars (preserving host-cached scalar propagation), and launched `blockSize=32` when `launchCount <= 32`.
     - Fixed `OpTypeRound` in `unary.cu` and `elem_vm_core.cuh` to use `rintf`/`rint` (round ties to nearest even, matching `compute.StandardOps.Round` and ONNX `Round`), reducing `q8` logit drift vs `go`/`onnx:cuda` by `~150×`.

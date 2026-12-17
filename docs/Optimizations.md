@@ -1548,6 +1548,13 @@ SafeTensors NHWC/transformer models (`microsoft/resnet-50` `5,293 img/s`, `googl
 
 After Step 10, `"cuda"` beats `"onnx:cuda"` on **all 34 out of 34** benchmark cases (`1.01×` to `6.35×`).
 
+### Step 11: Fast Single-Axis `Gather` (`gather_axis_b{1,2,4,8,16}`) (`kernels/gomlx/shape.cu`, `exec_shape.go`, `gather_axis_test.go`)
+
+- Previously, `execGatherInContext` only accelerated scalar-index axis-0 gathers (`gather_axis0_b*`), sending all other `Gather` calls — including ONNX `Resize` spatial `GatherAxis` along `H` (axis 2) and `W` (axis 3), `Gather(axis=a)`, and multi-token embedding lookups (`Gather(vocab, tokenIDs)`) — to the generic N-D `gather_b*` kernel (64-bit coordinate div/mod loops + local `op_coord[8]` array + unvectorized loads/stores). On `PP-OCRv6_small_det_onnx`, those 12 `Resize` `Gather` ops consumed `16.0%` (`0.315 ms/batch`, `26.9 µs/op`) of steady-state GPU time.
+- Added `matchSingleAxisGather` (`exec_shape.go`) collapsing any single-axis `Gather` into `[Outer, OpAxisDim, Inner]` + `indices[NumIdx]` → `[Outer, NumIdx, Inner]` (verifying ascending non-trivial axis ordering and handling both explicit size-1 and implicit `indexVectorAxis`) and `gather_axis_b{1,2,4,8,16}` (`kernels/gomlx/shape.cu`) using 32-bit Barrett/magic division (`ptx.MagicDivU32`, zero hardware integer divides) and up to 128-bit coalesced vectorization along `Inner` across all 15 GoMLX dtypes and all integer index dtypes.
+- Verified with `TestGatherAxisFastPaths` (4D NCHW `H`/`W` Resize gathers with OOB clamping and CUDA Graph replay, axis-0 2D embedding lookups across all 5 byte widths `Uint8`/`Float16`/`Float32`/`Float64`/`Complex128` aligned & odd `D`, and non-matching layout fallback under `CGO_ENABLED=0` and `-race`) and `16/16` ArgMax parity on `PP-OCRv6` vs `xla:cuda`.
+- Result on RTX 5090: `Gather` average latency on `PP-OCRv6` dropped **`4.34×`** (`26.9 → 6.2 µs/op`), lifting `PP-OCRv6_small_det_onnx:f32` by **`+12.4%`** (`7,434.9 → 8,356.7 img/s`, **`7.64×`** vs baseline, **`1.62×`** vs `onnx:cuda`, **`0.92×`** of `xla:cuda`).
+
 
 
 
