@@ -1587,6 +1587,24 @@ After Step 10, `"cuda"` beats `"onnx:cuda"` on **all 34 out of 34** benchmark ca
 | `mobilenet_v2_1.0_224` | `f16` | 2,801.6 | 13,193.0 | **13,527.1** | **1.03×** | **4.83×** | 4,593.9 | 13,919.0 | **2.94×** | 0.97× |
 | `mobilenetv3_small_100` | `f16` | 6,856.6 | 17,691.1 | **18,087.4** | **1.02×** | **2.64×** | 6,440.4 | 15,477.7 | **2.81×** | **1.17×** |
 
+### Step 13: `FuseTransposeEpilogue` (`Mul(scale) + Batched 2D Transpose + Add(residual)`) (`internal/passes/{passes,fuse_transpose_epilogue}.go`, `kernels/gomlx/shape.cu`, `ops_shape.go`, `exec_shape.go`, `executable.go`, `transpose_epilogue_test.go`)
+
+- Profiling `ConvNeXt-Tiny:f16` showed every block executing `Mul(pwconv2, gamma[C])` (`170 µs`) → `Transpose(NHWC → NCHW)` (`80 µs`) → `Add(residual)` (`145 µs`) as 3 separate kernels (`395 µs/batch`, 5 global memory passes).
+- Added priority-70 compile-time pass `FuseTransposeEpilogue` (`internal/passes/fuse_transpose_epilogue.go`) and `TransposeEpilogueMutator` (`internal/passes/passes.go`, `ops_shape.go`) fusing optional pre-transpose trailing-axis channel scale `Mul` and/or post-transpose residual `Add` directly into structurally batched 2D `Transpose` nodes (`[0..p-1, q..r-1, p..q-1]`, covering `NHWC ↔ NCHW`, `NLC ↔ NCL`, `NDHWC ↔ NCDHW`, and 2D transposes on both static and dynamic shapes).
+- Added bank-conflict-free 32×32 shared-memory tiled `transpose_tiled_ep_{f32,f64,f16,bf16}` kernels (`kernels/gomlx/shape.cu`) loading `scale[in_col]` once per thread for 4 rows, computing `v * s` on shared-memory fill, and adding `res[dst_off]` on coalesced store — plus in-place residual buffer reuse in `executable.go`.
+- Verified with `TestFuseTransposeEpilogue` (all 4 float dtypes with non-multiple-of-32 dims, donated in-place residual reuse + CUDA Graph replay, dynamic batch dimension, and non-block-swap exclusion under `CGO_ENABLED=0` and `-race`) and `16/16` ArgMax parity on `ConvNeXt-Tiny` (`f16` vs `go` max diff `0.0283`, `f32` vs `xla:cuda` max diff `0.0023`).
+
+#### Step 13 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 12 `cuda` | **After Step 13** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `convnext-tiny-224` | `f32` | 761.9 | 4,463.2 | **4,682.2** | **1.05×** | **6.15×** | 3,079.2 | 4,690.3 | **1.52×** | **1.00×** |
+| `convnext-tiny-224` | `f16` | 894.0 | 6,390.4 | **6,729.2** | **1.05×** | **7.53×** | 4,742.1 | 7,394.8 | **1.42×** | 0.91× |
+| `convnext-tiny-224` | `q4f16` | 51.5 | 5,864.7 | **6,145.9** | **1.05×** | **119.34×** | 4,323.9 | 7,158.6 | **1.42×** | 0.86× |
+| `convnext-tiny-224` | `q4` | 51.8 | 4,236.8 | **4,412.0** | **1.04×** | **85.17×** | 2,737.8 | 4,603.1 | **1.61×** | 0.96× |
+| `convnext-tiny-224` | `bnb4` | 83.1 | 4,026.6 | **4,184.3** | **1.04×** | **50.35×** | 2,796.9 | 4,569.1 | **1.50×** | 0.92× |
+| `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32–38 | 1,466–1,470 | **1,486–1,491** | 1.01× | **39.4–46.4×** | 223–235 | error | **6.34–6.67×** | — |
+
 
 
 

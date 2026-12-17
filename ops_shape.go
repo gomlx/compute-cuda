@@ -13,10 +13,23 @@ import (
 
 type transposeParams struct {
 	permutation []int
+	scaleIdx    int // >0: input index for pre-transpose column scale [cols]
+	resIdx      int // >0: input index for post-transpose residual [outShape]
 }
 
 // GetPermutation returns the transpose permutation (implements passes.TransposePermInfo).
 func (p transposeParams) GetPermutation() []int { return p.permutation }
+
+func (p transposeParams) HasTransposeScale() bool    { return p.scaleIdx > 0 }
+func (p transposeParams) HasTransposeResidual() bool { return p.resIdx > 0 }
+func (p transposeParams) WithTransposeScale(inputIdx int) any {
+	p.scaleIdx = inputIdx
+	return p
+}
+func (p transposeParams) WithTransposeResidual(inputIdx int) any {
+	p.resIdx = inputIdx
+	return p
+}
 
 type concatParams struct {
 	axis int

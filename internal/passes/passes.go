@@ -78,6 +78,17 @@ type TransposePermInfo interface {
 	GetPermutation() []int
 }
 
+// TransposeEpilogueMutator is implemented by cudabackend's transposeParams so
+// FuseTransposeEpilogue can attach an optional pre-transpose column scale (Mul)
+// and/or post-transpose residual (Add) directly to a batched 2D Transpose node.
+type TransposeEpilogueMutator interface {
+	TransposePermInfo
+	HasTransposeScale() bool
+	HasTransposeResidual() bool
+	WithTransposeScale(inputIdx int) any
+	WithTransposeResidual(inputIdx int) any
+}
+
 // RoPEParamsInfo is implemented by cudabackend's fusedRoPEParams.
 type RoPEParamsInfo interface {
 	RoPEParams() (seqAxis, dimStart int, interleaved, inverse bool)

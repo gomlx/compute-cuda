@@ -874,8 +874,8 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			perm := node.data.(transposeParams).permutation
-			if !outShape.IsZeroSize() && isIdentityPermIgnoringOnes(inBufs[0].shape.Dimensions, perm) {
+			tp := node.data.(transposeParams)
+			if tp.scaleIdx == 0 && tp.resIdx == 0 && !outShape.IsZeroSize() && isIdentityPermIgnoringOnes(inBufs[0].shape.Dimensions, tp.permutation) {
 				outBuf, err := inBufs[0].aliasWithShapeOffsetLocked(outShape, 0, false)
 				if err != nil {
 					cleanupOnErr()
@@ -885,12 +885,24 @@ func (e *Executable) execFuncInContextWithProf(
 				owned[node.id] = true
 				break
 			}
-			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
-			if err != nil {
-				cleanupOnErr()
-				return nil, err
+			var outBuf *Buffer
+			if tp.resIdx > 0 && node.inputs[tp.resIdx].id != node.inputs[0].id {
+				outBuf = tryReuseInputLocked(step, outShape, node.inputs[tp.resIdx])
+				if outBuf != nil {
+					// tryReuseInputLocked finalized the old donated/intermediate wrapper; point
+					// inBufs[tp.resIdx] at the new wrapper owning the same backing storage.
+					inBufs[tp.resIdx] = outBuf
+				}
 			}
-			if err = e.execTransposeInContext(node, inBufs[0], outBuf, stream); err != nil {
+			if outBuf == nil {
+				var aErr error
+				outBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				if aErr != nil {
+					cleanupOnErr()
+					return nil, aErr
+				}
+			}
+			if err = e.execTransposeInContext(node, inBufs, outBuf, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err

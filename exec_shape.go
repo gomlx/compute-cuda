@@ -551,8 +551,87 @@ func (e *Executable) execTransposeWithPermInContext(opName string, in, out *Buff
 	return e.launchStridedKernelInContext("strided_copy", in, out, uint64(out.shape.Size()), spec, stream)
 }
 
-func (e *Executable) execTransposeInContext(node *irNode, in, out *Buffer, stream driver.Stream) error {
-	return e.execTransposeWithPermInContext("Transpose", in, out, node.data.(transposeParams).permutation, stream)
+func (e *Executable) execTransposeInContext(node *irNode, inBufs []*Buffer, out *Buffer, stream driver.Stream) error {
+	tp := node.data.(transposeParams)
+	if tp.scaleIdx == 0 && tp.resIdx == 0 {
+		return e.execTransposeWithPermInContext("Transpose", inBufs[0], out, tp.permutation, stream)
+	}
+	if out.shape.IsZeroSize() {
+		return nil
+	}
+	in := inBufs[0]
+	var scaleBuf, resBuf *Buffer
+	if tp.scaleIdx > 0 {
+		scaleBuf = inBufs[tp.scaleIdx]
+	}
+	if tp.resIdx > 0 {
+		resBuf = inBufs[tp.resIdx]
+	}
+
+	p, q, permOK := passes.MatchStructuralBatched2DTranspose(tp.permutation)
+	suffix, dtOK := ptx.DTypeSuffix(out.shape.DType)
+	if permOK && dtOK && (resBuf == nil || resBuf.shape.Equal(out.shape)) {
+		dims := in.shape.Dimensions
+		batch := 1
+		for i := range p {
+			batch *= dims[i]
+		}
+		rows := 1
+		for i := p; i < q; i++ {
+			rows *= dims[i]
+		}
+		cols := 1
+		for i := q; i < len(dims); i++ {
+			cols *= dims[i]
+		}
+		if batch > 0 && rows > 0 && cols > 0 &&
+			uint64(batch) <= math.MaxUint32 && uint64(rows) <= math.MaxUint32 && uint64(cols) <= math.MaxUint32 {
+			inPtr, err := in.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			outPtr, err := out.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			var scalePtr, resPtr driver.DevicePtr
+			if scaleBuf != nil {
+				scalePtr, err = scaleBuf.devicePtrLocked()
+				if err != nil {
+					return err
+				}
+			}
+			if resBuf != nil {
+				resPtr, err = resBuf.devicePtrLocked()
+				if err != nil {
+					return err
+				}
+			}
+			fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, "transpose_tiled_ep_"+suffix)
+			if err != nil {
+				return err
+			}
+			gridX := uint32((cols + 31) / 32)
+			gridY := uint32((rows + 31) / 32)
+			gridZ := uint32(batch)
+			if gridZ > 65535 {
+				gridZ = 65535
+			}
+			ka := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka)
+			ka.PushUint64(uint64(inPtr))
+			ka.PushUint64(uint64(scalePtr))
+			ka.PushUint64(uint64(resPtr))
+			ka.PushUint64(uint64(outPtr))
+			ka.PushUint32(uint32(batch))
+			ka.PushUint32(uint32(rows))
+			ka.PushUint32(uint32(cols))
+			err = e.backend.api.LaunchKernel(fn, gridX, gridY, gridZ, 32, 8, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return err
+		}
+	}
+	return errors.Errorf("backend %q: fused Transpose epilogue unsupported for shape %s perm %v", BackendName, in.shape, tp.permutation)
 }
 
 func (e *Executable) execBroadcastInDimInContext(node *irNode, in, out *Buffer, stream driver.Stream) error {

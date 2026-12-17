@@ -884,3 +884,110 @@ DEFINE_TRANSPOSE_TILED(2, uint16_t)
 DEFINE_TRANSPOSE_TILED(4, uint32_t)
 DEFINE_TRANSPOSE_TILED(8, uint64_t)
 DEFINE_TRANSPOSE_TILED(16, uint4)
+
+// Fused 32x32 shared-memory tiled batched 2D Transpose with optional pre-transpose column scale
+// (scale[cols]) and post-transpose residual addition (res[batch, cols, rows]):
+//   out[b, c, r] = in[b, r, c] * (scale ? scale[c] : 1) + (res ? res[b, c, r] : 0)
+template <int MODE> struct TransposeEpTraits;
+template <> struct TransposeEpTraits<0> { // Float32
+    using T = float;
+    using AccT = float;
+    static __device__ __forceinline__ AccT load(T v) { return v; }
+    static __device__ __forceinline__ T store(AccT v) { return v; }
+};
+template <> struct TransposeEpTraits<1> { // Float64
+    using T = double;
+    using AccT = double;
+    static __device__ __forceinline__ AccT load(T v) { return v; }
+    static __device__ __forceinline__ T store(AccT v) { return v; }
+};
+template <> struct TransposeEpTraits<2> { // Float16
+    using T = uint16_t;
+    using AccT = float;
+    static __device__ __forceinline__ AccT load(T v) { return f16_to_f32(v); }
+    static __device__ __forceinline__ T store(AccT v) { return f32_to_f16(v); }
+};
+template <> struct TransposeEpTraits<3> { // BFloat16
+    using T = uint16_t;
+    using AccT = float;
+    static __device__ __forceinline__ AccT load(T v) { return bf16_to_f32(v); }
+    static __device__ __forceinline__ T store(AccT v) { return f32_to_bf16(v); }
+};
+
+template <int MODE>
+__device__ __forceinline__ void transpose_tiled_ep_impl(
+    const typename TransposeEpTraits<MODE>::T* __restrict__ in,
+    const typename TransposeEpTraits<MODE>::T* __restrict__ scale,
+    const typename TransposeEpTraits<MODE>::T* __restrict__ res,
+    typename TransposeEpTraits<MODE>::T* __restrict__ out,
+    uint32_t batch,
+    uint32_t rows,
+    uint32_t cols
+) {
+    using Tr = TransposeEpTraits<MODE>;
+    using AccT = typename Tr::AccT;
+    __shared__ AccT tile[32][33];
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t tile_col = blockIdx.x * 32U;
+    uint32_t tile_row = blockIdx.y * 32U;
+    uint32_t in_col = tile_col + tx;
+    uint32_t out_col = tile_row + tx;
+    uint64_t plane_elems = static_cast<uint64_t>(rows) * cols;
+
+    AccT s_val = static_cast<AccT>(1.0);
+    if (scale != nullptr && in_col < cols) {
+        s_val = Tr::load(scale[in_col]);
+    }
+
+    for (uint32_t b = blockIdx.z; b < batch; b += gridDim.z) {
+        uint64_t base = static_cast<uint64_t>(b) * plane_elems;
+        if (in_col < cols) {
+            #pragma unroll
+            for (uint32_t j = 0U; j < 32U; j += 8U) {
+                uint32_t in_row = tile_row + ty + j;
+                if (in_row < rows) {
+                    AccT v = Tr::load(in[base + static_cast<uint64_t>(in_row) * cols + in_col]);
+                    if (scale != nullptr) {
+                        v *= s_val;
+                    }
+                    tile[ty + j][tx] = v;
+                }
+            }
+        }
+        __syncthreads();
+        if (out_col < rows) {
+            #pragma unroll
+            for (uint32_t j = 0U; j < 32U; j += 8U) {
+                uint32_t out_row = tile_col + ty + j;
+                if (out_row < cols) {
+                    uint64_t dst_off = base + static_cast<uint64_t>(out_row) * rows + out_col;
+                    AccT v = tile[tx][ty + j];
+                    if (res != nullptr) {
+                        v += Tr::load(res[dst_off]);
+                    }
+                    out[dst_off] = Tr::store(v);
+                }
+            }
+        }
+        if (b + gridDim.z < batch) {
+            __syncthreads();
+        }
+    }
+}
+
+#define DEFINE_TRANSPOSE_TILED_EP(SUFFIX, MODE) \
+extern "C" __global__ void transpose_tiled_ep_##SUFFIX( \
+    const TransposeEpTraits<MODE>::T* __restrict__ in, \
+    const TransposeEpTraits<MODE>::T* __restrict__ scale, \
+    const TransposeEpTraits<MODE>::T* __restrict__ res, \
+    TransposeEpTraits<MODE>::T* __restrict__ out, \
+    uint32_t batch, uint32_t rows, uint32_t cols \
+) { \
+    transpose_tiled_ep_impl<MODE>(in, scale, res, out, batch, rows, cols); \
+}
+
+DEFINE_TRANSPOSE_TILED_EP(f32,  0)
+DEFINE_TRANSPOSE_TILED_EP(f64,  1)
+DEFINE_TRANSPOSE_TILED_EP(f16,  2)
+DEFINE_TRANSPOSE_TILED_EP(bf16, 3)
