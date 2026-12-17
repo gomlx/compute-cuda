@@ -243,6 +243,7 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			}
 			addMod(ptx.ModuleConvPoolBN)
 			addMod(ptx.ModuleConv1DTC)
+			addMod(ptx.ModuleDot)
 			addMod(ptx.ModuleShape)
 			addMod(ptx.ModuleConvert)
 			addMod(ptx.ModuleFused)

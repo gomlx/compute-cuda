@@ -72,6 +72,11 @@ func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel *Buffe
 			return err
 		}
 	} else {
+		if dt == dtypes.Int32 && p.BatchGroupCount == 1 {
+			if handled, err := e.tryExecConv2DNCHWInContext(p, input, kernel, epBufs, out, deviceNum, stream); err != nil || handled {
+				return err
+			}
+		}
 		if err := e.execConvDirectInContext(p, input, kernel, out, stream); err != nil {
 			return err
 		}

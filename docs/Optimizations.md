@@ -1605,6 +1605,24 @@ After Step 10, `"cuda"` beats `"onnx:cuda"` on **all 34 out of 34** benchmark ca
 | `convnext-tiny-224` | `bnb4` | 83.1 | 4,026.6 | **4,184.3** | **1.04×** | **50.35×** | 2,796.9 | 4,569.1 | **1.50×** | 0.92× |
 | `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32–38 | 1,466–1,470 | **1,486–1,491** | 1.01× | **39.4–46.4×** | 223–235 | error | **6.34–6.67×** | — |
 
+### Step 14: Register-Tiled Strided-Batched `Int32` GEMM for 2D `NCHW` `ConvGeneral` (`ConvInteger`) & `DotGeneral` (`kernels/gomlx/dot.cu`, `exec_dot.go`, `exec_conv_nchw.go`, `exec_conv.go`, `exec_cudagraph.go`, `conv2d_nchw_test.go`)
+
+- Profiling `q8` models showed all non-depthwise `Int32` `ConvGeneral` ops (`ConvInteger` from ONNX) falling back to the unoptimized N-D scalar `conv_direct_i32` kernel, consuming `34.5%` (`2.72 ms/run`) on `MobileNetV2:q8` and `44.5%` (`2.40 ms/run`) on `MobileNetV4-Small:q8`.
+- Added bank-conflict-free shared-memory register-tiled strided-batched `Int32` GEMM kernels (`gemm_strided_i32_64x64` (`TM=4, TN=4`, 40 regs, 8.3 KiB smem, 0 spills) and `gemm_strided_i32_32x32` (`TM=2, TN=2`, 37 regs, 4.2 KiB smem, 0 spills) with `strideA = 0` weight broadcasting) in `kernels/gomlx/dot.cu` and `execGemmStridedI32InContext` in `exec_dot.go`.
+- Wired `Int32` 2D `NCHW` `ConvGeneral` into `tryExecConv2DNCHWInContext` (`exec_conv.go`, `exec_conv_nchw.go`): zero-copy `1×1` pointwise `gemm_strided_i32_*` and standard/strided/dilated `im2col_2d_nchw_b4` + `gemm_strided_i32_*` (plus `Int32` `DotGeneral` in `exec_dot.go`, and preloading `ptx.ModuleDot` for `OpTypeConvGeneral` in `exec_cudagraph.go`).
+- Verified with `TestConv2DNCHWAndDotGeneralInt32Tiled` (5 bit-exact `Int32` cases across `1×1`/`3×3`, `32×32`/`64×64` tiles, stride-2 asymmetric pad, CUDA Graph replay, and batched `DotGeneral` under `CGO_ENABLED=0` and `-race`) and bit-for-bit `16/16` ArgMax parity vs `go` across all 4 `q8` vision models.
+
+#### Step 14 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 13 `cuda` | **After Step 14** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `mobilenetv4_conv_small` | `q8` / `int8` / `uint8` | 373.4 | 3,596–3,613 | **5,073–5,086** | **1.41×** | **13.56–13.63×** | 3,432–3,559 | error | **1.43–1.48×** | — |
+| `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32–38 | 1,486–1,491 | **2,023–2,031** | **1.36×** | **53.6–63.1×** | 223–235 | error | **8.63–9.08×** | — |
+| `mobilenet_v2_1.0_224` | `q8` / `int8` / `uint8` | 121.5 | 2,348–2,363 | **2,954–2,962** | **1.25–1.26×** | **24.31–24.38×** | 2,033–2,166 | error | **1.37–1.46×** | — |
+| `mobilenetv3_small_100` | `q8` / `int8` / `uint8` | 506.8 | 5,101–5,143 | **5,828–5,873** | **1.13–1.15×** | **11.50–11.59×** | 2,495–2,529 | error | **2.30–2.35×** | — |
+
+After Step 14, `"cuda"` beats `"onnx:cuda"` on all **34/34** cases by **`1.10×` to `9.08×`**.
+
 
 
 

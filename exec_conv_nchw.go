@@ -38,6 +38,9 @@ func (e *Executable) tryExecConv2DNCHWInContext(
 	if input.shape.DType != dt || kernel.shape.DType != dt {
 		return false, nil
 	}
+	if dt == dtypes.Int32 && hasConvEpilogue(p, epBufs) {
+		return false, nil
+	}
 	a := p.Axes
 	isNCHW := a.InputBatch == 0 && a.InputChannels == 1 && len(a.InputSpatial) == 2 && a.InputSpatial[0] == 2 && a.InputSpatial[1] == 3 &&
 		a.OutputBatch == 0 && a.OutputChannels == 1 && len(a.OutputSpatial) == 2 && a.OutputSpatial[0] == 2 && a.OutputSpatial[1] == 3
@@ -100,6 +103,14 @@ func (e *Executable) tryExecConv2DNCHWInContext(
 		padH == 0 && padHHigh == 0 && padW == 0 && padWHigh == 0 &&
 		inDilH == 1 && inDilW == 1 && kDilH == 1 && kDilW == 1 {
 		outHW := oH * oW
+		if dt == dtypes.Int32 {
+			return true, e.execGemmStridedI32InContext(
+				kernel, input, out,
+				B, cOut, outHW, cIn,
+				0, uint64(cIn)*uint64(outHW),
+				stream,
+			)
+		}
 		if outHW == 1 {
 			// [B, cIn] @ [cOut, cIn]^T -> [B, cOut]
 			if epBufs.res == nil && !epBufs.hasClamp() && (epBufs.bias != nil || p.Activation != compute.ActivationNone) {
@@ -130,7 +141,7 @@ func (e *Executable) tryExecConv2DNCHWInContext(
 
 	// 2. Transposed 2D NCHW convolution (InputDilation > 1, Stride == 1, KDilation == 1, gc == 1):
 	//    Avoids (inDilH*inDilW)x zero-filled im2col and GEMM FLOPs.
-	if gc == 1 && (inDilH > 1 || inDilW > 1) && sH == 1 && sW == 1 && kDilH == 1 && kDilW == 1 {
+	if dt != dtypes.Int32 && gc == 1 && (inDilH > 1 || inDilW > 1) && sH == 1 && sW == 1 && kDilH == 1 && kDilW == 1 {
 		suffix, ok := ptx.DTypeSuffix(dt)
 		if ok {
 			// Transpose kernel [cOut, cIn, kH, kW] -> [cOut, kH, kW, cIn] == [cOut*kH*kW, cIn].
@@ -254,6 +265,14 @@ func (e *Executable) tryExecConv2DNCHWInContext(
 	}
 
 	// out[b, cOut, outHW] = kernel[cOut, K] @ colBuf[b, K, outHW] (zero kernel & output transpose).
+	if dt == dtypes.Int32 {
+		return true, e.execGemmStridedI32InContext(
+			kernel, colBuf, out,
+			B, cOut, outHW, K,
+			0, uint64(K)*uint64(outHW),
+			stream,
+		)
+	}
 	if err := e.execCuBLASGemmStridedInContext(
 		kernel, colBuf, out,
 		B, cOut, outHW, K,

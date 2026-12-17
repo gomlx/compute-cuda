@@ -194,3 +194,165 @@ func TestConv2DNCHWFastPaths(t *testing.T) {
 		})
 	}
 }
+
+func TestConv2DNCHWAndDotGeneralInt32Tiled(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1")
+	defer b.Finalize()
+
+	axes := compute.ConvolveAxesConfig{
+		InputBatch: 0, InputChannels: 1, InputSpatial: []int{2, 3},
+		KernelOutputChannels: 0, KernelInputChannels: 1, KernelSpatial: []int{2, 3},
+		OutputBatch: 0, OutputChannels: 1, OutputSpatial: []int{2, 3},
+	}
+
+	type convCase struct {
+		name              string
+		B, cIn, iH, iW    int
+		cOut, kH, kW      int
+		sH, sW            int
+		pHLo, pHHi        int
+		pWLo, pWHi        int
+	}
+	cases := []convCase{
+		// 1x1 pointwise exercising 32x32 tile (cOut=29 <= 48) and 64x64 tile (cOut=71, outHW=81 > 48)
+		{"1x1_Tile32", 2, 19, 6, 7, 29, 1, 1, 1, 1, 0, 0, 0, 0},
+		{"1x1_Tile64", 2, 35, 9, 9, 71, 1, 1, 1, 1, 0, 0, 0, 0},
+		// 3x3 im2col + gemm_strided_i32 exercising both tile sizes & asymmetric padding + stride 2
+		{"3x3_S1_Tile64", 2, 17, 10, 9, 67, 3, 3, 1, 1, 1, 1, 1, 1},
+		{"3x3_S2_AsymPad_Tile32", 2, 11, 12, 13, 25, 3, 3, 2, 2, 0, 1, 1, 0},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			oH := (c.iH+c.pHLo+c.pHHi-c.kH)/c.sH + 1
+			oW := (c.iW+c.pWLo+c.pWHi-c.kW)/c.sW + 1
+			inSh := shapes.Make(dtypes.Int32, c.B, c.cIn, c.iH, c.iW)
+			kSh := shapes.Make(dtypes.Int32, c.cOut, c.cIn, c.kH, c.kW)
+
+			inData := make([]int32, inSh.Size())
+			for i := range inData {
+				inData[i] = int32((i*17+3)%251) - 125
+			}
+			kData := make([]int32, kSh.Size())
+			for i := range kData {
+				kData[i] = int32((i*31+7)%251) - 125
+			}
+
+			// Exact int32 reference.
+			want := make([]int32, c.B*c.cOut*oH*oW)
+			for bi := range c.B {
+				for co := range c.cOut {
+					for oh := range oH {
+						for ow := range oW {
+							var acc int32
+							for ci := range c.cIn {
+								for kh := range c.kH {
+									ih := oh*c.sH + kh - c.pHLo
+									if ih < 0 || ih >= c.iH {
+										continue
+									}
+									for kw := range c.kW {
+										iw := ow*c.sW + kw - c.pWLo
+										if iw < 0 || iw >= c.iW {
+											continue
+										}
+										xv := inData[((bi*c.cIn+ci)*c.iH+ih)*c.iW+iw]
+										kv := kData[((co*c.cIn+ci)*c.kH+kh)*c.kW+kw]
+										acc += xv * kv
+									}
+								}
+							}
+							want[((bi*c.cOut+co)*oH+oh)*oW+ow] = acc
+						}
+					}
+				}
+			}
+
+			builder := b.Builder("conv_i32_" + c.name)
+			f := builder.Main()
+			x, _ := f.Parameter("x", inSh, nil)
+			k, _ := f.Parameter("k", kSh, nil)
+			y, err := f.ConvGeneral(x, k, axes, []int{c.sH, c.sW}, [][2]int{{c.pHLo, c.pHHi}, {c.pWLo, c.pWHi}}, nil, nil, 1, 1)
+			if err != nil {
+				t.Fatalf("ConvGeneral: %+v", err)
+			}
+			_ = f.Return([]compute.Value{y}, nil)
+			execRaw, err := builder.Compile()
+			if err != nil {
+				t.Fatalf("Compile: %+v", err)
+			}
+			defer execRaw.Finalize()
+
+			bx, _ := b.BufferFromFlatData(0, inData, inSh)
+			bk, _ := b.BufferFromFlatData(0, kData, kSh)
+			defer func() { _ = bx.Finalize(); _ = bk.Finalize() }()
+
+			for run := range 2 {
+				outs, err := execRaw.Execute([]compute.Buffer{bx, bk}, []bool{false, false}, 0)
+				if err != nil {
+					t.Fatalf("run %d Execute: %+v", run, err)
+				}
+				got := make([]int32, len(want))
+				_ = outs[0].ToFlatData(got)
+				_ = outs[0].Finalize()
+				for i, w := range want {
+					if got[i] != w {
+						t.Fatalf("run %d mismatch at %d: got %d, want %d", run, i, got[i], w)
+					}
+				}
+			}
+		})
+	}
+
+	// Verify batched Int32 DotGeneral exercises gemm_strided_i32_64x64 with bit-exact results.
+	t.Run("DotGeneral_Int32_Batched64", func(t *testing.T) {
+		B, M, K, N := 2, 70, 37, 68
+		aSh := shapes.Make(dtypes.Int32, B, M, K)
+		bSh := shapes.Make(dtypes.Int32, B, K, N)
+		aData := make([]int32, aSh.Size())
+		bData := make([]int32, bSh.Size())
+		for i := range aData {
+			aData[i] = int32((i*13+5)%199) - 99
+		}
+		for i := range bData {
+			bData[i] = int32((i*29+11)%199) - 99
+		}
+		builder := b.Builder("dot_i32_tiled")
+		f := builder.Main()
+		pa, _ := f.Parameter("a", aSh, nil)
+		pb, _ := f.Parameter("b", bSh, nil)
+		out, err := f.DotGeneral(pa, []int{2}, []int{0}, pb, []int{1}, []int{0}, compute.DotGeneralConfig{})
+		if err != nil {
+			t.Fatalf("DotGeneral: %+v", err)
+		}
+		_ = f.Return([]compute.Value{out}, nil)
+		execRaw, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		defer execRaw.Finalize()
+		ba, _ := b.BufferFromFlatData(0, aData, aSh)
+		bb, _ := b.BufferFromFlatData(0, bData, bSh)
+		defer func() { _ = ba.Finalize(); _ = bb.Finalize() }()
+		outs, err := execRaw.Execute([]compute.Buffer{ba, bb}, []bool{false, false}, 0)
+		if err != nil {
+			t.Fatalf("Execute: %+v", err)
+		}
+		got := make([]int32, B*M*N)
+		_ = outs[0].ToFlatData(got)
+		_ = outs[0].Finalize()
+		for bi := range B {
+			for m := range M {
+				for n := range N {
+					var acc int32
+					for k := range K {
+						acc += aData[(bi*M+m)*K+k] * bData[(bi*K+k)*N+n]
+					}
+					if got[(bi*M+m)*N+n] != acc {
+						t.Fatalf("DotGeneral[%d,%d,%d] = %d, want %d", bi, m, n, got[(bi*M+m)*N+n], acc)
+					}
+				}
+			}
+		}
+	})
+}
