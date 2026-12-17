@@ -1497,6 +1497,26 @@ SafeTensors NHWC/transformer models (`microsoft/resnet-50` `5,293 img/s`, `googl
 - Verified with `TestCUDAGraphLargeChangingInputPromotion` (12 MiB changing input + 12 MiB stable weight asserting promotion on call #2 and zero-update `GraphExec` reuse on call #3 under `CGO_ENABLED=0` and `-race`).
 - Result on RTX 5090: `HGNetV2-B4:f32` improved **`+5.9%`** (`3,285 → 3,478 img/s`, **`3.64×`** vs baseline, **`1.65×`** vs `onnx:cuda`, p95 batch latency dropped from `5.28 ms` to `4.62 ms` with `19 µs` spread), and `MobileNetV2:f32` (`11,414 img/s`, `1.05×` vs `xla:cuda`) & `MobileNetV4-Small:f32` (`15,803 img/s`, `1.03×` vs `xla:cuda`) gained `+1.4–2.0%`.
 
+### Step 8: Bank-Conflict-Free 32×32 Shared-Memory Tiled Batched 2D `Transpose` (`kernels/gomlx/shape.cu`, `exec_shape.go`, `exec_dot.go`, `transpose_tiled_test.go`)
+
+- Previously, `Transpose` (and `transposeTempInContext` used by `DotGeneral` / `ConvGeneral`) dispatched every non-trivial permutation to generic `strided_copy`, which performs uncoalesced global loads whenever the innermost axis changes (`NCHW ↔ NHWC`, `NCL ↔ NLC`, `NCDHW ↔ NDHWC`, 2D/batched matrix transposes) — taking `18.4%` (`0.60 ms/batch`, `16.7 µs/op`) of `ConvNeXt-Tiny:f16`.
+- Added `matchBatched2DTranspose` (`exec_shape.go`) collapsing arbitrary-rank permutations (ignoring size-1 axes) into `[batch, rows, cols] → [batch, cols, rows]`, fast `execCopyBytesInContext` for identity-ignoring-ones permutations, and bank-conflict-free 32×32 shared-memory tiled kernels (`transpose_tiled_b{1,2,4,8,16}` with `tile[32][33]`, `blockDim=(32,8,1)`, 100% coalesced loads & stores, zero integer div/mod) covering all 15 GoMLX dtypes.
+- Wired into both `execTransposeInContext` and `transposeTempInContext`.
+- Verified with `TestTransposeTiledAllByteWidthsAndLayouts` (35 cases across `Uint8`/`Uint16`/`Uint32`/`Uint64`/`Complex128`, odd sizes, `NCHW ↔ NHWC`, `BHSD`, unit axes, and CUDA Graph capture/replay under `CGO_ENABLED=0` and `-race`) and `16/16` ArgMax parity on `ConvNeXt-Tiny` (`f32` vs `xla:cuda` max diff `0.00255`, `f16` vs `go` max diff `0.0282`).
+
+#### Step 8 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 7 `cuda` | **After Step 8** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `convnext-tiny-224` | `f16` | 894.0 | 4,758.7 | **5,448.3** | **1.14×** | **6.09×** | 4,742.1 | 7,394.8 | **1.15×** | 0.74× |
+| `convnext-tiny-224` | `q4f16` | 51.5 | 3,935.6 | **4,389.1** | **1.12×** | **85.23×** | 4,323.9 | 7,158.6 | **1.02×** | 0.61× |
+| `convnext-tiny-224` | `f32` | 761.9 | 3,652.2 | **4,011.3** | **1.10×** | **5.26×** | 3,079.2 | 4,690.3 | **1.30×** | 0.86× |
+| `convnext-tiny-224` | `q4` | 51.8 | 3,178.8 | **3,445.1** | **1.08×** | **66.51×** | 2,737.8 | 4,603.1 | **1.26×** | 0.75× |
+| `convnext-tiny-224` | `bnb4` | 83.1 | 3,156.5 | **3,422.4** | **1.08×** | **41.18×** | 2,796.9 | 4,569.1 | **1.22×** | 0.75× |
+| `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32–38 | 1,342–1,347 | **1,388–1,392** | **1.03–1.04×** | **36.7–43.3×** | 223–235 | error | **5.92–6.23×** | — |
+| `resnet-50` | `f32` | 5,293.0 | 5,298.1 | **5,359.8** | 1.01× | 1.01× | 2,784.9 | 5,031.2 | **1.92×** | **1.07×** |
+
+
 
 
 

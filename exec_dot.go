@@ -57,12 +57,7 @@ func (e *Executable) transposeTempInContext(in *Buffer, perm []int, deviceNum co
 	if err != nil {
 		return nil, err
 	}
-	spec, err := buildTransposeStridedSpec("DotGeneral transpose", in.shape.Dimensions, outDims, perm)
-	if err != nil {
-		_ = tmp.finalizeOnStreamInContextLocked(stream)
-		return nil, err
-	}
-	if err := e.launchStridedKernelInContext("strided_copy", in, tmp, uint64(outShape.Size()), spec, stream); err != nil {
+	if err := e.execTransposeWithPermInContext("DotGeneral transpose", in, tmp, perm, stream); err != nil {
 		_ = tmp.finalizeOnStreamInContextLocked(stream)
 		return nil, err
 	}

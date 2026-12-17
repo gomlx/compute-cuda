@@ -772,3 +772,66 @@ extern "C" __global__ void write_i64_inline(int64_t* out, uint32_t n, InlineI64S
         out[i] = spec.vals[i];
     }
 }
+
+// ============================================================================
+// 8. Bank-Conflict-Free 32x32 Shared-Memory Tiled Batched 2D Transpose
+//    [Batch, Rows, Cols] -> [Batch, Cols, Rows]
+//    blockDim = (32, 8, 1), gridDim = (ceil(Cols/32), ceil(Rows/32), min(Batch, 65535))
+// ============================================================================
+
+template <typename T>
+__device__ __forceinline__ void transpose_tiled_impl(
+    const T* __restrict__ in,
+    T* __restrict__ out,
+    uint32_t batch,
+    uint32_t rows,
+    uint32_t cols
+) {
+    __shared__ T tile[32][33];
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t tile_col = blockIdx.x * 32U;
+    uint32_t tile_row = blockIdx.y * 32U;
+    uint32_t in_col = tile_col + tx;
+    uint32_t out_col = tile_row + tx;
+    uint64_t plane_elems = static_cast<uint64_t>(rows) * cols;
+
+    for (uint32_t b = blockIdx.z; b < batch; b += gridDim.z) {
+        uint64_t base = static_cast<uint64_t>(b) * plane_elems;
+        if (in_col < cols) {
+            #pragma unroll
+            for (uint32_t j = 0U; j < 32U; j += 8U) {
+                uint32_t in_row = tile_row + ty + j;
+                if (in_row < rows) {
+                    tile[ty + j][tx] = in[base + static_cast<uint64_t>(in_row) * cols + in_col];
+                }
+            }
+        }
+        __syncthreads();
+        if (out_col < rows) {
+            #pragma unroll
+            for (uint32_t j = 0U; j < 32U; j += 8U) {
+                uint32_t out_row = tile_col + ty + j;
+                if (out_row < cols) {
+                    out[base + static_cast<uint64_t>(out_row) * rows + out_col] = tile[tx][ty + j];
+                }
+            }
+        }
+        if (b + gridDim.z < batch) {
+            __syncthreads();
+        }
+    }
+}
+
+#define DEFINE_TRANSPOSE_TILED(B, T) \
+extern "C" __global__ void transpose_tiled_b##B( \
+    const T* __restrict__ in, T* __restrict__ out, uint32_t batch, uint32_t rows, uint32_t cols \
+) { \
+    transpose_tiled_impl<T>(in, out, batch, rows, cols); \
+}
+
+DEFINE_TRANSPOSE_TILED(1, uint8_t)
+DEFINE_TRANSPOSE_TILED(2, uint16_t)
+DEFINE_TRANSPOSE_TILED(4, uint32_t)
+DEFINE_TRANSPOSE_TILED(8, uint64_t)
+DEFINE_TRANSPOSE_TILED(16, uint4)

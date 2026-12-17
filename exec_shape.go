@@ -436,17 +436,122 @@ func buildTransposeStridedSpec(opName string, inDims, outDims, perm []int) (ptx.
 	return buildCollapsedStridedSpec(opName, outDims, strides, 0)
 }
 
-func (e *Executable) execTransposeInContext(node *irNode, in, out *Buffer, stream driver.Stream) error {
+// matchBatched2DTranspose detects whether transposing inDims by perm collapses (ignoring
+// size-1 axes) into a batched 2D transpose [batch, rows, cols] -> [batch, cols, rows]
+// (covering NCHW<->NHWC, NCL<->NLC, NCDHW<->NDHWC, 2D and batched matrix transposes).
+func matchBatched2DTranspose(inDims, perm []int) (batch, rows, cols int, ok bool) {
+	var nonUnitDims [ptx.MaxBroadcastRank]int
+	var origToCompact [ptx.MaxBroadcastRank]int
+	r := 0
+	for a, d := range inDims {
+		if d > 1 {
+			if r >= ptx.MaxBroadcastRank {
+				return 0, 0, 0, false
+			}
+			origToCompact[a] = r
+			nonUnitDims[r] = d
+			r++
+		} else {
+			origToCompact[a] = -1
+		}
+	}
+	if r < 2 {
+		return 0, 0, 0, false
+	}
+	var cp [ptx.MaxBroadcastRank]int
+	ci := 0
+	for _, p := range perm {
+		if origToCompact[p] >= 0 {
+			cp[ci] = origToCompact[p]
+			ci++
+		}
+	}
+	// Match leading identity prefix 0..p-1.
+	p := 0
+	batch = 1
+	for p < r && cp[p] == p {
+		batch *= nonUnitDims[p]
+		p++
+	}
+	if p >= r-1 {
+		return 0, 0, 0, false
+	}
+	// Next contiguous run must be [q, q+1, ..., r-1] (cols).
+	q := cp[p]
+	if q <= p || q >= r {
+		return 0, 0, 0, false
+	}
+	colsLen := r - q
+	cols = 1
+	for i := range colsLen {
+		if cp[p+i] != q+i {
+			return 0, 0, 0, false
+		}
+		cols *= nonUnitDims[q+i]
+	}
+	// Remaining run must be [p, p+1, ..., q-1] (rows).
+	rowsLen := q - p
+	rows = 1
+	for i := range rowsLen {
+		if cp[p+colsLen+i] != p+i {
+			return 0, 0, 0, false
+		}
+		rows *= nonUnitDims[p+i]
+	}
+	return batch, rows, cols, true
+}
+
+func (e *Executable) execTransposeWithPermInContext(opName string, in, out *Buffer, perm []int, stream driver.Stream) error {
 	rank := out.shape.Rank()
 	if rank == 0 || out.shape.IsZeroSize() {
 		return e.execCopyBytesInContext(in, out, stream)
 	}
-	perm := node.data.(transposeParams).permutation
-	spec, err := buildTransposeStridedSpec("Transpose", in.shape.Dimensions, out.shape.Dimensions, perm)
+	if isIdentityPermIgnoringOnes(in.shape.Dimensions, perm) {
+		return e.execCopyBytesInContext(in, out, stream)
+	}
+	if batch, rows, cols, ok := matchBatched2DTranspose(in.shape.Dimensions, perm); ok &&
+		uint64(batch) <= 0xFFFFFFFF && uint64(rows) <= 0xFFFFFFFF && uint64(cols) <= 0xFFFFFFFF {
+		elemBytes := out.shape.DType.Size()
+		if elemBytes == 1 || elemBytes == 2 || elemBytes == 4 || elemBytes == 8 || elemBytes == 16 {
+			inPtr, err := in.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			outPtr, err := out.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, fmt.Sprintf("transpose_tiled_b%d", elemBytes))
+			if err != nil {
+				return err
+			}
+			gridX := uint32((cols + 31) / 32)
+			gridY := uint32((rows + 31) / 32)
+			gridZ := uint32(batch)
+			if gridZ > 65535 {
+				gridZ = 65535
+			}
+			ka := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka)
+			ka.PushUint64(uint64(inPtr))
+			ka.PushUint64(uint64(outPtr))
+			ka.PushUint32(uint32(batch))
+			ka.PushUint32(uint32(rows))
+			ka.PushUint32(uint32(cols))
+			err = e.backend.api.LaunchKernel(fn, gridX, gridY, gridZ, 32, 8, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return err
+		}
+	}
+	spec, err := buildTransposeStridedSpec(opName, in.shape.Dimensions, out.shape.Dimensions, perm)
 	if err != nil {
 		return err
 	}
 	return e.launchStridedKernelInContext("strided_copy", in, out, uint64(out.shape.Size()), spec, stream)
+}
+
+func (e *Executable) execTransposeInContext(node *irNode, in, out *Buffer, stream driver.Stream) error {
+	return e.execTransposeWithPermInContext("Transpose", in, out, node.data.(transposeParams).permutation, stream)
 }
 
 func (e *Executable) execBroadcastInDimInContext(node *irNode, in, out *Buffer, stream driver.Stream) error {

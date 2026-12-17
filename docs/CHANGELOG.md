@@ -1,6 +1,9 @@
 ## Unreleased
 
 - 2026-12-17:
+  - **Bank-Conflict-Free 32×32 Shared-Memory Tiled Batched 2D `Transpose` (`kernels/gomlx/shape.cu`, `internal/ptx/gen_shape.ptx`, `exec_shape.go`, `exec_dot.go`, `transpose_tiled_test.go`):**
+    - Added `matchBatched2DTranspose` and 32×32 shared-memory tiled kernels (`transpose_tiled_b{1,2,4,8,16}` with `tile[32][33]`) covering all 15 dtypes for `NCHW ↔ NHWC`, `NCL ↔ NLC`, `NCDHW ↔ NDHWC`, and 2D/batched matrix transposes (plus fast DMA copy for identity-ignoring-ones permutations), wired into both `Transpose` and internal `transposeTempInContext`.
+    - Speeds up `Transpose` `3.66×` (`16.7 → 4.6 µs/op`) and accelerates `ConvNeXt-Tiny` across all 8 dtypes on RTX 5090: `f16` **`+14.5%`** (`5,448 img/s`, **`1.15×`** vs `onnx:cuda`), `q4f16` **`+11.5%`** (`4,389 img/s`, beating `onnx:cuda`), `f32` **`+9.8%`** (`4,011 img/s`, **`1.30×`** vs `onnx:cuda`), `q4`/`bnb4` **`+8.4%`**, `q8`/`int8`/`uint8` **`+3.4%`** (documented in `docs/Optimizations.md` Follow-Up 25 Step 8).
   - **Adaptive Large-Input CUDA Graph Staging (`exec_cudagraph.go`, `cudagraph_test.go`):**
     - Raised adaptive changing-input CUDA Graph staging cap from `4 MiB` to `64 MiB` per input (`128 MiB` total per graph), eliminating per-batch `cuGraphExecUpdate_v2` / recapture stalls on high-resolution vision batches (e.g., `HGNetV2-B4:f32` `15.9 MiB` input improved **`+5.9%`** `3,285 → 3,478 img/s` with p95 dropping `5.28 → 4.62 ms`; documented in `docs/Optimizations.md` Follow-Up 25 Step 7).
   - **2D `NCHW` & `NHWC` `FuseConvBiasAct` + `Clamp` (ReLU6) & In-Kernel Epilogue Fusion (`internal/passes/{passes,fuse_conv_bias_act}.go`, `kernels/gomlx/{conv_epilogue.cuh,conv_pool_bn.cu,fused.cu}`, `internal/ptx/{conv_specs,ptx_test}.go`, `internal/ptx/gen_{conv_pool_bn,fused}.ptx`, `exec_conv_epilogue.go`, `exec_conv_{dw2d,nchw}.go`, `exec_{conv,cudnn}.go`, `executable.go`, `conv2d_nchw_epilogue_test.go`):**
