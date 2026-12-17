@@ -1,6 +1,9 @@
 ## Unreleased
 
 - 2026-12-17:
+  - **`FuseDenseBiasAct` Pass & 128-Bit `fused_bias_act_vec8_{f16,bf16}` (`internal/passes/{passes,fuse_dense_bias_act}.go`, `kernels/gomlx/fused.cu`, `internal/ptx/gen_fused.ptx`, `exec_{fused,quant_dequant_gemm,quant,conv}.go`, `ops_quant.go`, `dense_bias_act_test.go`):**
+    - Added priority-82 `FuseDenseBiasAct` fusing trailing bias `Add` and pointwise `FusedActivation` into `FusedDense` and `FusedQuantizedDense`, added 128-bit `fused_bias_act[_res]_vec8_{f16,bf16}` kernels, and added a `cuBLASLt(Bias)` + zero-modulo `FusedActivation` path for non-`cuBLASLt` activations (e.g., exact `GELU`).
+    - Accelerates 4-bit `ConvNeXt-Tiny` on RTX 5090: `q4f16` **`+15.2%`** (`5,057 img/s`, **`98.2×`** vs baseline, **`1.17×`** vs `onnx:cuda`), `q4` **`+10.8%`** (`3,816 img/s`, **`1.39×`** vs `onnx:cuda`), `bnb4` **`+6.1%`** (`3,630 img/s`, **`1.30×`** vs `onnx:cuda`; documented in `docs/Optimizations.md` Follow-Up 25 Step 9).
   - **Bank-Conflict-Free 32×32 Shared-Memory Tiled Batched 2D `Transpose` (`kernels/gomlx/shape.cu`, `internal/ptx/gen_shape.ptx`, `exec_shape.go`, `exec_dot.go`, `transpose_tiled_test.go`):**
     - Added `matchBatched2DTranspose` and 32×32 shared-memory tiled kernels (`transpose_tiled_b{1,2,4,8,16}` with `tile[32][33]`) covering all 15 dtypes for `NCHW ↔ NHWC`, `NCL ↔ NLC`, `NCDHW ↔ NDHWC`, and 2D/batched matrix transposes (plus fast DMA copy for identity-ignoring-ones permutations), wired into both `Transpose` and internal `transposeTempInContext`.
     - Speeds up `Transpose` `3.66×` (`16.7 → 4.6 µs/op`) and accelerates `ConvNeXt-Tiny` across all 8 dtypes on RTX 5090: `f16` **`+14.5%`** (`5,448 img/s`, **`1.15×`** vs `onnx:cuda`), `q4f16` **`+11.5%`** (`4,389 img/s`, beating `onnx:cuda`), `f32` **`+9.8%`** (`4,011 img/s`, **`1.30×`** vs `onnx:cuda`), `q4`/`bnb4` **`+8.4%`**, `q8`/`int8`/`uint8` **`+3.4%`** (documented in `docs/Optimizations.md` Follow-Up 25 Step 8).

@@ -1516,6 +1516,21 @@ SafeTensors NHWC/transformer models (`microsoft/resnet-50` `5,293 img/s`, `googl
 | `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32–38 | 1,342–1,347 | **1,388–1,392** | **1.03–1.04×** | **36.7–43.3×** | 223–235 | error | **5.92–6.23×** | — |
 | `resnet-50` | `f32` | 5,293.0 | 5,298.1 | **5,359.8** | 1.01× | 1.01× | 2,784.9 | 5,031.2 | **1.92×** | **1.07×** |
 
+### Step 9: `FuseDenseBiasAct` (`FusedDense` & `FusedQuantizedDense`) + 128-Bit `fused_bias_act_vec8_{f16,bf16}` (`internal/passes/fuse_dense_bias_act.go`, `kernels/gomlx/fused.cu`, `exec_{fused,quant_dequant_gemm,quant,conv}.go`, `ops_quant.go`, `dense_bias_act_test.go`)
+
+- Added priority-82 compile-time pass `FuseDenseBiasAct` (running after `FuseSiblingDense` at 85 so `Q+K+V`/`gate+up` sibling merges remain intact) fusing trailing channel-broadcast bias `Add` and pointwise `FusedActivation` ops directly into `FusedDense` and `FusedQuantizedDense` (via `QuantizedDenseBiasActMutator` in `internal/passes/passes.go`).
+- Added 128-bit vectorized `fused_bias_act[_res]_vec8_{f16,bf16}` kernels in `kernels/gomlx/fused.cu` and routed `FusedDense` / `FusedQuantizedDense` epilogues through `launchConvBiasActInContext`. When bias is present and an activation is not natively supported by `cuBLASLt` (e.g., exact `GELU`, `SiLU`), runs `cuBLASLt` GEMM+Bias followed by zero-modulo 128-bit `FusedActivation` rather than falling back to legacy `cublasGemmEx`.
+- Verified with `TestFuseDenseAndQuantizedDenseBiasAct` (9 cases across `F32`/`F16`/`BF16`/`F64`, `FusedDense`, `QuantLinear` 4-bit, `QuantNF4`, IR fusion assertions, and CUDA Graph replay under `CGO_ENABLED=0` and `-race`) and `16/16` ArgMax parity on `ConvNeXt-Tiny` (`q4` vs `xla:cuda` max diff `0.0031`, `q4f16` vs `go` max diff `0.0557`).
+
+#### Step 9 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 8 `cuda` | **After Step 9** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `convnext-tiny-224` | `q4f16` | 51.5 | 4,389.1 | **5,057.4** | **1.15×** | **98.20×** | 4,323.9 | 7,158.6 | **1.17×** | 0.71× |
+| `convnext-tiny-224` | `q4` | 51.8 | 3,445.1 | **3,816.2** | **1.11×** | **73.67×** | 2,737.8 | 4,603.1 | **1.39×** | 0.83× |
+| `convnext-tiny-224` | `bnb4` | 83.1 | 3,422.4 | **3,629.9** | **1.06×** | **43.68×** | 2,796.9 | 4,569.1 | **1.30×** | 0.79× |
+
+
 
 
 

@@ -50,6 +50,24 @@ func (p fusedQuantizedDenseParams) GGMLSiblingMergeInfo() (compute.GGMLQuantType
 	return p.wGGMLType, p.weightLayout, p.quantizedMatmul, true
 }
 
+func (p fusedQuantizedDenseParams) CanFuseQuantizedDenseBias() bool {
+	return !p.outHasQuant && p.biasIdx < 0 && p.activation.Type == compute.ActivationNone
+}
+
+func (p fusedQuantizedDenseParams) WithFusedQuantizedDenseBias(biasIdx int) any {
+	p.biasIdx = biasIdx
+	return p
+}
+
+func (p fusedQuantizedDenseParams) CanFuseQuantizedDenseActivation() bool {
+	return !p.outHasQuant && p.activation.Type == compute.ActivationNone
+}
+
+func (p fusedQuantizedDenseParams) WithFusedQuantizedDenseActivation(cfg compute.ActivationConfig) any {
+	p.activation = cfg
+	return p
+}
+
 // Linear4BitSiblingMergeInfo reports whether this FusedQuantizedDense node is a packed 4-bit
 // QuantLinear projection eligible for zero-copy sibling multi-output grouping in FuseSiblingDense.
 func (p fusedQuantizedDenseParams) Linear4BitSiblingMergeInfo() (

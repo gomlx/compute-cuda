@@ -89,10 +89,14 @@ func (e *Executable) execFloatGemmInContext(
 }
 
 func (e *Executable) execFusedActivationInContext(node *irNode, in, out *Buffer, stream driver.Stream) error {
+	return e.execFusedActivationCfgInContext(node.data.(fusedActivationParams).Cfg, in, out, stream)
+}
+
+func (e *Executable) execFusedActivationCfgInContext(cfg compute.ActivationConfig, in, out *Buffer, stream driver.Stream) error {
 	if out.shape.IsZeroSize() {
 		return nil
 	}
-	p := node.data.(fusedActivationParams)
+	p := fusedActivationParams{Cfg: cfg}
 	inPtr, err := in.devicePtrLocked()
 	if err != nil {
 		return err
@@ -1458,6 +1462,24 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, out
 		if handled {
 			return nil
 		}
+		// When bias is present and the activation is not natively supported by cuBLASLt (e.g., exact
+		// GELU, SiLU), prefer cuBLASLt GEMM+Bias followed by zero-modulo 128-bit FusedActivation
+		// over legacy cublasGemmEx + fused_bias_act.
+		if biasBuf != nil && p.Options.Activation.Type != compute.ActivationNone {
+			handledBias, err := e.tryExecCuBLASLtGemmEpilogueInContext(
+				xBuf, wBuf, out, biasBuf,
+				M, N, K,
+				false, rhsTrans,
+				accDT, compute.ActivationNone,
+				stream,
+			)
+			if err != nil {
+				return err
+			}
+			if handledBias {
+				return e.execFusedActivationCfgInContext(p.Options.Activation, out, out, stream)
+			}
+		}
 	}
 
 	if err := e.execFloatGemmInContext(xBuf, wBuf, out, M, N, K, false, rhsTrans, deviceNum, stream); err != nil {
@@ -1477,44 +1499,7 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, out
 		epilogueAct = compute.ActivationNone
 	}
 
-	outPtr, err := out.devicePtrLocked()
-	if err != nil {
-		return err
-	}
-	var biasPtr driver.DevicePtr
-	var hasBias uint32
-	if biasBuf != nil {
-		biasPtr, err = biasBuf.devicePtrLocked()
-		if err != nil {
-			return err
-		}
-		hasBias = 1
-	}
-	suffix, ok := ptx.DTypeSuffix(out.shape.DType)
-	if !ok {
-		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedDense dtype %s", BackendName, out.shape.DType)
-	}
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_bias_act_"+suffix)
-	if err != nil {
-		return err
-	}
-	ka := arena.GetKernelArgs()
-	defer arena.PutKernelArgs(ka)
-	ka.PushUint64(uint64(outPtr))
-	ka.PushUint64(uint64(biasPtr))
-	ka.PushUint64(uint64(M))
-	ka.PushUint64(uint64(N))
-	ka.PushUint32(hasBias)
-	ka.PushUint32(uint32(epilogueAct))
-	if out.shape.DType == dtypes.Float64 {
-		ka.PushFloat64(0.3)
-	} else {
-		ka.PushFloat32(0.3)
-	}
-	grid := ptx.Grid1D(uint64(M)*uint64(N), ptx.DefaultBlockSize)
-	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
-	runtime.KeepAlive(ka)
-	if err != nil {
+	if err := e.launchConvBiasActInContext(out, biasBuf, nil, M, N, epilogueAct, 0.3, stream); err != nil {
 		return err
 	}
 	if customSoftplus {

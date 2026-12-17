@@ -1665,44 +1665,8 @@ func (e *Executable) execGGMLDequantGemmInContext(
 		}
 	}
 
-	if p.biasIdx >= 0 || p.activation.Type != compute.ActivationNone {
-		suffix, ok := ptx.DTypeSuffix(out.shape.DType)
-		if !ok {
-			return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedQuantizedDense epilogue dtype %s", BackendName, out.shape.DType)
-		}
-		outPtr, err := out.devicePtrLocked()
-		if err != nil {
-			return err
-		}
-		var biasPtr driver.DevicePtr
-		var hasBias uint32
-		if p.biasIdx >= 0 {
-			biasPtr, err = inBufs[p.biasIdx].devicePtrLocked()
-			if err != nil {
-				return err
-			}
-			hasBias = 1
-		}
-		fnEpi, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_bias_act_"+suffix)
-		if err != nil {
-			return err
-		}
-		kaEpi := arena.GetKernelArgs()
-		defer arena.PutKernelArgs(kaEpi)
-		kaEpi.PushUint64(uint64(outPtr))
-		kaEpi.PushUint64(uint64(biasPtr))
-		kaEpi.PushUint64(M)
-		kaEpi.PushUint64(N)
-		kaEpi.PushUint32(hasBias)
-		kaEpi.PushUint32(uint32(p.activation.Type))
-		if out.shape.DType == dtypes.Float64 {
-			kaEpi.PushFloat64(0.3)
-		} else {
-			kaEpi.PushFloat32(0.3)
-		}
-		err = e.backend.api.LaunchKernel(fnEpi, ptx.Grid1D(M*N, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, kaEpi.ParamsPtr())
-		runtime.KeepAlive(kaEpi)
-		return err
+	if biasBuf != nil || p.activation.Type != compute.ActivationNone {
+		return e.launchConvBiasActInContext(out, biasBuf, nil, int(M), int(N), p.activation.Type, 0.3, stream)
 	}
 	return nil
 }

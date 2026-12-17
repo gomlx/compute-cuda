@@ -165,6 +165,27 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 			}
 			return nil
 		}
+		if biasBuf != nil && p.activation.Type != compute.ActivationNone {
+			handledBias, err := e.tryExecCuBLASLtGemmEpilogueInContext(
+				aBuf, wDeq, cBuf, biasBuf,
+				int(M), int(N), int(K),
+				false, rhsTrans,
+				dtypes.Float32, compute.ActivationNone,
+				stream,
+			)
+			if err != nil {
+				return err
+			}
+			if handledBias {
+				if err := e.execFusedActivationCfgInContext(p.activation, cBuf, cBuf, stream); err != nil {
+					return err
+				}
+				if cBuf != out {
+					return e.execConvertDTypeInContext(cBuf, out, stream)
+				}
+				return nil
+			}
+		}
 	}
 
 	// Fallback: cuBLAS GEMM + fused_bias_act.

@@ -126,6 +126,32 @@ func (e *Executable) launchConvBiasActInContext(out, bias, res *Buffer, M, N int
 			runtime.KeepAlive(ka)
 			return err
 		}
+		if (out.shape.DType == dtypes.Float16 || out.shape.DType == dtypes.BFloat16) && N%8 == 0 && total/8 <= 0xFFFFFFFF &&
+			uint64(outPtr)%16 == 0 && uint64(resPtr)%16 == 0 && (hasBias == 0 || uint64(biasPtr)%16 == 0) {
+			kname := "fused_bias_act_res_vec8_f16"
+			if out.shape.DType == dtypes.BFloat16 {
+				kname = "fused_bias_act_res_vec8_bf16"
+			}
+			fnVec, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
+			if err != nil {
+				return err
+			}
+			totalVec8 := uint32(total / 8)
+			ka := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka)
+			ka.PushUint64(uint64(outPtr))
+			ka.PushUint64(uint64(biasPtr))
+			ka.PushUint64(uint64(resPtr))
+			ka.PushUint32(totalVec8)
+			ka.PushUint32(uint32(N / 8))
+			ka.PushUint32(hasBias)
+			ka.PushUint32(uint32(act))
+			ka.PushFloat32(float32(actParam))
+			grid := ptx.Grid1D(uint64(totalVec8), ptx.DefaultBlockSize)
+			err = e.backend.api.LaunchKernel(fnVec, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return err
+		}
 		suffix, ok := ptx.DTypeSuffix(out.shape.DType)
 		if !ok {
 			return errors.Wrapf(compute.ErrNotImplemented, "backend %q: ConvGeneral bias/act/res dtype %s", BackendName, out.shape.DType)
@@ -170,6 +196,31 @@ func (e *Executable) launchConvBiasActInContext(out, bias, res *Buffer, M, N int
 		ka.PushUint32(uint32(act))
 		ka.PushFloat32(float32(actParam))
 		grid := ptx.Grid1D(uint64(totalVec4), ptx.DefaultBlockSize)
+		err = e.backend.api.LaunchKernel(fnVec, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
+	if (out.shape.DType == dtypes.Float16 || out.shape.DType == dtypes.BFloat16) && N%8 == 0 && total/8 <= 0xFFFFFFFF &&
+		uint64(outPtr)%16 == 0 && (hasBias == 0 || uint64(biasPtr)%16 == 0) {
+		kname := "fused_bias_act_vec8_f16"
+		if out.shape.DType == dtypes.BFloat16 {
+			kname = "fused_bias_act_vec8_bf16"
+		}
+		fnVec, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
+		if err != nil {
+			return err
+		}
+		totalVec8 := uint32(total / 8)
+		ka := arena.GetKernelArgs()
+		defer arena.PutKernelArgs(ka)
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(uint64(biasPtr))
+		ka.PushUint32(totalVec8)
+		ka.PushUint32(uint32(N / 8))
+		ka.PushUint32(hasBias)
+		ka.PushUint32(uint32(act))
+		ka.PushFloat32(float32(actParam))
+		grid := ptx.Grid1D(uint64(totalVec8), ptx.DefaultBlockSize)
 		err = e.backend.api.LaunchKernel(fnVec, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 		runtime.KeepAlive(ka)
 		return err

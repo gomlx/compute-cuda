@@ -90,6 +90,16 @@ type QuantizedDenseGGMLInfo interface {
 	GGMLSiblingMergeInfo() (ggmlType compute.GGMLQuantType, layout compute.DenseLayout, quantizedMatmul bool, ok bool)
 }
 
+// QuantizedDenseBiasActMutator is implemented by cudabackend's fusedQuantizedDenseParams
+// so FuseDenseBiasAct can fuse trailing bias Add and FusedActivation ops directly into
+// FusedQuantizedDense without importing root-package types.
+type QuantizedDenseBiasActMutator interface {
+	CanFuseQuantizedDenseBias() bool
+	WithFusedQuantizedDenseBias(biasIdx int) any
+	CanFuseQuantizedDenseActivation() bool
+	WithFusedQuantizedDenseActivation(cfg compute.ActivationConfig) any
+}
+
 // QuantizedDenseLinear4BitInfo is implemented by cudabackend's fusedQuantizedDenseParams so
 // FuseSiblingDense can group sibling packed 4-bit QuantLinear projections into a zero-copy
 // multi-output launch (no weight copying or extra VRAM).
