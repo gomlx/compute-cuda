@@ -104,7 +104,66 @@ func (e *Executable) execReduceInContext(node *irNode, in, out *Buffer, stream d
 		return err
 	}
 
-	axes := node.data.(reduceParams).Axes
+	p := node.data.(reduceParams)
+	axes := p.Axes
+
+	// Direct 2D block-collaborative middle-axis float ReduceSum with fused PostScale
+	// (e.g. Global AveragePool ReduceSum(in[B, H, W, C], axes=[1, 2]) / (H*W)),
+	// handling all batch sizes B >= 1 and channel counts C >= 1 identically.
+	if p.HasPostScale {
+		dt := out.shape.DType
+		inDims := in.shape.Dimensions
+		B := uint32(inDims[0])
+		C := uint32(inDims[len(inDims)-1])
+		redN := uint32(in.shape.Size() / (inDims[0] * inDims[len(inDims)-1]))
+		rwSpec := ptx.ReduceWindow2DNHWCSpec{
+			Batch:     B,
+			Channels:  C,
+			InH:       1,
+			InW:       redN,
+			OutH:      1,
+			OutW:      1,
+			WinH:      1,
+			WinW:      redN,
+			StrideH:   1,
+			StrideW:   1,
+			WinDilH:   1,
+			WinDilW:   1,
+			Op:        opCode,
+			PostScale: p.PostScale,
+		}
+		kname := "reduce_window_2d_nhwc_global_" + suffix
+		cCount := uint64(C)
+		if uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
+			if dt == dtypes.Float32 && C%4 == 0 {
+				kname = "reduce_window_2d_nhwc_global_vec4_f32"
+				cCount = uint64(C / 4)
+			} else if dt == dtypes.Float16 && C%8 == 0 {
+				kname = "reduce_window_2d_nhwc_global_vec8_f16"
+				cCount = uint64(C / 8)
+			} else if dt == dtypes.BFloat16 && C%8 == 0 {
+				kname = "reduce_window_2d_nhwc_global_vec8_bf16"
+				cCount = uint64(C / 8)
+			}
+		}
+		fnGlob, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, kname)
+		if err != nil {
+			return err
+		}
+		gridX := uint32((cCount + 7) / 8)
+		gridY := B
+		if gridY > 65535 {
+			gridY = 65535
+		}
+		ka := arena.GetKernelArgs()
+		defer arena.PutKernelArgs(ka)
+		ka.PushUint64(uint64(inPtr))
+		ka.PushUint64(uint64(outPtr))
+		arena.PushValue(ka, rwSpec)
+		err = e.backend.api.LaunchKernel(fnGlob, gridX, gridY, 1, 8, 32, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
 
 	// Fast paths for Float32 ReduceSum:
 	//  1. Full reduction (outSize == 1, redSize >= 1024): multi-block float4 + atomicAdd.
@@ -179,6 +238,58 @@ func (e *Executable) execReduceInContext(node *irNode, in, out *Buffer, stream d
 		}
 	}
 
+	// Two-stage deterministic 128-bit vectorized multi-block full-tensor reduction for
+	// ReduceMax, ReduceMin, ReduceProduct (all floats) and ReduceSum (F64/F16/BF16).
+	// Saturates all SMs instead of scanning millions of elements with a single block.
+	if outSize == 1 && opCode <= 3 {
+		inSize := uint64(in.shape.Size())
+		dt := out.shape.DType
+		if inSize >= 2048 && (dt == dtypes.Float32 || dt == dtypes.Float64 || dt == dtypes.Float16 || dt == dtypes.BFloat16) {
+			numBlocks := min(uint64(256), (inSize+1023)/1024)
+			partDT := dtypes.Float32
+			if dt == dtypes.Float64 {
+				partDT = dtypes.Float64
+			}
+			partBuf, err := e.backend.newExecBufferOnStreamInContextLocked(out.deviceNum, shapes.Make(partDT, int(numBlocks)), stream)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = partBuf.finalizeOnStreamInContextLocked(stream) }()
+			partPtr, err := partBuf.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			fn1, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleReduce, "reduce_all_stage1_"+suffix)
+			if err != nil {
+				return err
+			}
+			fn2, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleReduce, "reduce_all_stage2_"+suffix)
+			if err != nil {
+				return err
+			}
+			ka1 := arena.GetKernelArgs()
+			ka1.PushUint64(uint64(inPtr))
+			ka1.PushUint64(uint64(partPtr))
+			ka1.PushUint64(inSize)
+			ka1.PushUint32(opCode)
+			err = e.backend.api.LaunchKernel(fn1, uint32(numBlocks), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka1.ParamsPtr())
+			runtime.KeepAlive(ka1)
+			arena.PutKernelArgs(ka1)
+			if err != nil {
+				return err
+			}
+			ka2 := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka2)
+			ka2.PushUint64(uint64(partPtr))
+			ka2.PushUint64(uint64(outPtr))
+			ka2.PushUint32(uint32(numBlocks))
+			ka2.PushUint32(opCode)
+			err = e.backend.api.LaunchKernel(fn2, 1, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka2.ParamsPtr())
+			runtime.KeepAlive(ka2)
+			return err
+		}
+	}
+
 	spec, err := buildCollapsedReduceSpec(in.shape, axes)
 	if err != nil {
 		return err
@@ -186,6 +297,67 @@ func (e *Executable) execReduceInContext(node *irNode, in, out *Buffer, stream d
 
 	isTrailingContig := spec.RedRank == 1 && spec.RedInStrides[0] == 1
 	dt := out.shape.DType
+
+	// Fast 2D block-collaborative middle-axis float reduction [B, Red, C] -> [B, C]
+	// (e.g. NHWC GlobalAvgPool ReduceSum/Max over spatial axes [1, 2]): reuses the 128-bit
+	// coalesced reduce_window_2d_nhwc_global_* kernels (32 spatial workers per channel vector).
+	if opCode <= 3 && spec.RedRank == 1 && spec.OutRank == 2 &&
+		spec.OutInStrides[1] == 1 && spec.RedInStrides[0] == spec.OutDims[1] &&
+		spec.OutInStrides[0] == spec.RedDims[0]*spec.OutDims[1] &&
+		spec.RedDims[0] >= 16 && spec.RedDims[0] <= 0xFFFFFFFF &&
+		spec.OutDims[0] <= 0xFFFFFFFF && spec.OutDims[1] <= 0xFFFFFFFF &&
+		(dt == dtypes.Float32 || dt == dtypes.Float64 || dt == dtypes.Float16 || dt == dtypes.BFloat16) {
+		B := uint32(spec.OutDims[0])
+		C := uint32(spec.OutDims[1])
+		redN := uint32(spec.RedDims[0])
+		rwSpec := ptx.ReduceWindow2DNHWCSpec{
+			Batch:     B,
+			Channels:  C,
+			InH:       1,
+			InW:       redN,
+			OutH:      1,
+			OutW:      1,
+			WinH:      1,
+			WinW:      redN,
+			StrideH:   1,
+			StrideW:   1,
+			WinDilH:   1,
+			WinDilW:   1,
+			Op:        opCode,
+			PostScale: 1.0,
+		}
+		kname := "reduce_window_2d_nhwc_global_" + suffix
+		cCount := uint64(C)
+		if uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
+			if dt == dtypes.Float32 && C%4 == 0 {
+				kname = "reduce_window_2d_nhwc_global_vec4_f32"
+				cCount = uint64(C / 4)
+			} else if dt == dtypes.Float16 && C%8 == 0 {
+				kname = "reduce_window_2d_nhwc_global_vec8_f16"
+				cCount = uint64(C / 8)
+			} else if dt == dtypes.BFloat16 && C%8 == 0 {
+				kname = "reduce_window_2d_nhwc_global_vec8_bf16"
+				cCount = uint64(C / 8)
+			}
+		}
+		fnGlob, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, kname)
+		if err != nil {
+			return err
+		}
+		gridX := uint32((cCount + 7) / 8)
+		gridY := B
+		if gridY > 65535 {
+			gridY = 65535
+		}
+		ka := arena.GetKernelArgs()
+		defer arena.PutKernelArgs(ka)
+		ka.PushUint64(uint64(inPtr))
+		ka.PushUint64(uint64(outPtr))
+		arena.PushValue(ka, rwSpec)
+		err = e.backend.api.LaunchKernel(fnGlob, gridX, gridY, 1, 8, 32, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
 	hasSmall := dt == dtypes.Float32 || dt == dtypes.Float64 || dt == dtypes.Float16 || dt == dtypes.BFloat16
 	hasWarp := dt == dtypes.Float32 || dt == dtypes.Float16 || dt == dtypes.BFloat16
 

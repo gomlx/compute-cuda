@@ -364,12 +364,22 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 				nodeBytes[p.ResidualSumOutID] = sb
 				live += sb
 			}
+		} else if node.opType == compute.OpTypeFusedDense && len(node.inputs) >= 2 {
+			if p, ok := node.data.(fusedDenseParams); ok && p.HasColScale && cf.scaledDenseWeights[step] == nil {
+				// Runtime parameter weight scaling scratch (W' + optional bias').
+				scratch = alignUp256(resolveBytes(node.inputs[1].shape)) + alignUp256(4096)
+			}
 		} else if node.opType == compute.OpTypeFusedQuantizedDense && len(node.inputs) >= 2 {
-			// BF16/FP32 dequantized weight scratch [N, K] + Split-K partial buffer (up to 32 MiB) + x aux.
+			// BF16/FP32 dequantized weight scratch [N, K] + Split-K partial buffer (up to 32 MiB) + x aux/dequant.
 			wShape := node.inputs[1].shape
 			if wShape.Rank() == 2 && !wShape.IsDynamic() {
-				// Worst-case 4x expansion from Q4 to BF16/F32.
-				scratch = alignUp256(uintptr(wShape.ByteSize()) * 4)
+				// Worst-case 8x expansion from packed 4-bit (Uint8 half-width) to Float32,
+				// x2 for the double-buffered CUDA Graph dequantization prefetch ring.
+				scratch = alignUp256(uintptr(wShape.ByteSize())*8) * 2
+			}
+			if qp, ok := node.data.(fusedQuantizedDenseParams); ok && qp.xHasQuant {
+				// Pre-quantized Int8/Uint8 X dequantized to Float32 (4x expansion).
+				scratch += alignUp256(nodeBytes[node.inputs[0].id] * 4)
 			}
 			splitKPeak := min(alignUp256(nodeBytes[step]*32), uintptr(32<<20))
 			if splitKPeak > scratch {
@@ -395,6 +405,23 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 							scratch = im2colEst
 						}
 					}
+				}
+			} else if p, ok := node.data.(convGeneralParams); ok && node.shape.Rank() == 4 && p.ChannelGroupCount <= 1 {
+				// 2D transposed conv col2im scratch: [B*inH*inW, kH*kW*cOut].
+				hasInDil := false
+				for _, d := range p.InputDilations {
+					if d > 1 {
+						hasInDil = true
+						break
+					}
+				}
+				kShape := node.inputs[1].shape
+				if hasInDil && kShape.Rank() == 4 && !kShape.IsDynamic() && len(p.Axes.KernelSpatial) == 2 {
+					kSp := uintptr(kShape.Dimensions[p.Axes.KernelSpatial[0]]) * uintptr(kShape.Dimensions[p.Axes.KernelSpatial[1]])
+					inBytes := resolveBytes(node.inputs[0].shape)
+					cIn := uintptr(max(kShape.Dimensions[p.Axes.KernelInputChannels], 1))
+					cOut := uintptr(max(kShape.Dimensions[p.Axes.KernelOutputChannels], 1))
+					scratch = alignUp256((inBytes / cIn) * kSp * cOut)
 				}
 			}
 		} else if node.opType == compute.OpTypeFusedScaledDotProductAttention {

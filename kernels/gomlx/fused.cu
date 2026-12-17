@@ -10,6 +10,7 @@
 // - FusedTopK (all 12 sortable dtypes, lower-index tie-breaking)
 
 #include "common.cuh"
+#include "conv_epilogue.cuh"
 
 // ActivationType enum values matching compute.ActivationType in github.com/gomlx/compute/ops_fused.go.
 #define ACT_NONE             0U
@@ -666,12 +667,22 @@ __device__ __forceinline__ float apply_act_f32_param(float x, uint32_t act, floa
     if (act == ACT_LEAKY_RELU) {
         return x >= 0.0f ? x : param * x;
     }
+    if (act == ACT_HARD_SIGMOID) {
+        float alpha = (param != 0.0f) ? param : 0.2f;
+        float v = alpha * x + 0.5f;
+        return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+    }
     return apply_act_f32(x, act);
 }
 
 __device__ __forceinline__ double apply_act_f64_param(double x, uint32_t act, double param) {
     if (act == ACT_LEAKY_RELU) {
         return x >= 0.0 ? x : param * x;
+    }
+    if (act == ACT_HARD_SIGMOID) {
+        double alpha = (param != 0.0) ? param : 0.2;
+        double v = alpha * x + 0.5;
+        return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
     }
     return apply_act_f64(x, act);
 }
@@ -803,6 +814,344 @@ extern "C" __global__ void fused_bias_act_bf16(uint16_t* out, const uint16_t* bi
     if (has_bias) v += bf16_to_f32(bias[idx % N]);
     out[idx] = f32_to_bf16(apply_act_f32_param(v, act, act_param));
 }
+
+template <bool IS_BF16, bool HAS_RES>
+__device__ __forceinline__ uint32_t fba_proc_pair_half(
+    uint32_t v_pair, uint32_t b_pair, uint32_t r_pair,
+    uint32_t has_bias, uint32_t act, float act_param
+) {
+    float v0 = IS_BF16 ? bf16_to_f32(static_cast<uint16_t>(v_pair & 0xFFFFU)) : f16_to_f32(static_cast<uint16_t>(v_pair & 0xFFFFU));
+    float v1 = IS_BF16 ? bf16_to_f32(static_cast<uint16_t>(v_pair >> 16)) : f16_to_f32(static_cast<uint16_t>(v_pair >> 16));
+    if (has_bias) {
+        v0 += IS_BF16 ? bf16_to_f32(static_cast<uint16_t>(b_pair & 0xFFFFU)) : f16_to_f32(static_cast<uint16_t>(b_pair & 0xFFFFU));
+        v1 += IS_BF16 ? bf16_to_f32(static_cast<uint16_t>(b_pair >> 16)) : f16_to_f32(static_cast<uint16_t>(b_pair >> 16));
+    }
+    if (HAS_RES) {
+        v0 += IS_BF16 ? bf16_to_f32(static_cast<uint16_t>(r_pair & 0xFFFFU)) : f16_to_f32(static_cast<uint16_t>(r_pair & 0xFFFFU));
+        v1 += IS_BF16 ? bf16_to_f32(static_cast<uint16_t>(r_pair >> 16)) : f16_to_f32(static_cast<uint16_t>(r_pair >> 16));
+    }
+    if (act != 0U) {
+        v0 = apply_act_f32_param(v0, act, act_param);
+        v1 = apply_act_f32_param(v1, act, act_param);
+    }
+    uint32_t o0 = static_cast<uint32_t>(IS_BF16 ? f32_to_bf16(v0) : f32_to_f16(v0));
+    uint32_t o1 = static_cast<uint32_t>(IS_BF16 ? f32_to_bf16(v1) : f32_to_f16(v1));
+    return o0 | (o1 << 16);
+}
+
+template <bool IS_BF16, bool HAS_RES>
+__device__ __forceinline__ void fused_bias_act_vec8_half_impl(
+    uint4* __restrict__ out, const uint4* __restrict__ bias, const uint4* __restrict__ res,
+    uint32_t total_vec8, uint32_t n_vec8, uint32_t has_bias, uint32_t act, float act_param
+) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_vec8) return;
+    uint4 v = out[idx];
+    uint4 b = has_bias ? bias[idx % n_vec8] : make_uint4(0U, 0U, 0U, 0U);
+    uint4 r = HAS_RES ? res[idx] : make_uint4(0U, 0U, 0U, 0U);
+    v.x = fba_proc_pair_half<IS_BF16, HAS_RES>(v.x, b.x, r.x, has_bias, act, act_param);
+    v.y = fba_proc_pair_half<IS_BF16, HAS_RES>(v.y, b.y, r.y, has_bias, act, act_param);
+    v.z = fba_proc_pair_half<IS_BF16, HAS_RES>(v.z, b.z, r.z, has_bias, act, act_param);
+    v.w = fba_proc_pair_half<IS_BF16, HAS_RES>(v.w, b.w, r.w, has_bias, act, act_param);
+    out[idx] = v;
+}
+
+extern "C" __global__ void fused_bias_act_vec8_f16(uint4* __restrict__ out, const uint4* __restrict__ bias, uint32_t total_vec8, uint32_t n_vec8, uint32_t has_bias, uint32_t act, float act_param) {
+    fused_bias_act_vec8_half_impl<false, false>(out, bias, nullptr, total_vec8, n_vec8, has_bias, act, act_param);
+}
+extern "C" __global__ void fused_bias_act_vec8_bf16(uint4* __restrict__ out, const uint4* __restrict__ bias, uint32_t total_vec8, uint32_t n_vec8, uint32_t has_bias, uint32_t act, float act_param) {
+    fused_bias_act_vec8_half_impl<true, false>(out, bias, nullptr, total_vec8, n_vec8, has_bias, act, act_param);
+}
+extern "C" __global__ void fused_bias_act_res_vec8_f16(uint4* __restrict__ out, const uint4* __restrict__ bias, const uint4* __restrict__ res, uint32_t total_vec8, uint32_t n_vec8, uint32_t has_bias, uint32_t act, float act_param) {
+    fused_bias_act_vec8_half_impl<false, true>(out, bias, res, total_vec8, n_vec8, has_bias, act, act_param);
+}
+extern "C" __global__ void fused_bias_act_res_vec8_bf16(uint4* __restrict__ out, const uint4* __restrict__ bias, const uint4* __restrict__ res, uint32_t total_vec8, uint32_t n_vec8, uint32_t has_bias, uint32_t act, float act_param) {
+    fused_bias_act_vec8_half_impl<true, true>(out, bias, res, total_vec8, n_vec8, has_bias, act, act_param);
+}
+
+// Channel-scale helper for folding LayerScale / per-output-channel Mul into Dense weights/biases:
+//   scale_by_row == 0 ([K, N]): dst[r*cols + c] = src[r*cols + c] * scale[c]
+//   scale_by_row == 1 ([N, K]): dst[r*cols + c] = src[r*cols + c] * scale[r]
+#define DEFINE_FUSED_SCALE_COLS(SUFFIX, T, ACC_T, LOAD_EXPR, STORE_EXPR) \
+extern "C" __global__ void fused_scale_cols_##SUFFIX( \
+    const T* __restrict__ src, const T* __restrict__ scale, T* __restrict__ dst, \
+    uint64_t rows, uint64_t cols, uint32_t scale_by_row) { \
+    uint64_t total = rows * cols; \
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; \
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x; \
+    for (; idx < total; idx += stride) { \
+        uint64_t s_idx = scale_by_row ? (idx / cols) : (idx % cols); \
+        ACC_T v = LOAD_EXPR(src[idx]) * LOAD_EXPR(scale[s_idx]); \
+        dst[idx] = STORE_EXPR(v); \
+    } \
+}
+
+DEFINE_FUSED_SCALE_COLS(f32,  float,    float,  FBAR_ID,     FBAR_ID)
+DEFINE_FUSED_SCALE_COLS(f64,  double,   double, FBAR_ID,     FBAR_ID)
+DEFINE_FUSED_SCALE_COLS(f16,  uint16_t, float,  f16_to_f32,  f32_to_f16)
+DEFINE_FUSED_SCALE_COLS(bf16, uint16_t, float,  bf16_to_f32, f32_to_bf16)
+
+// Fused trailing-channel scale + optional residual add epilogue:
+//   out[m*N + n] = out[m*N + n] * scale[n] + (has_res ? res[m*N + n] : 0)
+#define DEFINE_FUSED_SCALE_RES(SUFFIX, T, ACC_T, LOAD_EXPR, STORE_EXPR) \
+extern "C" __global__ void fused_scale_res_##SUFFIX( \
+    T* __restrict__ out, const T* __restrict__ scale, const T* __restrict__ res, \
+    uint64_t M, uint64_t N, uint32_t has_res) { \
+    uint64_t total = M * N; \
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; \
+    if (idx >= total) return; \
+    ACC_T v = LOAD_EXPR(out[idx]) * LOAD_EXPR(scale[idx % N]); \
+    if (has_res) v += LOAD_EXPR(res[idx]); \
+    out[idx] = STORE_EXPR(v); \
+}
+
+DEFINE_FUSED_SCALE_RES(f32,  float,    float,  FBAR_ID,     FBAR_ID)
+DEFINE_FUSED_SCALE_RES(f64,  double,   double, FBAR_ID,     FBAR_ID)
+DEFINE_FUSED_SCALE_RES(f16,  uint16_t, float,  f16_to_f32,  f32_to_f16)
+DEFINE_FUSED_SCALE_RES(bf16, uint16_t, float,  bf16_to_f32, f32_to_bf16)
+
+extern "C" __global__ void fused_scale_res_vec4_f32(
+    float4* __restrict__ out,
+    const float4* __restrict__ scale,
+    const float4* __restrict__ res,
+    uint32_t total_vec4,
+    uint32_t n_vec4,
+    uint32_t has_res) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_vec4) return;
+    float4 v = out[idx];
+    float4 s = scale[idx % n_vec4];
+    v.x *= s.x; v.y *= s.y; v.z *= s.z; v.w *= s.w;
+    if (has_res) {
+        float4 r = res[idx];
+        v.x += r.x; v.y += r.y; v.z += r.z; v.w += r.w;
+    }
+    out[idx] = v;
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ uint32_t fsr_proc_pair_half(uint32_t v_pair, uint32_t s_pair, uint32_t r_pair, uint32_t has_res) {
+    float v0 = IS_BF16 ? bf16_to_f32(static_cast<uint16_t>(v_pair & 0xFFFFU)) : f16_to_f32(static_cast<uint16_t>(v_pair & 0xFFFFU));
+    float v1 = IS_BF16 ? bf16_to_f32(static_cast<uint16_t>(v_pair >> 16)) : f16_to_f32(static_cast<uint16_t>(v_pair >> 16));
+    float s0 = IS_BF16 ? bf16_to_f32(static_cast<uint16_t>(s_pair & 0xFFFFU)) : f16_to_f32(static_cast<uint16_t>(s_pair & 0xFFFFU));
+    float s1 = IS_BF16 ? bf16_to_f32(static_cast<uint16_t>(s_pair >> 16)) : f16_to_f32(static_cast<uint16_t>(s_pair >> 16));
+    v0 *= s0;
+    v1 *= s1;
+    if (has_res) {
+        v0 += IS_BF16 ? bf16_to_f32(static_cast<uint16_t>(r_pair & 0xFFFFU)) : f16_to_f32(static_cast<uint16_t>(r_pair & 0xFFFFU));
+        v1 += IS_BF16 ? bf16_to_f32(static_cast<uint16_t>(r_pair >> 16)) : f16_to_f32(static_cast<uint16_t>(r_pair >> 16));
+    }
+    uint32_t o0 = static_cast<uint32_t>(IS_BF16 ? f32_to_bf16(v0) : f32_to_f16(v0));
+    uint32_t o1 = static_cast<uint32_t>(IS_BF16 ? f32_to_bf16(v1) : f32_to_f16(v1));
+    return o0 | (o1 << 16);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void fused_scale_res_vec8_half_impl(
+    uint4* __restrict__ out, const uint4* __restrict__ scale, const uint4* __restrict__ res,
+    uint32_t total_vec8, uint32_t n_vec8, uint32_t has_res) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_vec8) return;
+    uint4 v = out[idx];
+    uint4 s = scale[idx % n_vec8];
+    uint4 r = has_res ? res[idx] : make_uint4(0U, 0U, 0U, 0U);
+    v.x = fsr_proc_pair_half<IS_BF16>(v.x, s.x, r.x, has_res);
+    v.y = fsr_proc_pair_half<IS_BF16>(v.y, s.y, r.y, has_res);
+    v.z = fsr_proc_pair_half<IS_BF16>(v.z, s.z, r.z, has_res);
+    v.w = fsr_proc_pair_half<IS_BF16>(v.w, s.w, r.w, has_res);
+    out[idx] = v;
+}
+
+extern "C" __global__ void fused_scale_res_vec8_f16(uint4* __restrict__ out, const uint4* __restrict__ scale, const uint4* __restrict__ res, uint32_t total_vec8, uint32_t n_vec8, uint32_t has_res) {
+    fused_scale_res_vec8_half_impl<false>(out, scale, res, total_vec8, n_vec8, has_res);
+}
+extern "C" __global__ void fused_scale_res_vec8_bf16(uint4* __restrict__ out, const uint4* __restrict__ scale, const uint4* __restrict__ res, uint32_t total_vec8, uint32_t n_vec8, uint32_t has_res) {
+    fused_scale_res_vec8_half_impl<true>(out, scale, res, total_vec8, n_vec8, has_res);
+}
+
+// ============================================================================
+// 2b. NCHW & Clamp-Capable Convolution Epilogue Kernels
+//     (Bias + Residual + Activation + Clamp)
+// ============================================================================
+
+// 128-bit vectorized NCHW Float32 epilogue: grid = (ceil(hw_vec4/blockDim.x), C, B).
+// Zero integer div/mod per thread; bias[blockIdx.y] broadcast in uniform register.
+extern "C" __global__ void fused_bias_act_nchw_vec4_f32(
+    float4* __restrict__ out,
+    const float* __restrict__ bias,
+    const float4* __restrict__ res,
+    const float* __restrict__ clamp_min,
+    const float* __restrict__ clamp_max,
+    uint32_t hw_vec4,
+    uint32_t C,
+    ConvEpilogueSpec ep
+) {
+    uint32_t x4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (x4 >= hw_vec4) return;
+    uint32_t c = blockIdx.y;
+    uint32_t b = blockIdx.z;
+    uint64_t pos = (static_cast<uint64_t>(b) * C + c) * hw_vec4 + x4;
+    float4 v = out[pos];
+    if (ep.flags & CONV_EP_BIAS) {
+        float bv = bias[c];
+        v.x += bv; v.y += bv; v.z += bv; v.w += bv;
+    }
+    if (ep.flags & CONV_EP_RES) {
+        float4 r = res[pos];
+        v.x += r.x; v.y += r.y; v.z += r.z; v.w += r.w;
+    }
+    if (ep.act != 0U || (ep.flags & CONV_EP_CLAMP)) {
+        float cmin = (ep.flags & CONV_EP_CLAMP) ? clamp_min[0] : 0.0f;
+        float cmax = (ep.flags & CONV_EP_CLAMP) ? clamp_max[0] : 0.0f;
+        v.x = conv_ep_act_clamp_f32(v.x, cmin, cmax, ep);
+        v.y = conv_ep_act_clamp_f32(v.y, cmin, cmax, ep);
+        v.z = conv_ep_act_clamp_f32(v.z, cmin, cmax, ep);
+        v.w = conv_ep_act_clamp_f32(v.w, cmin, cmax, ep);
+    }
+    out[pos] = v;
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ float nchw_ep_half_to_f32(uint16_t h) {
+    return IS_BF16 ? bf16_to_f32(h) : f16_to_f32(h);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ uint16_t nchw_ep_f32_to_half(float v) {
+    return IS_BF16 ? f32_to_bf16(v) : f32_to_f16(v);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ uint32_t nchw_ep_proc_pair(uint32_t packed, uint32_t res_packed, float bv, float cmin, float cmax, const ConvEpilogueSpec& ep) {
+    float v0 = nchw_ep_half_to_f32<IS_BF16>(static_cast<uint16_t>(packed & 0xFFFFU));
+    float v1 = nchw_ep_half_to_f32<IS_BF16>(static_cast<uint16_t>(packed >> 16));
+    if (ep.flags & CONV_EP_BIAS) {
+        v0 += bv;
+        v1 += bv;
+    }
+    if (ep.flags & CONV_EP_RES) {
+        v0 += nchw_ep_half_to_f32<IS_BF16>(static_cast<uint16_t>(res_packed & 0xFFFFU));
+        v1 += nchw_ep_half_to_f32<IS_BF16>(static_cast<uint16_t>(res_packed >> 16));
+    }
+    if (ep.act != 0U || (ep.flags & CONV_EP_CLAMP)) {
+        v0 = conv_ep_act_clamp_f32(v0, cmin, cmax, ep);
+        v1 = conv_ep_act_clamp_f32(v1, cmin, cmax, ep);
+    }
+    uint32_t o0 = static_cast<uint32_t>(nchw_ep_f32_to_half<IS_BF16>(v0));
+    uint32_t o1 = static_cast<uint32_t>(nchw_ep_f32_to_half<IS_BF16>(v1));
+    return o0 | (o1 << 16);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void fused_bias_act_nchw_vec8_half_impl(
+    uint4* __restrict__ out,
+    const uint16_t* __restrict__ bias,
+    const uint4* __restrict__ res,
+    const uint16_t* __restrict__ clamp_min,
+    const uint16_t* __restrict__ clamp_max,
+    uint32_t hw_vec8,
+    uint32_t C,
+    ConvEpilogueSpec ep
+) {
+    uint32_t x8 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (x8 >= hw_vec8) return;
+    uint32_t c = blockIdx.y;
+    uint32_t b = blockIdx.z;
+    uint64_t pos = (static_cast<uint64_t>(b) * C + c) * hw_vec8 + x8;
+    float bv = (ep.flags & CONV_EP_BIAS) ? nchw_ep_half_to_f32<IS_BF16>(bias[c]) : 0.0f;
+    float cmin = (ep.flags & CONV_EP_CLAMP) ? nchw_ep_half_to_f32<IS_BF16>(clamp_min[0]) : 0.0f;
+    float cmax = (ep.flags & CONV_EP_CLAMP) ? nchw_ep_half_to_f32<IS_BF16>(clamp_max[0]) : 0.0f;
+    uint4 v = out[pos];
+    uint4 r = (ep.flags & CONV_EP_RES) ? res[pos] : make_uint4(0U, 0U, 0U, 0U);
+    v.x = nchw_ep_proc_pair<IS_BF16>(v.x, r.x, bv, cmin, cmax, ep);
+    v.y = nchw_ep_proc_pair<IS_BF16>(v.y, r.y, bv, cmin, cmax, ep);
+    v.z = nchw_ep_proc_pair<IS_BF16>(v.z, r.z, bv, cmin, cmax, ep);
+    v.w = nchw_ep_proc_pair<IS_BF16>(v.w, r.w, bv, cmin, cmax, ep);
+    out[pos] = v;
+}
+
+extern "C" __global__ void fused_bias_act_nchw_vec8_f16(uint4* __restrict__ out, const uint16_t* __restrict__ bias, const uint4* __restrict__ res, const uint16_t* __restrict__ clamp_min, const uint16_t* __restrict__ clamp_max, uint32_t hw_vec8, uint32_t C, ConvEpilogueSpec ep) {
+    fused_bias_act_nchw_vec8_half_impl<false>(out, bias, res, clamp_min, clamp_max, hw_vec8, C, ep);
+}
+extern "C" __global__ void fused_bias_act_nchw_vec8_bf16(uint4* __restrict__ out, const uint16_t* __restrict__ bias, const uint4* __restrict__ res, const uint16_t* __restrict__ clamp_min, const uint16_t* __restrict__ clamp_max, uint32_t hw_vec8, uint32_t C, ConvEpilogueSpec ep) {
+    fused_bias_act_nchw_vec8_half_impl<true>(out, bias, res, clamp_min, clamp_max, hw_vec8, C, ep);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void fused_bias_act_nchw_vec4_half_impl(
+    uint2* __restrict__ out,
+    const uint16_t* __restrict__ bias,
+    const uint2* __restrict__ res,
+    const uint16_t* __restrict__ clamp_min,
+    const uint16_t* __restrict__ clamp_max,
+    uint32_t hw_vec4,
+    uint32_t C,
+    ConvEpilogueSpec ep
+) {
+    uint32_t x4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (x4 >= hw_vec4) return;
+    uint32_t c = blockIdx.y;
+    uint32_t b = blockIdx.z;
+    uint64_t pos = (static_cast<uint64_t>(b) * C + c) * hw_vec4 + x4;
+    float bv = (ep.flags & CONV_EP_BIAS) ? nchw_ep_half_to_f32<IS_BF16>(bias[c]) : 0.0f;
+    float cmin = (ep.flags & CONV_EP_CLAMP) ? nchw_ep_half_to_f32<IS_BF16>(clamp_min[0]) : 0.0f;
+    float cmax = (ep.flags & CONV_EP_CLAMP) ? nchw_ep_half_to_f32<IS_BF16>(clamp_max[0]) : 0.0f;
+    uint2 v = out[pos];
+    uint2 r = (ep.flags & CONV_EP_RES) ? res[pos] : make_uint2(0U, 0U);
+    v.x = nchw_ep_proc_pair<IS_BF16>(v.x, r.x, bv, cmin, cmax, ep);
+    v.y = nchw_ep_proc_pair<IS_BF16>(v.y, r.y, bv, cmin, cmax, ep);
+    out[pos] = v;
+}
+
+extern "C" __global__ void fused_bias_act_nchw_vec4_f16(uint2* __restrict__ out, const uint16_t* __restrict__ bias, const uint2* __restrict__ res, const uint16_t* __restrict__ clamp_min, const uint16_t* __restrict__ clamp_max, uint32_t hw_vec4, uint32_t C, ConvEpilogueSpec ep) {
+    fused_bias_act_nchw_vec4_half_impl<false>(out, bias, res, clamp_min, clamp_max, hw_vec4, C, ep);
+}
+extern "C" __global__ void fused_bias_act_nchw_vec4_bf16(uint2* __restrict__ out, const uint16_t* __restrict__ bias, const uint2* __restrict__ res, const uint16_t* __restrict__ clamp_min, const uint16_t* __restrict__ clamp_max, uint32_t hw_vec4, uint32_t C, ConvEpilogueSpec ep) {
+    fused_bias_act_nchw_vec4_half_impl<true>(out, bias, res, clamp_min, clamp_max, hw_vec4, C, ep);
+}
+
+#define DEFINE_FUSED_BIAS_ACT_NCHW(SUFFIX, T, ACC_T, LOAD_EXPR, STORE_EXPR, EP_FN) \
+extern "C" __global__ void fused_bias_act_nchw_##SUFFIX( \
+    T* __restrict__ out, const T* __restrict__ bias, const T* __restrict__ res, \
+    const T* __restrict__ clamp_min, const T* __restrict__ clamp_max, \
+    uint64_t total, uint64_t C, uint64_t HW, ConvEpilogueSpec ep) { \
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; \
+    if (idx >= total) return; \
+    ACC_T v = LOAD_EXPR(out[idx]); \
+    if (ep.flags & CONV_EP_BIAS) { \
+        uint64_t c = (HW == 1ULL) ? (idx % C) : ((idx / HW) % C); \
+        v += LOAD_EXPR(bias[c]); \
+    } \
+    if (ep.flags & CONV_EP_RES) v += LOAD_EXPR(res[idx]); \
+    ACC_T cmin = (ep.flags & CONV_EP_CLAMP) ? LOAD_EXPR(clamp_min[0]) : static_cast<ACC_T>(0); \
+    ACC_T cmax = (ep.flags & CONV_EP_CLAMP) ? LOAD_EXPR(clamp_max[0]) : static_cast<ACC_T>(0); \
+    out[idx] = STORE_EXPR(EP_FN(v, cmin, cmax, ep)); \
+}
+
+DEFINE_FUSED_BIAS_ACT_NCHW(f32,  float,    float,  FBAR_ID,     FBAR_ID,     conv_ep_act_clamp_f32)
+DEFINE_FUSED_BIAS_ACT_NCHW(f64,  double,   double, FBAR_ID,     FBAR_ID,     conv_ep_act_clamp_f64)
+DEFINE_FUSED_BIAS_ACT_NCHW(f16,  uint16_t, float,  f16_to_f32,  f32_to_f16,  conv_ep_act_clamp_f32)
+DEFINE_FUSED_BIAS_ACT_NCHW(bf16, uint16_t, float,  bf16_to_f32, f32_to_bf16, conv_ep_act_clamp_f32)
+
+#define DEFINE_FUSED_BIAS_ACT_CL_EP(SUFFIX, T, ACC_T, LOAD_EXPR, STORE_EXPR, EP_FN) \
+extern "C" __global__ void fused_bias_act_cl_ep_##SUFFIX( \
+    T* __restrict__ out, const T* __restrict__ bias, const T* __restrict__ res, \
+    const T* __restrict__ clamp_min, const T* __restrict__ clamp_max, \
+    uint64_t total, uint64_t N, ConvEpilogueSpec ep) { \
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; \
+    if (idx >= total) return; \
+    ACC_T v = LOAD_EXPR(out[idx]); \
+    if (ep.flags & CONV_EP_BIAS) v += LOAD_EXPR(bias[idx % N]); \
+    if (ep.flags & CONV_EP_RES) v += LOAD_EXPR(res[idx]); \
+    ACC_T cmin = (ep.flags & CONV_EP_CLAMP) ? LOAD_EXPR(clamp_min[0]) : static_cast<ACC_T>(0); \
+    ACC_T cmax = (ep.flags & CONV_EP_CLAMP) ? LOAD_EXPR(clamp_max[0]) : static_cast<ACC_T>(0); \
+    out[idx] = STORE_EXPR(EP_FN(v, cmin, cmax, ep)); \
+}
+
+DEFINE_FUSED_BIAS_ACT_CL_EP(f32,  float,    float,  FBAR_ID,     FBAR_ID,     conv_ep_act_clamp_f32)
+DEFINE_FUSED_BIAS_ACT_CL_EP(f64,  double,   double, FBAR_ID,     FBAR_ID,     conv_ep_act_clamp_f64)
+DEFINE_FUSED_BIAS_ACT_CL_EP(f16,  uint16_t, float,  f16_to_f32,  f32_to_f16,  conv_ep_act_clamp_f32)
+DEFINE_FUSED_BIAS_ACT_CL_EP(bf16, uint16_t, float,  bf16_to_f32, f32_to_bf16, conv_ep_act_clamp_f32)
 
 // Block-wide sum reduction over 256 threads. Returns the broadcast total to all threads
 // and synchronizes before returning so callers can safely reuse sdata without WAR races.

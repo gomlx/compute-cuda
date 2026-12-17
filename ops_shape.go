@@ -13,10 +13,24 @@ import (
 
 type transposeParams struct {
 	permutation []int
+	scaleIdx    int  // >0: input index for pre-transpose column scale [cols]
+	resIdx      int  // >0: input index for post-transpose residual [outShape]
+	cacheWeight bool // true: static conv weight transpose eligible for backend caching
 }
 
 // GetPermutation returns the transpose permutation (implements passes.TransposePermInfo).
 func (p transposeParams) GetPermutation() []int { return p.permutation }
+
+func (p transposeParams) HasTransposeScale() bool    { return p.scaleIdx > 0 }
+func (p transposeParams) HasTransposeResidual() bool { return p.resIdx > 0 }
+func (p transposeParams) WithTransposeScale(inputIdx int) any {
+	p.scaleIdx = inputIdx
+	return p
+}
+func (p transposeParams) WithTransposeResidual(inputIdx int) any {
+	p.resIdx = inputIdx
+	return p
+}
 
 type concatParams struct {
 	axis int
@@ -41,6 +55,65 @@ type gatherParams struct {
 	startIndexMap      []int
 	sliceSizes         []int
 	indicesAreSorted   bool
+
+	// Pass-fused 2D separable Gather (FuseGather2D): inputs = [operand, idx1, idx2]
+	// gathering along adjacent axes axis1 and axis2 (= axis1 + 1).
+	fused2D bool
+	axis1   int
+	axis2   int
+}
+
+// SingleAxisGatherAxis checks if this Gather is a rank-preserving single-axis gather along
+// one axis (preserving all other axes in identical positions, including dynamic batch axes).
+func (p gatherParams) SingleAxisGatherAxis(opShape, idxShape, outShape shapes.Shape) (int, bool) {
+	if p.fused2D {
+		return -1, false
+	}
+	opRank := opShape.Rank()
+	outRank := outShape.Rank()
+	idxRank := idxShape.Rank()
+	if opRank < 2 || opRank != outRank || idxRank == 0 || idxShape.IsDynamic() || idxShape.Size() <= 0 {
+		return -1, false
+	}
+	if len(p.startIndexMap) != 1 || len(p.collapsedSliceAxes) != 1 || len(p.sliceSizes) != opRank || len(p.offsetOutputAxes) != opRank-1 {
+		return -1, false
+	}
+	axis := p.startIndexMap[0]
+	if axis < 0 || axis >= opRank || p.collapsedSliceAxes[0] != axis {
+		return -1, false
+	}
+	if p.indexVectorAxis < 0 || p.indexVectorAxis > idxRank {
+		return -1, false
+	}
+	if p.indexVectorAxis < idxRank && idxShape.Dimensions[p.indexVectorAxis] != 1 {
+		return -1, false
+	}
+	// Verify all non-gathered axes match operand dimensions and stay at the same axis index.
+	k := 0
+	for d := range opRank {
+		if d == axis {
+			if p.sliceSizes[d] != 1 {
+				return -1, false
+			}
+			continue
+		}
+		ss := p.sliceSizes[d]
+		if ss != shapes.DynamicDim && ss != opShape.Dimensions[d] {
+			return -1, false
+		}
+		if p.offsetOutputAxes[k] != d {
+			return -1, false
+		}
+		k++
+	}
+	return axis, true
+}
+
+func (p gatherParams) WithFusedGather2D(axis1, axis2 int) any {
+	p.fused2D = true
+	p.axis1 = axis1
+	p.axis2 = axis2
+	return p
 }
 
 type scatterParams struct {

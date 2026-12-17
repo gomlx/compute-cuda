@@ -150,8 +150,11 @@ type Backend struct {
 	laneMu         sync.Mutex
 	laneCond       *sync.Cond
 	laneBusy       []bool
-	mergedWeightMu sync.Mutex
-	mergedWeights  map[mergedWeightKey]*Buffer
+	mergedWeightMu            sync.Mutex
+	mergedWeights             map[mergedWeightKey]*Buffer
+	transposedWeightMu        sync.Mutex
+	transposedWeights         map[transposedWeightKey]*Buffer
+	transposedWeightByStorage map[*bufferStorage][]transposedWeightKey
 	deviceInfos     []driver.DeviceInfo
 	capabilities compute.Capabilities
 	useMemPool   bool
@@ -546,6 +549,7 @@ func (b *Backend) Finalize() {
 			exec.finalizeFromBackend()
 		}
 		b.drainMergedWeightsLocked()
+		b.drainTransposedWeightsLocked()
 		// Destroy per-lane cuBLAS/cuBLASLt handles, workspaces, and streams, unload PTX modules,
 		// and free all live GPU buffers BEFORE releasing the primary context.
 		if b.devCtx != nil {

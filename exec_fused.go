@@ -89,10 +89,14 @@ func (e *Executable) execFloatGemmInContext(
 }
 
 func (e *Executable) execFusedActivationInContext(node *irNode, in, out *Buffer, stream driver.Stream) error {
+	return e.execFusedActivationCfgInContext(node.data.(fusedActivationParams).Cfg, in, out, stream)
+}
+
+func (e *Executable) execFusedActivationCfgInContext(cfg compute.ActivationConfig, in, out *Buffer, stream driver.Stream) error {
 	if out.shape.IsZeroSize() {
 		return nil
 	}
-	p := node.data.(fusedActivationParams)
+	p := fusedActivationParams{Cfg: cfg}
 	inPtr, err := in.devicePtrLocked()
 	if err != nil {
 		return err
@@ -1422,16 +1426,26 @@ func (e *Executable) execFusedLayerNormVJPInContext(node *irNode, inBufs []*Buff
 	return outBufs, nil
 }
 
-func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, out *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) error {
+func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, scaledW, scaledBias, out *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) error {
 	if out.shape.IsZeroSize() {
 		return nil
 	}
 	p := node.data.(fusedDenseParams)
 	xBuf := inBufs[0]
 	wBuf := inBufs[1]
-	var biasBuf *Buffer
+	inIdx := 2
+	var biasBuf, colScaleBuf, resBuf *Buffer
 	if p.HasBias {
-		biasBuf = inBufs[2]
+		biasBuf = inBufs[inIdx]
+		inIdx++
+	}
+	if p.HasColScale {
+		colScaleBuf = inBufs[inIdx]
+		inIdx++
+	}
+	if p.HasResidual {
+		resBuf = inBufs[inIdx]
+		inIdx++
 	}
 
 	K := xBuf.shape.Dimensions[xBuf.shape.Rank()-1]
@@ -1439,14 +1453,58 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, out
 	N := wBuf.shape.Size() / K
 	rhsTrans := p.Options.WeightLayout == compute.DenseLayoutOutputsInput
 
-	// Fast path: fuse GEMM + bias + ReLU/GELU(approx) in a single cuBLASLt Tensor Core call.
-	if p.HasBias || p.Options.Activation.Type != compute.ActivationNone {
+	var temps []*Buffer
+	defer func() { e.freeTempsInContext(temps, stream) }()
+
+	// If a trailing channel-scale Mul was fused, prefer compile-time pre-folded W'/bias',
+	// or fold into W/bias at runtime when M >> K (and non-FP16 to avoid FP16 overflow).
+	// Otherwise keep colScaleBuf for the fused post-GEMM scale+residual epilogue.
+	pendingColScale := colScaleBuf
+	if colScaleBuf != nil {
+		if scaledW != nil && (!p.HasBias || scaledBias != nil) {
+			wBuf = scaledW
+			biasBuf = scaledBias
+			pendingColScale = nil
+		} else if xBuf.shape.DType != dtypes.Float16 && K*4 < M {
+			wTmp, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, wBuf.shape, stream)
+			if err != nil {
+				return err
+			}
+			temps = append(temps, wTmp)
+			rows, cols := wBuf.shape.Dimensions[0], wBuf.shape.Dimensions[1]
+			if err := e.launchScaleColsInContext(wBuf, colScaleBuf, wTmp, rows, cols, rhsTrans, stream); err != nil {
+				return err
+			}
+			wBuf = wTmp
+			if biasBuf != nil {
+				bTmp, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, biasBuf.shape, stream)
+				if err != nil {
+					return err
+				}
+				temps = append(temps, bTmp)
+				if err := e.launchScaleColsInContext(biasBuf, colScaleBuf, bTmp, 1, N, false, stream); err != nil {
+					return err
+				}
+				biasBuf = bTmp
+			}
+			pendingColScale = nil
+		}
+	}
+
+	gemmResBuf := resBuf
+	if pendingColScale != nil {
+		// Apply residual after scaling in launchScaleResInContext.
+		gemmResBuf = nil
+	}
+
+	// Fast path: fuse GEMM + bias + residual (beta=1.0) + ReLU/GELU in a single cuBLASLt Tensor Core call.
+	if biasBuf != nil || gemmResBuf != nil || p.Options.Activation.Type != compute.ActivationNone {
 		accDT := xBuf.shape.DType
 		if accDT == dtypes.Float16 || accDT == dtypes.BFloat16 {
 			accDT = dtypes.Float32
 		}
 		handled, err := e.tryExecCuBLASLtGemmEpilogueInContext(
-			xBuf, wBuf, out, biasBuf,
+			xBuf, wBuf, out, biasBuf, gemmResBuf,
 			M, N, K,
 			false, rhsTrans,
 			accDT, p.Options.Activation.Type,
@@ -1456,7 +1514,28 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, out
 			return err
 		}
 		if handled {
+			if pendingColScale != nil {
+				return e.launchScaleResInContext(out, pendingColScale, resBuf, M, N, stream)
+			}
 			return nil
+		}
+		// When bias (or residual) is present and the activation is not natively supported by cuBLASLt
+		// (e.g., exact FP32 GELU, SiLU), prefer cuBLASLt GEMM+Bias[+Res] followed by zero-modulo 128-bit
+		// FusedActivation over legacy cublasGemmEx + fused_bias_act.
+		if (biasBuf != nil || gemmResBuf != nil) && p.Options.Activation.Type != compute.ActivationNone {
+			handledBias, err := e.tryExecCuBLASLtGemmEpilogueInContext(
+				xBuf, wBuf, out, biasBuf, gemmResBuf,
+				M, N, K,
+				false, rhsTrans,
+				accDT, compute.ActivationNone,
+				stream,
+			)
+			if err != nil {
+				return err
+			}
+			if handledBias {
+				return e.execFusedActivationCfgInContext(p.Options.Activation, out, out, stream)
+			}
 		}
 	}
 
@@ -1464,12 +1543,21 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, out
 		return err
 	}
 
-	if !p.HasBias && p.Options.Activation.Type == compute.ActivationNone {
+	if pendingColScale != nil {
+		if biasBuf != nil {
+			if err := e.launchConvBiasActInContext(out, biasBuf, nil, M, N, compute.ActivationNone, 0.3, stream); err != nil {
+				return err
+			}
+		}
+		return e.launchScaleResInContext(out, pendingColScale, resBuf, M, N, stream)
+	}
+
+	if biasBuf == nil && resBuf == nil && p.Options.Activation.Type == compute.ActivationNone {
 		return nil
 	}
 
 	customSoftplus := p.Options.Activation.Type == compute.ActivationSoftplus && p.Options.Activation.EffectiveBeta() != 1.0
-	if !p.HasBias && customSoftplus {
+	if biasBuf == nil && resBuf == nil && customSoftplus {
 		return e.execFusedSoftplusInContext(out, out, p.Options.Activation.EffectiveBeta(), stream)
 	}
 	epilogueAct := p.Options.Activation.Type
@@ -1477,44 +1565,7 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, out
 		epilogueAct = compute.ActivationNone
 	}
 
-	outPtr, err := out.devicePtrLocked()
-	if err != nil {
-		return err
-	}
-	var biasPtr driver.DevicePtr
-	var hasBias uint32
-	if biasBuf != nil {
-		biasPtr, err = biasBuf.devicePtrLocked()
-		if err != nil {
-			return err
-		}
-		hasBias = 1
-	}
-	suffix, ok := ptx.DTypeSuffix(out.shape.DType)
-	if !ok {
-		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedDense dtype %s", BackendName, out.shape.DType)
-	}
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_bias_act_"+suffix)
-	if err != nil {
-		return err
-	}
-	ka := arena.GetKernelArgs()
-	defer arena.PutKernelArgs(ka)
-	ka.PushUint64(uint64(outPtr))
-	ka.PushUint64(uint64(biasPtr))
-	ka.PushUint64(uint64(M))
-	ka.PushUint64(uint64(N))
-	ka.PushUint32(hasBias)
-	ka.PushUint32(uint32(epilogueAct))
-	if out.shape.DType == dtypes.Float64 {
-		ka.PushFloat64(0.3)
-	} else {
-		ka.PushFloat32(0.3)
-	}
-	grid := ptx.Grid1D(uint64(M)*uint64(N), ptx.DefaultBlockSize)
-	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
-	runtime.KeepAlive(ka)
-	if err != nil {
+	if err := e.launchConvBiasActInContext(out, biasBuf, resBuf, M, N, epilogueAct, 0.3, stream); err != nil {
 		return err
 	}
 	if customSoftplus {

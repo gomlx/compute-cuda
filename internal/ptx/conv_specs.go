@@ -5,6 +5,20 @@ package ptx
 // MaxSpatialRank is the maximum spatial dimensionality supported by ConvGeneral kernels.
 const MaxSpatialRank = 6
 
+// ConvEpilogueSpec flags matching CONV_EP_* in kernels/gomlx/conv_epilogue.cuh.
+const (
+	ConvEpilogueBias  uint32 = 1
+	ConvEpilogueRes   uint32 = 2
+	ConvEpilogueClamp uint32 = 4
+)
+
+// ConvEpilogueSpec matches struct ConvEpilogueSpec in kernels/gomlx/conv_epilogue.cuh (16 bytes, 8-byte aligned).
+type ConvEpilogueSpec struct {
+	ActParam float64
+	Flags    uint32
+	Act      uint32
+}
+
 // Conv1DDepthwiseSpec matches struct Conv1DDepthwiseSpec in kernels/gomlx/conv_pool_bn.cu (56 bytes, 8-byte aligned).
 type Conv1DDepthwiseSpec struct {
 	KSpStride   uint64
@@ -19,6 +33,29 @@ type Conv1DDepthwiseSpec struct {
 	InDil       uint32
 	KDil        uint32
 	_           uint32
+}
+
+// Conv2DDepthwiseSpec matches struct Conv2DDepthwiseSpec in kernels/gomlx/conv_pool_bn.cu (88 bytes, 8-byte aligned).
+type Conv2DDepthwiseSpec struct {
+	KSpHStride  uint64
+	KSpWStride  uint64
+	KChanStride uint64
+	Batch       uint32
+	InH         uint32
+	InW         uint32
+	OutH        uint32
+	OutW        uint32
+	CIn         uint32
+	COut        uint32
+	Mult        uint32
+	KH          uint32
+	KW          uint32
+	StrideH     uint32
+	StrideW     uint32
+	PadH        int32
+	PadW        int32
+	KDilH       uint32
+	KDilW       uint32
 }
 
 // Im2Col2DNHWCSpec matches struct Im2Col2DNHWCSpec in kernels/gomlx/conv_pool_bn.cu (64 bytes, 4-byte aligned).
@@ -54,6 +91,22 @@ type Col2Im1DNLCSpec struct {
 	HasRes   uint32
 	Act      uint32
 	ActParam float64
+}
+
+// Col2Im2DNCHWSpec matches struct Col2Im2DNCHWSpec in kernels/gomlx/conv_pool_bn.cu (48 bytes, 4-byte aligned).
+type Col2Im2DNCHWSpec struct {
+	Batch  uint32
+	InH    uint32
+	InW    uint32
+	OutH   uint32
+	OutW   uint32
+	COut   uint32
+	KH     uint32
+	KW     uint32
+	InDilH uint32
+	InDilW uint32
+	PadH   int32
+	PadW   int32
 }
 
 // Conv1DImplicitGemmSpec matches struct Conv1DImplicitGemmSpec in kernels/gomlx/conv1d_tc.cu (56 bytes, 4-byte aligned).
@@ -138,6 +191,46 @@ type ReduceWindowSpec struct {
 	WinSize       uint64
 	Rank          uint32
 	Op            uint32
+}
+
+// ReduceWindow2DNCHWSpec matches struct ReduceWindow2DNCHWSpec in kernels/gomlx/conv_pool_bn.cu (64 bytes).
+type ReduceWindow2DNCHWSpec struct {
+	BatchC    uint32
+	InH       uint32
+	InW       uint32
+	OutH      uint32
+	OutW      uint32
+	WinH      uint32
+	WinW      uint32
+	StrideH   uint32
+	StrideW   uint32
+	PadH      int32
+	PadW      int32
+	WinDilH   uint32
+	WinDilW   uint32
+	Op        uint32
+	PostScale float64
+}
+
+// ReduceWindow2DNHWCSpec matches struct ReduceWindow2DNHWCSpec in kernels/gomlx/conv_pool_bn.cu (72 bytes).
+type ReduceWindow2DNHWCSpec struct {
+	Batch     uint32
+	Channels  uint32
+	InH       uint32
+	InW       uint32
+	OutH      uint32
+	OutW      uint32
+	WinH      uint32
+	WinW      uint32
+	StrideH   uint32
+	StrideW   uint32
+	PadH      int32
+	PadW      int32
+	WinDilH   uint32
+	WinDilW   uint32
+	Op        uint32
+	Pad0      uint32
+	PostScale float64
 }
 
 // SelectAndScatterSpec matches struct SelectAndScatterSpec in kernels/gomlx/conv_pool_bn.cu.

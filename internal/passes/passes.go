@@ -43,7 +43,27 @@ const (
 
 	// MaxHoistTotalBytes is the maximum total hoisted VRAM per compiled executable.
 	MaxHoistTotalBytes = 32 << 20 // 32 MiB
+
+	// MaxHoistWeightSingleTensorBytes is the per-tensor limit for compact weight preprocessing
+	// (e.g. OIHW->OHWI filter transposes and 4-bit/8-bit packed-weight nibble swaps).
+	MaxHoistWeightSingleTensorBytes = 16 << 20 // 16 MiB
 )
+
+// IsCompactWeightPreprocOp reports whether an op on Uint8/Int8 tensors represents compact
+// packed-weight preprocessing (e.g. MatMulBnb4 nibble swap) eligible for compile-time hoisting
+// up to MaxHoistWeightSingleTensorBytes.
+func IsCompactWeightPreprocOp(opType compute.OpType, dt dtypes.DType) bool {
+	if dt != dtypes.Uint8 && dt != dtypes.Int8 {
+		return false
+	}
+	switch opType {
+	case compute.OpTypeBitwiseOr, compute.OpTypeBitwiseAnd,
+		compute.OpTypeShiftRightLogical, compute.OpTypeShiftLeft:
+		return true
+	default:
+		return false
+	}
+}
 
 // LayerNormResidualMode selects whether FusedLayerNorm folds a pre-norm, post-norm, or gated op.
 const (
@@ -78,6 +98,17 @@ type TransposePermInfo interface {
 	GetPermutation() []int
 }
 
+// TransposeEpilogueMutator is implemented by cudabackend's transposeParams so
+// FuseTransposeEpilogue can attach an optional pre-transpose column scale (Mul)
+// and/or post-transpose residual (Add) directly to a batched 2D Transpose node.
+type TransposeEpilogueMutator interface {
+	TransposePermInfo
+	HasTransposeScale() bool
+	HasTransposeResidual() bool
+	WithTransposeScale(inputIdx int) any
+	WithTransposeResidual(inputIdx int) any
+}
+
 // RoPEParamsInfo is implemented by cudabackend's fusedRoPEParams.
 type RoPEParamsInfo interface {
 	RoPEParams() (seqAxis, dimStart int, interleaved, inverse bool)
@@ -88,6 +119,43 @@ type RoPEParamsInfo interface {
 // importing root-package types.
 type QuantizedDenseGGMLInfo interface {
 	GGMLSiblingMergeInfo() (ggmlType compute.GGMLQuantType, layout compute.DenseLayout, quantizedMatmul bool, ok bool)
+}
+
+// QuantizedDenseBiasActMutator is implemented by cudabackend's fusedQuantizedDenseParams
+// so FuseDenseBiasAct can fuse trailing bias Add, channel-scale Mul, residual Add, and
+// FusedActivation ops directly into FusedQuantizedDense without importing root-package types.
+type QuantizedDenseBiasActMutator interface {
+	CanFuseQuantizedDenseBias() bool
+	WithFusedQuantizedDenseBias(biasIdx int) any
+	CanFuseQuantizedDenseColScale() bool
+	WithFusedQuantizedDenseColScale(colScaleIdx int) any
+	CanFuseQuantizedDenseResidual() bool
+	WithFusedQuantizedDenseResidual(residualIdx int) any
+	CanFuseQuantizedDenseActivation() bool
+	WithFusedQuantizedDenseActivation(cfg compute.ActivationConfig) any
+}
+
+// DotGeneralDenseInfo is implemented by cudabackend's dotGeneralParams so FuseDenseBiasAct
+// can upgrade trailing-contracting MatMul DotGeneral + Bias/Scale/Residual/Activation chains
+// into OpTypeFusedDense (enabling cuBLASLt Tensor Core epilogues).
+type DotGeneralDenseInfo interface {
+	DenseEquivalentLayout(lhsRank, rhsRank int, lhsDT, rhsDT, outDT dtypes.DType) (compute.DenseLayout, bool)
+}
+
+// Gather2DMutator is implemented by cudabackend's gatherParams so FuseGather2D can fuse
+// consecutive single-axis Gather ops on adjacent axes (e.g. ONNX Resize nearest H+W gathers)
+// into a single 2D gather kernel without importing root-package types.
+type Gather2DMutator interface {
+	SingleAxisGatherAxis(opShape, idxShape, outShape shapes.Shape) (axis int, ok bool)
+	WithFusedGather2D(axis1, axis2 int) any
+}
+
+// ReduceWindowPostScaleMutator is implemented by cudabackend's reduceWindowParams so
+// FuseReducePostScale can fold trailing scalar Mul/Div (e.g. Global AveragePool 1/(H*W))
+// into 2D NHWC/NCHW ReduceWindow(Sum) kernels.
+type ReduceWindowPostScaleMutator interface {
+	CanFuseReduceWindowPostScale(inShape, outShape shapes.Shape) bool
+	WithReduceWindowPostScale(scale float64) any
 }
 
 // QuantizedDenseLinear4BitInfo is implemented by cudabackend's fusedQuantizedDenseParams so
@@ -111,9 +179,11 @@ type SliceParams struct {
 	Strides []int
 }
 
-// ReduceParams holds immutable parameters for OpTypeReduce*.
+// ReduceParams holds immutable parameters (and optional pass-fused post-scale) for OpTypeReduce*.
 type ReduceParams struct {
-	Axes []int
+	Axes         []int
+	HasPostScale bool
+	PostScale    float64
 }
 
 // ConvGeneralParams holds immutable parameters (and pass-fused epilogue flags) for OpTypeConvGeneral.
@@ -129,6 +199,7 @@ type ConvGeneralParams struct {
 	HasResidual       bool
 	Activation        compute.ActivationType
 	ActivationParam   float64
+	HasClamp          bool
 }
 
 // FusedActivationParams holds immutable parameters for OpTypeFusedActivation.
@@ -143,10 +214,13 @@ type FusedActivationVJPParams struct {
 	HasX bool
 }
 
-// FusedDenseParams holds immutable parameters for OpTypeFusedDense.
+// FusedDenseParams holds immutable parameters (and pass-fused epilogue flags) for OpTypeFusedDense.
+// Input order is [x, w, (bias if HasBias), (colScale if HasColScale), (residual if HasResidual)].
 type FusedDenseParams struct {
-	Options compute.DenseConfig
-	HasBias bool
+	Options     compute.DenseConfig
+	HasBias     bool
+	HasColScale bool
+	HasResidual bool
 }
 
 // FusedLayerNormParams holds immutable parameters (and pass-fused residual/norm modes) for OpTypeFusedLayerNorm.
@@ -561,7 +635,11 @@ func ComputeConstExprMask(g *Graph, state *State) []bool {
 				continue
 			}
 		}
-		if node.Shape.ByteSize() > MaxHoistSingleTensorBytes {
+		maxSingle := int64(MaxHoistSingleTensorBytes)
+		if IsCompactWeightPreprocOp(node.OpType, node.Shape.DType) {
+			maxSingle = MaxHoistWeightSingleTensorBytes
+		}
+		if node.Shape.ByteSize() > maxSingle {
 			continue
 		}
 		allConst := true

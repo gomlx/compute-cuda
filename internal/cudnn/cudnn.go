@@ -123,13 +123,15 @@ const (
 	Conv2DBwdFilter
 )
 
-// Conv2DPlanKey uniquely identifies a cached cuDNN 2D NHWC convolution plan.
+// Conv2DPlanKey uniquely identifies a cached cuDNN 2D NHWC or NCHW convolution plan.
 type Conv2DPlanKey struct {
 	Kind        Conv2DKind
+	IsNCHW      bool
 	DataType    DataType
 	ComputeType DataType
 	MathType    MathType
 	ActMode     ActivationMode
+	Groups      int32
 	B           int32
 	InH, InW    int32
 	CIn         int32
@@ -174,6 +176,7 @@ type API struct {
 	cudnnDestroyConvolutionDescriptor             func(desc ConvDesc) Status
 	cudnnSetConvolution2dDescriptor               func(desc ConvDesc, padH, padW, u, v, dilH, dilW int32, mode ConvMode, computeType DataType) Status
 	cudnnSetConvolutionMathType                   func(desc ConvDesc, mathType MathType) Status
+	cudnnSetConvolutionGroupCount                 func(desc ConvDesc, groupCount int32) Status
 	cudnnCreateActivationDescriptor               func(desc *ActivationDesc) Status
 	cudnnDestroyActivationDescriptor              func(desc ActivationDesc) Status
 	cudnnSetActivationDescriptor                  func(desc ActivationDesc, mode ActivationMode, nanOpt NanPropagation, coef float64) Status
@@ -266,6 +269,7 @@ func loadInternal() (*API, error) {
 		{&api.cudnnDestroyConvolutionDescriptor, "cudnnDestroyConvolutionDescriptor"},
 		{&api.cudnnSetConvolution2dDescriptor, "cudnnSetConvolution2dDescriptor"},
 		{&api.cudnnSetConvolutionMathType, "cudnnSetConvolutionMathType"},
+		{&api.cudnnSetConvolutionGroupCount, "cudnnSetConvolutionGroupCount"},
 		{&api.cudnnCreateActivationDescriptor, "cudnnCreateActivationDescriptor"},
 		{&api.cudnnDestroyActivationDescriptor, "cudnnDestroyActivationDescriptor"},
 		{&api.cudnnSetActivationDescriptor, "cudnnSetActivationDescriptor"},
@@ -338,11 +342,24 @@ func (a *API) CreateConv2DPlan(h Handle, key Conv2DPlanKey, maxWorkspaceBytes ui
 		a.DestroyConv2DPlan(p)
 	}
 
+	format := TensorNHWC
+	if key.IsNCHW {
+		format = TensorNCHW
+	}
+	groups := key.Groups
+	if groups < 1 {
+		groups = 1
+	}
+	if key.CIn%groups != 0 || key.COut%groups != 0 {
+		cleanup()
+		return nil, errors.Errorf("cuDNN invalid group count %d for CIn=%d COut=%d", groups, key.CIn, key.COut)
+	}
+
 	if st := a.cudnnCreateTensorDescriptor(&p.xDesc); st != StatusSuccess {
 		cleanup()
 		return nil, a.statusErr("cudnnCreateTensorDescriptor(x)", st)
 	}
-	if st := a.cudnnSetTensor4dDescriptor(p.xDesc, TensorNHWC, key.DataType, key.B, key.CIn, key.InH, key.InW); st != StatusSuccess {
+	if st := a.cudnnSetTensor4dDescriptor(p.xDesc, format, key.DataType, key.B, key.CIn, key.InH, key.InW); st != StatusSuccess {
 		cleanup()
 		return nil, a.statusErr("cudnnSetTensor4dDescriptor(x)", st)
 	}
@@ -351,7 +368,7 @@ func (a *API) CreateConv2DPlan(h Handle, key Conv2DPlanKey, maxWorkspaceBytes ui
 		cleanup()
 		return nil, a.statusErr("cudnnCreateFilterDescriptor(w)", st)
 	}
-	if st := a.cudnnSetFilter4dDescriptor(p.wDesc, key.DataType, TensorNHWC, key.COut, key.CIn, key.KH, key.KW); st != StatusSuccess {
+	if st := a.cudnnSetFilter4dDescriptor(p.wDesc, key.DataType, format, key.COut, key.CIn/groups, key.KH, key.KW); st != StatusSuccess {
 		cleanup()
 		return nil, a.statusErr("cudnnSetFilter4dDescriptor(w)", st)
 	}
@@ -360,7 +377,7 @@ func (a *API) CreateConv2DPlan(h Handle, key Conv2DPlanKey, maxWorkspaceBytes ui
 		cleanup()
 		return nil, a.statusErr("cudnnCreateTensorDescriptor(y)", st)
 	}
-	if st := a.cudnnSetTensor4dDescriptor(p.yDesc, TensorNHWC, key.DataType, key.B, key.COut, key.OutH, key.OutW); st != StatusSuccess {
+	if st := a.cudnnSetTensor4dDescriptor(p.yDesc, format, key.DataType, key.B, key.COut, key.OutH, key.OutW); st != StatusSuccess {
 		cleanup()
 		return nil, a.statusErr("cudnnSetTensor4dDescriptor(y)", st)
 	}
@@ -377,6 +394,12 @@ func (a *API) CreateConv2DPlan(h Handle, key Conv2DPlanKey, maxWorkspaceBytes ui
 		cleanup()
 		return nil, a.statusErr("cudnnSetConvolution2dDescriptor", st)
 	}
+	if groups > 1 {
+		if st := a.cudnnSetConvolutionGroupCount(p.convDesc, groups); st != StatusSuccess {
+			cleanup()
+			return nil, a.statusErr("cudnnSetConvolutionGroupCount", st)
+		}
+	}
 	if st := a.cudnnSetConvolutionMathType(p.convDesc, key.MathType); st != StatusSuccess {
 		cleanup()
 		return nil, a.statusErr("cudnnSetConvolutionMathType", st)
@@ -387,7 +410,7 @@ func (a *API) CreateConv2DPlan(h Handle, key Conv2DPlanKey, maxWorkspaceBytes ui
 			cleanup()
 			return nil, a.statusErr("cudnnCreateTensorDescriptor(bias)", st)
 		}
-		if st := a.cudnnSetTensor4dDescriptor(p.biasDesc, TensorNHWC, key.DataType, 1, key.COut, 1, 1); st != StatusSuccess {
+		if st := a.cudnnSetTensor4dDescriptor(p.biasDesc, format, key.DataType, 1, key.COut, 1, 1); st != StatusSuccess {
 			cleanup()
 			return nil, a.statusErr("cudnnSetTensor4dDescriptor(bias)", st)
 		}

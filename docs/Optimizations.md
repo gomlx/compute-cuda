@@ -1307,6 +1307,501 @@ Profiling Meta's VITS Text-to-Speech model (`facebook/mms-tts-eng`, `go-huggingf
 
 *(Verified with `TestConv1DNLCFastPaths`, `TestElemVMReg8FastPathAndDynamicGraphDeferral`, `ptx_test.go` struct ABI assertions, full `CGO_ENABLED=0 go test ./...` & `go test -race ./...`, and `go-huggingface/modeltests` `facebook-mms-tts-eng` + `baai-bge-small-en-v1.5`.)*
 
+---
+
+## Follow-Up 25: Image Classification Vision Suite (`NCHW` Convs, 2D Depthwise, Pooling, Fusions, Full `ReduceMin`/`ReduceMax` & Quantized Dense) (`2026-12-17`)
+
+**Workload & Benchmark Command (RTX 5090 `sm_120`, 170 SMs, CUDA 13.5, ONNX Runtime v1.32.0 CUDA, PJRT XLA CUDA v0.116):**
+```bash
+GOMLX_BACKEND=<cuda|onnx:cuda|xla:cuda> go run -tags=onnx \
+  github.com/gomlx/go-huggingface/benchmarks/image_classification \
+  -model=<model> -limit=512 -batch=16 -preload -dtype=<dtype>
+```
+
+**Baseline Diagnosis (`GOMLX_OP_PROFILE=4`):**
+SafeTensors NHWC/transformer models (`microsoft/resnet-50` `5,293 img/s`, `google/vit-base-patch16-224` `2,066 img/s`) already beat both `onnx:cuda` (`2,785` / `1,882`) and `xla:cuda` (`5,031` / `1,903`). All six ONNX `NCHW` vision models (`mobilenet_v2`, `mobilenetv3_small`, `mobilenetv4_conv_small`, `convnext-tiny`, `PP-OCRv6_small_det_onnx`, `tasmania-mewc-hgnetv2-b4`) hit six clear bottlenecks:
+1. **No 2D depthwise conv kernel:** `ConvGeneral` routed 2D depthwise ops (`ChannelGroupCount == C_in`) through generic 64-bit divmod `im2col_b4` + `gc=C` `N=1` batched GEMM + `strided_copy` transpose (`ConvNeXt-Tiny:f32` `7×7` depthwise averaged `795.8 µs/call`, 83.7% of total GPU time).
+2. **No 2D `NCHW` standard/`1×1`/grouped/transposed conv fast paths:** All `NCHW` convolutions fell back to `im2col_b4` + `strided_copy` output transpose (`MobileNetV2:f32` 85.2%, `HGNetV2-B4:f32` 88.9%).
+3. **Slow N-D `ReduceWindow`:** `PP-OCRv6_small_det_onnx` spent `35.9%` (`584.2 µs/call`) in generic N-D `reduce_window`.
+4. **Unfused `NCHW` conv bias / residual / activation / `Clamp` (ReLU6):** `Clamp` alone took `12.1%` of `MobileNetV2:f32`, `FusedActivation`+`Add` took `13.5%` of `MobileNetV3-Small` and `12.6%` of `MobileNetV4-Small`.
+5. **Single-block full-tensor `ReduceMin`/`ReduceMax`:** `DynamicQuantizeLinear` in `q8`/`int8`/`uint8` models ran 1-block reductions over millions of floats (`92.2%` of `MobileNetV2:q8` at `1,166 µs/call`, `49.2%` of `ConvNeXt-Tiny:q8` at `2,095 µs/call`).
+6. **Large-`M` `QuantLinear`/`QuantNF4` `FusedQuantizedDense`:** `ConvNeXt-Tiny` (`M = 50,176`) fell back to naive scalar `quant_dense_linear_nf4_float` / `quant_dense_linear_int_matmul` (`94.3%` of `q4f16` at `8,102 µs/call`, `89.4%` of `bnb4` at `5,172 µs/call`, `47.1%` of `q8` at `6,378 µs/call`).
+
+### Step 1: Direct 2D Depthwise Convolution Kernels (`NCHW` & `NHWC`, `F32`/`F64`/`F16`/`BF16`/`I32`)
+
+- Added `Conv2DDepthwiseSpec` (`88 B`, `internal/ptx/conv_specs.go`), `exec_conv_dw2d.go` (`tryExecConv2DDepthwiseInContext` wired ahead of `im2col` in `exec_conv.go` so `Int32` `ConvInteger` depthwise is accelerated too), and 3 zero-im2col / zero-transpose CUDA kernel families in `kernels/gomlx/conv_pool_bn.cu`:
+  - `conv2d_depthwise_nchw_smem_{f32,f64,f16,bf16,i32}`: `blockDim=(32, 8)` computing `32×16` output tiles (2 rows/thread) with cooperative dynamic shared-memory input halo + kernel cache (converting `F16`/`BF16` → `F32` once per pixel instead of `kH×kW` times, zero inner-loop bounds checks, unrolled `3×3`/`5×5`/`7×7` stride-1 paths) for `oW >= 20 && smemBytes <= 16 KiB`.
+  - `conv2d_depthwise_nchw_{f32,f64,f16,bf16,i32}`: 1-thread-per-output coalesced kernel for small L1-resident spatial maps (`7×7`, `14×14`, `18×18`) with 100% active warp lanes.
+  - `conv2d_depthwise_nhwc_vec4_f32` & `conv2d_depthwise_nhwc_{f32,f64,f16,bf16,i32}`: coalesced channel-inner NHWC kernels with arbitrary kernel layouts (`OIHW`/`HWIO`/`HWOI`) and depth multipliers (`mult >= 1`).
+- Verified with `TestConv2DDepthwiseFastPaths` (17 cases including CUDA Graph capture/replay, `CGO_ENABLED=0`, `-race`) and end-to-end ArgMax/logit parity (`16/16` matches on `ConvNeXt-Tiny:f32/f16` vs `onnx:cuda`/`go`, `MobileNetV2:f32/f16`, `MobileNetV3-Small:f16`, `HGNetV2-B4:f32`). *(Note: on `ConvNeXt-Tiny:f16`, both `cuda` and `go` match `f32` predictions (`16/16`, `max |diff| = 0.029`), whereas `onnx:cuda` and `xla:cuda` suffer FP16 variance overflow in decomposed LayerNorm.)*
+
+#### Step 1 Results (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | **After Step 1** | Gain | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `resnet-50` | `f32` | 5,293.0 | **5,298.8** | 1.00× | 2,784.9 | 5,031.2 | **1.90×** | **1.05×** |
+| `vit-base-patch16-224` | `f32` | 2,065.5 | **2,071.6** | 1.00× | 1,881.7 | 1,903.3 | **1.10×** | **1.09×** |
+| `mobilenet_v2_1.0_224` | `f32` | 2,557.4 | **5,406.0** | **2.11×** | 5,658.3 | 10,843.3 | 0.96× | 0.50× |
+| `mobilenet_v2_1.0_224` | `f16` | 2,801.6 | **5,750.7** | **2.05×** | 4,593.9 | 13,919.0 | **1.25×** | 0.41× |
+| `mobilenet_v2_1.0_224` | `q8` | 121.5 | **123.0** | 1.01× | 2,035.2 | error | 0.06× | — |
+| `mobilenet_v2_1.0_224` | `int8` | 121.5 | **123.1** | 1.01× | 2,166.1 | error | 0.06× | — |
+| `mobilenet_v2_1.0_224` | `uint8` | 121.5 | **123.1** | 1.01× | 2,033.0 | error | 0.06× | — |
+| `mobilenet_v2_1.0_224` | `q4` | 2,560.3 | **5,409.2** | **2.11×** | 5,718.4 | 10,529.9 | 0.95× | 0.51× |
+| `mobilenet_v2_1.0_224` | `bnb4` | 2,568.0 | **5,410.0** | **2.11×** | 5,727.3 | 10,923.7 | 0.94× | 0.50× |
+| `mobilenetv3_small_100.lamb_in1k` | `f32` | 6,262.4 | **11,188.4** | **1.79×** | 6,745.4 | 15,247.6 | **1.66×** | 0.73× |
+| `mobilenetv3_small_100.lamb_in1k` | `f16` | 6,856.6 | **11,367.1** | **1.66×** | 6,440.4 | 15,477.7 | **1.76×** | 0.73× |
+| `mobilenetv3_small_100.lamb_in1k` | `q8` | 506.7 | **516.4** | 1.02× | 2,507.4 | error | 0.21× | — |
+| `mobilenetv3_small_100.lamb_in1k` | `int8` | 506.9 | **516.8** | 1.02× | 2,528.8 | error | 0.20× | — |
+| `mobilenetv3_small_100.lamb_in1k` | `uint8` | 506.8 | **516.2** | 1.02× | 2,495.3 | error | 0.21× | — |
+| `mobilenetv3_small_100.lamb_in1k` | `q4` | 6,244.4 | **11,201.2** | **1.79×** | 6,717.3 | 14,788.9 | **1.67×** | 0.76× |
+| `mobilenetv3_small_100.lamb_in1k` | `bnb4` | 6,271.8 | **11,160.2** | **1.78×** | 6,739.5 | 15,105.0 | **1.66×** | 0.74× |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `f32` | 6,056.2 | **9,736.5** | **1.61×** | 8,704.8 | 15,405.2 | **1.12×** | 0.63× |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `f16` | 6,809.3 | **10,631.5** | **1.56×** | 8,277.8 | 16,542.5 | **1.28×** | 0.64× |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `q8` | 372.8 | **377.3** | 1.01× | 3,535.1 | error | 0.11× | — |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `int8` | 373.2 | **377.5** | 1.01× | 3,559.2 | error | 0.11× | — |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `uint8` | 374.1 | **377.4** | 1.01× | 3,431.8 | error | 0.11× | — |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `q4` | 6,069.6 | **9,754.2** | **1.61×** | 8,593.1 | 17,390.1 | **1.14×** | 0.56× |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `bnb4` | 6,051.8 | **9,761.8** | **1.61×** | 8,615.9 | 15,624.3 | **1.13×** | 0.62× |
+| `convnext-tiny-224` | `f32` | 761.9 | **3,550.6** | **4.66×** | 3,079.2 | 4,690.3 | **1.15×** | 0.76× |
+| `convnext-tiny-224` | `f16` | 894.0 | **4,419.3** | **4.94×** | 4,742.1 | 7,394.8 | 0.93× | 0.60× |
+| `convnext-tiny-224` | `q8` | 32.1 | **32.6** | 1.02× | 225.9 | error | 0.14× | — |
+| `convnext-tiny-224` | `int8` | 37.9 | **38.5** | 1.02× | 235.3 | error | 0.16× | — |
+| `convnext-tiny-224` | `uint8` | 32.1 | **32.6** | 1.02× | 223.0 | error | 0.15× | — |
+| `convnext-tiny-224` | `q4f16` | 51.5 | **54.1** | **1.05×** | 4,323.9 | 7,158.6 | 0.01× | 0.01× |
+| `convnext-tiny-224` | `q4` | 51.8 | **54.8** | **1.06×** | 2,737.8 | 4,603.1 | 0.02× | 0.01× |
+| `convnext-tiny-224` | `bnb4` | 83.1 | **90.8** | **1.09×** | 2,796.9 | 4,569.1 | 0.03× | 0.02× |
+| `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | **1,522.2** | **1.39×** | 5,153.4 | 9,117.9 | 0.30× | 0.17× |
+| `tasmania-mewc-hgnetv2-b4` | `f32` | 954.5 | **1,423.4** | **1.49×** | 2,107.9 | 4,112.6 | 0.68× | 0.35× |
+| `tasmania-mewc-hgnetv2-b4` | `f16` | 1,125.9 | **1,642.7** | **1.46×** | 2,567.5 | 6,243.9 | 0.64× | 0.26× |
+
+### Step 2: Fast 2D `NCHW` Standard, `1×1` Pointwise, Grouped & Transposed `ConvGeneral` (`exec_conv_nchw.go`, `exec_cudnn.go`, `internal/cudnn/cudnn.go`)
+
+- **Zero-copy `1×1` pointwise `NCHW` GEMM (`tryExecConv2DNCHWInContext`):**
+  - `outHW == 1` (e.g. Squeeze-and-Excite `[B, C_in, 1, 1] → [B, C_out, 1, 1]`): single `cuBLAS` GEMM `[B, C_in] @ [C_out, C_in]^T`.
+  - General `1×1` (`outHW > 1`): single `cublasGemmStridedBatchedEx` (`strideA = 0` broadcasting `kernel[C_out, C_in]` across all `B` batches directly into `out[B, C_out, outHW]` — zero im2col, zero scratch, zero transpose).
+- **Optional cuDNN `TensorNCHW` (`internal/cudnn/cudnn.go`, `exec_cudnn.go`):**
+  - Extended `Conv2DPlanKey` with `IsNCHW` and `Groups` (binding `cudnnSetConvolutionGroupCount`). Unlike `NHWC`, `NCHW` + `OIHW` matches cuDNN's native layout with **zero filter transpose** and **zero im2col**, unlocking Winograd / implicit-GEMM Tensor Core kernels across all symmetric-padded `Float32`/`Float16`/`BFloat16` standard & grouped convolutions.
+- **Transposed 2D `NCHW` (`col2im_2d_nchw_{f32,f64,f16,bf16}`) & Coalesced `im2col_2d_nchw_b{2,4,8}` (`kernels/gomlx/conv_pool_bn.cu`, `internal/ptx/conv_specs.go`):**
+  - For `InputDilation > 1` (`ConvTranspose`, e.g. `PP-OCRv6` `2×2` upsamplers): runs `[C_out*kH*kW, C_in] @ input` (`inDilH*inDilW`× fewer FLOPs & smaller scratch) + zero-atomic coalesced `col2im_2d_nchw_*`.
+  - For asymmetric padding, `Float64`, and `cuda:nocudnn`: coalesced `im2col_2d_nchw_b{2,4,8}` producing `[B, C_in*kH*kW, oH*oW]` + zero-transpose strided-batched GEMM.
+- Verified with `TestConv2DNCHWFastPaths` (24 cases across both `notf32` and `notf32,nocudnn`, `CGO_ENABLED=0`, `-race`, CUDA Graph capture/replay) and end-to-end ArgMax/logit parity (`16/16` matches on `MobileNetV2:f32/f16`, `MobileNetV3-Small:f32`, `MobileNetV4-Small:f32`, `PP-OCRv6:f32`, `HGNetV2-B4:f32`). *(Note: `cuda:nocudnn` also jumped strongly — `MobileNetV2:f32` `8,308 img/s`, `HGNetV2-B4:f32` `2,238 img/s`, `HGNetV2-B4:f16` `2,717 img/s`.)*
+
+#### Step 2 Results (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 1 `cuda` | **After Step 2** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `resnet-50` | `f32` | 5,293.0 | 5,298.8 | **5,303.8** | 1.00× | 1.00× | 2,784.9 | 5,031.2 | **1.90×** | **1.05×** |
+| `vit-base-patch16-224` | `f32` | 2,065.5 | 2,071.6 | **2,076.6** | 1.00× | 1.01× | 1,881.7 | 1,903.3 | **1.10×** | **1.09×** |
+| `mobilenet_v2_1.0_224` | `f32` | 2,557.4 | 5,406.0 | **8,282.0** | 1.53× | **3.24×** | 5,658.3 | 10,843.3 | **1.46×** | 0.76× |
+| `mobilenet_v2_1.0_224` | `f16` | 2,801.6 | 5,750.7 | **8,930.2** | 1.55× | **3.19×** | 4,593.9 | 13,919.0 | **1.94×** | 0.64× |
+| `mobilenet_v2_1.0_224` | `q4` | 2,560.3 | 5,409.2 | **8,338.3** | 1.54× | **3.26×** | 5,718.4 | 10,529.9 | **1.46×** | 0.79× |
+| `mobilenet_v2_1.0_224` | `bnb4` | 2,568.0 | 5,410.0 | **8,328.8** | 1.54× | **3.24×** | 5,727.3 | 10,923.7 | **1.45×** | 0.76× |
+| `mobilenetv3_small_100.lamb_in1k` | `f32` | 6,262.4 | 11,188.4 | **14,275.7** | 1.28× | **2.28×** | 6,745.4 | 15,247.6 | **2.12×** | 0.94× |
+| `mobilenetv3_small_100.lamb_in1k` | `f16` | 6,856.6 | 11,367.1 | **14,818.3** | 1.30× | **2.16×** | 6,440.4 | 15,477.7 | **2.30×** | 0.96× |
+| `mobilenetv3_small_100.lamb_in1k` | `q4` | 6,244.4 | 11,201.2 | **14,281.3** | 1.27× | **2.29×** | 6,717.3 | 14,788.9 | **2.13×** | 0.97× |
+| `mobilenetv3_small_100.lamb_in1k` | `bnb4` | 6,271.8 | 11,160.2 | **14,126.9** | 1.27× | **2.25×** | 6,739.5 | 15,105.0 | **2.10×** | 0.94× |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `f32` | 6,056.2 | 9,736.5 | **13,802.0** | 1.42× | **2.28×** | 8,704.8 | 15,405.2 | **1.59×** | 0.90× |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `f16` | 6,809.3 | 10,631.5 | **15,345.0** | 1.44× | **2.25×** | 8,277.8 | 16,542.5 | **1.85×** | 0.93× |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `q4` | 6,069.6 | 9,754.2 | **13,826.9** | 1.42× | **2.28×** | 8,593.1 | 17,390.1 | **1.61×** | 0.80× |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `bnb4` | 6,051.8 | 9,761.8 | **13,764.4** | 1.41× | **2.27×** | 8,615.9 | 15,624.3 | **1.60×** | 0.88× |
+| `convnext-tiny-224` | `f32` | 761.9 | 3,550.6 | **3,541.0** | 1.00× | **4.65×** | 3,079.2 | 4,690.3 | **1.15×** | 0.75× |
+| `convnext-tiny-224` | `f16` | 894.0 | 4,419.3 | **4,567.2** | 1.03× | **5.11×** | 4,742.1 | 7,394.8 | 0.96× | 0.62× |
+| `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | 1,522.2 | **2,097.6** | 1.38× | **1.92×** | 5,153.4 | 9,117.9 | 0.41× | 0.23× |
+| `tasmania-mewc-hgnetv2-b4` | `f32` | 954.5 | 1,423.4 | **2,848.2** | 2.00× | **2.98×** | 2,107.9 | 4,112.6 | **1.35×** | 0.69× |
+| `tasmania-mewc-hgnetv2-b4` | `f16` | 1,125.9 | 1,642.7 | **3,723.7** | 2.27× | **3.31×** | 2,567.5 | 6,243.9 | **1.45×** | 0.60× |
+
+### Step 3: Fast 2D `NCHW` Spatial & Warp-Collaborative Global `ReduceWindow` (`kernels/gomlx/conv_pool_bn.cu`, `exec_conv.go`)
+
+- Added `ReduceWindow2DNCHWSpec` (`56 B`, `internal/ptx/conv_specs.go`) and two zero-div/mod 2D `NCHW` pooling kernel families supporting `Sum`, `Product`, `Max`, and `Min` with exact IEEE NaN propagation across `Float32`, `Float64`, `Float16`, and `BFloat16`:
+  - `reduce_window_2d_nchw_{f32,f64,f16,bf16}`: pre-clamped `[ih_lo, ih_hi) × [iw_lo, iw_hi)` window bounds with zero inner-loop branches and hoisted op dispatch, coalesced along `oW`.
+  - `reduce_window_2d_nchw_global_{f32,f64,f16,bf16}`: warp-collaborative (1 warp = 32 lanes per output, 4 warps/CTA, contiguous-row linear sweep + `__shfl_down_sync`) for global and large-window pooling (`winH*winW >= 32 && outH*outW <= 16`).
+- Verified with `TestReduceWindow2DNCHWFastPaths` (11 cases including NaN propagation, asymmetric padding, dilation, global pooling, and CUDA Graph capture/replay under `CGO_ENABLED=0` and `-race`) and `16/16` ArgMax parity on `PP-OCRv6` and `HGNetV2-B4`.
+
+#### Step 3 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 2 `cuda` | **After Step 3** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | 2,097.6 | **6,561.1** | **3.13×** | **6.00×** | 5,153.4 | 9,117.9 | **1.27×** | 0.72× |
+| `tasmania-mewc-hgnetv2-b4` | `f32` | 954.5 | 2,848.2 | **2,960.1** | 1.04× | **3.10×** | 2,107.9 | 4,112.6 | **1.40×** | 0.72× |
+| `tasmania-mewc-hgnetv2-b4` | `f16` | 1,125.9 | 3,723.7 | **3,918.8** | 1.05× | **3.48×** | 2,567.5 | 6,243.9 | **1.53×** | 0.63× |
+| `mobilenet_v2_1.0_224` | `f32` / `f16` | 2,557 / 2,802 | 8,282 / 8,930 | **8,465 / 9,219** | 1.02–1.03× | **3.31× / 3.29×** | 5,658 / 4,594 | 10,843 / 13,919 | **1.50× / 2.01×** | 0.78× / 0.66× |
+| `mobilenetv3_small_100` | `f32` / `f16` | 6,262 / 6,857 | 14,276 / 14,818 | **14,350 / 15,309** | 1.01–1.03× | **2.29× / 2.23×** | 6,745 / 6,440 | 15,248 / 15,478 | **2.13× / 2.38×** | 0.94× / 0.99× |
+| `mobilenetv4_conv_small` | `f32` / `f16` | 6,056 / 6,809 | 13,802 / 15,345 | **14,101 / 15,808** | 1.02–1.03× | **2.33× / 2.32×** | 8,705 / 8,278 | 15,405 / 16,543 | **1.62× / 1.91×** | 0.92× / 0.96× |
+
+### Step 4: Two-Stage Multi-Block 128-Bit Vectorized Full-Tensor `ReduceMax` / `ReduceMin` / `ReduceSum` / `ReduceProduct` (`kernels/gomlx/reduce.cu`, `exec_reduce.go`)
+
+- Previously, full-tensor reductions (`outSize == 1`) other than `Float32` `ReduceSum` launched only **1 single 256-thread block** on 170 SMs — making `DynamicQuantizeLinear`'s `ReduceMin`/`ReduceMax` over millions of floats take `92.2%` of `MobileNetV2:q8` (`1,166 µs/call`) and `49.2%` of `ConvNeXt-Tiny:q8` (`2,095 µs/call`).
+- Added deterministic 2-stage multi-block 128-bit vectorized kernels (`reduce_all_stage1_{f32,f64,f16,bf16}` + `reduce_all_stage2_{f32,f64,f16,bf16}`) for `outSize == 1 && inSize >= 2048` across all 4 float dtypes and all 4 arithmetic reduction ops (`Sum`, `Product`, `Max`, `Min`), using `float4`/`double2`/`uint4` loads, hoisted op dispatch, warp-shuffle block reductions, a `<= 2 KiB` stream-pooled/arena partial buffer, and exact IEEE NaN propagation.
+- Verified with `TestReduceAllMultiBlockFastPaths` (13 cases including odd tails, NaN propagation, and CUDA Graph capture/replay under `CGO_ENABLED=0` and `-race`).
+
+#### Step 4 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 3 `cuda` | **After Step 4** | Step | Cumul. | `onnx:cuda` | vs `onnx:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `mobilenet_v2_1.0_224` | `q8` / `int8` / `uint8` | 121.5 | 123.0 | **2,259 / 2,260 / 2,250** | **18.4×** | **18.6×** | 2,035 / 2,166 / 2,033 | **1.11× / 1.04× / 1.11×** |
+| `mobilenetv3_small_100` | `q8` / `int8` / `uint8` | 506.8 | 517.0 | **4,678 / 4,718 / 4,693** | **9.1×** | **9.3×** | 2,507 / 2,529 / 2,495 | **1.87× / 1.87× / 1.88×** |
+| `mobilenetv4_conv_small` | `q8` / `int8` / `uint8` | 373.4 | 377.7 | **3,394 / 3,410 / 3,397** | **9.0×** | **9.1×** | 3,535 / 3,559 / 3,432 | 0.96× / 0.96× / 0.99× |
+| `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32.1 / 37.9 / 32.1 | 32.6 / 38.5 / 32.6 | **62.4 / 91.5 / 62.3** | **1.91–2.38×** | **1.94–2.41×** | 225.9 / 235.3 / 223.0 | 0.28× / 0.39× / 0.28× |
+
+### Step 5: Large-`M` Dequant + `cuBLASLt` Tensor Core GEMM for `QuantLinear` & `QuantNF4` (`kernels/gomlx/quant.cu`, `exec_quant_dequant_gemm.go`, `exec_quant.go`, `graph_arena.go`)
+
+- Previously, `FusedQuantizedDense` with `QuantLinear` (when `QuantizedMatmul=false`, e.g., ONNX `MatMulNBits` `q4`/`q4f16`, or pre-quantized 8-bit `X` `q8`/`int8`/`uint8`) and `QuantNF4` (`bnb4`) fell through to warp-per-output scalar kernels (`quant_dense_linear_nf4_float` / `quant_dense_linear_prequant`) that re-read and dequantized `W` `M` separate times (`M` up to `50,176` in `ConvNeXt-Tiny`), taking `92–94%` of total runtime (`~54–91 img/s`).
+- Added two general coalesced dequantization kernels in `kernels/gomlx/quant.cu`:
+  - `quant_dequant_linear_nf4_to_float`: dequantizes `QuantLinear` (`Int8`/`Uint8`/`Int4`/`Uint4`/`Int2`/`Uint2`, packed or unpacked, with arbitrary block scale/zero-point) and `QuantNF4` weights into `Float32`/`Float16`/`BFloat16`, preserving `WeightLayout` (`[K, N]` or `[N, K]`) with zero transpose.
+  - `quant_dequant_x_to_float`: dequantizes pre-quantized `Int8`/`Uint8` activations `x[M, K]` (per-tensor, per-row, per-col-block, or per-row-col-block scales & zero-points) into `Float32`/`Float16`/`BFloat16`.
+- Added `execLinearNF4DequantGemmInContext` (`exec_quant_dequant_gemm.go`) for `M >= 8` (float output, non-`Int32` bias, non-`SwiGLU`), dispatching to `cuBLASLt` Tensor Core GEMM with fused bias/ReLU/GELU epilogue (falling back to `cuBLAS` GEMM + `fused_bias_act`), and updated `graph_arena.go` scratch estimates for CUDA Graph capture.
+- Verified with `TestLinearNF4LargeMDequantGemm` & `TestPreQuantizedXLargeMDequantGemm` (covering `Uint4`/`Int4` packed, `Int8`/`Uint8`, `NF4`, `F32`/`F16`/`BF16`, both weight layouts, pre-quantized `X`, activations, and CUDA Graph capture/replay under `CGO_ENABLED=0` and `-race`) and `16/16` ArgMax parity on `ConvNeXt-Tiny` (`q4`/`bnb4` vs `xla:cuda` max diff `0.002–0.003`, `q4f16` vs `go` max diff `0.057`, `q8`/`int8`/`uint8` vs `onnx:cuda` `16/16`).
+
+#### Step 5 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 4 `cuda` | **After Step 5** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `convnext-tiny-224` | `q4f16` | 51.5 | 54.1 | **3,800.0** | **70.24×** | **73.79×** | 4,323.9 | 7,158.6 | 0.88× | 0.53× |
+| `convnext-tiny-224` | `q4` | 51.8 | 54.7 | **3,098.3** | **56.64×** | **59.81×** | 2,737.8 | 4,603.1 | **1.13×** | 0.67× |
+| `convnext-tiny-224` | `bnb4` | 83.1 | 90.4 | **3,078.6** | **34.06×** | **37.05×** | 2,796.9 | 4,569.1 | **1.10×** | 0.67× |
+| `convnext-tiny-224` | `q8` | 32.1 | 62.4 | **1,341.3** | **21.50×** | **41.79×** | 225.9 | error | **5.94×** | — |
+| `convnext-tiny-224` | `int8` | 37.9 | 91.5 | **1,345.9** | **14.71×** | **35.51×** | 235.3 | error | **5.72×** | — |
+| `convnext-tiny-224` | `uint8` | 32.1 | 62.3 | **1,340.0** | **21.51×** | **41.74×** | 223.0 | error | **6.01×** | — |
+| `mobilenetv3_small_100` | `q8` / `int8` / `uint8` | 506.8 | 4,678–4,718 | **4,777–4,782** | 1.01–1.02× | **9.43×** | 2,495–2,529 | error | **1.89–1.91×** | — |
+| `mobilenetv4_conv_small` | `q8` / `int8` / `uint8` | 373.4 | 3,394–3,410 | **3,428–3,449** | 1.01× | **9.21×** | 3,432–3,559 | error | 0.97–1.00× | — |
+
+### Step 6: 2D `NCHW` & `NHWC` `FuseConvBiasAct` + `Clamp` (ReLU6) & Direct In-Kernel Epilogue Fusion (`internal/passes/fuse_conv_bias_act.go`, `kernels/gomlx/{conv_epilogue.cuh,conv_pool_bn.cu,fused.cu}`, `exec_conv_epilogue.go`, `exec_conv_{dw2d,nchw}.go`, `exec_{conv,cudnn}.go`)
+
+- Extended `FuseConvBiasAct` (`internal/passes/fuse_conv_bias_act.go`) from channels-last `1D NLC` / `2D NHWC` (`gc == 1`) to **all 2D `NCHW` (`OIHW`) and `NHWC` (`HWIO`) float `ConvGeneral` ops** (standard, `1×1`, depthwise, grouped, and transposed), matching:
+  - Channel-broadcast bias `Add` along axis 1 (`[1, C, 1, 1]`, `[C, 1, 1]`, or `BroadcastInDim`),
+  - Equal-shaped residual `Add`,
+  - All 11 pointwise `FusedActivation` ops (`Relu`, `Sigmoid`, `HardSigmoid`, `LeakyRelu`, `Selu`, `Silu`, `HardSwish`, `Tanh`, `Gelu`, `GeluApproximate`, `Softplus` `beta=1`) plus decomposed `LeakyReLU`,
+  - `Clamp(scalarMin, conv, scalarMax)` (e.g., ReLU6 = `Clamp(0, x, 6)`) supporting **both compile-time `Constant` and runtime `Parameter` scalar bounds** (required for ONNX opset 11+ `Clip` initializers in `MobileNetV2`, which previously ran scalar strided-broadcast `clamp_bcast_f16` for `47.4%` of total GPU time!).
+- Added shared `ConvEpilogueSpec` (`16 B`, `internal/ptx/conv_specs.go` + `kernels/gomlx/conv_epilogue.cuh`):
+  - **Zero-extra-pass in-register epilogue** directly inside `conv2d_depthwise_nchw_smem_*` and `conv2d_depthwise_nchw_*` (eliminating separate bias/residual/activation/clamp launches and global memory traffic for every 2D depthwise conv).
+  - **128-bit vectorized `NCHW` epilogue kernels** (`fused_bias_act_nchw_vec4_f32`, `fused_bias_act_nchw_vec8_{f16,bf16}`, `fused_bias_act_nchw_vec4_{f16,bf16}`, plus general `fused_bias_act_nchw_{f32,f64,f16,bf16}` and channels-last `fused_bias_act_cl_ep_*`) using a zero-div/mod 3D grid `(gridX, C, B)` with uniform-register `bias[blockIdx.y]` and scalar `clamp_min[0]`/`clamp_max[0]` loads.
+- Verified with `TestConv2DNCHWAndClampEpilogueFusion` (15 cases covering depthwise smem/small, `1×1` vec8/vec4/scalar/`HW=1`, cuDNN, im2col, grouped, transposed, `NHWC`, `Constant` & `Parameter` clamp bounds, `F32`/`F64`/`F16`/`BF16`, IR fusion assertions, and CUDA Graph replay under `CGO_ENABLED=0` and `-race`) and end-to-end parity across all affected vision models.
+
+#### Step 6 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 5 `cuda` | **After Step 6** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `mobilenet_v2_1.0_224` | `f32` | 2,557.4 | 8,440.8 | **11,194.9** | **1.33×** | **4.38×** | 5,658.3 | 10,843.3 | **1.98×** | **1.03×** |
+| `mobilenet_v2_1.0_224` | `f16` | 2,801.6 | 9,184.0 | **13,055.4** | **1.42×** | **4.66×** | 4,593.9 | 13,919.0 | **2.84×** | 0.94× |
+| `mobilenet_v2_1.0_224` | `q4` / `bnb4` | 2,564 | 8,364–8,462 | **11,354–11,370** | **1.34–1.36×** | **4.43×** | 5,718–5,727 | 10,530–10,924 | **1.98–1.99×** | **1.04–1.08×** |
+| `mobilenetv3_small_100` | `f32` / `f16` | 6,262 / 6,857 | 14,702 / 15,138 | **16,547 / 17,636** | **1.13–1.16×** | **2.64× / 2.57×** | 6,745 / 6,440 | 15,248 / 15,478 | **2.45× / 2.74×** | **1.09× / 1.14×** |
+| `mobilenetv4_conv_small` | `f32` / `f16` | 6,056 / 6,809 | 14,108 / 15,776 | **15,587 / 17,877** | **1.10–1.13×** | **2.57× / 2.63×** | 8,705 / 8,278 | 15,405 / 16,543 | **1.79× / 2.16×** | **1.01× / 1.08×** |
+| `convnext-tiny-224` | `f32` / `f16` | 762 / 894 | 3,533 / 4,559 | **3,647 / 4,754** | 1.03–1.04× | **4.79× / 5.32×** | 3,079 / 4,742 | 4,690 / 7,395 | **1.18× / 1.00×** | 0.78× / 0.64× |
+| `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | 6,580.9 | **7,418.6** | **1.13×** | **6.78×** | 5,153.4 | 9,117.9 | **1.44×** | 0.81× |
+| `tasmania-mewc-hgnetv2-b4` | `f32` / `f16` | 955 / 1,126 | 2,980 / 3,936 | **3,285 / 4,568** | **1.10–1.16×** | **3.44× / 4.06×** | 2,108 / 2,568 | 4,113 / 6,244 | **1.56× / 1.78×** | 0.80× / 0.73× |
+
+### Step 7: Adaptive Large-Input CUDA Graph Staging (`exec_cudagraph.go`, `cudagraph_test.go`)
+
+- Previously, `maxGraphStageInputBytes` was capped at `4 MiB`, so changing image-batch inputs larger than `4 MiB` (e.g., `HGNetV2-B4` `[16, 3, 288, 288]` `Float32` = `15.9 MiB`, or `224×224` batch-16 `Float32` = `9.2 MiB` when device addresses vary across calls) could never be promoted to fixed arena staging slots and forced full `cuStreamBeginCapture` + `cuGraphExecUpdate_v2` (~`400–800 µs`) on every pointer change instead of a `~5–10 µs` D2D staging copy.
+- Raised `maxGraphStageInputBytes` from `4 MiB` to `64 MiB` with a per-graph `maxGraphTotalStagedBytes = 128 MiB` cap (`exec_cudagraph.go`). Stable model weights/biases still never promote (zero copies), and in-place donated outputs (KV caches, optimizer state) remain excluded.
+- Verified with `TestCUDAGraphLargeChangingInputPromotion` (12 MiB changing input + 12 MiB stable weight asserting promotion on call #2 and zero-update `GraphExec` reuse on call #3 under `CGO_ENABLED=0` and `-race`).
+- Result on RTX 5090: `HGNetV2-B4:f32` improved **`+5.9%`** (`3,285 → 3,478 img/s`, **`3.64×`** vs baseline, **`1.65×`** vs `onnx:cuda`, p95 batch latency dropped from `5.28 ms` to `4.62 ms` with `19 µs` spread), and `MobileNetV2:f32` (`11,414 img/s`, `1.05×` vs `xla:cuda`) & `MobileNetV4-Small:f32` (`15,803 img/s`, `1.03×` vs `xla:cuda`) gained `+1.4–2.0%`.
+
+### Step 8: Bank-Conflict-Free 32×32 Shared-Memory Tiled Batched 2D `Transpose` (`kernels/gomlx/shape.cu`, `exec_shape.go`, `exec_dot.go`, `transpose_tiled_test.go`)
+
+- Previously, `Transpose` (and `transposeTempInContext` used by `DotGeneral` / `ConvGeneral`) dispatched every non-trivial permutation to generic `strided_copy`, which performs uncoalesced global loads whenever the innermost axis changes (`NCHW ↔ NHWC`, `NCL ↔ NLC`, `NCDHW ↔ NDHWC`, 2D/batched matrix transposes) — taking `18.4%` (`0.60 ms/batch`, `16.7 µs/op`) of `ConvNeXt-Tiny:f16`.
+- Added `matchBatched2DTranspose` (`exec_shape.go`) collapsing arbitrary-rank permutations (ignoring size-1 axes) into `[batch, rows, cols] → [batch, cols, rows]`, fast `execCopyBytesInContext` for identity-ignoring-ones permutations, and bank-conflict-free 32×32 shared-memory tiled kernels (`transpose_tiled_b{1,2,4,8,16}` with `tile[32][33]`, `blockDim=(32,8,1)`, 100% coalesced loads & stores, zero integer div/mod) covering all 15 GoMLX dtypes.
+- Wired into both `execTransposeInContext` and `transposeTempInContext`.
+- Verified with `TestTransposeTiledAllByteWidthsAndLayouts` (35 cases across `Uint8`/`Uint16`/`Uint32`/`Uint64`/`Complex128`, odd sizes, `NCHW ↔ NHWC`, `BHSD`, unit axes, and CUDA Graph capture/replay under `CGO_ENABLED=0` and `-race`) and `16/16` ArgMax parity on `ConvNeXt-Tiny` (`f32` vs `xla:cuda` max diff `0.00255`, `f16` vs `go` max diff `0.0282`).
+
+#### Step 8 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 7 `cuda` | **After Step 8** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `convnext-tiny-224` | `f16` | 894.0 | 4,758.7 | **5,448.3** | **1.14×** | **6.09×** | 4,742.1 | 7,394.8 | **1.15×** | 0.74× |
+| `convnext-tiny-224` | `q4f16` | 51.5 | 3,935.6 | **4,389.1** | **1.12×** | **85.23×** | 4,323.9 | 7,158.6 | **1.02×** | 0.61× |
+| `convnext-tiny-224` | `f32` | 761.9 | 3,652.2 | **4,011.3** | **1.10×** | **5.26×** | 3,079.2 | 4,690.3 | **1.30×** | 0.86× |
+| `convnext-tiny-224` | `q4` | 51.8 | 3,178.8 | **3,445.1** | **1.08×** | **66.51×** | 2,737.8 | 4,603.1 | **1.26×** | 0.75× |
+| `convnext-tiny-224` | `bnb4` | 83.1 | 3,156.5 | **3,422.4** | **1.08×** | **41.18×** | 2,796.9 | 4,569.1 | **1.22×** | 0.75× |
+| `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32–38 | 1,342–1,347 | **1,388–1,392** | **1.03–1.04×** | **36.7–43.3×** | 223–235 | error | **5.92–6.23×** | — |
+| `resnet-50` | `f32` | 5,293.0 | 5,298.1 | **5,359.8** | 1.01× | 1.01× | 2,784.9 | 5,031.2 | **1.92×** | **1.07×** |
+
+### Step 9: `FuseDenseBiasAct` (`FusedDense` & `FusedQuantizedDense`) + 128-Bit `fused_bias_act_vec8_{f16,bf16}` (`internal/passes/fuse_dense_bias_act.go`, `kernels/gomlx/fused.cu`, `exec_{fused,quant_dequant_gemm,quant,conv}.go`, `ops_quant.go`, `dense_bias_act_test.go`)
+
+- Added priority-82 compile-time pass `FuseDenseBiasAct` (running after `FuseSiblingDense` at 85 so `Q+K+V`/`gate+up` sibling merges remain intact) fusing trailing channel-broadcast bias `Add` and pointwise `FusedActivation` ops directly into `FusedDense` and `FusedQuantizedDense` (via `QuantizedDenseBiasActMutator` in `internal/passes/passes.go`).
+- Added 128-bit vectorized `fused_bias_act[_res]_vec8_{f16,bf16}` kernels in `kernels/gomlx/fused.cu` and routed `FusedDense` / `FusedQuantizedDense` epilogues through `launchConvBiasActInContext`. When bias is present and an activation is not natively supported by `cuBLASLt` (e.g., exact `GELU`, `SiLU`), runs `cuBLASLt` GEMM+Bias followed by zero-modulo 128-bit `FusedActivation` rather than falling back to legacy `cublasGemmEx`.
+- Verified with `TestFuseDenseAndQuantizedDenseBiasAct` (9 cases across `F32`/`F16`/`BF16`/`F64`, `FusedDense`, `QuantLinear` 4-bit, `QuantNF4`, IR fusion assertions, and CUDA Graph replay under `CGO_ENABLED=0` and `-race`) and `16/16` ArgMax parity on `ConvNeXt-Tiny` (`q4` vs `xla:cuda` max diff `0.0031`, `q4f16` vs `go` max diff `0.0557`).
+
+#### Step 9 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 8 `cuda` | **After Step 9** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `convnext-tiny-224` | `q4f16` | 51.5 | 4,389.1 | **5,057.4** | **1.15×** | **98.20×** | 4,323.9 | 7,158.6 | **1.17×** | 0.71× |
+| `convnext-tiny-224` | `q4` | 51.8 | 3,445.1 | **3,816.2** | **1.11×** | **73.67×** | 2,737.8 | 4,603.1 | **1.39×** | 0.83× |
+| `convnext-tiny-224` | `bnb4` | 83.1 | 3,422.4 | **3,629.9** | **1.06×** | **43.68×** | 2,796.9 | 4,569.1 | **1.30×** | 0.79× |
+
+### Step 10: `FusedElemVM` Float-Scalar Cluster Fusion & `Round` Round-to-Nearest-Even Fix (`internal/passes/{elem_vm_ops,fuse_elem_vm}.go`, `exec_elem_vm.go`, `kernels/gomlx/{unary.cu,elem_vm_core.cuh}`, `elem_vm_dtypes_test.go`)
+
+- Previously, `elemVMNodeOp` rejected all scalar nodes (`node.Shape.IsScalar()`) to protect host-cached scalar `Int`/`Bool` propagation (`hasHostScalarInt` / `hasHostScalarBool`) and `hostOnly` dynamic-shape arithmetic. On `DynamicQuantizeLinear`-heavy 8-bit models (`q8`/`int8`/`uint8`), every layer runs an 8–10 op float-scalar chain (`Min`, `Max`, `Sub`, `Div`, `Equal`, `Where`, `Neg`, `Div`, `Round`, `Clamp`) computing `(scale, zero_point)` from `ReduceMin`/`ReduceMax` — generating ~420+ tiny scalar kernel launches per batch (`mobilenetv4_conv_small:q8`).
+- Allowed float-domain scalar nodes (`isElemVMFloatDomain(domain)`, including internal float comparisons such as `Equal(scale, 0)` feeding `Where`) in `elemVMNodeOp`, while guarding `compileClusterToElemVM` so no scalar cluster can emit escaping `Bool` or `Int` outputs (leaving `hasHostScalarInt`/`hasHostScalarBool`/`hostOnly` untouched) and using a single 32-thread warp (`blockSize = 32`) in `exec_elem_vm.go` when `launchCount <= 32`.
+- While verifying `q8` numerical parity against `go` and `onnx:cuda`, caught and fixed a rounding-mode bug in `kernels/gomlx/unary.cu` (`UNARY_ROUND`) and `kernels/gomlx/elem_vm_core.cuh` (`VM_OP_ROUND`): both used `roundf`/`round` (ties away from zero) instead of `rintf`/`rint` (round to nearest even, as specified by `compute.StandardOps.Round` and ONNX `Round`). Switching to `rintf`/`rint` slashed `mobilenetv4_conv_small:q8` logit error vs `go` `185×` (`1.749 → 0.0094`, `16/16` ArgMax matches) and `mobilenet_v2:q8` error `148×` (`0.250 → 0.0017`, `16/16` ArgMax matches).
+- Verified with `TestElemVMFloatScalarClusterFusion` (4 subtests: `DynamicQuantizeLinearScalarChain`, `EscapingBoolScalarNotFused`, `IntScalarNotFused`, `RoundToNearestEven` across standalone + `ElemVM` `F32`/`F64`, passing under `CGO_ENABLED=0` and `-race`).
+
+#### Step 10 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 9 `cuda` | **After Step 10** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `mobilenetv3_small_100` | `q8` / `int8` / `uint8` | 506.8 | 4,770–4,780 | **5,107–5,118** | **1.07×** | **10.07–10.10×** | 2,495–2,529 | error | **2.02–2.05×** | — |
+| `mobilenetv4_conv_small` | `q8` / `int8` / `uint8` | 373.4 | 3,444–3,448 | **3,596–3,611** | **1.04–1.05×** | **9.63–9.68×** | 3,432–3,559 | error | **1.01–1.05×** | — |
+| `mobilenet_v2_1.0_224` | `q8` / `int8` / `uint8` | 121.5 | 2,278–2,280 | **2,356–2,357** | **1.03×** | **19.39–19.40×** | 2,033–2,166 | error | **1.09–1.16×** | — |
+| `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32–38 | 1,389–1,392 | **1,410–1,416** | **1.01–1.02×** | **37.2–44.1×** | 223–235 | error | **5.99–6.35×** | — |
+
+After Step 10, `"cuda"` beats `"onnx:cuda"` on **all 34 out of 34** benchmark cases (`1.01×` to `6.35×`).
+
+### Step 11: Fast Single-Axis `Gather` (`gather_axis_b{1,2,4,8,16}`) (`kernels/gomlx/shape.cu`, `exec_shape.go`, `gather_axis_test.go`)
+
+- Previously, `execGatherInContext` only accelerated scalar-index axis-0 gathers (`gather_axis0_b*`), sending all other `Gather` calls — including ONNX `Resize` spatial `GatherAxis` along `H` (axis 2) and `W` (axis 3), `Gather(axis=a)`, and multi-token embedding lookups (`Gather(vocab, tokenIDs)`) — to the generic N-D `gather_b*` kernel (64-bit coordinate div/mod loops + local `op_coord[8]` array + unvectorized loads/stores). On `PP-OCRv6_small_det_onnx`, those 12 `Resize` `Gather` ops consumed `16.0%` (`0.315 ms/batch`, `26.9 µs/op`) of steady-state GPU time.
+- Added `matchSingleAxisGather` (`exec_shape.go`) collapsing any single-axis `Gather` into `[Outer, OpAxisDim, Inner]` + `indices[NumIdx]` → `[Outer, NumIdx, Inner]` (verifying ascending non-trivial axis ordering and handling both explicit size-1 and implicit `indexVectorAxis`) and `gather_axis_b{1,2,4,8,16}` (`kernels/gomlx/shape.cu`) using 32-bit Barrett/magic division (`ptx.MagicDivU32`, zero hardware integer divides) and up to 128-bit coalesced vectorization along `Inner` across all 15 GoMLX dtypes and all integer index dtypes.
+- Verified with `TestGatherAxisFastPaths` (4D NCHW `H`/`W` Resize gathers with OOB clamping and CUDA Graph replay, axis-0 2D embedding lookups across all 5 byte widths `Uint8`/`Float16`/`Float32`/`Float64`/`Complex128` aligned & odd `D`, and non-matching layout fallback under `CGO_ENABLED=0` and `-race`) and `16/16` ArgMax parity on `PP-OCRv6` vs `xla:cuda`.
+- Result on RTX 5090: `Gather` average latency on `PP-OCRv6` dropped **`4.34×`** (`26.9 → 6.2 µs/op`), lifting `PP-OCRv6_small_det_onnx:f32` by **`+12.4%`** (`7,434.9 → 8,356.7 img/s`, **`7.64×`** vs baseline, **`1.62×`** vs `onnx:cuda`, **`0.92×`** of `xla:cuda`).
+
+### Step 12: Adaptive `R=4` Vertical-Sliding-Window 2D `NCHW` Depthwise Kernels (`kernels/gomlx/conv_pool_bn.cu`, `exec_conv_dw2d.go`, `conv2d_dw_test.go`)
+
+- **Discarded / Neutral Experiments Investigated Before Step 12:**
+  1. **`cuDNN FindEx` Autotuning (`cudnnFindConvolutionForwardAlgorithmEx` + global cache + pre-capture tuning):** Tested on RTX 5090 with `perfs [16]` and `64 MiB` workspace. While `FindEx` beat `GetV7` on isolated dense `5×5` `FP32` convs, on real vision models (`HGNetV2-B4` uses `5×5` depthwise convs + `3×3` standard convs) `GetV7` already selected the fastest `TensorNCHW` algorithm: `HGNetV2-B4:{f32,f16}`, `ResNet-50:f32`, and `ConvNeXt-Tiny:f16` showed `0%` steady-state change and `PP-OCRv6:f32` gained only `+0.8%` (`8,357 → 8,437 img/s`) for `+30 ms` extra warmup and ~300 lines of complexity. Reverted.
+  2. **Double-Buffered Pinned H2D Staging (`BufferFromFlatData` via `cuMemHostAlloc` + parallel 4–8 thread `copy` + `cuMemcpyHtoDAsync`):** Microbenchmarked on `9.19 MiB` (`224×224` batch 16) and `15.93 MiB` (`288×288` batch 16). Direct pageable `cuMemcpyHtoDAsync` already pipelines internally at `25.8–26.5 GB/s` (`373 µs` / `600 µs`). Write-combined pinned staging was slightly slower (`383 µs` / `614 µs`) and cached pinned `1 MiB × 2` with 8 CPU copy threads gained only `14–61 µs` (`26.9–29.6 GB/s`, constrained by host DDR5 contention between parallel `copy` and simultaneous PCIe DMA read, while `xla:cuda` pays the same pageable upload cost). Reverted.
+- **Root Cause Found in 2D Depthwise Microbenchmarks:**
+  - Microbenchmarking `ConvNeXt-Tiny` (`7×7` DW) and `HGNetV2-B4` (`5×5` DW) revealed our 2D depthwise kernels ran at only `90–229 GB/s` (`5–12%` of RTX 5090 peak):
+    1. `exec_conv_dw2d.go` gated `conv2d_depthwise_nchw_smem_*` on `oW >= 20`, so `14×14` (9 of 18 blocks in `ConvNeXt-Tiny`), `7×7`, `18×18` (12 blocks in `HGNetV2-B4`), and `9×9` all fell back to the uncached dynamic-loop scalar kernel `conv2d_depthwise_nchw_*` (`90–188 GB/s`).
+    2. `conv2d_depthwise_nchw_smem_*` computed 2 rows **8 rows apart** (`oy0 = ty`, `oy1 = ty+8` — zero vertical reuse: `73.5` shared-memory loads per output pixel for `7×7`) and loaded the input tile with a 1D loop doing integer division `i / smem_w` per pixel and uncoalesced cross-row reads.
+- **Optimization Implemented:**
+  - Rewrote `conv2d_depthwise_nchw_smem_impl` (`kernels/gomlx/conv_pool_bn.cu`) to compute **`R = 4` consecutive vertical output rows per thread** (`oy = tile_oy + 4*ty + 0..3`) with:
+    - A **coalesced zero-division 2D cooperative tile loader** (`for sh = ty; sh < smem_h; sh += ty_dim`, `for sw = tx; sw < smem_w; sw += tw`).
+    - **Vertical sliding-window register reuse** (`dw2d_nchw_smem_fixed_k_r4<MODE, K>` for `K ∈ {3, 5, 7}`): for each `kw`, loads `K + 3` vertically adjacent shared-memory values into registers (`x[0..K+2]`) and broadcasts each `smem_k[kh*K + kw]` across 4 FMAs (`acc0..acc3`), cutting total shared-memory loads **`2.0–2.8×`** (`73.5 → 29.75` LDS/pixel for `7×7`) while actually **reducing register count from `48 → 40`** (0 spills, verified via `ptxas -v`).
+  - Updated `exec_conv_dw2d.go` to launch adaptive CTA shapes `blockDim = (16|32, clamp(ceil(oH/4), 2, 8))` covering `oW >= 5 || oH >= 5` (`7×7` → `16×2` 1-warp CTA, `9×9` → `16×3`, `14×14` → `16×4`, `18×18` → `32×5`, `28×28` → `32×7`, `56×56` → `32×8` with 2× fewer vertical tiles), shrinking `blockY` if needed to stay within `24 KiB` shared memory.
+- Verified with expanded `TestConv2DDepthwiseFastPaths` (+5 adaptive-CTA subtests across `56×56`, `18×18`, `9×9`, `7×7`, and `4×4` fallback under `CGO_ENABLED=0` and `-race`) and end-to-end parity across `ConvNeXt-Tiny`, `HGNetV2-B4`, and `PP-OCRv6`.
+
+#### Step 12 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 11 `cuda` | **After Step 12** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `convnext-tiny-224` | `f16` | 894.0 | 5,452.7 | **6,390.4** | **1.17×** | **7.15×** | 4,742.1 | 7,394.8 | **1.35×** | 0.86× |
+| `convnext-tiny-224` | `q4f16` | 51.5 | 5,059.2 | **5,864.7** | **1.16×** | **113.88×** | 4,323.9 | 7,158.6 | **1.36×** | 0.82× |
+| `convnext-tiny-224` | `f32` | 761.9 | 4,011.2 | **4,463.2** | **1.11×** | **5.86×** | 3,079.2 | 4,690.3 | **1.45×** | 0.95× |
+| `convnext-tiny-224` | `q4` | 51.8 | 3,821.1 | **4,236.8** | **1.11×** | **81.79×** | 2,737.8 | 4,603.1 | **1.55×** | 0.92× |
+| `convnext-tiny-224` | `bnb4` | 83.1 | 3,645.0 | **4,026.6** | **1.10×** | **48.45×** | 2,796.9 | 4,569.1 | **1.44×** | 0.88× |
+| `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32–38 | 1,414–1,419 | **1,466–1,470** | **1.04×** | **38.8–45.7×** | 223–235 | error | **6.25–6.58×** | — |
+| `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | 8,356.7 | **8,709.0** | **1.04×** | **7.96×** | 5,153.4 | 9,117.9 | **1.69×** | 0.96× |
+| `tasmania-mewc-hgnetv2-b4` | `f16` | 1,125.9 | 4,570.7 | **4,756.6** | **1.04×** | **4.22×** | 2,567.5 | 6,243.9 | **1.85×** | 0.76× |
+| `tasmania-mewc-hgnetv2-b4` | `f32` | 954.5 | 3,475.2 | **3,567.1** | **1.03×** | **3.74×** | 2,107.9 | 4,112.6 | **1.69×** | 0.87× |
+| `mobilenet_v2_1.0_224` | `f16` | 2,801.6 | 13,193.0 | **13,527.1** | **1.03×** | **4.83×** | 4,593.9 | 13,919.0 | **2.94×** | 0.97× |
+| `mobilenetv3_small_100` | `f16` | 6,856.6 | 17,691.1 | **18,087.4** | **1.02×** | **2.64×** | 6,440.4 | 15,477.7 | **2.81×** | **1.17×** |
+
+### Step 13: `FuseTransposeEpilogue` (`Mul(scale) + Batched 2D Transpose + Add(residual)`) (`internal/passes/{passes,fuse_transpose_epilogue}.go`, `kernels/gomlx/shape.cu`, `ops_shape.go`, `exec_shape.go`, `executable.go`, `transpose_epilogue_test.go`)
+
+- Profiling `ConvNeXt-Tiny:f16` showed every block executing `Mul(pwconv2, gamma[C])` (`170 µs`) → `Transpose(NHWC → NCHW)` (`80 µs`) → `Add(residual)` (`145 µs`) as 3 separate kernels (`395 µs/batch`, 5 global memory passes).
+- Added priority-70 compile-time pass `FuseTransposeEpilogue` (`internal/passes/fuse_transpose_epilogue.go`) and `TransposeEpilogueMutator` (`internal/passes/passes.go`, `ops_shape.go`) fusing optional pre-transpose trailing-axis channel scale `Mul` and/or post-transpose residual `Add` directly into structurally batched 2D `Transpose` nodes (`[0..p-1, q..r-1, p..q-1]`, covering `NHWC ↔ NCHW`, `NLC ↔ NCL`, `NDHWC ↔ NCDHW`, and 2D transposes on both static and dynamic shapes).
+- Added bank-conflict-free 32×32 shared-memory tiled `transpose_tiled_ep_{f32,f64,f16,bf16}` kernels (`kernels/gomlx/shape.cu`) loading `scale[in_col]` once per thread for 4 rows, computing `v * s` on shared-memory fill, and adding `res[dst_off]` on coalesced store — plus in-place residual buffer reuse in `executable.go`.
+- Verified with `TestFuseTransposeEpilogue` (all 4 float dtypes with non-multiple-of-32 dims, donated in-place residual reuse + CUDA Graph replay, dynamic batch dimension, and non-block-swap exclusion under `CGO_ENABLED=0` and `-race`) and `16/16` ArgMax parity on `ConvNeXt-Tiny` (`f16` vs `go` max diff `0.0283`, `f32` vs `xla:cuda` max diff `0.0023`).
+
+#### Step 13 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 12 `cuda` | **After Step 13** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `convnext-tiny-224` | `f32` | 761.9 | 4,463.2 | **4,682.2** | **1.05×** | **6.15×** | 3,079.2 | 4,690.3 | **1.52×** | **1.00×** |
+| `convnext-tiny-224` | `f16` | 894.0 | 6,390.4 | **6,729.2** | **1.05×** | **7.53×** | 4,742.1 | 7,394.8 | **1.42×** | 0.91× |
+| `convnext-tiny-224` | `q4f16` | 51.5 | 5,864.7 | **6,145.9** | **1.05×** | **119.34×** | 4,323.9 | 7,158.6 | **1.42×** | 0.86× |
+| `convnext-tiny-224` | `q4` | 51.8 | 4,236.8 | **4,412.0** | **1.04×** | **85.17×** | 2,737.8 | 4,603.1 | **1.61×** | 0.96× |
+| `convnext-tiny-224` | `bnb4` | 83.1 | 4,026.6 | **4,184.3** | **1.04×** | **50.35×** | 2,796.9 | 4,569.1 | **1.50×** | 0.92× |
+| `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32–38 | 1,466–1,470 | **1,486–1,491** | 1.01× | **39.4–46.4×** | 223–235 | error | **6.34–6.67×** | — |
+
+### Step 14: Register-Tiled Strided-Batched `Int32` GEMM for 2D `NCHW` `ConvGeneral` (`ConvInteger`) & `DotGeneral` (`kernels/gomlx/dot.cu`, `exec_dot.go`, `exec_conv_nchw.go`, `exec_conv.go`, `exec_cudagraph.go`, `conv2d_nchw_test.go`)
+
+- Profiling `q8` models showed all non-depthwise `Int32` `ConvGeneral` ops (`ConvInteger` from ONNX) falling back to the unoptimized N-D scalar `conv_direct_i32` kernel, consuming `34.5%` (`2.72 ms/run`) on `MobileNetV2:q8` and `44.5%` (`2.40 ms/run`) on `MobileNetV4-Small:q8`.
+- Added bank-conflict-free shared-memory register-tiled strided-batched `Int32` GEMM kernels (`gemm_strided_i32_64x64` (`TM=4, TN=4`, 40 regs, 8.3 KiB smem, 0 spills) and `gemm_strided_i32_32x32` (`TM=2, TN=2`, 37 regs, 4.2 KiB smem, 0 spills) with `strideA = 0` weight broadcasting) in `kernels/gomlx/dot.cu` and `execGemmStridedI32InContext` in `exec_dot.go`.
+- Wired `Int32` 2D `NCHW` `ConvGeneral` into `tryExecConv2DNCHWInContext` (`exec_conv.go`, `exec_conv_nchw.go`): zero-copy `1×1` pointwise `gemm_strided_i32_*` and standard/strided/dilated `im2col_2d_nchw_b4` + `gemm_strided_i32_*` (plus `Int32` `DotGeneral` in `exec_dot.go`, and preloading `ptx.ModuleDot` for `OpTypeConvGeneral` in `exec_cudagraph.go`).
+- Verified with `TestConv2DNCHWAndDotGeneralInt32Tiled` (5 bit-exact `Int32` cases across `1×1`/`3×3`, `32×32`/`64×64` tiles, stride-2 asymmetric pad, CUDA Graph replay, and batched `DotGeneral` under `CGO_ENABLED=0` and `-race`) and bit-for-bit `16/16` ArgMax parity vs `go` across all 4 `q8` vision models.
+
+#### Step 14 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 13 `cuda` | **After Step 14** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `mobilenetv4_conv_small` | `q8` / `int8` / `uint8` | 373.4 | 3,596–3,613 | **5,073–5,086** | **1.41×** | **13.56–13.63×** | 3,432–3,559 | error | **1.43–1.48×** | — |
+| `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32–38 | 1,486–1,491 | **2,023–2,031** | **1.36×** | **53.6–63.1×** | 223–235 | error | **8.63–9.08×** | — |
+| `mobilenet_v2_1.0_224` | `q8` / `int8` / `uint8` | 121.5 | 2,348–2,363 | **2,954–2,962** | **1.25–1.26×** | **24.31–24.38×** | 2,033–2,166 | error | **1.37–1.46×** | — |
+| `mobilenetv3_small_100` | `q8` / `int8` / `uint8` | 506.8 | 5,101–5,143 | **5,828–5,873** | **1.13–1.15×** | **11.50–11.59×** | 2,495–2,529 | error | **2.30–2.35×** | — |
+
+After Step 14, `"cuda"` beats `"onnx:cuda"` on all **34/34** cases by **`1.10×` to `9.08×`**.
+
+### Step 15: Whole-Graph `NCHW → NHWC` Layout Propagation with Native `OHWI`/`NHWC` Kernels & Cached Weight Transposition (`layout_opt.go`, `weight_cache.go`, `kernels/gomlx/conv_pool_bn.cu`, `exec_{conv,conv_dw2d,cudnn,reduce,cudagraph}.go`, `const_hoist.go`, `internal/passes/fuse_{conv_bias_act,layernorm_residual}.go`, `layout_opt_test.go`)
+
+- **Motivation:** After Step 14, the remaining `xla:cuda` gaps (`HGNetV2-B4:f16` `0.76×`, `HGNetV2-B4:f32` `0.86×`, `MobileNetV2:f16` `0.98×`, `PP-OCRv6:f32` `0.95×`, `ConvNeXt-Tiny`) all stemmed from executing ONNX vision models in `NCHW` (`OIHW` filters), whereas `xla:cuda` runs a whole-network `NCHW → NHWC` layout assignment pass. Microbenchmarks on RTX 5090 confirmed `NHWC` `1×1` single `cuBLASLt` GEMMs (with fused Bias+ReLU) are `1.13–1.69×` faster than `NCHW` strided-batched GEMMs and `cuDNN TensorNHWC` `3×3` convs are `1.21–1.36×` faster than `TensorNCHW`.
+- **Whole-Graph Layout Pass (`layout_opt.go`, `builder.go`):**
+  - Added `convertNCHWToNHWCPass` running right before `runGraphPasses` on functions with `>= 4` eligible float 2D `NCHW`/`OIHW` forward convolutions (skipping single-conv ViTs and `Int32` `ConvInteger` models).
+  - Propagates `NHWC` across pointwise unary/multiary ops (zero-copy reshaping `[1, C, 1, 1]`/`[C, 1, 1]` to `[1, 1, 1, C]`), `Concatenate` (`axis 1→3`), `Pad`/`DynamicPad`, `ReduceWindow`, `FusedLayerNorm` (`axis 1→3`, converting middle-axis NCHW LayerNorm into trailing-axis register-cached LayerNorm), `Slice`, single-axis spatial `Gather` (`PP-OCRv6` `Resize`), `BroadcastInDim`/`DynamicBroadcastInDim`, `DynamicDimensionSize`, `[B, C, 1, 1] ↔ [B, C]` zero-copy `Reshape`s, and order-preserving `Reduce*` (`axes=[2,3] → [1,2]`).
+  - Cancels `NCHW ↔ NHWC` `Transpose` pairs directly (eliminating all 36 mid-graph transposes in `ConvNeXt-Tiny`).
+  - Converts standard/grouped conv kernels to cuDNN/cuBLASLt-native **`OHWI`** (`[C_out, kH, kW, C_in/g]`, zero-copy `Reshape` for `1×1` pointwise!) and depthwise conv kernels to **`HWIO`** (`[kH, kW, 1, C_out]`, `KChanStride == 1`).
+- **Zero-Runtime-Cost Weight Caching (`weight_cache.go`, `const_hoist.go`, `buffer.go`, `backend.go`, `executable.go`, `exec_cudagraph.go`):**
+  - Added `Backend.transposedWeights` keyed by `(storage, byteOffset, storage.version, perm)` for non-donated `Parameter` conv weights, resolved outside CUDA Graph capture (zero transpose nodes in captured graphs, automatic eviction via `hasTransposedCache` atomic fast-path when original weight buffers are finalized, and version invalidation on donated in-place reuse).
+  - Raised compile-time hoisting caps in `const_hoist.go` for `cacheWeight` constant weight transposes (`16 MiB` single / `128 MiB` total) so all ONNX `SharedConstant` conv filters transpose once at compile time.
+- **Fast `NHWC` Kernels & Fusion Upgrades:**
+  - **2D `NHWC` `OHWI` `ConvGeneral` (`exec_conv.go`, `exec_cudnn.go`, `internal/passes/fuse_conv_bias_act.go`):** zero-copy `1×1` `cuBLASLt` `TN` GEMM with fused Bias+ReLU/GELU, zero-filter-transpose `cuDNN TensorNHWC` (supporting grouped convs `gc >= 1` with no `20 MiB` floor when filter transpose is identity), `im2col_2d_nhwc` `TN` GEMM fallback, and `OHWI` matching in `FuseConvBiasAct`.
+  - **2D `NHWC` Depthwise (`kernels/gomlx/conv_pool_bn.cu`, `exec_conv_dw2d.go`):** upgraded all `conv2d_depthwise_nhwc*` kernels with in-register fused `ConvEpilogueSpec` (`bias`/`res`/`act`/`clamp`), 128-bit `R=4` horizontal sliding-window `conv2d_depthwise_nhwc_vec4_f32`, `R=2` horizontal sliding-window `conv2d_depthwise_nhwc_vec8_{f16,bf16}`, and `conv2d_depthwise_nhwc_vec2_f64` (all 0 spills).
+  - **2D `NHWC` Spatial & Global `ReduceWindow` + Middle-Axis `[B, Red, C]` `Reduce*` (`kernels/gomlx/conv_pool_bn.cu`, `exec_conv.go`, `exec_reduce.go`):** added coalesced 128-bit `reduce_window_2d_nhwc[_vec4_f32|_vec8_{f16,bf16}|*]` plus 2D `(8, 32)` block-collaborative `reduce_window_2d_nhwc_global_*` kernels (splitting `H*W` across 32 threads per channel vector — fixed an initial `PP-OCRv6` `ReduceWindow` bottleneck `0.54 → 0.06 ms`, `+28.1%` recovery!), reused directly by middle-axis float `[B, Red, C]` reductions in `exec_reduce.go`.
+  - **Decomposed LayerNorm Affine Fusion (`internal/passes/fuse_layernorm_residual.go`):** folded single-axis `FusedLayerNorm(gamma=nil, beta=nil) -> Mul(scale) [+ Add(bias)]` directly into `FusedLayerNorm(gamma=scale, beta=bias)` (eliminating all 4 stem/downsampler affine `Mul+Add` pairs in `ConvNeXt-Tiny`).
+- Verified with `TestNHWCConvDepthwiseAndReduceF16Parity`, `TestNHWCReduceWindowSpatialAndGlobal`, and `TestConvertNCHWToNHWCEndToEndAndWeightCache` (verifying transpose cancellation, cached weight eviction, post-swap parity, and CUDA Graph capture/replay under `CGO_ENABLED=0` and `-race`) plus 12-case end-to-end parity across all 7 converted CNN models.
+
+#### Step 15 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 14 `cuda` | **After Step 15** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `tasmania-mewc-hgnetv2-b4` | `f16` | 1,125.9 | 4,753.6 | **6,694.5** | **1.41×** | **5.95×** | 2,567.5 | 6,243.9 | **2.61×** | **1.07×** |
+| `tasmania-mewc-hgnetv2-b4` | `f32` | 954.5 | 3,549.5 | **4,201.0** | **1.18×** | **4.40×** | 2,107.9 | 4,112.6 | **1.99×** | **1.02×** |
+| `mobilenetv4_conv_small` | `f32` / `q4` / `bnb4` | 6,056 | 15,854–15,869 | **17,708–17,772** | **1.12×** | **2.92–2.93×** | 8,593–8,705 | 15,405–17,390 | **2.04–2.07×** | **1.02–1.15×** |
+| `mobilenetv4_conv_small` | `f16` | 6,809.3 | 17,861.3 | **19,633.9** | **1.10×** | **2.88×** | 8,277.8 | 16,542.5 | **2.37×** | **1.19×** |
+| `resnet-50` | `f32` | 5,293.0 | 5,365.3 | **5,584.0** | **1.04×** | **1.05×** | 2,784.9 | 5,031.2 | **2.01×** | **1.11×** |
+| `mobilenet_v2_1.0_224` | `f16` | 2,801.6 | 13,609.1 | **13,974.6** | **1.03×** | **4.99×** | 4,593.9 | 13,919.0 | **3.04×** | **1.00×** |
+| `mobilenet_v2_1.0_224` | `f32` / `q4` / `bnb4` | 2,560 | 11,628–11,646 | **11,936–11,940** | **1.03×** | **4.65–4.67×** | 5,658–5,727 | 10,530–10,924 | **2.08–2.11×** | **1.09–1.13×** |
+| `convnext-tiny-224` | `q4` / `bnb4` | 52 / 83 | 4,409 / 4,181 | **4,442 / 4,215** | 1.01× | **85.8× / 50.7×** | 2,738 / 2,797 | 4,603 / 4,569 | **1.62× / 1.51×** | 0.96× / 0.92× |
+
+After Step 15, `"cuda"` beats `"onnx:cuda"` on all **34/34** cases (`1.10×–9.13×`) and beats or matches `"xla:cuda"` on **17/22** non-error cases (now including `HGNetV2-B4` `f32`/`f16`, `MobileNetV2:f16`, and `MobileNetV4-Small:q4`). Note: on `MobileNetV3-Small` (a tiny `0.9 ms` model dominated by 9 small SE blocks), the single `[16, 3, 224, 224]` input transpose adds ~`45 µs`, settling at `16,121–17,289 img/s` (still **1.06–1.12×** faster than `xla:cuda` and **2.39–2.68×** faster than `onnx:cuda`).
+
+#### Step 16: `cuBLASLt` `Float16`/`BFloat16` `GELU` Epilogue, `beta=1.0` Residual & LayerScale Folding, and Vectorized 4-Bit/8-Bit Weight Dequantization
+
+Steady-state profiling of the remaining trailing `ConvNeXt-Tiny` variants (`f16`, `q4f16`, `q4`, `bnb4`) after Step 15 showed three remaining bottlenecks across all 18 blocks:
+1. All 18 `pwconv1` (`FusedDense`/`FusedQuantizedDense`) layers used exact `ActivationGelu` (`erf`), forcing `cuBLASLt(Bias)` + a separate `fused_act_vec_f16` kernel pass (`~549 MB` of extra VRAM traffic = `~350 µs/batch`). For `Float16` and `BFloat16`, `cuBLASLt`'s tanh-approximated `GELU` epilogue differs from exact `erf` `GELU` by at most `0.000288` (`< 0.6` ULP of `FP16`, `< 0.08` ULP of `BF16`).
+2. All 18 `pwconv2` layers executed `FusedDense/FusedQuantizedDense(bias) -> Mul(layer_scale[C]) -> Add(residual)`, costing 15 `Add` (`FusedElemVM`) + 3 `Mul` launches (`~220–240 µs/batch`).
+3. `quant_dequant_linear_nf4_to_float` dequantized 1 element per thread with 64-bit integer divisions and byte loads (`~180–230 µs` across 36 quantized layers).
+
+What was implemented:
+1. **`cuBLASLt` `Float16`/`BFloat16` `GELU` Epilogue & `beta=1.0` Residual Support (`internal/cublas/lt.go`, `exec_cublaslt.go`, `exec_conv.go`, `exec_conv_nchw.go`):**
+   - Extended `LtAPI.ExecutePlan` and `tryExecCuBLASLtGemmEpilogueInContext` with an optional residual buffer `C` (`beta = 1.0`, out-of-place `C != D` and in-place `C == D`) for `ActivationNone`, fusing trailing residuals into `FusedDense`, `FusedQuantizedDense`, and `1×1`/im2col `ConvGeneral` (`MobileNetV2`/`V3`/`V4` inverted-residual projections).
+   - Mapped `ActivationGelu` to `LtEpilogueGelu`/`LtEpilogueGeluBias` for `Float16`/`BFloat16` outputs (preserving exact `erf` for `Float32`/`Float64`).
+   - *Evaluated and discarded*: enabling `cuBLASLt` `LtEpilogueReluBias` with `beta=1.0` on `ResNet-50:f32`'s TF32 `1×1 Conv + Bias + Residual + ReLU` blocks regressed `resnet-50:f32` by `-6%` (`5,584 → 5,250 img/s`) because cuBLASLt's heuristic chose slower TF32 kernels for `ReluBias` with non-zero `beta`. Restricting `cuBLASLt` residual fusion to `ActivationNone` immediately restored `resnet-50:f32` to `5,586 img/s` (`1.11×` vs `xla:cuda`).
+2. **Channel-Scale `Mul` & Residual `Add` Fusion in `FuseDenseBiasAct` + Compile-Time Weight/Bias Pre-Folding (`internal/passes/{passes,fuse_dense_bias_act}.go`, `exec_dense_epilogue.go`, `builder.go`, `executable.go`, `exec_fused.go`, `ops_quant.go`, `graph_arena.go`, `kernels/gomlx/fused.cu`):**
+   - Extended `FuseDenseBiasAct` (priority 82) to fuse trailing channel-scale `Mul(dense, scale[C])` and equal-shaped residual `Add(dense, residual)` into `FusedDense` and `FusedQuantizedDense` (eliminating all 15 `Add` and 3 `Mul` ops on `ConvNeXt-Tiny`).
+   - Added `preFoldScaledDenseLocked` in `exec_dense_epilogue.go` to pre-multiply compile-time constant `W' = W * colScale` and `bias' = bias * colScale` once at `Compile()` time (with FP16 host-side magnitude verification `|v| <= 16.0` + residual guard to prevent FP16 overflow/subnormal underflow), plus runtime weight-scaling (`K*4 < M`) and 128-bit `fused_scale_res[_vec4_f32|_vec8_{f16,bf16}]` fallbacks for parameter weights.
+3. **Vectorized 8-Elements/Thread 4-Bit & 8-Bit Weight Dequantization with In-Kernel `colScale` Folding (`kernels/gomlx/quant.cu`, `exec_quant_dequant_gemm.go`, `exec_quant.go`):**
+   - Added `quant_dequant_4bit_vec_to_float` (32-bit packed nibble loads, 32-bit integer arithmetic, 1 scale/zp/colScale load per 8 elements, 128-bit `float4`/`uint4` stores for `QuantLinear` `Uint4`/`Int4` and `QuantNF4`) and `quant_dequant_8bit_vec_to_float` (`uint2` loads for `Int8`/`Uint8`), plus optional `col_scale` support in scalar `quant_dequant_linear_nf4_to_float`.
+   - Verified with `TestCuBLASLtResidualBetaOne`, `TestFuseDenseColScaleAndResidual`, and `TestFuseQuantizedDenseColScaleAndResidual` (27 subtests across `F32`/`F64`/`F16`/`BF16`, constant & parameter weights, `QuantLinear` 4-bit/8-bit, `QuantNF4`, `M=1` & `M=32`, CUDA Graph capture/replay) under both `CGO_ENABLED=0` and `-race`, plus 9-model end-to-end numerical parity.
+
+| Model | DType | Baseline `cuda` | Step 15 `cuda` | **After Step 16** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `convnext-tiny-224` | `q4f16` | 51.5 | 6,152.4 | **7,061.7** | **1.15×** | **137.12×** | 4,323.9 | 7,158.6 | **1.63×** | 0.99× |
+| `convnext-tiny-224` | `f16` | 894.0 | 6,686.2 | **7,545.0** | **1.13×** | **8.44×** | 4,742.1 | 7,394.8 | **1.59×** | **1.02×** |
+| `convnext-tiny-224` | `q4` | 51.8 | 4,441.7 | **4,793.9** | **1.08×** | **92.55×** | 2,737.8 | 4,603.1 | **1.75×** | **1.04×** |
+| `convnext-tiny-224` | `bnb4` | 83.1 | 4,215.4 | **4,487.2** | **1.06×** | **54.00×** | 2,796.9 | 4,569.1 | **1.60×** | 0.98× |
+| `convnext-tiny-224` | `f32` | 761.9 | 4,677.7 | **4,784.3** | **1.02×** | **6.28×** | 3,079.2 | 4,690.3 | **1.55×** | **1.02×** |
+| `mobilenet_v2_1.0_224` | `f16` | 2,801.6 | 13,974.6 | **14,232.4** | **1.02×** | **5.08×** | 4,593.9 | 13,919.0 | **3.10×** | **1.02×** |
+| `mobilenet_v2_1.0_224` | `f32` / `q4` / `bnb4` | 2,560 | 11,936–11,940 | **12,095–12,133** | **1.01–1.02×** | **4.71–4.74×** | 5,658–5,727 | 10,530–10,924 | **2.11–2.14×** | **1.11–1.15×** |
+| `mobilenetv4_conv_small` | `f16` | 6,809.3 | 19,633.9 | **19,898.7** | **1.01×** | **2.92×** | 8,277.8 | 16,542.5 | **2.40×** | **1.20×** |
+| `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | 8,734.1 | **8,816.0** | **1.01×** | **8.06×** | 5,153.4 | 9,117.9 | **1.71×** | 0.97× |
+
+After Step 16, `"cuda"` beats `"onnx:cuda"` on all **34/34** cases (`1.11×–9.20×`) and beats `"xla:cuda"` on **19/22** non-error cases (`1.02×–1.20×`, including `ConvNeXt-Tiny:f32/f16/q4`), with the remaining 3 cases within `1–3%` (`ConvNeXt-Tiny:q4f16` `0.99×`, `ConvNeXt-Tiny:bnb4` `0.98×`, `PP-OCRv6:f32` `0.97×`).
+
+#### Step 17: `DotGeneral → FusedDense` Fusion, Compact Packed-Weight Constant Hoisting & Zero-Division 4-Bit/8-Bit Dequantization
+
+Profiling `ConvNeXt-Tiny:bnb4` after Step 16 showed two remaining inefficiencies:
+1. 6 of the 33 `MatMulBnb4` nibble-swap `BitwiseOr(ShiftRightLogical, ShiftLeft)` ops on `[3072, 384]` `Uint8` packed weights (`1.18 MiB` each) exceeded `MaxHoistSingleTensorBytes` (`1 MiB`), so `FuseElementwiseSubgraphs` fused them into runtime `FusedElemVM` launches instead of hoisting them at compile time (`~36 µs/batch`).
+2. The 3 stage-0 `pwconv1` layers (`K=96`, not divisible by `block_size=64`) fell back to `DotGeneral + Add(bias) + FusedActivation(GELU)` (plus the final classifier `DotGeneral + Add(bias)` across all vision models), missing `cuBLASLt` fused bias epilogues (`~170 µs/batch` on `bnb4`).
+
+What was implemented:
+1. **`DotGeneral → FusedDense` Upgrading in `FuseDenseBiasAct` (`ops_dot.go`, `internal/passes/{passes,fuse_dense_bias_act}.go`, `exec_dynamic.go`):**
+   - Implemented `DotGeneralDenseInfo.DenseEquivalentLayout` on `dotGeneralParams` so trailing-contracting float `DotGeneral` ops (`lhs[..., K] @ rhs[K, N]` or `rhs[N, K]`) followed by trailing bias `Add`, channel-scale `Mul`, equal-shaped residual `Add`, or pointwise `FusedActivation` automatically upgrade to `OpTypeFusedDense` and use `cuBLASLt` fused epilogues.
+   - Updated `exec_dynamic.go` `OpTypeFusedDense` dynamic shape inference to pass `shapes.Invalid()` for bias so leading-ones fused channel biases (e.g., `[1, 1, 1, N]`) work cleanly under dynamic batch sizes.
+2. **Compact Packed-Weight Preprocessing Hoisting (`internal/passes/passes.go`, `const_hoist.go`):**
+   - Added `passes.IsCompactWeightPreprocOp` (`Uint8`/`Int8` bitwise ops up to `16 MiB` single tensor, counted against the `128 MiB` weight-hoist budget) in both `ComputeConstExprMask` and `hoistConstExprsLocked`, eliminating all 6 runtime `BitwiseOr` nibble-swap launches on `ConvNeXt-Tiny:bnb4` with zero net VRAM overhead (DCE immediately releases the un-swapped original constant).
+3. **Zero-Division Addressing in `quant_dequant_{4bit,8bit}_vec_to_float` (`kernels/gomlx/quant.cu`, `exec_quant_dequant_gemm.go`):**
+   - Replaced all 5 runtime integer divisions per thread with `ptx.MagicDivU32(cols8)` and power-of-two shift indexing for `ws_col_blk`/`wz_col_blk`, plus `fmaf` fusion for `(q - wz) * ws`. (Note: `ConvNeXt-Tiny:q4f16` remained ~`7,050 img/s` because the 8-element coalesced dequantizer is already memory-bandwidth bound on RTX 5090.)
+   - Verified with `TestFuseDotGeneralToFusedDense` (including dynamic-batch 4D leading-ones bias), `CGO_ENABLED=0 go test -count=1 ./...`, `go test -race -count=1 ./...`, and end-to-end parity (`ConvNeXt-Tiny:bnb4` `16/16` vs `xla:cuda`, `q4f16` `16/16` vs `go`).
+
+| Model | DType | Baseline `cuda` | Step 16 `cuda` | **After Step 17** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `convnext-tiny-224` | `bnb4` | 83.1 | 4,487.2 | **4,763.4** | **1.06×** | **57.32×** | 2,796.9 | 4,569.1 | **1.70×** | **1.04×** |
+| `mobilenetv4_conv_small` | `f32` / `q4` | 6,056 | 17,705–17,728 | **17,889–17,923** | **1.01×** | **2.95–2.96×** | 8,593–8,705 | 15,405–17,390 | **2.06–2.08×** | **1.03–1.16×** |
+| `mobilenetv3_small` | `f32` / `bnb4` | 6,262 | 16,230–16,267 | **16,367–16,418** | **1.01×** | **2.61–2.62×** | 6,740–6,745 | 15,105–15,248 | **2.43–2.44×** | **1.07–1.09×** |
+
+After Step 17, `"cuda"` beats `"onnx:cuda"` on all **34/34** cases (`1.11×–9.18×`) and beats `"xla:cuda"` on **20/22** non-error cases (`1.02×–1.20×`, including `ConvNeXt-Tiny:bnb4` at `1.04×`), with only 2 cases slightly behind (`ConvNeXt-Tiny:q4f16` `0.98×` and `PP-OCRv6:f32` `0.97×`).
+
+#### Step 18: Fused 2D Separable `Gather` (`FuseGather2D`), Post-Reduction Scalar Scale Fusion (`FuseReducePostScale`) & `ElemVMModeOuterInner` (`[B, 1, 1, C] → [B, H, W, C]`)
+
+Profiling `PP-OCRv6_small_det_onnx:f32` (`8,846 img/s` vs `xla:cuda` `9,118 img/s`, `52 µs/batch` gap) after Step 17 revealed three concrete kernel-launch overheads across NHWC vision models:
+1. **Back-to-back 2D nearest-neighbor `Resize` `Gather` pairs**: `PP-OCRv6`'s FPN decoder executes 6 pairs of consecutive single-axis `Gather(axis=H)` → `Gather(axis=W)` (12 launches total), materializing the full intermediate H-resized tensor to VRAM before reading it right back for the W-resize.
+2. **Global average pooling (`ReduceSum` + `Div(H*W)`)**: Every SE-block and classifier global-average-pool executes `ReduceSum` (`reduce_window_2d_nhwc_global_*`) followed by a separate scalar `Div`/`Mul` launch on `[B, 1, 1, C]` (`5` extra launches in `PP-OCRv6`, `10+` in `MobileNetV3`/`HGNetV2`).
+3. **Unfused NHWC SE-block channel scaling (`[B, 1, 1, C] → [B, H, W, C]`)**: `FusedElemVM` only supported scalar (`0`), exact (`1`), stride-1 inner (`2`), leading-axis (`3`), and outer-repeat (`4`) broadcast modes — missing the `[B, 1, 1, C] → [B, H, W, C]` (`(i / (H*W*C)) * C + (i % C)`) pattern used by every NHWC Squeeze-and-Excitation `Mul` and `Add`, leaving SE-block `Mul` + downstream `Add` unfused (`21` standalone `Mul` launches in `PP-OCRv6`).
+
+What was implemented:
+1. **Fused 2D Separable `Gather` (`internal/passes/fuse_gather_2d.go`, `kernels/gomlx/shape.cu`, `ops_shape.go`, `exec_shape.go`, `exec_dynamic.go`, `executable.go`):**
+   - Added priority-78 `FuseGather2D` pass fusing adjacent single-axis `Gather(Gather(data, idx1, axis1), idx2, axis2)` (`axis1 != axis2`) into a single 2D gather node (`gatherParams.fused2D`).
+   - Added `gather_2d_b{1,2,4,8,16}` kernels in `kernels/gomlx/shape.cu` using 32-bit `MagicDivU32` and up to 128-bit coalesced vectorization along the trailing `Inner` dimension across all 15 GoMLX dtypes and all integer index dtypes, eliminating the intermediate tensor allocation and halving VRAM traffic for 2D nearest-neighbor `Resize`.
+2. **Post-Reduction Scalar Scale Fusion (`internal/passes/fuse_reduce_scale.go`, `internal/ptx/conv_specs.go`, `kernels/gomlx/conv_pool_bn.cu`, `ops_conv.go`, `exec_conv.go`, `exec_reduce.go`):**
+   - Added priority-76 `FuseReducePostScale` pass folding trailing constant scalar `Div(sum, C)` or `Mul(sum, C)` (evaluating constant scalar expressions including `ConvertDType(Int64)`) directly into `ReduceWindow` (`Sum`) and float `ReduceSum` (`HasPostScale`/`PostScale float64`).
+   - Extended `ReduceWindow2DNCHWSpec` (`64 B`) and `ReduceWindow2DNHWCSpec` (`72 B`) with `PostScale` in all 8 spatial & global `reduce_window_2d_{nchw,nhwc}[_global]_*` kernels (applying `acc *= post_scale` in registers when `op == 0 && post_scale != 1.0`), and wired `exec_reduce.go` to dispatch `HasPostScale` reductions through the global `NHWC` kernel for all `B >= 1` and `C >= 1`.
+3. **`ElemVMModeOuterInner` (`[Outer, 1, Inner] → [Outer, Mid, Inner]`) (`internal/ptx/elem_vm_specs.go`, `kernels/gomlx/elem_vm_core.cuh`, `internal/passes/{elem_vm_ops,fuse_elem_vm}.go`, `exec_elem_vm.go`):**
+   - Added `ElemVMModeOuterInner = 5` (`in_idx = (i / param2) * param1 + (i % param1)` with zero-division `fast_div_u32` and 128-bit vectorized `vec4`/`vec2`/`int_vec` loads when `param1` is aligned), enabling `FuseElementwiseSubgraphs` to fold `[B, 1, 1, C] → [B, H, W, C]` SE-block broadcasts into fused elementwise clusters.
+4. **Discarded experiment (do not repeat):**
+   - Routing `1×1` `ConvGeneral + Bias + non-cuBLASLt Activation` (e.g., `HardSwish`/`SiLU`) through `cuBLASLt(LtEpilogueBias)` + separate `FusedActivation` regressed `PP-OCRv6:f32` (`8,846 → 8,709 img/s`) and `MobileNetV3-Small:f16` (`17,466 → 17,114 img/s`) because `cuBLASLt` `LtEpilogueBias` picks slower GEMM kernels than `cublasGemmEx` on small-channel `1×1` convs (`N = 6..96`). Reverted immediately.
+5. **Verification:** Added `TestFuseReducePostScale`, `TestElemVMOuterInnerBroadcast` (`reduce_post_scale_test.go`), and updated `TestGatherAxisFastPaths` (`gather_axis_test.go`). Both `CGO_ENABLED=0 go test -count=1 ./...` and `go test -race -count=1 ./...` pass; end-to-end parity vs `xla:cuda` verified on `PP-OCRv6:f32`, `MobileNetV3-Small:f16`, and `HGNetV2-B4:f16`.
+
+On `PP-OCRv6_small_det_onnx:f32`, Step 18 eliminated **27 kernel launches per batch** (`Mul` `21 → 5`, `Div` `5 → 0`, `Gather` `12 → 6`):
+
+| Model | DType | Baseline `cuda` | Step 17 `cuda` | **After Step 18** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | 8,846.3 | **9,056.3** | **1.02×** | **8.28×** | 5,153.4 | 9,117.9 | **1.76×** | **0.99×** |
+| `mobilenetv3_small` | `f16` | 6,856.6 | 17,466.1 | **17,644.4** | **1.01×** | **2.57×** | 6,440.4 | 15,477.7 | **2.74×** | **1.14×** |
+| `mobilenetv3_small` | `f32` / `q4` / `bnb4` | 6,260 | 16,293–16,418 | **16,470–16,587** | **1.01–1.02×** | **2.63–2.65×** | 6,717–6,745 | 14,789–15,248 | **2.44–2.46×** | **1.08–1.12×** |
+| `mobilenet_v2_1.0_224` | `f32` / `q4` / `bnb4` | 2,560 | 12,006–12,122 | **12,146–12,172** | **1.01×** | **4.73–4.76×** | 5,658–5,727 | 10,530–10,924 | **2.12–2.15×** | **1.11–1.15×** |
+| `convnext-tiny-224` | `q4f16` | 51.5 | 7,050.4 | **7,070.1** | 1.00× | **137.28×** | 4,323.9 | 7,158.6 | **1.64×** | **0.99×** |
+
+(Note: adding the `ElemVMModeOuterInner` switch arm to `elem_vm_input_index` caused a minor `~1.0–1.5%` dip on the 12 8-bit `q8`/`int8`/`uint8` models due to one extra branch in `gen_elem_vm.ptx`, still `1.35×–9.11×` faster than `onnx:cuda`.) After Step 18, `"cuda"` beats `"onnx:cuda"` on **34/34** cases (`1.11×–9.11×`) and beats `"xla:cuda"` on **20/22** non-error cases (`1.02×–1.20×`), with both remaining cases within **`1%`** (`PP-OCRv6:f32` only `11 µs/batch` behind, `ConvNeXt-Tiny:q4f16` only `28 µs/batch` behind).
+
+#### Step 19: Fast 2D `NHWC` Transposed Convolution (`col2im_2d_nhwc` + In-Register Epilogue + `layout_opt.go` Propagation) & Decomposed `HardSigmoid(alpha, 0.5)` Fusion
+
+Profiling `PP-OCRv6_small_det_onnx:f32` (`9,056 img/s` vs `xla:cuda` `9,118 img/s`, `11 µs/batch` gap) after Step 18 revealed two remaining inefficiencies shared by vision decoders and PyTorch/Paddle SE-block models:
+1. **Mid-graph `NHWC → NCHW` boundary transpose before `ConvTranspose`**: `layout_opt.go` rejected `InputDilations > 1` in `isNCHWConvSeed`, forcing a `19.3 MB` `[16, 56, 56, 96] → [16, 96, 56, 56]` transpose right before the 2 DBNet transposed convs (each of which then transposed its kernel at runtime, ran strided-batched GEMM, ran `col2im_2d_nchw`, and launched a separate epilogue). Meanwhile, 2D `NHWC` `InputDilations > 1` convs (both `ConvTranspose` and strided-conv `dInput` in training) previously fell back to `(inDilH*inDilW)x` zero-filled `im2col_2d_nhwc` + wasted GEMM FLOPs.
+2. **Unfused custom-alpha `HardSigmoid(alpha=1/6, beta=0.5)`**: PyTorch/Paddle models (`PP-OCRv6`, `MobileNetV3-Small`) emit `HardSigmoid(alpha=1/6, beta=0.5)` in SE blocks, which GoMLX decomposes into `Clamp(0, Add(Mul(x, 1/6), 0.5), 1)` (leaving 5 extra `FusedElemVM` launches on `PP-OCRv6` and 7+ on `MobileNetV3-Small` right after `Conv1x1 + Bias`).
+
+What was implemented:
+1. **Fast 2D `NHWC` Transposed Convolution (`kernels/gomlx/conv_pool_bn.cu`, `exec_conv.go`, `layout_opt.go`, `graph_arena.go`, `internal/passes/fuse_conv_bias_act.go`):**
+   - Added zero-atomic coalesced `col2im_2d_nhwc_{f32,f64,f16,bf16}` and 128-bit vectorized `col2im_2d_nhwc_vec{4_f32,8_f16,8_bf16,2_f64}` kernels with full in-register `ConvEpilogueSpec` fusion (bias, residual, all 11 activations, and clamp — zero extra epilogue pass).
+   - Wired `tryExecConv2DNHWCInContext` (`exec_conv.go`) for `gc == 1 && (inDilH > 1 || inDilW > 1) && sH == 1 && sW == 1 && kDilH == 1 && kDilW == 1` across `HWOI` (zero kernel transpose), `HWIO`, and `OHWI` kernels using a single `cublasGemmEx` `input[B*iH*iW, cIn] @ W_hwoi[kH*kW*cOut, cIn]^T` + `col2im_2d_nhwc*` (also accelerating 2D `NHWC` strided-conv `dInput` in training), and added 4D transposed `col2im` scratch sizing in `graph_arena.go`.
+   - Enabled `InputDilations > 1` in `layout_opt.go` (`isNCHWConvSeed` + cached `OIHW → HWOI` kernel transposition) and added `HWOI` support to `FuseConvBiasAct`, eliminating the `19.3 MB` mid-graph transpose (and the final `[B, 224, 224, 1] → [B, 1, 224, 224]` output is zero-copy `isIdentityPermIgnoringOnes`).
+2. **Parameterized `HardSigmoid(alpha, 0.5)` Fusion (`kernels/gomlx/{conv_epilogue.cuh,fused.cu}`, `internal/passes/fuse_conv_bias_act.go`):**
+   - Extended `conv_ep_apply_act_{f32,f64}` and `apply_act_{f32,f64}_param` so `ActivationHardSigmoid` honors custom non-zero `act_param` (`alpha`, defaulting to `0.2`).
+   - Added `matchDecomposedHardSigmoid` in `FuseConvBiasAct` to fuse `Clamp(0, Add(Mul(conv, alpha), 0.5), 1)` directly into `ConvGeneral`, eliminating all 5 `Clamp` (`FusedElemVM`) launches in `PP-OCRv6` and all SE-block `HardSigmoid` launches in `MobileNetV3-Small`.
+3. **Verification:** Added `TestConv2DNHWCTransposedAndEpilogues`, `TestConvDecomposedHardSigmoidFusion`, and `TestLayoutOptTransposedConvPropagation` (`conv2d_nhwc_transposed_test.go`). Both `CGO_ENABLED=0 go test -count=1 ./...` and `go test -race -count=1 ./...` pass; `PP-OCRv6:f32` matches `xla:cuda` `16/16` ArgMax (`max |logit diff| = 0.00651`).
+
+| Model | DType | Baseline `cuda` | Step 18 `cuda` | **After Step 19** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | 9,056.3 | **9,218.1** | **1.02×** | **8.43×** | 5,153.4 | 9,117.9 | **1.79×** | **1.01×** |
+| `mobilenetv3_small` | `f32` | 6,262.4 | 16,469.7 | **16,937.0** | **1.03×** | **2.70×** | 6,745.4 | 15,247.6 | **2.51×** | **1.11×** |
+| `mobilenetv3_small` | `f16` | 6,856.6 | 17,644.4 | **18,104.6** | **1.03×** | **2.64×** | 6,440.4 | 15,477.7 | **2.81×** | **1.17×** |
+| `mobilenetv3_small` | `q4` / `bnb4` | 6,258 | 16,552–16,587 | **16,848–16,859** | **1.02×** | **2.69–2.70×** | 6,717–6,740 | 14,789–15,105 | **2.50–2.51×** | **1.12–1.14×** |
+| `mobilenet_v2_1.0_224` | `f16` | 2,801.6 | 14,241.7 | **14,333.2** | **1.01×** | **5.12×** | 4,593.9 | 13,919.0 | **3.12×** | **1.03×** |
+
+After Step 19, `"cuda"` beats `"onnx:cuda"` on **34/34** cases (`1.11×–9.10×`) and beats `"xla:cuda"` on **21/22** non-error cases (`1.01×–1.20×`, including `PP-OCRv6:f32`), leaving only **`ConvNeXt-Tiny:q4f16`** (`7,075` vs `7,159`, `26 µs/batch` gap) for a 22/22 sweep!
+
+#### Step 20: Double-Buffered Multi-Stream CUDA Graph Weight-Dequantization Prefetcher (`quantDequantPrefetcher`)
+
+Profiling `ConvNeXt-Tiny:q4f16` (`7,075 img/s`, `2.261 ms/batch`) vs `ConvNeXt-Tiny:f16` (`7,570 img/s`, `2.113 ms/batch`) showed a `148 µs/batch` gap across the 36 `FusedQuantizedDense` layers — spent serially running `quant_dequant_4bit_vec_to_float` on stream 0 immediately before each `cuBLASLt` Tensor Core GEMM. Because quantized weights, scales, zero-points, and column scales are graph-entry constants/parameters with zero dependency on activations, every weight dequantization can run asynchronously ahead of time inside the captured CUDA Graph DAG.
+
+What was implemented (`exec_quant_dequant_gemm.go`, `exec_quant.go`, `exec_multidense.go`, `executable.go`, `exec_cudagraph.go`, `graph_arena.go`, `quant_dequant_gemm_test.go`):
+1. **Double-Buffered Arena Ring (`quantDequantPrefetcher`):**
+   - During CUDA Graph capture when `graphForkScheduler` is inactive (`forkSched == nil`), scans `cf.nodes` for `QuantLinear` / `QuantNF4` `FusedQuantizedDense` layers (`M >= 8` or dynamic) whose weight inputs (`w`, `wScale`, optional `wZP`, optional `colScale`) are immutable graph-entry constants, hoisted constants, or non-donated parameters (unwrapping zero-copy views) with `wDeqBytes <= 32 MiB`.
+   - Allocates two virgin arena slots `slots[0..1]` at `t = 0` (before step 0, preventing any arena address overlap with stream-0 intermediates) and joins `deqStream = lane.forkStreams[0]` into the CUDA Graph capture via `startEvt` at `t = 0` (rejoining via `endEvt` in `finish()` before `StreamEndCapture`).
+   - For layer `k` (`slot = k & 1`): `deqStream` waits on `gemmDoneEvt[slot]` (for `k >= 2`, WAR safety) before writing `quant_dequant_*` into `slots[slot]` and recording `deqReadyEvt[slot]`. Meanwhile stream 0 runs any activation dequantization/cast/bias prep, waits on `deqReadyEvt[slot]` (RAW safety) right before the `cuBLASLt`/`cuBLAS` GEMM, and records `gemmDoneEvt[slot]` immediately after the GEMM completes.
+   - This overlaps `dequant(W_0)` and `dequant(W_1)` with the stem conv / `DWConv` / `LayerNorm`, and overlaps `dequant(W_{k+2})` with `GEMM_{k+1}` + `DWConv` + `LayerNorm` across the entire network.
+2. **Verification:** Added `TestQuantDequantPrefetchMultiLayerCUDAGraph` (5-layer stacked 4-bit `FusedQuantizedDense` with GELU + residuals across `Float16` and `Float32`, verifying CUDA Graph capture + multi-input replay parity vs eager `cuda:nograph`). Both `CGO_ENABLED=0 go test -count=1 ./...` and `go test -race -count=1 ./...` pass; end-to-end parity verified (`ConvNeXt-Tiny:q4f16` `16/16` vs `go`, `q4` and `bnb4` `16/16` vs `xla:cuda`).
+
+| Model | DType | Baseline `cuda` | Step 19 `cuda` | **After Step 20** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `convnext-tiny-224` | `q4f16` | 51.5 | 7,075.4 | **7,281.2** | **1.03×** | **141.38×** | 4,323.9 | 7,158.6 | **1.68×** | **1.02×** |
+| `convnext-tiny-224` | `q4` | 51.8 | 4,782.4 | **4,860.5** | **1.02×** | **93.83×** | 2,737.8 | 4,603.1 | **1.78×** | **1.06×** |
+| `convnext-tiny-224` | `bnb4` | 83.1 | 4,764.2 | **4,806.2** | **1.01×** | **57.84×** | 2,796.9 | 4,569.1 | **1.72×** | **1.05×** |
+| `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32–38 | 2,017–2,035 | **2,024–2,041** | **1.00×** | **53.85–63.50×** | 223–235 | error | **8.67–9.14×** | — |
+
+#### Final Standings After Step 20 (All 34 Benchmark Cases)
+
+`"cuda"` now beats **`"onnx:cuda"` on 34/34 cases (`1.11×–9.14×`)** AND beats **`"xla:cuda"` on ALL 22/22 non-error cases (`1.01×–1.21×`)** (while `xla:cuda` fails on all 12 `q8`/`int8`/`uint8` models), achieving up to **`141.4×`** speedup over the initial `"cuda"` baseline.
+
+
+
+
+
+
+
+
+
 
 
 

@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapeinference"
 	"github.com/gomlx/compute/shapes"
 	"github.com/pkg/errors"
@@ -18,6 +19,71 @@ type reduceWindowParams struct {
 	inputDilations   []int
 	windowDilations  []int
 	paddings         [][2]int
+	hasPostScale     bool
+	postScale        float64
+}
+
+// CanFuseReduceWindowPostScale reports whether this ReduceWindow is a 2D NHWC or NCHW float
+// Sum reduction guaranteed to execute on the 2D ReduceWindow fast paths supporting postScale.
+func (p reduceWindowParams) CanFuseReduceWindowPostScale(inShape, outShape shapes.Shape) bool {
+	if p.reductionType != compute.ReduceOpSum || p.hasPostScale {
+		return false
+	}
+	if inShape.Rank() != 4 || outShape.Rank() != 4 {
+		return false
+	}
+	dt := outShape.DType
+	if dt != dtypes.Float32 && dt != dtypes.Float64 && dt != dtypes.Float16 && dt != dtypes.BFloat16 {
+		return false
+	}
+	for _, d := range p.inputDilations {
+		if d > 1 {
+			return false
+		}
+	}
+	w0, w1, w2, w3 := 1, 1, 1, 1
+	if len(p.windowDimensions) == 4 {
+		w0, w1, w2, w3 = p.windowDimensions[0], p.windowDimensions[1], p.windowDimensions[2], p.windowDimensions[3]
+	}
+	s0, s1, s2, s3 := w0, w1, w2, w3
+	if len(p.strides) == 4 {
+		s0, s1, s2, s3 = p.strides[0], p.strides[1], p.strides[2], p.strides[3]
+	}
+	// NHWC: window on axes (1, 2), batch/channel axes (0, 3) unreduced.
+	if inShape.Dimensions[0] == outShape.Dimensions[0] && inShape.Dimensions[3] == outShape.Dimensions[3] &&
+		w0 == 1 && w3 == 1 && s0 == 1 && s3 == 1 {
+		padOK := true
+		padH, padW := 0, 0
+		if len(p.paddings) == 4 {
+			if p.paddings[0][0] != 0 || p.paddings[0][1] != 0 || p.paddings[3][0] != 0 || p.paddings[3][1] != 0 {
+				padOK = false
+			}
+			padH, padW = p.paddings[1][0], p.paddings[2][0]
+		}
+		if padOK && (w1 > 1 || w2 > 1 || s1 > 1 || s2 > 1 || padH != 0 || padW != 0) {
+			return true
+		}
+	}
+	// NCHW: window on axes (2, 3), batch/channel axes (0, 1) unreduced.
+	if inShape.Dimensions[0] == outShape.Dimensions[0] && inShape.Dimensions[1] == outShape.Dimensions[1] &&
+		w0 == 1 && w1 == 1 && s0 == 1 && s1 == 1 {
+		padOK := true
+		if len(p.paddings) == 4 {
+			if p.paddings[0][0] != 0 || p.paddings[0][1] != 0 || p.paddings[1][0] != 0 || p.paddings[1][1] != 0 {
+				padOK = false
+			}
+		}
+		if padOK {
+			return true
+		}
+	}
+	return false
+}
+
+func (p reduceWindowParams) WithReduceWindowPostScale(scale float64) any {
+	p.hasPostScale = true
+	p.postScale = scale
+	return p
 }
 
 type selectAndScatterParams struct {

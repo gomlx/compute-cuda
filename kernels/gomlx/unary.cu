@@ -47,7 +47,7 @@ __device__ __forceinline__ float apply_unary_f32(float x, uint32_t op) {
         case UNARY_LOG1P:    return log1pf(x);
         case UNARY_CEIL:     return ceilf(x);
         case UNARY_FLOOR:    return floorf(x);
-        case UNARY_ROUND:    return roundf(x);
+        case UNARY_ROUND:    return rintf(x);
         case UNARY_SQRT:     return sqrtf(x);
         case UNARY_RSQRT:    return rsqrtf(x);
         case UNARY_COS:      return cosf(x);
@@ -70,7 +70,7 @@ __device__ __forceinline__ double apply_unary_f64(double x, uint32_t op) {
         case UNARY_LOG1P:    return log1p(x);
         case UNARY_CEIL:     return ceil(x);
         case UNARY_FLOOR:    return floor(x);
-        case UNARY_ROUND:    return round(x);
+        case UNARY_ROUND:    return rint(x);
         case UNARY_SQRT:     return sqrt(x);
         case UNARY_RSQRT:    return rsqrt(x);
         case UNARY_COS:      return cos(x);

@@ -471,6 +471,107 @@ DEFINE_GATHER_AXIS0_KERNEL(4, uint32_t)
 DEFINE_GATHER_AXIS0_KERNEL(8, uint64_t)
 DEFINE_GATHER_AXIS0_KERNEL(16, double2)
 
+__device__ __forceinline__ uint32_t shape_fast_div_u32(uint32_t n, uint32_t mul, uint32_t shift) {
+    if (shift == 0) return n;
+    uint32_t hi = __umulhi(mul, n);
+    return (hi + ((n - hi) >> 1)) >> (shift - 1);
+}
+
+// Fast single-axis Gather: operand[Outer, OpAxisDim, Inner], indices[NumIdx] -> out[Outer, NumIdx, Inner].
+// Uses 32-bit Barrett/magic division (zero hardware integer divides) and 16/8/4/2/1-byte coalesced
+// vectorized transfers along contiguous Inner, accelerating GatherAxis (ONNX Resize H/W gathers,
+// token/embedding lookups, KV-cache indexing) across all 15 GoMLX dtypes.
+#define DEFINE_GATHER_AXIS_KERNEL(BYTES, T)                                                                      \
+    extern "C" __global__ void gather_axis_b##BYTES(                                                             \
+        const T* __restrict__ operand,                                                                           \
+        const void* __restrict__ start_indices,                                                                  \
+        T* __restrict__ out,                                                                                     \
+        uint32_t total,                                                                                          \
+        uint32_t op_axis_dim,                                                                                    \
+        uint32_t num_idx,                                                                                        \
+        uint32_t inner_vec,                                                                                      \
+        uint32_t mul_inner, uint32_t shift_inner,                                                                \
+        uint32_t mul_num_idx, uint32_t shift_num_idx,                                                            \
+        uint32_t idx_dt                                                                                          \
+    ) {                                                                                                          \
+        uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;                                                    \
+        if (tid >= total) return;                                                                                \
+        uint32_t row, iv;                                                                                        \
+        if (inner_vec == 1) {                                                                                    \
+            row = tid;                                                                                           \
+            iv = 0;                                                                                              \
+        } else {                                                                                                 \
+            row = shape_fast_div_u32(tid, mul_inner, shift_inner);                                               \
+            iv = tid - row * inner_vec;                                                                          \
+        }                                                                                                        \
+        uint32_t o = shape_fast_div_u32(row, mul_num_idx, shift_num_idx);                                        \
+        uint32_t k = row - o * num_idx;                                                                          \
+        int64_t raw = load_index_at(start_indices, static_cast<uint64_t>(k), idx_dt);                            \
+        int64_t max_start = static_cast<int64_t>(op_axis_dim - 1);                                               \
+        if (raw < 0) raw = 0;                                                                                    \
+        if (raw > max_start) raw = max_start;                                                                    \
+        uint64_t op_off = (static_cast<uint64_t>(o) * op_axis_dim + static_cast<uint64_t>(raw)) * inner_vec + iv;\
+        out[tid] = operand[op_off];                                                                              \
+    }
+
+DEFINE_GATHER_AXIS_KERNEL(1, uint8_t)
+DEFINE_GATHER_AXIS_KERNEL(2, uint16_t)
+DEFINE_GATHER_AXIS_KERNEL(4, uint32_t)
+DEFINE_GATHER_AXIS_KERNEL(8, uint64_t)
+DEFINE_GATHER_AXIS_KERNEL(16, double2)
+
+// Fast fused 2D separable Gather (e.g. ONNX Resize nearest H+W gathers):
+// operand[Outer, D1, D2, Inner], idx1[K1], idx2[K2] -> out[Outer, K1, K2, Inner].
+// Uses 32-bit magic division (zero hardware divides) and up to 128-bit coalesced vectorization
+// along contiguous Inner across all 15 GoMLX dtypes and all integer index dtypes.
+#define DEFINE_GATHER_2D_KERNEL(BYTES, T)                                                                         \
+    extern "C" __global__ void gather_2d_b##BYTES(                                                                \
+        const T* __restrict__ operand,                                                                            \
+        const void* __restrict__ idx1,                                                                            \
+        const void* __restrict__ idx2,                                                                            \
+        T* __restrict__ out,                                                                                      \
+        uint32_t total,                                                                                           \
+        uint32_t d1, uint32_t d2,                                                                                 \
+        uint32_t k1, uint32_t k2,                                                                                 \
+        uint32_t inner_vec,                                                                                       \
+        uint32_t mul_inner, uint32_t shift_inner,                                                                 \
+        uint32_t mul_k2, uint32_t shift_k2,                                                                       \
+        uint32_t mul_k1, uint32_t shift_k1,                                                                       \
+        uint32_t idx1_dt, uint32_t idx2_dt                                                                        \
+    ) {                                                                                                           \
+        uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;                                                     \
+        if (tid >= total) return;                                                                                 \
+        uint32_t row, iv;                                                                                         \
+        if (inner_vec == 1) {                                                                                     \
+            row = tid;                                                                                            \
+            iv = 0;                                                                                               \
+        } else {                                                                                                  \
+            row = shape_fast_div_u32(tid, mul_inner, shift_inner);                                                \
+            iv = tid - row * inner_vec;                                                                           \
+        }                                                                                                         \
+        uint32_t ok1 = shape_fast_div_u32(row, mul_k2, shift_k2);                                                 \
+        uint32_t j2 = row - ok1 * k2;                                                                             \
+        uint32_t o = shape_fast_div_u32(ok1, mul_k1, shift_k1);                                                   \
+        uint32_t j1 = ok1 - o * k1;                                                                               \
+        int64_t r1 = load_index_at(idx1, static_cast<uint64_t>(j1), idx1_dt);                                     \
+        int64_t max1 = static_cast<int64_t>(d1 - 1);                                                              \
+        if (r1 < 0) r1 = 0;                                                                                       \
+        if (r1 > max1) r1 = max1;                                                                                 \
+        int64_t r2 = load_index_at(idx2, static_cast<uint64_t>(j2), idx2_dt);                                     \
+        int64_t max2 = static_cast<int64_t>(d2 - 1);                                                              \
+        if (r2 < 0) r2 = 0;                                                                                       \
+        if (r2 > max2) r2 = max2;                                                                                 \
+        uint64_t op_off = ((static_cast<uint64_t>(o) * d1 + static_cast<uint64_t>(r1)) * d2 +                     \
+                           static_cast<uint64_t>(r2)) * inner_vec + iv;                                           \
+        out[tid] = operand[op_off];                                                                               \
+    }
+
+DEFINE_GATHER_2D_KERNEL(1, uint8_t)
+DEFINE_GATHER_2D_KERNEL(2, uint16_t)
+DEFINE_GATHER_2D_KERNEL(4, uint32_t)
+DEFINE_GATHER_2D_KERNEL(8, uint64_t)
+DEFINE_GATHER_2D_KERNEL(16, double2)
+
 // ============================================================================
 // 5. Scatter (Sum / Max / Min with full atomic safety across all dtypes)
 // ============================================================================
@@ -772,3 +873,173 @@ extern "C" __global__ void write_i64_inline(int64_t* out, uint32_t n, InlineI64S
         out[i] = spec.vals[i];
     }
 }
+
+// ============================================================================
+// 8. Bank-Conflict-Free 32x32 Shared-Memory Tiled Batched 2D Transpose
+//    [Batch, Rows, Cols] -> [Batch, Cols, Rows]
+//    blockDim = (32, 8, 1), gridDim = (ceil(Cols/32), ceil(Rows/32), min(Batch, 65535))
+// ============================================================================
+
+template <typename T>
+__device__ __forceinline__ void transpose_tiled_impl(
+    const T* __restrict__ in,
+    T* __restrict__ out,
+    uint32_t batch,
+    uint32_t rows,
+    uint32_t cols
+) {
+    __shared__ T tile[32][33];
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t tile_col = blockIdx.x * 32U;
+    uint32_t tile_row = blockIdx.y * 32U;
+    uint32_t in_col = tile_col + tx;
+    uint32_t out_col = tile_row + tx;
+    uint64_t plane_elems = static_cast<uint64_t>(rows) * cols;
+
+    for (uint32_t b = blockIdx.z; b < batch; b += gridDim.z) {
+        uint64_t base = static_cast<uint64_t>(b) * plane_elems;
+        if (in_col < cols) {
+            #pragma unroll
+            for (uint32_t j = 0U; j < 32U; j += 8U) {
+                uint32_t in_row = tile_row + ty + j;
+                if (in_row < rows) {
+                    tile[ty + j][tx] = in[base + static_cast<uint64_t>(in_row) * cols + in_col];
+                }
+            }
+        }
+        __syncthreads();
+        if (out_col < rows) {
+            #pragma unroll
+            for (uint32_t j = 0U; j < 32U; j += 8U) {
+                uint32_t out_row = tile_col + ty + j;
+                if (out_row < cols) {
+                    out[base + static_cast<uint64_t>(out_row) * rows + out_col] = tile[tx][ty + j];
+                }
+            }
+        }
+        if (b + gridDim.z < batch) {
+            __syncthreads();
+        }
+    }
+}
+
+#define DEFINE_TRANSPOSE_TILED(B, T) \
+extern "C" __global__ void transpose_tiled_b##B( \
+    const T* __restrict__ in, T* __restrict__ out, uint32_t batch, uint32_t rows, uint32_t cols \
+) { \
+    transpose_tiled_impl<T>(in, out, batch, rows, cols); \
+}
+
+DEFINE_TRANSPOSE_TILED(1, uint8_t)
+DEFINE_TRANSPOSE_TILED(2, uint16_t)
+DEFINE_TRANSPOSE_TILED(4, uint32_t)
+DEFINE_TRANSPOSE_TILED(8, uint64_t)
+DEFINE_TRANSPOSE_TILED(16, uint4)
+
+// Fused 32x32 shared-memory tiled batched 2D Transpose with optional pre-transpose column scale
+// (scale[cols]) and post-transpose residual addition (res[batch, cols, rows]):
+//   out[b, c, r] = in[b, r, c] * (scale ? scale[c] : 1) + (res ? res[b, c, r] : 0)
+template <int MODE> struct TransposeEpTraits;
+template <> struct TransposeEpTraits<0> { // Float32
+    using T = float;
+    using AccT = float;
+    static __device__ __forceinline__ AccT load(T v) { return v; }
+    static __device__ __forceinline__ T store(AccT v) { return v; }
+};
+template <> struct TransposeEpTraits<1> { // Float64
+    using T = double;
+    using AccT = double;
+    static __device__ __forceinline__ AccT load(T v) { return v; }
+    static __device__ __forceinline__ T store(AccT v) { return v; }
+};
+template <> struct TransposeEpTraits<2> { // Float16
+    using T = uint16_t;
+    using AccT = float;
+    static __device__ __forceinline__ AccT load(T v) { return f16_to_f32(v); }
+    static __device__ __forceinline__ T store(AccT v) { return f32_to_f16(v); }
+};
+template <> struct TransposeEpTraits<3> { // BFloat16
+    using T = uint16_t;
+    using AccT = float;
+    static __device__ __forceinline__ AccT load(T v) { return bf16_to_f32(v); }
+    static __device__ __forceinline__ T store(AccT v) { return f32_to_bf16(v); }
+};
+
+template <int MODE>
+__device__ __forceinline__ void transpose_tiled_ep_impl(
+    const typename TransposeEpTraits<MODE>::T* __restrict__ in,
+    const typename TransposeEpTraits<MODE>::T* __restrict__ scale,
+    const typename TransposeEpTraits<MODE>::T* __restrict__ res,
+    typename TransposeEpTraits<MODE>::T* __restrict__ out,
+    uint32_t batch,
+    uint32_t rows,
+    uint32_t cols
+) {
+    using Tr = TransposeEpTraits<MODE>;
+    using AccT = typename Tr::AccT;
+    __shared__ AccT tile[32][33];
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t tile_col = blockIdx.x * 32U;
+    uint32_t tile_row = blockIdx.y * 32U;
+    uint32_t in_col = tile_col + tx;
+    uint32_t out_col = tile_row + tx;
+    uint64_t plane_elems = static_cast<uint64_t>(rows) * cols;
+
+    AccT s_val = static_cast<AccT>(1.0);
+    if (scale != nullptr && in_col < cols) {
+        s_val = Tr::load(scale[in_col]);
+    }
+
+    for (uint32_t b = blockIdx.z; b < batch; b += gridDim.z) {
+        uint64_t base = static_cast<uint64_t>(b) * plane_elems;
+        if (in_col < cols) {
+            #pragma unroll
+            for (uint32_t j = 0U; j < 32U; j += 8U) {
+                uint32_t in_row = tile_row + ty + j;
+                if (in_row < rows) {
+                    AccT v = Tr::load(in[base + static_cast<uint64_t>(in_row) * cols + in_col]);
+                    if (scale != nullptr) {
+                        v *= s_val;
+                    }
+                    tile[ty + j][tx] = v;
+                }
+            }
+        }
+        __syncthreads();
+        if (out_col < rows) {
+            #pragma unroll
+            for (uint32_t j = 0U; j < 32U; j += 8U) {
+                uint32_t out_row = tile_col + ty + j;
+                if (out_row < cols) {
+                    uint64_t dst_off = base + static_cast<uint64_t>(out_row) * rows + out_col;
+                    AccT v = tile[tx][ty + j];
+                    if (res != nullptr) {
+                        v += Tr::load(res[dst_off]);
+                    }
+                    out[dst_off] = Tr::store(v);
+                }
+            }
+        }
+        if (b + gridDim.z < batch) {
+            __syncthreads();
+        }
+    }
+}
+
+#define DEFINE_TRANSPOSE_TILED_EP(SUFFIX, MODE) \
+extern "C" __global__ void transpose_tiled_ep_##SUFFIX( \
+    const TransposeEpTraits<MODE>::T* __restrict__ in, \
+    const TransposeEpTraits<MODE>::T* __restrict__ scale, \
+    const TransposeEpTraits<MODE>::T* __restrict__ res, \
+    TransposeEpTraits<MODE>::T* __restrict__ out, \
+    uint32_t batch, uint32_t rows, uint32_t cols \
+) { \
+    transpose_tiled_ep_impl<MODE>(in, scale, res, out, batch, rows, cols); \
+}
+
+DEFINE_TRANSPOSE_TILED_EP(f32,  0)
+DEFINE_TRANSPOSE_TILED_EP(f64,  1)
+DEFINE_TRANSPOSE_TILED_EP(f16,  2)
+DEFINE_TRANSPOSE_TILED_EP(bf16, 3)

@@ -378,12 +378,13 @@ func (a *LtAPI) DestroyPlan(p *LtPlan) {
 	}
 }
 
-// ExecutePlan runs D = epilogue(alpha * op(A) * op(B) + bias) using a cached LtPlan.
+// ExecutePlan runs D = epilogue(alpha * op(A) * op(B) + beta * C + bias) using a cached LtPlan.
+// When C is 0 (typically when beta == 0), D is passed as C.
 func (a *LtAPI) ExecutePlan(
 	h LtHandle,
 	p *LtPlan,
 	alpha, beta unsafe.Pointer,
-	A, B, D, bias driver.DevicePtr,
+	A, B, C, D, bias driver.DevicePtr,
 	workspace driver.DevicePtr,
 	workspaceBytes uintptr,
 	stream driver.Stream,
@@ -393,13 +394,16 @@ func (a *LtAPI) ExecutePlan(
 			return ltStatusErr("cublasLtMatmulDescSetAttribute(BIAS_POINTER)", st)
 		}
 	}
+	if C == 0 {
+		C = D
+	}
 	st := a.ltMatmul(
 		h, p.Desc,
 		alpha,
 		A, p.ADesc,
 		B, p.BDesc,
 		beta,
-		D, p.DDesc,
+		C, p.DDesc,
 		D, p.DDesc,
 		&p.Algo,
 		workspace, workspaceBytes,

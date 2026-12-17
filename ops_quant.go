@@ -36,6 +36,9 @@ type fusedQuantizedDenseParams struct {
 	xScaleIdx       int
 	xZPIdx          int
 	biasIdx         int
+	biasIsI32       bool
+	colScaleIdx     int
+	residualIdx     int
 	outScaleIdx     int
 	outZPIdx        int
 }
@@ -44,10 +47,53 @@ type fusedQuantizedDenseParams struct {
 // GGML projection with no bias or activation, eligible for sibling merging in FuseSiblingDense.
 func (p fusedQuantizedDenseParams) GGMLSiblingMergeInfo() (compute.GGMLQuantType, compute.DenseLayout, bool, bool) {
 	if p.wScheme != compute.QuantGGML || p.xHasQuant || p.outHasQuant || p.biasIdx >= 0 ||
+		p.colScaleIdx >= 0 || p.residualIdx >= 0 ||
 		p.activation.Type != compute.ActivationNone || p.weightLayout != compute.DenseLayoutOutputsInput {
 		return 0, 0, false, false
 	}
 	return p.wGGMLType, p.weightLayout, p.quantizedMatmul, true
+}
+
+func (p fusedQuantizedDenseParams) CanFuseQuantizedDenseBias() bool {
+	return !p.outHasQuant && p.biasIdx < 0 && p.colScaleIdx < 0 && p.residualIdx < 0 && p.activation.Type == compute.ActivationNone
+}
+
+func (p fusedQuantizedDenseParams) WithFusedQuantizedDenseBias(biasIdx int) any {
+	p.biasIdx = biasIdx
+	return p
+}
+
+func (p fusedQuantizedDenseParams) CanFuseQuantizedDenseColScale() bool {
+	return !p.outHasQuant && !p.quantizedMatmul && !p.biasIsI32 &&
+		p.colScaleIdx < 0 && p.residualIdx < 0 &&
+		p.activation.Type == compute.ActivationNone &&
+		(p.wScheme == compute.QuantLinear || p.wScheme == compute.QuantNF4)
+}
+
+func (p fusedQuantizedDenseParams) WithFusedQuantizedDenseColScale(colScaleIdx int) any {
+	p.colScaleIdx = colScaleIdx
+	return p
+}
+
+func (p fusedQuantizedDenseParams) CanFuseQuantizedDenseResidual() bool {
+	return !p.outHasQuant && !p.quantizedMatmul && !p.biasIsI32 &&
+		p.residualIdx < 0 &&
+		p.activation.Type == compute.ActivationNone &&
+		(p.wScheme == compute.QuantLinear || p.wScheme == compute.QuantNF4)
+}
+
+func (p fusedQuantizedDenseParams) WithFusedQuantizedDenseResidual(residualIdx int) any {
+	p.residualIdx = residualIdx
+	return p
+}
+
+func (p fusedQuantizedDenseParams) CanFuseQuantizedDenseActivation() bool {
+	return !p.outHasQuant && p.colScaleIdx < 0 && p.residualIdx < 0 && p.activation.Type == compute.ActivationNone
+}
+
+func (p fusedQuantizedDenseParams) WithFusedQuantizedDenseActivation(cfg compute.ActivationConfig) any {
+	p.activation = cfg
+	return p
 }
 
 // Linear4BitSiblingMergeInfo reports whether this FusedQuantizedDense node is a packed 4-bit
@@ -61,6 +107,7 @@ func (p fusedQuantizedDenseParams) Linear4BitSiblingMergeInfo() (
 	ok bool,
 ) {
 	if p.wScheme != compute.QuantLinear || p.xHasQuant || p.outHasQuant ||
+		p.colScaleIdx >= 0 || p.residualIdx >= 0 ||
 		p.weightLayout != compute.DenseLayoutOutputsInput ||
 		p.wScaleIdx < 0 || p.activation.Type == compute.ActivationSwiGLU {
 		return 0, 0, 0, 0, 0, 0, -1, -1, -1, 0, false, false
@@ -192,6 +239,7 @@ func (f *Function) FusedQuantizedDense(x, weight, bias compute.Value, options co
 	inputs := []*irNode{xn, wn}
 	biasShape := shapes.Invalid()
 	biasIdx := -1
+	biasIsI32 := false
 	if bias != nil {
 		bn, err := f.unwrapNode(bias, "FusedQuantizedDense(bias)")
 		if err != nil {
@@ -199,6 +247,7 @@ func (f *Function) FusedQuantizedDense(x, weight, bias compute.Value, options co
 		}
 		biasShape = bn.shape
 		biasIdx = len(inputs)
+		biasIsI32 = bn.shape.DType == dtypes.Int32
 		inputs = append(inputs, bn)
 	}
 
@@ -246,6 +295,9 @@ func (f *Function) FusedQuantizedDense(x, weight, bias compute.Value, options co
 		xScaleIdx:       xScaleIdx,
 		xZPIdx:          xZPIdx,
 		biasIdx:         biasIdx,
+		biasIsI32:       biasIsI32,
+		colScaleIdx:     -1,
+		residualIdx:     -1,
 		outScaleIdx:     outScaleIdx,
 		outZPIdx:        outZPIdx,
 	}

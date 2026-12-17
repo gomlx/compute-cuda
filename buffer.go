@@ -95,8 +95,10 @@ type bufferStorage struct {
 	backend   *Backend
 	deviceNum compute.DeviceNum
 	byteSize  uintptr
-	refs      atomic.Int32
-	promoted  atomic.Bool
+	refs               atomic.Int32
+	promoted           atomic.Bool
+	version            atomic.Uint64
+	hasTransposedCache atomic.Bool
 
 	mu      sync.Mutex
 	ptr     driver.DevicePtr
@@ -121,6 +123,9 @@ type bufferStorage struct {
 func (s *bufferStorage) freeLocked() error {
 	if s.refs.Add(-1) > 0 {
 		return nil
+	}
+	if s.backend != nil && s.hasTransposedCache.Load() {
+		s.backend.evictTransposedWeightsForStorageLocked(s, false, 0)
 	}
 	if s.backend != nil && s.promoted.Load() {
 		s.backend.buffers.remove(s)
@@ -162,6 +167,9 @@ func (s *bufferStorage) freeLocked() error {
 func (s *bufferStorage) releaseOnStreamInContextLocked(stream driver.Stream) error {
 	if s.refs.Add(-1) > 0 {
 		return nil
+	}
+	if s.backend != nil && s.hasTransposedCache.Load() {
+		s.backend.evictTransposedWeightsForStorageLocked(s, true, stream)
 	}
 	if s.backend != nil && s.promoted.Load() {
 		s.backend.buffers.remove(s)

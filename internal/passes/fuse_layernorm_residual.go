@@ -27,6 +27,89 @@ func (*FuseLayerNormResidual) Apply(g *Graph, state *State) bool {
 	useCount := state.CountUses(g)
 	modified := false
 
+	// 0. Fold decomposed trailing affine Mul(scale) [+ Add(bias)] into single-axis
+	//    FusedLayerNorm that was lowered without gamma/beta (e.g. ONNX ConvNeXt NCHW LayerNorm).
+	//    Moves the FusedLayerNorm op onto the downstream Mul/Add node so topological order is
+	//    always preserved even when scale/bias constants were emitted after the LayerNorm node.
+	consumers := make([][]*Node, len(g.Nodes))
+	for step, node := range g.Nodes {
+		if !state.Live[step] {
+			continue
+		}
+		for _, in := range node.Inputs {
+			consumers[in.ID] = append(consumers[in.ID], node)
+		}
+	}
+	for step, node := range g.Nodes {
+		if !state.Live[step] || node.OpType != compute.OpTypeFusedLayerNorm || len(node.Inputs) != 1 {
+			continue
+		}
+		p := node.Data.(FusedLayerNormParams)
+		if p.HasGamma || p.HasBeta || p.HasOutputScale || p.GammaOffset != 0 ||
+			p.ResidualMode != LayerNormResidualNone || len(p.Axes) != 1 {
+			continue
+		}
+		if useCount[step] != 1 || state.IsOutput[step] || len(consumers[step]) != 1 {
+			continue
+		}
+		mulNode := consumers[step][0]
+		if !state.Live[mulNode.ID] || mulNode.OpType != compute.OpTypeMul || len(mulNode.Inputs) != 2 ||
+			!mulNode.Shape.Equal(node.Shape) {
+			continue
+		}
+		var scaleCand *Node
+		if mulNode.Inputs[0].ID == step {
+			scaleCand = mulNode.Inputs[1]
+		} else if mulNode.Inputs[1].ID == step {
+			scaleCand = mulNode.Inputs[0]
+		} else {
+			continue
+		}
+		gammaNode, okG := extractChannelBias(scaleCand, node.Shape, p.Axes[0])
+		if !okG {
+			continue
+		}
+		// Check for optional trailing Add(mulNode, bias).
+		var addNode, betaNode *Node
+		if useCount[mulNode.ID] == 1 && !state.IsOutput[mulNode.ID] && len(consumers[mulNode.ID]) == 1 {
+			candAdd := consumers[mulNode.ID][0]
+			if state.Live[candAdd.ID] && candAdd.OpType == compute.OpTypeAdd && len(candAdd.Inputs) == 2 &&
+				candAdd.Shape.Equal(node.Shape) {
+				var biasCand *Node
+				if candAdd.Inputs[0].ID == mulNode.ID {
+					biasCand = candAdd.Inputs[1]
+				} else if candAdd.Inputs[1].ID == mulNode.ID {
+					biasCand = candAdd.Inputs[0]
+				}
+				if biasCand != nil {
+					if bn, okB := extractChannelBias(biasCand, node.Shape, p.Axes[0]); okB {
+						addNode = candAdd
+						betaNode = bn
+					}
+				}
+			}
+		}
+		p.HasGamma = true
+		newInputs := []*Node{node.Inputs[0], gammaNode}
+		targetNode := mulNode
+		if addNode != nil {
+			p.HasBeta = true
+			newInputs = append(newInputs, betaNode)
+			targetNode = addNode
+		}
+		targetNode.OpType = compute.OpTypeFusedLayerNorm
+		targetNode.Inputs = newInputs
+		targetNode.Data = p
+		state.Live[step] = false
+		if addNode != nil {
+			state.Live[mulNode.ID] = false
+		}
+		modified = true
+	}
+	if modified {
+		useCount = state.CountUses(g)
+	}
+
 	// Helper: verifies no live node in (addID, lnID) reads addID (or captures it in a closure),
 	// so producing addID's buffer inside lnID preserves all SSA dependencies.
 	hasInterveningUse := func(addID, lnID int) bool {

@@ -907,3 +907,214 @@ func TestElemVMPureBoolCluster(t *testing.T) {
 		}
 	}
 }
+
+func TestElemVMFloatScalarClusterFusion(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1")
+	defer b.Finalize()
+
+	// 1. DynamicQuantizeLinear-style multi-output float-scalar DAG with internal Bool comparison
+	//    (Equal + Where) fuses into a single FusedElemVM cluster and runs accurately across CUDA
+	//    Graph capture and replay, including the scale == 0 edge case.
+	t.Run("DynamicQuantizeLinearScalarChain", func(t *testing.T) {
+		scalarF32 := shapes.Make(dtypes.Float32)
+		builder := b.Builder("elem_vm_scalar_dql")
+		f := builder.Main()
+
+		xMin, _ := f.Parameter("xMin", scalarF32, nil)
+		xMax, _ := f.Parameter("xMax", scalarF32, nil)
+
+		zero, _ := f.Constant([]float32{0.0})
+		one, _ := f.Constant([]float32{1.0})
+		c255, _ := f.Constant([]float32{255.0})
+
+		lo, _ := f.Min(xMin, zero)
+		hi, _ := f.Max(xMax, zero)
+		rng, _ := f.Sub(hi, lo)
+		rawScale, _ := f.Div(rng, c255)
+		isZero, _ := f.Equal(rawScale, zero)
+		scale, _ := f.Where(isZero, one, rawScale)
+
+		negLo, _ := f.Neg(lo)
+		rawZP, _ := f.Div(negLo, scale)
+		roundedZP, _ := f.Round(rawZP)
+		zp, _ := f.Clamp(zero, roundedZP, c255)
+
+		_ = f.Return([]compute.Value{scale, zp}, nil)
+		execRaw, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile scalar DQL: %+v", err)
+		}
+		exec := execRaw.(*Executable)
+		defer exec.Finalize()
+
+		if len(exec.mainFn.fusedElemVM) != 1 {
+			t.Fatalf("expected 1 fusedElemVM for float-scalar DQL chain, got %d", len(exec.mainFn.fusedElemVM))
+		}
+		for _, spec := range exec.mainFn.fusedElemVM {
+			if spec.Prog.Domain != ptx.ElemVMDomainF32 {
+				t.Fatalf("expected ElemVMDomainF32, got %d", spec.Prog.Domain)
+			}
+			if !spec.Shape.IsScalar() {
+				t.Fatalf("expected scalar spec shape, got %s", spec.Shape)
+			}
+		}
+
+		cases := []struct {
+			minV, maxV         float32
+			wantScale, wantZP  float32
+		}{
+			{-2.55, 5.10, (5.10 - (-2.55)) / 255.0, 85.0},
+			{1.0, 4.0, 4.0 / 255.0, 0.0},
+			{0.0, 0.0, 1.0, 0.0}, // scale == 0 guard via Equal + Where
+			{-5.0, -1.0, 5.0 / 255.0, 255.0},
+		}
+		for _, tc := range cases {
+			bMin, _ := b.BufferFromFlatData(0, []float32{tc.minV}, scalarF32)
+			bMax, _ := b.BufferFromFlatData(0, []float32{tc.maxV}, scalarF32)
+			outs, err := exec.Execute([]compute.Buffer{bMin, bMax}, []bool{false, false}, 0)
+			_ = bMin.Finalize()
+			_ = bMax.Finalize()
+			if err != nil {
+				t.Fatalf("Execute (%v, %v): %+v", tc.minV, tc.maxV, err)
+			}
+			gotScale := make([]float32, 1)
+			gotZP := make([]float32, 1)
+			_ = outs[0].ToFlatData(gotScale)
+			_ = outs[1].ToFlatData(gotZP)
+			_ = outs[0].Finalize()
+			_ = outs[1].Finalize()
+			if math.Abs(float64(gotScale[0]-tc.wantScale)) > 1e-6 {
+				t.Fatalf("(%v,%v) scale = %v, want %v", tc.minV, tc.maxV, gotScale[0], tc.wantScale)
+			}
+			if math.Abs(float64(gotZP[0]-tc.wantZP)) > 1e-5 {
+				t.Fatalf("(%v,%v) zp = %v, want %v", tc.minV, tc.maxV, gotZP[0], tc.wantZP)
+			}
+		}
+	})
+
+	// 2. Float scalar chain with an escaping Bool output must NOT fuse into a scalar ElemVM
+	//    cluster so host-cached scalar bool propagation (hasHostScalarBool) stays intact.
+	t.Run("EscapingBoolScalarNotFused", func(t *testing.T) {
+		scalarF32 := shapes.Make(dtypes.Float32)
+		builder := b.Builder("elem_vm_scalar_bool_escape")
+		f := builder.Main()
+
+		a, _ := f.Parameter("a", scalarF32, nil)
+		c, _ := f.Parameter("c", scalarF32, nil)
+		sum, _ := f.Add(a, c)
+		cmp, _ := f.LessThan(sum, c)
+		_ = f.Return([]compute.Value{cmp}, nil)
+
+		execRaw, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile escaping bool scalar: %+v", err)
+		}
+		exec := execRaw.(*Executable)
+		defer exec.Finalize()
+
+		if len(exec.mainFn.fusedElemVM) != 0 {
+			t.Fatalf("expected 0 fusedElemVM when Bool scalar escapes, got %d", len(exec.mainFn.fusedElemVM))
+		}
+	})
+
+	// 3. Integer scalar ops remain unfused so host-cached scalar int propagation (hasHostScalarInt)
+	//    and dynamic-shape hostOnly arithmetic stay intact.
+	t.Run("IntScalarNotFused", func(t *testing.T) {
+		scalarI32 := shapes.Make(dtypes.Int32)
+		builder := b.Builder("elem_vm_scalar_int")
+		f := builder.Main()
+
+		a, _ := f.Parameter("a", scalarI32, nil)
+		c, _ := f.Parameter("c", scalarI32, nil)
+		sum, _ := f.Add(a, c)
+		prod, _ := f.Mul(sum, a)
+		_ = f.Return([]compute.Value{prod}, nil)
+
+		execRaw, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile int scalar: %+v", err)
+		}
+		exec := execRaw.(*Executable)
+		defer exec.Finalize()
+
+		if len(exec.mainFn.fusedElemVM) != 0 {
+			t.Fatalf("expected 0 fusedElemVM for Int32 scalar ops, got %d", len(exec.mainFn.fusedElemVM))
+		}
+	})
+
+	// 4. OpTypeRound must round ties to nearest even (matching compute.StandardOps.Round)
+	//    across standalone unary and ElemVM paths for both Float32 and Float64.
+	t.Run("RoundToNearestEven", func(t *testing.T) {
+		inF32 := []float32{-2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5, 4.5}
+		wantF32 := []float32{-2, -2, 0, 0, 2, 2, 4, 4}
+		sh32 := shapes.Make(dtypes.Float32, len(inF32))
+
+		// Standalone unary Round + ElemVM fused Round(x + 0).
+		builder := b.Builder("round_even_f32")
+		f := builder.Main()
+		x, _ := f.Parameter("x", sh32, nil)
+		rStandalone, _ := f.Round(x)
+		zero, _ := f.Constant([]float32{0.0})
+		zeroB, _ := f.BroadcastInDim(zero, sh32, nil)
+		xPlus0, _ := f.Add(x, zeroB)
+		rVM, _ := f.Round(xPlus0)
+		_ = f.Return([]compute.Value{rStandalone, rVM}, nil)
+		execRaw, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile round F32: %+v", err)
+		}
+		exec := execRaw.(*Executable)
+		defer exec.Finalize()
+
+		bx, _ := b.BufferFromFlatData(0, inF32, sh32)
+		defer func() { _ = bx.Finalize() }()
+		outs, err := exec.Execute([]compute.Buffer{bx}, []bool{false}, 0)
+		if err != nil {
+			t.Fatalf("Execute round F32: %+v", err)
+		}
+		for oi, name := range []string{"standalone", "elem_vm"} {
+			got := make([]float32, len(inF32))
+			_ = outs[oi].ToFlatData(got)
+			_ = outs[oi].Finalize()
+			for i, w := range wantF32 {
+				if got[i] != w {
+					t.Fatalf("F32 %s Round(%v) = %v, want %v", name, inF32[i], got[i], w)
+				}
+			}
+		}
+
+		// Float64 ElemVM Round.
+		inF64 := []float64{-2.5, -1.5, -0.5, 0.5, 1.5, 2.5}
+		wantF64 := []float64{-2, -2, 0, 0, 2, 2}
+		sh64 := shapes.Make(dtypes.Float64, len(inF64))
+		b64 := b.Builder("round_even_f64")
+		f64 := b64.Main()
+		x64, _ := f64.Parameter("x", sh64, nil)
+		z64, _ := f64.Constant([]float64{0.0})
+		z64B, _ := f64.BroadcastInDim(z64, sh64, nil)
+		s64, _ := f64.Add(x64, z64B)
+		r64, _ := f64.Round(s64)
+		_ = f64.Return([]compute.Value{r64}, nil)
+		exec64Raw, err := b64.Compile()
+		if err != nil {
+			t.Fatalf("Compile round F64: %+v", err)
+		}
+		exec64 := exec64Raw.(*Executable)
+		defer exec64.Finalize()
+
+		bx64, _ := b.BufferFromFlatData(0, inF64, sh64)
+		defer func() { _ = bx64.Finalize() }()
+		outs64, err := exec64.Execute([]compute.Buffer{bx64}, []bool{false}, 0)
+		if err != nil {
+			t.Fatalf("Execute round F64: %+v", err)
+		}
+		got64 := make([]float64, len(inF64))
+		_ = outs64[0].ToFlatData(got64)
+		_ = outs64[0].Finalize()
+		for i, w := range wantF64 {
+			if got64[i] != w {
+				t.Fatalf("F64 Round(%v) = %v, want %v", inF64[i], got64[i], w)
+			}
+		}
+	})
+}

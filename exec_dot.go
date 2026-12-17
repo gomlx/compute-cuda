@@ -57,12 +57,7 @@ func (e *Executable) transposeTempInContext(in *Buffer, perm []int, deviceNum co
 	if err != nil {
 		return nil, err
 	}
-	spec, err := buildTransposeStridedSpec("DotGeneral transpose", in.shape.Dimensions, outDims, perm)
-	if err != nil {
-		_ = tmp.finalizeOnStreamInContextLocked(stream)
-		return nil, err
-	}
-	if err := e.launchStridedKernelInContext("strided_copy", in, tmp, uint64(outShape.Size()), spec, stream); err != nil {
+	if err := e.execTransposeWithPermInContext("DotGeneral transpose", in, tmp, perm, stream); err != nil {
 		_ = tmp.finalizeOnStreamInContextLocked(stream)
 		return nil, err
 	}
@@ -536,12 +531,73 @@ func (e *Executable) execCuBLASGemmStridedInContext(
 	return err
 }
 
+func (e *Executable) execGemmStridedI32InContext(
+	lhs, rhs, out *Buffer,
+	batchSize, M, N, K int,
+	strideA, strideB uint64,
+	stream driver.Stream,
+) error {
+	aPtr, err := lhs.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	bPtr, err := rhs.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	cPtr, err := out.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	kname := "gemm_strided_i32_64x64"
+	tileM, tileN := 64, 64
+	if M <= 48 || N <= 48 {
+		kname = "gemm_strided_i32_32x32"
+		tileM, tileN = 32, 32
+	}
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleDot, kname)
+	if err != nil {
+		return err
+	}
+	gridX := uint32((N + tileN - 1) / tileN)
+	gridY := uint32((M + tileM - 1) / tileM)
+	gridZ := uint32(batchSize)
+	if gridZ > 65535 {
+		gridZ = 65535
+	}
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(aPtr))
+	ka.PushUint64(uint64(bPtr))
+	ka.PushUint64(uint64(cPtr))
+	ka.PushUint32(uint32(batchSize))
+	ka.PushUint32(uint32(M))
+	ka.PushUint32(uint32(N))
+	ka.PushUint32(uint32(K))
+	ka.PushUint64(strideA)
+	ka.PushUint64(strideB)
+	err = e.backend.api.LaunchKernel(fn, gridX, gridY, gridZ, 16, 16, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
 func (e *Executable) execIntMatmulInContext(
 	lhs, rhs, out *Buffer,
 	batchSize, M, N, K int,
 	lhsTrans, rhsTrans bool,
 	stream driver.Stream,
 ) error {
+	if out.shape.DType == dtypes.Int32 && !lhsTrans && !rhsTrans &&
+		batchSize > 0 && M > 0 && N > 0 && K > 0 &&
+		uint64(batchSize) <= math.MaxUint32 && uint64(M) <= math.MaxUint32 &&
+		uint64(N) <= math.MaxUint32 && uint64(K) <= math.MaxUint32 {
+		return e.execGemmStridedI32InContext(
+			lhs, rhs, out,
+			batchSize, M, N, K,
+			uint64(M)*uint64(K), uint64(K)*uint64(N),
+			stream,
+		)
+	}
 	aPtr, err := lhs.devicePtrLocked()
 	if err != nil {
 		return err

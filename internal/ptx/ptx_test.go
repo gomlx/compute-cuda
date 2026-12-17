@@ -201,8 +201,20 @@ func TestShapeMultiSpecSizes(t *testing.T) {
 	if sz := unsafe.Sizeof(ptx.Conv1DDepthwiseSpec{}); sz != 56 {
 		t.Fatalf("sizeof(Conv1DDepthwiseSpec) = %d, want 56", sz)
 	}
+	if sz := unsafe.Sizeof(ptx.Conv2DDepthwiseSpec{}); sz != 88 {
+		t.Fatalf("sizeof(Conv2DDepthwiseSpec) = %d, want 88", sz)
+	}
 	if sz := unsafe.Sizeof(ptx.Col2Im1DNLCSpec{}); sz != 48 {
 		t.Fatalf("sizeof(Col2Im1DNLCSpec) = %d, want 48", sz)
+	}
+	if sz := unsafe.Sizeof(ptx.Col2Im2DNCHWSpec{}); sz != 48 {
+		t.Fatalf("sizeof(Col2Im2DNCHWSpec) = %d, want 48", sz)
+	}
+	if sz := unsafe.Sizeof(ptx.ReduceWindow2DNCHWSpec{}); sz != 64 {
+		t.Fatalf("sizeof(ReduceWindow2DNCHWSpec) = %d, want 64", sz)
+	}
+	if sz := unsafe.Sizeof(ptx.ReduceWindow2DNHWCSpec{}); sz != 72 {
+		t.Fatalf("sizeof(ReduceWindow2DNHWCSpec) = %d, want 72", sz)
 	}
 	if sz := unsafe.Sizeof(ptx.Conv1DImplicitGemmSpec{}); sz != 56 {
 		t.Fatalf("sizeof(Conv1DImplicitGemmSpec) = %d, want 56", sz)
@@ -227,6 +239,9 @@ func TestShapeMultiSpecSizes(t *testing.T) {
 	}
 	if sz := unsafe.Sizeof(ptx.StridedCopySpec{}); sz != 272 {
 		t.Fatalf("sizeof(StridedCopySpec) = %d, want 272", sz)
+	}
+	if sz := unsafe.Sizeof(ptx.ConvEpilogueSpec{}); sz != 16 {
+		t.Fatalf("sizeof(ConvEpilogueSpec) = %d, want 16", sz)
 	}
 }
 

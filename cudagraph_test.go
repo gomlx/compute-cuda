@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/gomlx/compute"
+	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
 )
@@ -799,5 +800,93 @@ func TestVectorizedScalarBroadcastAllWidths(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCUDAGraphLargeChangingInputPromotion(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1")
+	defer b.Finalize()
+	if !b.api.HasGraphAPI() {
+		t.Skip("CUDA Graph API unavailable")
+	}
+
+	// 12 MiB changing image-like input (> old 4 MiB cap, <= 64 MiB maxGraphStageInputBytes)
+	// plus a stable 4 MiB weight buffer: changing input must be promoted to stagedParams on
+	// call #2 so call #3+ hits zero-update replay, while stable weight stays direct.
+	const n = 3 * 1024 * 1024 // 12 MiB of Float32
+	inShape := shapes.Make(dtypes.Float32, n)
+	builder := b.Builder("cudagraph_large_stage")
+	f := builder.Main()
+	x, _ := f.Parameter("x", inShape, nil)
+	w, _ := f.Parameter("w", inShape, nil)
+	y0, _ := f.Reverse(x, 0)
+	y1, _ := f.Add(y0, w)
+	y2, _ := f.Reverse(y1, 0)
+	_ = f.Return([]compute.Value{y2}, nil)
+
+	execRaw, err := builder.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %+v", err)
+	}
+	exec := execRaw.(*Executable)
+	defer exec.Finalize()
+
+	wData := make([]float32, n)
+	for i := range wData {
+		wData[i] = 2.0
+	}
+	wBuf, err := b.BufferFromFlatData(0, wData, inShape)
+	if err != nil {
+		t.Fatalf("BufferFromFlatData(w): %+v", err)
+	}
+	defer wBuf.Finalize()
+
+	// Allocate 3 distinct input buffers kept alive simultaneously so device pointers differ.
+	inBufs := make([]compute.Buffer, 3)
+	for k := range 3 {
+		d := make([]float32, n)
+		val := float32(k + 1)
+		for i := range d {
+			d[i] = val
+		}
+		buf, err := b.BufferFromFlatData(0, d, inShape)
+		if err != nil {
+			t.Fatalf("BufferFromFlatData(x%d): %+v", k, err)
+		}
+		defer buf.Finalize()
+		inBufs[k] = buf
+	}
+
+	var graphAfter2 driver.GraphExec
+	got := make([]float32, n)
+	for k := range 3 {
+		outs, err := exec.Execute([]compute.Buffer{inBufs[k], wBuf}, nil, 0)
+		if err != nil {
+			t.Fatalf("Execute %d: %+v", k, err)
+		}
+		if err := outs[0].ToFlatData(got); err != nil {
+			t.Fatalf("ToFlatData %d: %+v", k, err)
+		}
+		outs[0].Finalize()
+		want := float32(k+1) + 2.0
+		if got[0] != want || got[n-1] != want {
+			t.Fatalf("call %d: got (%v, %v), want %v", k, got[0], got[n-1], want)
+		}
+		cache := exec.graphCaches[0]
+		if cache == nil || len(cache.entries) != 1 {
+			t.Fatalf("call %d: expected 1 cached graph entry", k)
+		}
+		for _, entry := range cache.entries {
+			if k == 1 {
+				if !entry.stagedParams[0] || entry.stagedParams[1] {
+					t.Fatalf("call 1: expected param 0 staged and param 1 direct, got stagedParams=%v", entry.stagedParams)
+				}
+				graphAfter2 = entry.graphExec
+			} else if k == 2 {
+				if entry.graphExec != graphAfter2 {
+					t.Fatalf("call 2: expected zero-update replay keeping same GraphExec")
+				}
+			}
+		}
 	}
 }

@@ -55,6 +55,16 @@ func (e *Executable) Finalize() {
 				delete(cf.mergedWeights, id)
 			}
 			cf.mergedWeights = nil
+			for id, sb := range cf.scaledDenseWeights {
+				_ = sb.Finalize()
+				delete(cf.scaledDenseWeights, id)
+			}
+			cf.scaledDenseWeights = nil
+			for id, sb := range cf.scaledDenseBias {
+				_ = sb.Finalize()
+				delete(cf.scaledDenseBias, id)
+			}
+			cf.scaledDenseBias = nil
 		}
 		e.allCompiled = nil
 		e.compiledMap = nil
@@ -85,6 +95,16 @@ func (e *Executable) finalizeFromBackend() {
 				delete(cf.mergedWeights, id)
 			}
 			cf.mergedWeights = nil
+			for id, sb := range cf.scaledDenseWeights {
+				_ = sb.Finalize()
+				delete(cf.scaledDenseWeights, id)
+			}
+			cf.scaledDenseWeights = nil
+			for id, sb := range cf.scaledDenseBias {
+				_ = sb.Finalize()
+				delete(cf.scaledDenseBias, id)
+			}
+			cf.scaledDenseBias = nil
 		}
 		e.allCompiled = nil
 		e.compiledMap = nil
@@ -181,10 +201,21 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 	defer b.releaseExecLane(lane)
 	execErr := b.devCtx.WithContext(func() error {
 		stream := lane.stream
+		cachedWeights, cwErr := e.resolveCachedWeightsInContext(e.mainFn, cudaInputs, donate, deviceNum, stream)
+		if cwErr != nil {
+			return cwErr
+		}
+		if len(cachedWeights) > 0 {
+			defer func() {
+				for _, cw := range cachedWeights {
+					_ = cw.finalizeOnStreamInContextLocked(stream)
+				}
+			}()
+		}
 		var err error
 		if b.cfg.useCUDAGraph && b.api.HasGraphAPI() && e.mainFn.graphCapturable && b.profiler == nil && !profRecording {
 			var handled bool
-			outBufs, handled, err = e.execWithCUDAGraphInContext(lane, cudaInputs, donate, deviceNum, consumedDonate)
+			outBufs, handled, err = e.execWithCUDAGraphInContext(lane, cudaInputs, donate, cachedWeights, deviceNum, consumedDonate)
 			if err != nil {
 				return err
 			}
@@ -201,7 +232,7 @@ func (e *Executable) Execute(inputs []compute.Buffer, donate []bool, defaultDevi
 				}
 			}
 		}
-		outBufs, err = e.execFuncInContextWithProf(e.mainFn, cudaInputs, donate, nil, deviceNum, stream, consumedDonate, profStepsPtr)
+		outBufs, err = e.execFuncInContextWithProf(e.mainFn, cudaInputs, donate, nil, cachedWeights, deviceNum, stream, consumedDonate, profStepsPtr)
 		if err != nil {
 			if profBaseEv != 0 {
 				_ = b.api.EventDestroy(profBaseEv)
@@ -265,7 +296,7 @@ func (e *Executable) execFuncInContext(
 	if len(consumedDonateOpt) > 0 {
 		consumedDonate = consumedDonateOpt[0]
 	}
-	return e.execFuncInContextWithProf(cf, paramBufs, donate, capturedBufs, deviceNum, stream, consumedDonate, nil)
+	return e.execFuncInContextWithProf(cf, paramBufs, donate, capturedBufs, nil, deviceNum, stream, consumedDonate, nil)
 }
 
 func (e *Executable) execFuncInContextWithProf(
@@ -273,6 +304,7 @@ func (e *Executable) execFuncInContextWithProf(
 	paramBufs []*Buffer,
 	donate []bool,
 	capturedBufs []*Buffer,
+	cachedWeights map[int]*Buffer,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 	consumedDonate []bool,
@@ -284,9 +316,13 @@ func (e *Executable) execFuncInContextWithProf(
 		consumedDonate = make([]bool, len(paramBufs))
 	}
 	var forkSched *graphForkScheduler
+	var quantPrefetch *quantDequantPrefetcher
 	if profSteps == nil {
 		if lane := b.laneForStream(baseStream); lane != nil && lane.activeArena != nil {
 			forkSched = newGraphForkScheduler(b, lane, cf, baseStream, len(paramBufs))
+			if forkSched == nil {
+				quantPrefetch = newQuantDequantPrefetcher(b, lane, cf, donate, deviceNum, baseStream)
+			}
 		}
 	}
 	curStreamIdx := 0
@@ -308,6 +344,9 @@ func (e *Executable) execFuncInContextWithProf(
 	}
 
 	cleanupOnErr := func() {
+		if quantPrefetch != nil {
+			_ = quantPrefetch.finish(baseStream)
+		}
 		freeCastCache()
 		for id, buf := range nodeBufs {
 			if buf != nil && owned[id] {
@@ -347,6 +386,9 @@ func (e *Executable) execFuncInContextWithProf(
 				if pIdx < len(donate) && donate[pIdx] && !consumedDonate[pIdx] && paramBufs[pIdx].isUniquelyOwnedLocked() {
 					adopted, err := paramBufs[pIdx].adoptStorageLocked()
 					if err == nil {
+						if adopted.storage != nil {
+							adopted.storage.version.Add(1)
+						}
 						consumedDonate[pIdx] = true
 						adopted.hasHostScalarInt = false
 						adopted.hasHostScalarBool = false
@@ -407,6 +449,11 @@ func (e *Executable) execFuncInContextWithProf(
 		}
 		if node.isCaptured {
 			nodeBufs[node.id] = capturedBufs[node.captureIdx]
+			owned[node.id] = false
+			continue
+		}
+		if cw, ok := cachedWeights[node.id]; ok {
+			nodeBufs[node.id] = cw
 			owned[node.id] = false
 			continue
 		}
@@ -874,8 +921,8 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			perm := node.data.(transposeParams).permutation
-			if !outShape.IsZeroSize() && isIdentityPermIgnoringOnes(inBufs[0].shape.Dimensions, perm) {
+			tp := node.data.(transposeParams)
+			if tp.scaleIdx == 0 && tp.resIdx == 0 && !outShape.IsZeroSize() && isIdentityPermIgnoringOnes(inBufs[0].shape.Dimensions, tp.permutation) {
 				outBuf, err := inBufs[0].aliasWithShapeOffsetLocked(outShape, 0, false)
 				if err != nil {
 					cleanupOnErr()
@@ -885,12 +932,24 @@ func (e *Executable) execFuncInContextWithProf(
 				owned[node.id] = true
 				break
 			}
-			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
-			if err != nil {
-				cleanupOnErr()
-				return nil, err
+			var outBuf *Buffer
+			if tp.resIdx > 0 && node.inputs[tp.resIdx].id != node.inputs[0].id {
+				outBuf = tryReuseInputLocked(step, outShape, node.inputs[tp.resIdx])
+				if outBuf != nil {
+					// tryReuseInputLocked finalized the old donated/intermediate wrapper; point
+					// inBufs[tp.resIdx] at the new wrapper owning the same backing storage.
+					inBufs[tp.resIdx] = outBuf
+				}
 			}
-			if err = e.execTransposeInContext(node, inBufs[0], outBuf, stream); err != nil {
+			if outBuf == nil {
+				var aErr error
+				outBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				if aErr != nil {
+					cleanupOnErr()
+					return nil, aErr
+				}
+			}
+			if err = e.execTransposeInContext(node, inBufs, outBuf, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
@@ -1160,10 +1219,25 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, sErr
 			}
+			gp := node.data.(gatherParams)
+			if gp.fused2D {
+				outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				if err != nil {
+					cleanupOnErr()
+					return nil, err
+				}
+				if err = e.execGather2DInContext(gp, inBufs[0], inBufs[1], inBufs[2], outBuf, stream); err != nil {
+					_ = outBuf.finalizeOnStreamInContextLocked(stream)
+					cleanupOnErr()
+					return nil, err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+				break
+			}
 			// Zero-copy sub-buffer view for contiguous axis-0 Gather when the scalar index is
 			// known on host (e.g., While loop chunk indexing).
 			if inBufs[1].hasHostScalarInt {
-				gp := node.data.(gatherParams)
 				if sliceStride, maxStart, ok := isContiguousAxis0Gather(gp, inBufs[0].shape, inBufs[1].shape, outShape); ok {
 					idx := inBufs[1].hostScalarInt
 					if idx < 0 {
@@ -1413,17 +1487,22 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, err
 			}
-			var biasBuf, resBuf *Buffer
+			var epBufs convEpilogueBufs
 			cp := node.data.(convGeneralParams)
 			inIdx := 2
 			if cp.HasBias && inIdx < len(inBufs) {
-				biasBuf = inBufs[inIdx]
+				epBufs.bias = inBufs[inIdx]
 				inIdx++
 			}
 			if cp.HasResidual && inIdx < len(inBufs) {
-				resBuf = inBufs[inIdx]
+				epBufs.res = inBufs[inIdx]
+				inIdx++
 			}
-			if err = e.execConvGeneralInContext(node, inBufs[0], inBufs[1], biasBuf, resBuf, outBuf, deviceNum, stream); err != nil {
+			if cp.HasClamp && inIdx+1 < len(inBufs) {
+				epBufs.clampMin = inBufs[inIdx]
+				epBufs.clampMax = inBufs[inIdx+1]
+			}
+			if err = e.execConvGeneralInContext(node, inBufs[0], inBufs[1], epBufs, outBuf, deviceNum, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
@@ -1934,7 +2013,7 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, err
 			}
-			if err = e.execFusedDenseInContext(node, inBufs, outBuf, deviceNum, stream); err != nil {
+			if err = e.execFusedDenseInContext(node, inBufs, cf.scaledDenseWeights[node.id], cf.scaledDenseBias[node.id], outBuf, deviceNum, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
@@ -2114,7 +2193,11 @@ func (e *Executable) execFuncInContextWithProf(
 				xQ8Cached = q8QuantCache[xNodeID]
 			}
 			var xBF16Produced, xQ8Produced *Buffer
-			if err = e.execFusedQuantizedDenseInContext(node, inBufs, outBuf, xBF16Cached, xQ8Cached, cf.lastUse[xNodeID] > step, &xBF16Produced, &xQ8Produced, deviceNum, stream); err != nil {
+			var qp *quantDequantPrefetcher
+			if quantPrefetch != nil && quantPrefetch.isNodeEligible(node.id) {
+				qp = quantPrefetch
+			}
+			if err = e.execFusedQuantizedDenseInContext(node, inBufs, cf.scaledDenseBias[node.id], cf.quantColScaleSafe[node.id], outBuf, xBF16Cached, xQ8Cached, cf.lastUse[xNodeID] > step, &xBF16Produced, &xQ8Produced, qp, deviceNum, stream); err != nil {
 				if xBF16Produced != nil {
 					_ = xBF16Produced.finalizeOnStreamInContextLocked(stream)
 				}
@@ -2223,6 +2306,12 @@ func (e *Executable) execFuncInContextWithProf(
 	stream = baseStream
 	if forkSched != nil {
 		if err := forkSched.joinAll(); err != nil {
+			cleanupOnErr()
+			return nil, err
+		}
+	}
+	if quantPrefetch != nil {
+		if err := quantPrefetch.finish(baseStream); err != nil {
 			cleanupOnErr()
 			return nil, err
 		}

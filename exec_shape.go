@@ -4,6 +4,7 @@ package cudabackend
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"slices"
 
@@ -436,17 +437,201 @@ func buildTransposeStridedSpec(opName string, inDims, outDims, perm []int) (ptx.
 	return buildCollapsedStridedSpec(opName, outDims, strides, 0)
 }
 
-func (e *Executable) execTransposeInContext(node *irNode, in, out *Buffer, stream driver.Stream) error {
+// matchBatched2DTranspose detects whether transposing inDims by perm collapses (ignoring
+// size-1 axes) into a batched 2D transpose [batch, rows, cols] -> [batch, cols, rows]
+// (covering NCHW<->NHWC, NCL<->NLC, NCDHW<->NDHWC, 2D and batched matrix transposes).
+func matchBatched2DTranspose(inDims, perm []int) (batch, rows, cols int, ok bool) {
+	var nonUnitDims [ptx.MaxBroadcastRank]int
+	var origToCompact [ptx.MaxBroadcastRank]int
+	r := 0
+	for a, d := range inDims {
+		if d > 1 {
+			if r >= ptx.MaxBroadcastRank {
+				return 0, 0, 0, false
+			}
+			origToCompact[a] = r
+			nonUnitDims[r] = d
+			r++
+		} else {
+			origToCompact[a] = -1
+		}
+	}
+	if r < 2 {
+		return 0, 0, 0, false
+	}
+	var cp [ptx.MaxBroadcastRank]int
+	ci := 0
+	for _, p := range perm {
+		if origToCompact[p] >= 0 {
+			cp[ci] = origToCompact[p]
+			ci++
+		}
+	}
+	// Match leading identity prefix 0..p-1.
+	p := 0
+	batch = 1
+	for p < r && cp[p] == p {
+		batch *= nonUnitDims[p]
+		p++
+	}
+	if p >= r-1 {
+		return 0, 0, 0, false
+	}
+	// Next contiguous run must be [q, q+1, ..., r-1] (cols).
+	q := cp[p]
+	if q <= p || q >= r {
+		return 0, 0, 0, false
+	}
+	colsLen := r - q
+	cols = 1
+	for i := range colsLen {
+		if cp[p+i] != q+i {
+			return 0, 0, 0, false
+		}
+		cols *= nonUnitDims[q+i]
+	}
+	// Remaining run must be [p, p+1, ..., q-1] (rows).
+	rowsLen := q - p
+	rows = 1
+	for i := range rowsLen {
+		if cp[p+colsLen+i] != p+i {
+			return 0, 0, 0, false
+		}
+		rows *= nonUnitDims[p+i]
+	}
+	return batch, rows, cols, true
+}
+
+func (e *Executable) execTransposeWithPermInContext(opName string, in, out *Buffer, perm []int, stream driver.Stream) error {
 	rank := out.shape.Rank()
 	if rank == 0 || out.shape.IsZeroSize() {
 		return e.execCopyBytesInContext(in, out, stream)
 	}
-	perm := node.data.(transposeParams).permutation
-	spec, err := buildTransposeStridedSpec("Transpose", in.shape.Dimensions, out.shape.Dimensions, perm)
+	if isIdentityPermIgnoringOnes(in.shape.Dimensions, perm) {
+		return e.execCopyBytesInContext(in, out, stream)
+	}
+	if batch, rows, cols, ok := matchBatched2DTranspose(in.shape.Dimensions, perm); ok &&
+		uint64(batch) <= 0xFFFFFFFF && uint64(rows) <= 0xFFFFFFFF && uint64(cols) <= 0xFFFFFFFF {
+		elemBytes := out.shape.DType.Size()
+		if elemBytes == 1 || elemBytes == 2 || elemBytes == 4 || elemBytes == 8 || elemBytes == 16 {
+			inPtr, err := in.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			outPtr, err := out.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, fmt.Sprintf("transpose_tiled_b%d", elemBytes))
+			if err != nil {
+				return err
+			}
+			gridX := uint32((cols + 31) / 32)
+			gridY := uint32((rows + 31) / 32)
+			gridZ := uint32(batch)
+			if gridZ > 65535 {
+				gridZ = 65535
+			}
+			ka := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka)
+			ka.PushUint64(uint64(inPtr))
+			ka.PushUint64(uint64(outPtr))
+			ka.PushUint32(uint32(batch))
+			ka.PushUint32(uint32(rows))
+			ka.PushUint32(uint32(cols))
+			err = e.backend.api.LaunchKernel(fn, gridX, gridY, gridZ, 32, 8, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return err
+		}
+	}
+	spec, err := buildTransposeStridedSpec(opName, in.shape.Dimensions, out.shape.Dimensions, perm)
 	if err != nil {
 		return err
 	}
 	return e.launchStridedKernelInContext("strided_copy", in, out, uint64(out.shape.Size()), spec, stream)
+}
+
+func (e *Executable) execTransposeInContext(node *irNode, inBufs []*Buffer, out *Buffer, stream driver.Stream) error {
+	tp := node.data.(transposeParams)
+	if tp.scaleIdx == 0 && tp.resIdx == 0 {
+		return e.execTransposeWithPermInContext("Transpose", inBufs[0], out, tp.permutation, stream)
+	}
+	if out.shape.IsZeroSize() {
+		return nil
+	}
+	in := inBufs[0]
+	var scaleBuf, resBuf *Buffer
+	if tp.scaleIdx > 0 {
+		scaleBuf = inBufs[tp.scaleIdx]
+	}
+	if tp.resIdx > 0 {
+		resBuf = inBufs[tp.resIdx]
+	}
+
+	p, q, permOK := passes.MatchStructuralBatched2DTranspose(tp.permutation)
+	suffix, dtOK := ptx.DTypeSuffix(out.shape.DType)
+	if permOK && dtOK && (resBuf == nil || resBuf.shape.Equal(out.shape)) {
+		dims := in.shape.Dimensions
+		batch := 1
+		for i := range p {
+			batch *= dims[i]
+		}
+		rows := 1
+		for i := p; i < q; i++ {
+			rows *= dims[i]
+		}
+		cols := 1
+		for i := q; i < len(dims); i++ {
+			cols *= dims[i]
+		}
+		if batch > 0 && rows > 0 && cols > 0 &&
+			uint64(batch) <= math.MaxUint32 && uint64(rows) <= math.MaxUint32 && uint64(cols) <= math.MaxUint32 {
+			inPtr, err := in.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			outPtr, err := out.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			var scalePtr, resPtr driver.DevicePtr
+			if scaleBuf != nil {
+				scalePtr, err = scaleBuf.devicePtrLocked()
+				if err != nil {
+					return err
+				}
+			}
+			if resBuf != nil {
+				resPtr, err = resBuf.devicePtrLocked()
+				if err != nil {
+					return err
+				}
+			}
+			fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, "transpose_tiled_ep_"+suffix)
+			if err != nil {
+				return err
+			}
+			gridX := uint32((cols + 31) / 32)
+			gridY := uint32((rows + 31) / 32)
+			gridZ := uint32(batch)
+			if gridZ > 65535 {
+				gridZ = 65535
+			}
+			ka := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka)
+			ka.PushUint64(uint64(inPtr))
+			ka.PushUint64(uint64(scalePtr))
+			ka.PushUint64(uint64(resPtr))
+			ka.PushUint64(uint64(outPtr))
+			ka.PushUint32(uint32(batch))
+			ka.PushUint32(uint32(rows))
+			ka.PushUint32(uint32(cols))
+			err = e.backend.api.LaunchKernel(fn, gridX, gridY, gridZ, 32, 8, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return err
+		}
+	}
+	return errors.Errorf("backend %q: fused Transpose epilogue unsupported for shape %s perm %v", BackendName, in.shape, tp.permutation)
 }
 
 func (e *Executable) execBroadcastInDimInContext(node *irNode, in, out *Buffer, stream driver.Stream) error {
@@ -926,6 +1111,213 @@ func isContiguousAxis0Gather(p gatherParams, opShape, idxShape, outShape shapes.
 	return innerElems, int64(opShape.Dimensions[0] - ss0), true
 }
 
+// matchSingleAxisGather recognizes single-axis gathers of the form
+// operand[Outer, OpAxisDim, Inner], indices[NumIdx] -> out[Outer, NumIdx, Inner]
+// (covering GatherAxis along any axis such as ONNX Resize H/W gathers, token/embedding
+// lookups along axis 0, and KV-cache indexing).
+func matchSingleAxisGather(
+	p gatherParams,
+	opShape, idxShape, outShape shapes.Shape,
+) (outer, opAxisDim, numIdx, inner uint64, ok bool) {
+	opRank := opShape.Rank()
+	idxRank := idxShape.Rank()
+	outRank := outShape.Rank()
+	if opRank == 0 || len(p.startIndexMap) != 1 || len(p.collapsedSliceAxes) != 1 || len(p.sliceSizes) != opRank {
+		return 0, 0, 0, 0, false
+	}
+	axis := p.startIndexMap[0]
+	if axis < 0 || axis >= opRank || p.collapsedSliceAxes[0] != axis {
+		return 0, 0, 0, 0, false
+	}
+	if p.indexVectorAxis < 0 || p.indexVectorAxis > idxRank {
+		return 0, 0, 0, 0, false
+	}
+	if p.indexVectorAxis < idxRank && idxShape.Dimensions[p.indexVectorAxis] != 1 {
+		return 0, 0, 0, 0, false
+	}
+	if len(p.offsetOutputAxes) != opRank-1 {
+		return 0, 0, 0, 0, false
+	}
+	for d := range opRank {
+		ss := p.sliceSizes[d]
+		if ss == shapes.DynamicDim {
+			ss = opShape.Dimensions[d]
+		}
+		if d == axis {
+			if ss != 1 {
+				return 0, 0, 0, 0, false
+			}
+		} else if ss != opShape.Dimensions[d] {
+			return 0, 0, 0, 0, false
+		}
+	}
+
+	// Verify that non-trivial outer axes appear in ascending order before all non-trivial
+	// index batch axes, and non-trivial inner axes appear in ascending order after them.
+	var isOffsetOut [ptx.MaxBroadcastRank]bool
+	for _, oa := range p.offsetOutputAxes {
+		if oa < 0 || oa >= outRank {
+			return 0, 0, 0, 0, false
+		}
+		isOffsetOut[oa] = true
+	}
+	firstBatchOut := outRank
+	lastBatchOut := -1
+	for d := range outRank {
+		if !isOffsetOut[d] && outShape.Dimensions[d] > 1 {
+			if d < firstBatchOut {
+				firstBatchOut = d
+			}
+			if d > lastBatchOut {
+				lastBatchOut = d
+			}
+		}
+	}
+	prevOuterOut := -1
+	firstInnerOut := outRank
+	prevInnerOut := -1
+	k := 0
+	for d := range opRank {
+		if d == axis {
+			continue
+		}
+		outAxis := p.offsetOutputAxes[k]
+		k++
+		if opShape.Dimensions[d] <= 1 {
+			continue
+		}
+		if d < axis {
+			if outAxis <= prevOuterOut || outAxis >= firstBatchOut {
+				return 0, 0, 0, 0, false
+			}
+			prevOuterOut = outAxis
+		} else {
+			if outAxis <= prevInnerOut || outAxis <= lastBatchOut {
+				return 0, 0, 0, 0, false
+			}
+			if firstInnerOut == outRank {
+				firstInnerOut = outAxis
+			}
+			prevInnerOut = outAxis
+		}
+	}
+	if prevOuterOut >= firstInnerOut {
+		return 0, 0, 0, 0, false
+	}
+
+	outer = 1
+	for d := range axis {
+		outer *= uint64(opShape.Dimensions[d])
+	}
+	opAxisDim = uint64(opShape.Dimensions[axis])
+	numIdx = uint64(idxShape.Size())
+	inner = 1
+	for d := axis + 1; d < opRank; d++ {
+		inner *= uint64(opShape.Dimensions[d])
+	}
+	if opAxisDim == 0 || numIdx == 0 || outer*numIdx*inner != uint64(outShape.Size()) {
+		return 0, 0, 0, 0, false
+	}
+	return outer, opAxisDim, numIdx, inner, true
+}
+
+func (e *Executable) execGather2DInContext(p gatherParams, operand, idx1, idx2, out *Buffer, stream driver.Stream) error {
+	if out.shape.IsZeroSize() {
+		return nil
+	}
+	idx1DT, ok := ptx.DTypeCode(idx1.shape.DType)
+	if !ok {
+		return errors.Errorf("backend %q: Gather2D unsupported index1 dtype %s", BackendName, idx1.shape.DType)
+	}
+	idx2DT, ok := ptx.DTypeCode(idx2.shape.DType)
+	if !ok {
+		return errors.Errorf("backend %q: Gather2D unsupported index2 dtype %s", BackendName, idx2.shape.DType)
+	}
+	opPtr, err := operand.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	idx1Ptr, err := idx1.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	idx2Ptr, err := idx2.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	outPtr, err := out.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+
+	opDims := operand.shape.Dimensions
+	outer := uint64(1)
+	for d := range p.axis1 {
+		outer *= uint64(opDims[d])
+	}
+	d1 := uint64(opDims[p.axis1])
+	d2 := uint64(opDims[p.axis2])
+	k1 := uint64(idx1.shape.Size())
+	k2 := uint64(idx2.shape.Size())
+	inner := uint64(1)
+	for d := p.axis2 + 1; d < len(opDims); d++ {
+		inner *= uint64(opDims[d])
+	}
+
+	elemBytes := out.shape.DType.Size()
+	vecBytes := elemBytes
+	for _, targetBytes := range [4]int{16, 8, 4, 2} {
+		if targetBytes <= elemBytes || targetBytes%elemBytes != 0 {
+			continue
+		}
+		vec := uint64(targetBytes / elemBytes)
+		if uint64(opPtr)%uint64(targetBytes) == 0 && uint64(outPtr)%uint64(targetBytes) == 0 &&
+			inner%vec == 0 {
+			vecBytes = targetBytes
+			break
+		}
+	}
+	vec := uint64(vecBytes / elemBytes)
+	innerVec := inner / vec
+	total := outer * k1 * k2 * innerVec
+	if total > math.MaxUint32 || d1 > math.MaxUint32 || d2 > math.MaxUint32 ||
+		k1 > math.MaxUint32 || k2 > math.MaxUint32 || innerVec > math.MaxUint32 {
+		return errors.Errorf("backend %q: Gather2D dimensions exceed uint32 indexing", BackendName)
+	}
+
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, fmt.Sprintf("gather_2d_b%d", vecBytes))
+	if err != nil {
+		return err
+	}
+	mulInner, shiftInner := ptx.MagicDivU32(uint32(innerVec))
+	mulK2, shiftK2 := ptx.MagicDivU32(uint32(k2))
+	mulK1, shiftK1 := ptx.MagicDivU32(uint32(k1))
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(opPtr))
+	ka.PushUint64(uint64(idx1Ptr))
+	ka.PushUint64(uint64(idx2Ptr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint32(uint32(total))
+	ka.PushUint32(uint32(d1))
+	ka.PushUint32(uint32(d2))
+	ka.PushUint32(uint32(k1))
+	ka.PushUint32(uint32(k2))
+	ka.PushUint32(uint32(innerVec))
+	ka.PushUint32(mulInner)
+	ka.PushUint32(uint32(shiftInner))
+	ka.PushUint32(mulK2)
+	ka.PushUint32(uint32(shiftK2))
+	ka.PushUint32(mulK1)
+	ka.PushUint32(uint32(shiftK1))
+	ka.PushUint32(idx1DT)
+	ka.PushUint32(idx2DT)
+	grid := ptx.Grid1D(total, ptx.DefaultBlockSize)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
 func (e *Executable) execGatherInContext(node *irNode, operand, startIndices, out *Buffer, stream driver.Stream) error {
 	n := uint64(out.shape.Size())
 	if n == 0 {
@@ -991,6 +1383,53 @@ func (e *Executable) execGatherInContext(node *irNode, operand, startIndices, ou
 		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 		runtime.KeepAlive(ka)
 		return err
+	}
+
+	// Fast single-axis Gather (GatherAxis along any axis, embedding lookups, ONNX Resize H/W gathers)
+	// with 32-bit magic division and up to 128-bit coalesced vectorization along Inner.
+	if outer, opAxisDim, numIdx, inner, fastOK := matchSingleAxisGather(p, operand.shape, startIndices.shape, out.shape); fastOK {
+		elemBytes := out.shape.DType.Size()
+		vecBytes := elemBytes
+		for _, targetBytes := range [4]int{16, 8, 4, 2} {
+			if targetBytes <= elemBytes || targetBytes%elemBytes != 0 {
+				continue
+			}
+			vec := uint64(targetBytes / elemBytes)
+			if uint64(opPtr)%uint64(targetBytes) == 0 && uint64(outPtr)%uint64(targetBytes) == 0 &&
+				inner%vec == 0 {
+				vecBytes = targetBytes
+				break
+			}
+		}
+		vec := uint64(vecBytes / elemBytes)
+		innerVec := inner / vec
+		total := outer * numIdx * innerVec
+		if total <= math.MaxUint32 && opAxisDim <= math.MaxUint32 && numIdx <= math.MaxUint32 && innerVec <= math.MaxUint32 {
+			fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, fmt.Sprintf("gather_axis_b%d", vecBytes))
+			if err != nil {
+				return err
+			}
+			mulInner, shiftInner := ptx.MagicDivU32(uint32(innerVec))
+			mulNumIdx, shiftNumIdx := ptx.MagicDivU32(uint32(numIdx))
+			ka := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka)
+			ka.PushUint64(uint64(opPtr))
+			ka.PushUint64(uint64(idxPtr))
+			ka.PushUint64(uint64(outPtr))
+			ka.PushUint32(uint32(total))
+			ka.PushUint32(uint32(opAxisDim))
+			ka.PushUint32(uint32(numIdx))
+			ka.PushUint32(uint32(innerVec))
+			ka.PushUint32(mulInner)
+			ka.PushUint32(uint32(shiftInner))
+			ka.PushUint32(mulNumIdx)
+			ka.PushUint32(uint32(shiftNumIdx))
+			ka.PushUint32(idxDT)
+			grid := ptx.Grid1D(total, ptx.DefaultBlockSize)
+			err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return err
+		}
 	}
 
 	opStrides := ptx.RowMajorStrides(operand.shape.Dimensions)

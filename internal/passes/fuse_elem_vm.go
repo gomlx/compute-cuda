@@ -111,6 +111,18 @@ func compileClusterToElemVM(
 	if len(outIDs) == 0 || len(outIDs) > ptx.ElemVMMaxOutputs {
 		return FusedElemVMSpec{}, false, false
 	}
+	if targetShape.IsScalar() {
+		// Float-scalar clusters (e.g. DynamicQuantizeLinear scale/zero-point math) must never
+		// emit escaping Bool or Int scalars so host-cached scalar bool/int propagation stays intact.
+		if !isElemVMFloatDomain(concreteDomain) {
+			return FusedElemVMSpec{}, false, false
+		}
+		for _, os := range outShapes {
+			if !os.DType.IsFloat() {
+				return FusedElemVMSpec{}, false, false
+			}
+		}
+	}
 
 	// 2. Resolve operands of every member node into internal refs, inline constants, or external inputs.
 	type operandRef struct {
@@ -173,10 +185,10 @@ func compileClusterToElemVM(
 				prog.InModes[slot] = mode
 				prog.InParam1[slot] = p1
 				prog.InParam2[slot] = p2
-				if mode == ptx.ElemVMModeDiv || mode == ptx.ElemVMModeMod || mode == ptx.ElemVMModeDivMod {
+				if mode == ptx.ElemVMModeDiv || mode == ptx.ElemVMModeMod || mode == ptx.ElemVMModeDivMod || mode == ptx.ElemVMModeOuterInner {
 					prog.InMul1[slot], prog.InShift1[slot] = ptx.MagicDivU32(p1)
 				}
-				if mode == ptx.ElemVMModeDivMod {
+				if mode == ptx.ElemVMModeDivMod || mode == ptx.ElemVMModeOuterInner {
 					prog.InMul2[slot], prog.InShift2[slot] = ptx.MagicDivU32(p2)
 				}
 			}

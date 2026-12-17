@@ -67,8 +67,12 @@ func (e *Executable) execFusedElemVMInContext(
 	arena.PushValue(ka, ptrs)
 	ka.PushUint64(launchCount)
 
-	grid := ptx.Grid1D(launchCount, ptx.DefaultBlockSize)
-	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	blockSize := uint32(ptx.DefaultBlockSize)
+	if launchCount <= 32 {
+		blockSize = 32
+	}
+	grid := ptx.Grid1D(launchCount, blockSize)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, blockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err
 }
@@ -87,7 +91,7 @@ func canUseElemVMVec(spec fusedElemVMSpec, ptrs ptx.ElemVMPtrs, n, vec uint64) b
 			if eb == 0 || ptrs.InPtrs[i]%(vec*eb) != 0 {
 				return false
 			}
-		case ptx.ElemVMModeMod:
+		case ptx.ElemVMModeMod, ptx.ElemVMModeOuterInner:
 			if uint64(spec.Prog.InParam1[i])%vec != 0 {
 				return false
 			}
@@ -321,7 +325,7 @@ func canUseElemVMReduceWarpVec(
 			if eb == 0 || ptrs.InPtrs[i]%(vec*eb) != 0 {
 				return false
 			}
-		case ptx.ElemVMModeMod:
+		case ptx.ElemVMModeMod, ptx.ElemVMModeOuterInner:
 			if uint64(spec.Prog.InParam1[i])%vec != 0 {
 				return false
 			}
