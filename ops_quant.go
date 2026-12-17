@@ -23,6 +23,7 @@ type fusedQuantizedDenseParams struct {
 	info            shapeinference.QuantizedDenseInfo
 	wScheme         compute.QuantizationScheme
 	wGGMLType       compute.GGMLQuantType
+	wPackedDType    dtypes.DType
 	xHasQuant       bool
 	xScheme         compute.QuantizationScheme
 	xGGMLType       compute.GGMLQuantType
@@ -78,6 +79,7 @@ type fusedQuantizedDenseVJPParams struct {
 	info         shapeinference.QuantizedDenseInfo
 	wScheme      compute.QuantizationScheme
 	wGGMLType    compute.GGMLQuantType
+	wPackedDType dtypes.DType
 	weightLayout compute.DenseLayout
 	activation   compute.ActivationConfig
 	yIdx         int
@@ -233,6 +235,7 @@ func (f *Function) FusedQuantizedDense(x, weight, bias compute.Value, options co
 		info:            info,
 		wScheme:         options.WeightQuantization.Scheme,
 		wGGMLType:       options.WeightQuantization.GGMLType,
+		wPackedDType:    options.WeightQuantization.PackedDType,
 		xHasQuant:       options.XQuantization != nil,
 		outHasQuant:     options.OutputQuantization != nil,
 		quantizedMatmul: options.QuantizedMatmul,
@@ -353,6 +356,7 @@ func (f *Function) FusedQuantizedDenseVJP(
 		info:         info,
 		wScheme:      options.WeightQuantization.Scheme,
 		wGGMLType:    options.WeightQuantization.GGMLType,
+		wPackedDType: options.WeightQuantization.PackedDType,
 		weightLayout: options.WeightLayout,
 		activation:   options.Activation,
 		yIdx:         yIdx,
