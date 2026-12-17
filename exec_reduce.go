@@ -179,6 +179,58 @@ func (e *Executable) execReduceInContext(node *irNode, in, out *Buffer, stream d
 		}
 	}
 
+	// Two-stage deterministic 128-bit vectorized multi-block full-tensor reduction for
+	// ReduceMax, ReduceMin, ReduceProduct (all floats) and ReduceSum (F64/F16/BF16).
+	// Saturates all SMs instead of scanning millions of elements with a single block.
+	if outSize == 1 && opCode <= 3 {
+		inSize := uint64(in.shape.Size())
+		dt := out.shape.DType
+		if inSize >= 2048 && (dt == dtypes.Float32 || dt == dtypes.Float64 || dt == dtypes.Float16 || dt == dtypes.BFloat16) {
+			numBlocks := min(uint64(256), (inSize+1023)/1024)
+			partDT := dtypes.Float32
+			if dt == dtypes.Float64 {
+				partDT = dtypes.Float64
+			}
+			partBuf, err := e.backend.newExecBufferOnStreamInContextLocked(out.deviceNum, shapes.Make(partDT, int(numBlocks)), stream)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = partBuf.finalizeOnStreamInContextLocked(stream) }()
+			partPtr, err := partBuf.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			fn1, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleReduce, "reduce_all_stage1_"+suffix)
+			if err != nil {
+				return err
+			}
+			fn2, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleReduce, "reduce_all_stage2_"+suffix)
+			if err != nil {
+				return err
+			}
+			ka1 := arena.GetKernelArgs()
+			ka1.PushUint64(uint64(inPtr))
+			ka1.PushUint64(uint64(partPtr))
+			ka1.PushUint64(inSize)
+			ka1.PushUint32(opCode)
+			err = e.backend.api.LaunchKernel(fn1, uint32(numBlocks), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka1.ParamsPtr())
+			runtime.KeepAlive(ka1)
+			arena.PutKernelArgs(ka1)
+			if err != nil {
+				return err
+			}
+			ka2 := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka2)
+			ka2.PushUint64(uint64(partPtr))
+			ka2.PushUint64(uint64(outPtr))
+			ka2.PushUint32(uint32(numBlocks))
+			ka2.PushUint32(opCode)
+			err = e.backend.api.LaunchKernel(fn2, 1, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka2.ParamsPtr())
+			runtime.KeepAlive(ka2)
+			return err
+		}
+	}
+
 	spec, err := buildCollapsedReduceSpec(in.shape, axes)
 	if err != nil {
 		return err

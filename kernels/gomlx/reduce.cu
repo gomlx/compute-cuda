@@ -234,6 +234,255 @@ extern "C" __global__ void reduce_sum_all_f32(
     }
 }
 
+// Two-stage deterministic 128-bit vectorized multi-block full-tensor reduction
+// (Sum=0, Product=1, Max=2, Min=3) across Float32, Float64, Float16, and BFloat16.
+__device__ __forceinline__ float red_max_f32(float a, float b) {
+    return (isnan(a) || isnan(b)) ? NAN : (a > b ? a : b);
+}
+__device__ __forceinline__ float red_min_f32(float a, float b) {
+    return (isnan(a) || isnan(b)) ? NAN : (a < b ? a : b);
+}
+__device__ __forceinline__ double red_max_f64(double a, double b) {
+    return (isnan(a) || isnan(b)) ? static_cast<double>(NAN) : (a > b ? a : b);
+}
+__device__ __forceinline__ double red_min_f64(double a, double b) {
+    return (isnan(a) || isnan(b)) ? static_cast<double>(NAN) : (a < b ? a : b);
+}
+
+template <typename AccT>
+__device__ __forceinline__ AccT red_all_block_reduce(AccT acc, uint32_t op);
+
+template <>
+__device__ __forceinline__ float red_all_block_reduce<float>(float acc, uint32_t op) {
+    __shared__ float smem[8];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc = red_combine_f32(acc, __shfl_down_sync(0xFFFFFFFFU, acc, off), op);
+    }
+    uint32_t lane = threadIdx.x & 31U;
+    uint32_t wid = threadIdx.x >> 5;
+    if (lane == 0U) smem[wid] = acc;
+    __syncthreads();
+    if (wid == 0U) {
+        float v = (lane < 8U) ? smem[lane] : red_init_f32(op);
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            v = red_combine_f32(v, __shfl_down_sync(0xFFFFFFFFU, v, off), op);
+        }
+        return v;
+    }
+    return acc;
+}
+
+template <>
+__device__ __forceinline__ double red_all_block_reduce<double>(double acc, uint32_t op) {
+    __shared__ double smem[8];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc = red_combine_f64(acc, __shfl_down_sync(0xFFFFFFFFU, acc, off), op);
+    }
+    uint32_t lane = threadIdx.x & 31U;
+    uint32_t wid = threadIdx.x >> 5;
+    if (lane == 0U) smem[wid] = acc;
+    __syncthreads();
+    if (wid == 0U) {
+        double v = (lane < 8U) ? smem[lane] : red_init_f64(op);
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            v = red_combine_f64(v, __shfl_down_sync(0xFFFFFFFFU, v, off), op);
+        }
+        return v;
+    }
+    return acc;
+}
+
+extern "C" __global__ void reduce_all_stage1_f32(
+    const float* __restrict__ in, float* __restrict__ partials, uint64_t N, uint32_t op
+) {
+    uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    float acc = red_init_f32(op);
+    if ((reinterpret_cast<uintptr_t>(in) & 15U) == 0U) {
+        uint64_t n4 = N >> 2;
+        const float4* in4 = reinterpret_cast<const float4*>(in);
+        if (op == RED_MAX) {
+            for (uint64_t i = tid; i < n4; i += stride) {
+                float4 v = in4[i];
+                acc = red_max_f32(acc, red_max_f32(red_max_f32(v.x, v.y), red_max_f32(v.z, v.w)));
+            }
+        } else if (op == RED_MIN) {
+            for (uint64_t i = tid; i < n4; i += stride) {
+                float4 v = in4[i];
+                acc = red_min_f32(acc, red_min_f32(red_min_f32(v.x, v.y), red_min_f32(v.z, v.w)));
+            }
+        } else if (op == RED_SUM) {
+            for (uint64_t i = tid; i < n4; i += stride) {
+                float4 v = in4[i];
+                acc += (v.x + v.y) + (v.z + v.w);
+            }
+        } else {
+            for (uint64_t i = tid; i < n4; i += stride) {
+                float4 v = in4[i];
+                acc *= (v.x * v.y) * (v.z * v.w);
+            }
+        }
+        for (uint64_t i = (n4 << 2) + tid; i < N; i += stride) {
+            acc = red_combine_f32(acc, in[i], op);
+        }
+    } else {
+        for (uint64_t i = tid; i < N; i += stride) {
+            acc = red_combine_f32(acc, in[i], op);
+        }
+    }
+    float res = red_all_block_reduce<float>(acc, op);
+    if (threadIdx.x == 0U) {
+        partials[blockIdx.x] = res;
+    }
+}
+
+extern "C" __global__ void reduce_all_stage2_f32(
+    const float* __restrict__ partials, float* __restrict__ out, uint32_t count, uint32_t op
+) {
+    float acc = red_init_f32(op);
+    for (uint32_t i = threadIdx.x; i < count; i += 256U) {
+        acc = red_combine_f32(acc, partials[i], op);
+    }
+    float res = red_all_block_reduce<float>(acc, op);
+    if (threadIdx.x == 0U) {
+        out[0] = res;
+    }
+}
+
+extern "C" __global__ void reduce_all_stage1_f64(
+    const double* __restrict__ in, double* __restrict__ partials, uint64_t N, uint32_t op
+) {
+    uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    double acc = red_init_f64(op);
+    if ((reinterpret_cast<uintptr_t>(in) & 15U) == 0U) {
+        uint64_t n2 = N >> 1;
+        const double2* in2 = reinterpret_cast<const double2*>(in);
+        if (op == RED_MAX) {
+            for (uint64_t i = tid; i < n2; i += stride) {
+                double2 v = in2[i];
+                acc = red_max_f64(acc, red_max_f64(v.x, v.y));
+            }
+        } else if (op == RED_MIN) {
+            for (uint64_t i = tid; i < n2; i += stride) {
+                double2 v = in2[i];
+                acc = red_min_f64(acc, red_min_f64(v.x, v.y));
+            }
+        } else if (op == RED_SUM) {
+            for (uint64_t i = tid; i < n2; i += stride) {
+                double2 v = in2[i];
+                acc += v.x + v.y;
+            }
+        } else {
+            for (uint64_t i = tid; i < n2; i += stride) {
+                double2 v = in2[i];
+                acc *= v.x * v.y;
+            }
+        }
+        for (uint64_t i = (n2 << 1) + tid; i < N; i += stride) {
+            acc = red_combine_f64(acc, in[i], op);
+        }
+    } else {
+        for (uint64_t i = tid; i < N; i += stride) {
+            acc = red_combine_f64(acc, in[i], op);
+        }
+    }
+    double res = red_all_block_reduce<double>(acc, op);
+    if (threadIdx.x == 0U) {
+        partials[blockIdx.x] = res;
+    }
+}
+
+extern "C" __global__ void reduce_all_stage2_f64(
+    const double* __restrict__ partials, double* __restrict__ out, uint32_t count, uint32_t op
+) {
+    double acc = red_init_f64(op);
+    for (uint32_t i = threadIdx.x; i < count; i += 256U) {
+        acc = red_combine_f64(acc, partials[i], op);
+    }
+    double res = red_all_block_reduce<double>(acc, op);
+    if (threadIdx.x == 0U) {
+        out[0] = res;
+    }
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void reduce_all_stage1_half_impl(
+    const uint16_t* __restrict__ in, float* __restrict__ partials, uint64_t N, uint32_t op
+) {
+    uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    float acc = red_init_f32(op);
+    if ((reinterpret_cast<uintptr_t>(in) & 15U) == 0U) {
+        uint64_t n8 = N >> 3;
+        const uint4* in8 = reinterpret_cast<const uint4*>(in);
+        for (uint64_t i = tid; i < n8; i += stride) {
+            uint4 raw = in8[i];
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(&raw);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float v = IS_BF16 ? bf16_to_f32(p[j]) : f16_to_f32(p[j]);
+                acc = red_combine_f32(acc, v, op);
+            }
+        }
+        for (uint64_t i = (n8 << 3) + tid; i < N; i += stride) {
+            float v = IS_BF16 ? bf16_to_f32(in[i]) : f16_to_f32(in[i]);
+            acc = red_combine_f32(acc, v, op);
+        }
+    } else {
+        for (uint64_t i = tid; i < N; i += stride) {
+            float v = IS_BF16 ? bf16_to_f32(in[i]) : f16_to_f32(in[i]);
+            acc = red_combine_f32(acc, v, op);
+        }
+    }
+    float res = red_all_block_reduce<float>(acc, op);
+    if (threadIdx.x == 0U) {
+        partials[blockIdx.x] = res;
+    }
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void reduce_all_stage2_half_impl(
+    const float* __restrict__ partials, uint16_t* __restrict__ out, uint32_t count, uint32_t op
+) {
+    float acc = red_init_f32(op);
+    for (uint32_t i = threadIdx.x; i < count; i += 256U) {
+        acc = red_combine_f32(acc, partials[i], op);
+    }
+    float res = red_all_block_reduce<float>(acc, op);
+    if (threadIdx.x == 0U) {
+        out[0] = IS_BF16 ? f32_to_bf16(res) : f32_to_f16(res);
+    }
+}
+
+extern "C" __global__ void reduce_all_stage1_f16(
+    const uint16_t* __restrict__ in, float* __restrict__ partials, uint64_t N, uint32_t op
+) {
+    reduce_all_stage1_half_impl<false>(in, partials, N, op);
+}
+
+extern "C" __global__ void reduce_all_stage2_f16(
+    const float* __restrict__ partials, uint16_t* __restrict__ out, uint32_t count, uint32_t op
+) {
+    reduce_all_stage2_half_impl<false>(partials, out, count, op);
+}
+
+extern "C" __global__ void reduce_all_stage1_bf16(
+    const uint16_t* __restrict__ in, float* __restrict__ partials, uint64_t N, uint32_t op
+) {
+    reduce_all_stage1_half_impl<true>(in, partials, N, op);
+}
+
+extern "C" __global__ void reduce_all_stage2_bf16(
+    const float* __restrict__ partials, uint16_t* __restrict__ out, uint32_t count, uint32_t op
+) {
+    reduce_all_stage2_half_impl<true>(partials, out, count, op);
+}
+
 // Specialized float32-accumulator block reduction using warp shuffles (1 __syncthreads() instead of 8).
 #define DEFINE_REDUCE_BLOCK_F32(SUFFIX, IN_T, LOAD_EXPR, STORE_EXPR)                                             \
     extern "C" __global__ void reduce_##SUFFIX(                                                                  \

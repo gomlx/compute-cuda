@@ -1,6 +1,9 @@
 ## Unreleased
 
 - 2026-12-17:
+  - **Multi-Block Vectorized Full-Tensor `ReduceMax` / `ReduceMin` / `ReduceSum` / `ReduceProduct` (`kernels/gomlx/reduce.cu`, `internal/ptx/gen_reduce.ptx`, `exec_reduce.go`, `reduce_all_test.go`):**
+    - Added deterministic 2-stage 128-bit vectorized multi-block full reductions (`reduce_all_stage1_{f32,f64,f16,bf16}` + `reduce_all_stage2_*`) saturating all SMs with exact IEEE NaN propagation for `outSize == 1 && inSize >= 2048`.
+    - Accelerates `DynamicQuantizeLinear`-heavy 8-bit vision models on RTX 5090: `MobileNetV2:{q8,int8,uint8}` **`18.4×`** (`123 → 2,259 img/s`, beating `onnx:cuda`), `MobileNetV3-Small:{q8,int8,uint8}` **`9.1×`** (`517 → 4,678–4,718 img/s`, **`1.87×` faster than `onnx:cuda`**), `MobileNetV4-Small:{q8,int8,uint8}` **`9.0×`** (`378 → 3,394–3,410 img/s`), and `ConvNeXt-Tiny:{q8,int8,uint8}` **`1.9–2.4×`** (documented in `docs/Optimizations.md` Follow-Up 25 Step 4).
   - **Fast 2D `NCHW` Spatial & Warp-Collaborative Global `ReduceWindow` (`kernels/gomlx/conv_pool_bn.cu`, `internal/ptx/{conv_specs,ptx_test}.go`, `internal/ptx/gen_conv_pool_bn.ptx`, `exec_conv.go`, `reduce_window_nchw_test.go`):**
     - Added coalesced 2D `NCHW` pooling (`reduce_window_2d_nchw_{f32,f64,f16,bf16}`) with pre-clamped window bounds and zero inner-loop branches, plus warp-collaborative global/large-window pooling (`reduce_window_2d_nchw_global_{f32,f64,f16,bf16}`), supporting `Sum`, `Product`, `Max`, and `Min` with exact IEEE NaN propagation.
     - Accelerates `PaddlePaddle/PP-OCRv6_small_det_onnx` **`3.13×`** (`2,098 → 6,561 img/s`, **`6.00×`** vs baseline, **`1.27×` faster than `onnx:cuda`**) and improves `HGNetV2-B4` (`+4–5%`) and MobileNets (`+2–3%`, `MobileNetV3-Small:f16` reaches `99%` of `xla:cuda`; documented in `docs/Optimizations.md` Follow-Up 25 Step 3).

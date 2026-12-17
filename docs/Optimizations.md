@@ -1428,6 +1428,21 @@ SafeTensors NHWC/transformer models (`microsoft/resnet-50` `5,293 img/s`, `googl
 | `mobilenetv3_small_100` | `f32` / `f16` | 6,262 / 6,857 | 14,276 / 14,818 | **14,350 / 15,309** | 1.01–1.03× | **2.29× / 2.23×** | 6,745 / 6,440 | 15,248 / 15,478 | **2.13× / 2.38×** | 0.94× / 0.99× |
 | `mobilenetv4_conv_small` | `f32` / `f16` | 6,056 / 6,809 | 13,802 / 15,345 | **14,101 / 15,808** | 1.02–1.03× | **2.33× / 2.32×** | 8,705 / 8,278 | 15,405 / 16,543 | **1.62× / 1.91×** | 0.92× / 0.96× |
 
+### Step 4: Two-Stage Multi-Block 128-Bit Vectorized Full-Tensor `ReduceMax` / `ReduceMin` / `ReduceSum` / `ReduceProduct` (`kernels/gomlx/reduce.cu`, `exec_reduce.go`)
+
+- Previously, full-tensor reductions (`outSize == 1`) other than `Float32` `ReduceSum` launched only **1 single 256-thread block** on 170 SMs — making `DynamicQuantizeLinear`'s `ReduceMin`/`ReduceMax` over millions of floats take `92.2%` of `MobileNetV2:q8` (`1,166 µs/call`) and `49.2%` of `ConvNeXt-Tiny:q8` (`2,095 µs/call`).
+- Added deterministic 2-stage multi-block 128-bit vectorized kernels (`reduce_all_stage1_{f32,f64,f16,bf16}` + `reduce_all_stage2_{f32,f64,f16,bf16}`) for `outSize == 1 && inSize >= 2048` across all 4 float dtypes and all 4 arithmetic reduction ops (`Sum`, `Product`, `Max`, `Min`), using `float4`/`double2`/`uint4` loads, hoisted op dispatch, warp-shuffle block reductions, a `<= 2 KiB` stream-pooled/arena partial buffer, and exact IEEE NaN propagation.
+- Verified with `TestReduceAllMultiBlockFastPaths` (13 cases including odd tails, NaN propagation, and CUDA Graph capture/replay under `CGO_ENABLED=0` and `-race`).
+
+#### Step 4 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 3 `cuda` | **After Step 4** | Step | Cumul. | `onnx:cuda` | vs `onnx:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `mobilenet_v2_1.0_224` | `q8` / `int8` / `uint8` | 121.5 | 123.0 | **2,259 / 2,260 / 2,250** | **18.4×** | **18.6×** | 2,035 / 2,166 / 2,033 | **1.11× / 1.04× / 1.11×** |
+| `mobilenetv3_small_100` | `q8` / `int8` / `uint8` | 506.8 | 517.0 | **4,678 / 4,718 / 4,693** | **9.1×** | **9.3×** | 2,507 / 2,529 / 2,495 | **1.87× / 1.87× / 1.88×** |
+| `mobilenetv4_conv_small` | `q8` / `int8` / `uint8` | 373.4 | 377.7 | **3,394 / 3,410 / 3,397** | **9.0×** | **9.1×** | 3,535 / 3,559 / 3,432 | 0.96× / 0.96× / 0.99× |
+| `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32.1 / 37.9 / 32.1 | 32.6 / 38.5 / 32.6 | **62.4 / 91.5 / 62.3** | **1.91–2.38×** | **1.94–2.41×** | 225.9 / 235.3 / 223.0 | 0.28× / 0.39× / 0.28× |
+
 
 
 
