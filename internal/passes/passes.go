@@ -142,6 +142,22 @@ type DotGeneralDenseInfo interface {
 	DenseEquivalentLayout(lhsRank, rhsRank int, lhsDT, rhsDT, outDT dtypes.DType) (compute.DenseLayout, bool)
 }
 
+// Gather2DMutator is implemented by cudabackend's gatherParams so FuseGather2D can fuse
+// consecutive single-axis Gather ops on adjacent axes (e.g. ONNX Resize nearest H+W gathers)
+// into a single 2D gather kernel without importing root-package types.
+type Gather2DMutator interface {
+	SingleAxisGatherAxis(opShape, idxShape, outShape shapes.Shape) (axis int, ok bool)
+	WithFusedGather2D(axis1, axis2 int) any
+}
+
+// ReduceWindowPostScaleMutator is implemented by cudabackend's reduceWindowParams so
+// FuseReducePostScale can fold trailing scalar Mul/Div (e.g. Global AveragePool 1/(H*W))
+// into 2D NHWC/NCHW ReduceWindow(Sum) kernels.
+type ReduceWindowPostScaleMutator interface {
+	CanFuseReduceWindowPostScale(inShape, outShape shapes.Shape) bool
+	WithReduceWindowPostScale(scale float64) any
+}
+
 // QuantizedDenseLinear4BitInfo is implemented by cudabackend's fusedQuantizedDenseParams so
 // FuseSiblingDense can group sibling packed 4-bit QuantLinear projections into a zero-copy
 // multi-output launch (no weight copying or extra VRAM).
@@ -163,9 +179,11 @@ type SliceParams struct {
 	Strides []int
 }
 
-// ReduceParams holds immutable parameters for OpTypeReduce*.
+// ReduceParams holds immutable parameters (and optional pass-fused post-scale) for OpTypeReduce*.
 type ReduceParams struct {
-	Axes []int
+	Axes         []int
+	HasPostScale bool
+	PostScale    float64
 }
 
 // ConvGeneralParams holds immutable parameters (and pass-fused epilogue flags) for OpTypeConvGeneral.

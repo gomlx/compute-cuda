@@ -193,6 +193,12 @@ func resolveConcreteShape(node *irNode, inBufs []*Buffer) (shapes.Shape, error) 
 
 	case node.opType == compute.OpTypeGather:
 		p := node.data.(gatherParams)
+		if p.fused2D {
+			outDims := slices.Clone(inBufs[0].shape.Dimensions)
+			outDims[p.axis1] = inBufs[1].shape.Size()
+			outDims[p.axis2] = inBufs[2].shape.Size()
+			return shapes.Make(inBufs[0].shape.DType, outDims...), nil
+		}
 		sliceSizes := slices.Clone(p.sliceSizes)
 		for d, sz := range sliceSizes {
 			if sz == shapes.DynamicDim {

@@ -2042,6 +2042,7 @@ struct ReduceWindow2DNCHWSpec {
     uint32_t win_dil_h;
     uint32_t win_dil_w;
     uint32_t op; // 0=Sum, 1=Product, 2=Max, 3=Min
+    double   post_scale;
 };
 
 template <int MODE> struct RW2DTraits;
@@ -2168,6 +2169,9 @@ __device__ __forceinline__ void reduce_window_2d_nchw_impl(
             }
         }
     }
+    if (s.op == 0U && s.post_scale != 1.0) {
+        acc *= static_cast<AccT>(s.post_scale);
+    }
     out[idx64] = Tr::store(acc);
 }
 
@@ -2249,6 +2253,9 @@ __device__ __forceinline__ void reduce_window_2d_nchw_global_impl(
         acc = Tr::comb(acc, other, s.op);
     }
     if (lane == 0U) {
+        if (s.op == 0U && s.post_scale != 1.0) {
+            acc *= static_cast<AccT>(s.post_scale);
+        }
         out[idx64] = Tr::store(acc);
     }
 }
@@ -2298,6 +2305,8 @@ struct ReduceWindow2DNHWCSpec {
     uint32_t win_dil_h;
     uint32_t win_dil_w;
     uint32_t op; // 0=Sum, 1=Product, 2=Max, 3=Min
+    uint32_t _pad0;
+    double   post_scale;
 };
 
 template <int MODE>
@@ -2361,6 +2370,9 @@ __device__ __forceinline__ void reduce_window_2d_nhwc_impl(
                 }
             }
         }
+    }
+    if (s.op == 0U && s.post_scale != 1.0) {
+        acc *= static_cast<AccT>(s.post_scale);
     }
     out[idx64] = Tr::store(acc);
 }
@@ -2464,6 +2476,10 @@ extern "C" __global__ void reduce_window_2d_nhwc_vec4_f32(
             }
         }
     }
+    if (s.op == 0U && s.post_scale != 1.0) {
+        float sc = static_cast<float>(s.post_scale);
+        a0 *= sc; a1 *= sc; a2 *= sc; a3 *= sc;
+    }
     out[idx64] = make_float4(a0, a1, a2, a3);
 }
 
@@ -2545,9 +2561,11 @@ __device__ __forceinline__ void reduce_window_2d_nhwc_vec8_half_impl(
     }
     uint4 ov;
     uint16_t* op = reinterpret_cast<uint16_t*>(&ov);
+    float sc = (s.op == 0U && s.post_scale != 1.0) ? static_cast<float>(s.post_scale) : 1.0f;
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        op[j] = IS_BF16 ? f32_to_bf16(acc[j]) : f32_to_f16(acc[j]);
+        float val = acc[j] * sc;
+        op[j] = IS_BF16 ? f32_to_bf16(val) : f32_to_f16(val);
     }
     out[idx64] = ov;
 }
@@ -2620,7 +2638,11 @@ __device__ __forceinline__ void reduce_window_2d_nhwc_global_impl(
             __syncthreads();
         }
         if (ty == 0U && c < s.channels) {
-            out[static_cast<uint64_t>(b) * s.channels + c] = Tr::store(smem[0][tx]);
+            AccT res = smem[0][tx];
+            if (s.op == 0U && s.post_scale != 1.0) {
+                res *= static_cast<AccT>(s.post_scale);
+            }
+            out[static_cast<uint64_t>(b) * s.channels + c] = Tr::store(res);
         }
         if (b + gridDim.y < s.batch) {
             __syncthreads();
@@ -2710,7 +2732,12 @@ extern "C" __global__ void reduce_window_2d_nhwc_global_vec4_f32(
             __syncthreads();
         }
         if (ty == 0U && c < c_vec) {
-            out[static_cast<uint64_t>(b) * c_vec + c] = smem[0][tx];
+            float4 res = smem[0][tx];
+            if (s.op == 0U && s.post_scale != 1.0) {
+                float sc = static_cast<float>(s.post_scale);
+                res.x *= sc; res.y *= sc; res.z *= sc; res.w *= sc;
+            }
+            out[static_cast<uint64_t>(b) * c_vec + c] = res;
         }
         if (b + gridDim.y < s.batch) {
             __syncthreads();
@@ -2782,9 +2809,11 @@ __device__ __forceinline__ void reduce_window_2d_nhwc_global_vec8_half_impl(
         if (ty == 0U && c < c_vec) {
             uint4 ov;
             uint16_t* op = reinterpret_cast<uint16_t*>(&ov);
+            float sc = (s.op == 0U && s.post_scale != 1.0) ? static_cast<float>(s.post_scale) : 1.0f;
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                op[j] = IS_BF16 ? f32_to_bf16(smem[0][tx][j]) : f32_to_f16(smem[0][tx][j]);
+                float val = smem[0][tx][j] * sc;
+                op[j] = IS_BF16 ? f32_to_bf16(val) : f32_to_f16(val);
             }
             out[static_cast<uint64_t>(b) * c_vec + c] = ov;
         }

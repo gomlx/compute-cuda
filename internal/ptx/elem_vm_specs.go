@@ -176,9 +176,10 @@ func ElemVMDTypeCode(dt dtypes.DType) (uint8, bool) {
 const (
 	ElemVMModeFull   uint8 = 0 // in_idx = i
 	ElemVMModeScalar uint8 = 1 // in_idx = 0
-	ElemVMModeDiv    uint8 = 2 // in_idx = i / param1
-	ElemVMModeMod    uint8 = 3 // in_idx = i % param1
-	ElemVMModeDivMod uint8 = 4 // in_idx = (i / param1) % param2
+	ElemVMModeDiv        uint8 = 2 // in_idx = i / param1
+	ElemVMModeMod        uint8 = 3 // in_idx = i % param1
+	ElemVMModeDivMod     uint8 = 4 // in_idx = (i / param1) % param2
+	ElemVMModeOuterInner uint8 = 5 // in_idx = (i / param2) * param1 + (i % param1) (e.g. [B,1,1,C]->[B,H,W,C])
 )
 
 // Bytecode opcodes (must match enum ElemVMOp in elem_vm.cu).

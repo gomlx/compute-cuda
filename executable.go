@@ -1212,10 +1212,25 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, sErr
 			}
+			gp := node.data.(gatherParams)
+			if gp.fused2D {
+				outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+				if err != nil {
+					cleanupOnErr()
+					return nil, err
+				}
+				if err = e.execGather2DInContext(gp, inBufs[0], inBufs[1], inBufs[2], outBuf, stream); err != nil {
+					_ = outBuf.finalizeOnStreamInContextLocked(stream)
+					cleanupOnErr()
+					return nil, err
+				}
+				nodeBufs[node.id] = outBuf
+				owned[node.id] = true
+				break
+			}
 			// Zero-copy sub-buffer view for contiguous axis-0 Gather when the scalar index is
 			// known on host (e.g., While loop chunk indexing).
 			if inBufs[1].hasHostScalarInt {
-				gp := node.data.(gatherParams)
 				if sliceStride, maxStart, ok := isContiguousAxis0Gather(gp, inBufs[0].shape, inBufs[1].shape, outShape); ok {
 					idx := inBufs[1].hostScalarInt
 					if idx < 0 {

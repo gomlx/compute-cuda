@@ -91,7 +91,7 @@ func canUseElemVMVec(spec fusedElemVMSpec, ptrs ptx.ElemVMPtrs, n, vec uint64) b
 			if eb == 0 || ptrs.InPtrs[i]%(vec*eb) != 0 {
 				return false
 			}
-		case ptx.ElemVMModeMod:
+		case ptx.ElemVMModeMod, ptx.ElemVMModeOuterInner:
 			if uint64(spec.Prog.InParam1[i])%vec != 0 {
 				return false
 			}
@@ -325,7 +325,7 @@ func canUseElemVMReduceWarpVec(
 			if eb == 0 || ptrs.InPtrs[i]%(vec*eb) != 0 {
 				return false
 			}
-		case ptx.ElemVMModeMod:
+		case ptx.ElemVMModeMod, ptx.ElemVMModeOuterInner:
 			if uint64(spec.Prog.InParam1[i])%vec != 0 {
 				return false
 			}

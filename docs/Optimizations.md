@@ -1713,6 +1713,38 @@ What was implemented:
 
 After Step 17, `"cuda"` beats `"onnx:cuda"` on all **34/34** cases (`1.11×–9.18×`) and beats `"xla:cuda"` on **20/22** non-error cases (`1.02×–1.20×`, including `ConvNeXt-Tiny:bnb4` at `1.04×`), with only 2 cases slightly behind (`ConvNeXt-Tiny:q4f16` `0.98×` and `PP-OCRv6:f32` `0.97×`).
 
+#### Step 18: Fused 2D Separable `Gather` (`FuseGather2D`), Post-Reduction Scalar Scale Fusion (`FuseReducePostScale`) & `ElemVMModeOuterInner` (`[B, 1, 1, C] → [B, H, W, C]`)
+
+Profiling `PP-OCRv6_small_det_onnx:f32` (`8,846 img/s` vs `xla:cuda` `9,118 img/s`, `52 µs/batch` gap) after Step 17 revealed three concrete kernel-launch overheads across NHWC vision models:
+1. **Back-to-back 2D nearest-neighbor `Resize` `Gather` pairs**: `PP-OCRv6`'s FPN decoder executes 6 pairs of consecutive single-axis `Gather(axis=H)` → `Gather(axis=W)` (12 launches total), materializing the full intermediate H-resized tensor to VRAM before reading it right back for the W-resize.
+2. **Global average pooling (`ReduceSum` + `Div(H*W)`)**: Every SE-block and classifier global-average-pool executes `ReduceSum` (`reduce_window_2d_nhwc_global_*`) followed by a separate scalar `Div`/`Mul` launch on `[B, 1, 1, C]` (`5` extra launches in `PP-OCRv6`, `10+` in `MobileNetV3`/`HGNetV2`).
+3. **Unfused NHWC SE-block channel scaling (`[B, 1, 1, C] → [B, H, W, C]`)**: `FusedElemVM` only supported scalar (`0`), exact (`1`), stride-1 inner (`2`), leading-axis (`3`), and outer-repeat (`4`) broadcast modes — missing the `[B, 1, 1, C] → [B, H, W, C]` (`(i / (H*W*C)) * C + (i % C)`) pattern used by every NHWC Squeeze-and-Excitation `Mul` and `Add`, leaving SE-block `Mul` + downstream `Add` unfused (`21` standalone `Mul` launches in `PP-OCRv6`).
+
+What was implemented:
+1. **Fused 2D Separable `Gather` (`internal/passes/fuse_gather_2d.go`, `kernels/gomlx/shape.cu`, `ops_shape.go`, `exec_shape.go`, `exec_dynamic.go`, `executable.go`):**
+   - Added priority-78 `FuseGather2D` pass fusing adjacent single-axis `Gather(Gather(data, idx1, axis1), idx2, axis2)` (`axis1 != axis2`) into a single 2D gather node (`gatherParams.fused2D`).
+   - Added `gather_2d_b{1,2,4,8,16}` kernels in `kernels/gomlx/shape.cu` using 32-bit `MagicDivU32` and up to 128-bit coalesced vectorization along the trailing `Inner` dimension across all 15 GoMLX dtypes and all integer index dtypes, eliminating the intermediate tensor allocation and halving VRAM traffic for 2D nearest-neighbor `Resize`.
+2. **Post-Reduction Scalar Scale Fusion (`internal/passes/fuse_reduce_scale.go`, `internal/ptx/conv_specs.go`, `kernels/gomlx/conv_pool_bn.cu`, `ops_conv.go`, `exec_conv.go`, `exec_reduce.go`):**
+   - Added priority-76 `FuseReducePostScale` pass folding trailing constant scalar `Div(sum, C)` or `Mul(sum, C)` (evaluating constant scalar expressions including `ConvertDType(Int64)`) directly into `ReduceWindow` (`Sum`) and float `ReduceSum` (`HasPostScale`/`PostScale float64`).
+   - Extended `ReduceWindow2DNCHWSpec` (`64 B`) and `ReduceWindow2DNHWCSpec` (`72 B`) with `PostScale` in all 8 spatial & global `reduce_window_2d_{nchw,nhwc}[_global]_*` kernels (applying `acc *= post_scale` in registers when `op == 0 && post_scale != 1.0`), and wired `exec_reduce.go` to dispatch `HasPostScale` reductions through the global `NHWC` kernel for all `B >= 1` and `C >= 1`.
+3. **`ElemVMModeOuterInner` (`[Outer, 1, Inner] → [Outer, Mid, Inner]`) (`internal/ptx/elem_vm_specs.go`, `kernels/gomlx/elem_vm_core.cuh`, `internal/passes/{elem_vm_ops,fuse_elem_vm}.go`, `exec_elem_vm.go`):**
+   - Added `ElemVMModeOuterInner = 5` (`in_idx = (i / param2) * param1 + (i % param1)` with zero-division `fast_div_u32` and 128-bit vectorized `vec4`/`vec2`/`int_vec` loads when `param1` is aligned), enabling `FuseElementwiseSubgraphs` to fold `[B, 1, 1, C] → [B, H, W, C]` SE-block broadcasts into fused elementwise clusters.
+4. **Discarded experiment (do not repeat):**
+   - Routing `1×1` `ConvGeneral + Bias + non-cuBLASLt Activation` (e.g., `HardSwish`/`SiLU`) through `cuBLASLt(LtEpilogueBias)` + separate `FusedActivation` regressed `PP-OCRv6:f32` (`8,846 → 8,709 img/s`) and `MobileNetV3-Small:f16` (`17,466 → 17,114 img/s`) because `cuBLASLt` `LtEpilogueBias` picks slower GEMM kernels than `cublasGemmEx` on small-channel `1×1` convs (`N = 6..96`). Reverted immediately.
+5. **Verification:** Added `TestFuseReducePostScale`, `TestElemVMOuterInnerBroadcast` (`reduce_post_scale_test.go`), and updated `TestGatherAxisFastPaths` (`gather_axis_test.go`). Both `CGO_ENABLED=0 go test -count=1 ./...` and `go test -race -count=1 ./...` pass; end-to-end parity vs `xla:cuda` verified on `PP-OCRv6:f32`, `MobileNetV3-Small:f16`, and `HGNetV2-B4:f16`.
+
+On `PP-OCRv6_small_det_onnx:f32`, Step 18 eliminated **27 kernel launches per batch** (`Mul` `21 → 5`, `Div` `5 → 0`, `Gather` `12 → 6`):
+
+| Model | DType | Baseline `cuda` | Step 17 `cuda` | **After Step 18** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | 8,846.3 | **9,056.3** | **1.02×** | **8.28×** | 5,153.4 | 9,117.9 | **1.76×** | **0.99×** |
+| `mobilenetv3_small` | `f16` | 6,856.6 | 17,466.1 | **17,644.4** | **1.01×** | **2.57×** | 6,440.4 | 15,477.7 | **2.74×** | **1.14×** |
+| `mobilenetv3_small` | `f32` / `q4` / `bnb4` | 6,260 | 16,293–16,418 | **16,470–16,587** | **1.01–1.02×** | **2.63–2.65×** | 6,717–6,745 | 14,789–15,248 | **2.44–2.46×** | **1.08–1.12×** |
+| `mobilenet_v2_1.0_224` | `f32` / `q4` / `bnb4` | 2,560 | 12,006–12,122 | **12,146–12,172** | **1.01×** | **4.73–4.76×** | 5,658–5,727 | 10,530–10,924 | **2.12–2.15×** | **1.11–1.15×** |
+| `convnext-tiny-224` | `q4f16` | 51.5 | 7,050.4 | **7,070.1** | 1.00× | **137.28×** | 4,323.9 | 7,158.6 | **1.64×** | **0.99×** |
+
+(Note: adding the `ElemVMModeOuterInner` switch arm to `elem_vm_input_index` caused a minor `~1.0–1.5%` dip on the 12 8-bit `q8`/`int8`/`uint8` models due to one extra branch in `gen_elem_vm.ptx`, still `1.35×–9.11×` faster than `onnx:cuda`.) After Step 18, `"cuda"` beats `"onnx:cuda"` on **34/34** cases (`1.11×–9.11×`) and beats `"xla:cuda"` on **20/22** non-error cases (`1.02×–1.20×`), with both remaining cases within **`1%`** (`PP-OCRv6:f32` only `11 µs/batch` behind, `ConvNeXt-Tiny:q4f16` only `28 µs/batch` behind).
+
 
 
 

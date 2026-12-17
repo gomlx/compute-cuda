@@ -508,6 +508,16 @@ func classifyBroadcastToElemVM(srcShape, dstShape shapes.Shape, axes []int) (mod
 		}
 		return ptx.ElemVMModeDivMod, uint32(runs[2].size), uint32(runs[1].size), true
 	}
+	if len(runs) == 3 && runs[0].isCopied && !runs[1].isCopied && runs[2].isCopied {
+		if runs[1].isDynamic || runs[2].isDynamic || runs[1].size <= 0 || runs[2].size <= 0 {
+			return 0, 0, 0, false
+		}
+		outerStride := int64(runs[1].size) * int64(runs[2].size)
+		if runs[2].size > math.MaxUint32 || outerStride > math.MaxUint32 {
+			return 0, 0, 0, false
+		}
+		return ptx.ElemVMModeOuterInner, uint32(runs[2].size), uint32(outerStride), true
+	}
 	return 0, 0, 0, false
 }
 

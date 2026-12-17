@@ -38,9 +38,10 @@ enum ElemVMDType : uint8_t {
 enum ElemVMInMode : uint8_t {
     ELEM_VM_MODE_FULL    = 0, // in_idx = i
     ELEM_VM_MODE_SCALAR  = 1, // in_idx = 0
-    ELEM_VM_MODE_DIV     = 2, // in_idx = i / param1
-    ELEM_VM_MODE_MOD     = 3, // in_idx = i % param1
-    ELEM_VM_MODE_DIV_MOD = 4, // in_idx = (i / param1) % param2
+    ELEM_VM_MODE_DIV         = 2, // in_idx = i / param1
+    ELEM_VM_MODE_MOD         = 3, // in_idx = i % param1
+    ELEM_VM_MODE_DIV_MOD     = 4, // in_idx = (i / param1) % param2
+    ELEM_VM_MODE_OUTER_INNER = 5, // in_idx = (i / param2) * param1 + (i % param1)
 };
 
 // Bytecode opcodes (must stay synchronized with internal/ptx/elem_vm_specs.go).
@@ -195,6 +196,18 @@ __device__ __forceinline__ uint64_t elem_vm_input_index(uint64_t i, const ElemVM
                 return static_cast<uint64_t>(q1 - q2 * p2);
             }
             return (i / p1) % p2;
+        }
+        case ELEM_VM_MODE_OUTER_INNER: {
+            const uint32_t p1 = prog.in_param1[slot];
+            const uint32_t p2 = prog.in_param2[slot];
+            if (i <= 0xFFFFFFFFULL) {
+                uint32_t u = static_cast<uint32_t>(i);
+                uint32_t outer = fast_div_u32(u, prog.in_mul2[slot], prog.in_shift2[slot]);
+                uint32_t q1 = fast_div_u32(u, prog.in_mul1[slot], prog.in_shift1[slot]);
+                uint32_t inner = u - q1 * p1;
+                return static_cast<uint64_t>(outer) * p1 + inner;
+            }
+            return (i / p2) * p1 + (i % p1);
         }
         default:
             return i;
@@ -860,7 +873,7 @@ __device__ __forceinline__ ElemVMVec<float, 4> elem_vm_exec_f32_vec4_rf(
                 const uint8_t mode = prog.in_modes[src0];
                 if (mode == ELEM_VM_MODE_FULL) {
                     rf.set(dst, elem_vm_load_f32_vec4(res.in_ptr(src0), i0, prog.in_dtypes[src0]));
-                } else if (mode == ELEM_VM_MODE_MOD) {
+                } else if (mode == ELEM_VM_MODE_MOD || mode == ELEM_VM_MODE_OUTER_INNER) {
                     uint64_t idx = elem_vm_input_index(i0, prog, src0);
                     rf.set(dst, elem_vm_load_f32_vec4(res.in_ptr(src0), idx, prog.in_dtypes[src0]));
                 } else {
@@ -1308,7 +1321,7 @@ __device__ __forceinline__ ElemVMVec<double, 2> elem_vm_exec_f64_vec2(
                 const uint8_t mode = prog.in_modes[src0];
                 if (mode == ELEM_VM_MODE_FULL) {
                     r[dst] = elem_vm_load_f64_vec2(res.in_ptr(src0), i0, prog.in_dtypes[src0]);
-                } else if (mode == ELEM_VM_MODE_MOD) {
+                } else if (mode == ELEM_VM_MODE_MOD || mode == ELEM_VM_MODE_OUTER_INNER) {
                     uint64_t idx = elem_vm_input_index(i0, prog, src0);
                     r[dst] = elem_vm_load_f64_vec2(res.in_ptr(src0), idx, prog.in_dtypes[src0]);
                 } else {
@@ -1739,7 +1752,7 @@ __device__ __forceinline__ ElemVMVec<T, VEC> elem_vm_exec_int_vec(
                 const uint8_t mode = prog.in_modes[src0];
                 if (mode == ELEM_VM_MODE_FULL) {
                     r[dst] = elem_vm_load_int_vec<T, VEC>(res.in_ptr(src0), i0, prog.in_dtypes[src0]);
-                } else if (mode == ELEM_VM_MODE_MOD) {
+                } else if (mode == ELEM_VM_MODE_MOD || mode == ELEM_VM_MODE_OUTER_INNER) {
                     uint64_t idx = elem_vm_input_index(i0, prog, src0);
                     r[dst] = elem_vm_load_int_vec<T, VEC>(res.in_ptr(src0), idx, prog.in_dtypes[src0]);
                 } else {

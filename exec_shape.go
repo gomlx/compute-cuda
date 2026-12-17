@@ -1221,6 +1221,103 @@ func matchSingleAxisGather(
 	return outer, opAxisDim, numIdx, inner, true
 }
 
+func (e *Executable) execGather2DInContext(p gatherParams, operand, idx1, idx2, out *Buffer, stream driver.Stream) error {
+	if out.shape.IsZeroSize() {
+		return nil
+	}
+	idx1DT, ok := ptx.DTypeCode(idx1.shape.DType)
+	if !ok {
+		return errors.Errorf("backend %q: Gather2D unsupported index1 dtype %s", BackendName, idx1.shape.DType)
+	}
+	idx2DT, ok := ptx.DTypeCode(idx2.shape.DType)
+	if !ok {
+		return errors.Errorf("backend %q: Gather2D unsupported index2 dtype %s", BackendName, idx2.shape.DType)
+	}
+	opPtr, err := operand.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	idx1Ptr, err := idx1.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	idx2Ptr, err := idx2.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	outPtr, err := out.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+
+	opDims := operand.shape.Dimensions
+	outer := uint64(1)
+	for d := range p.axis1 {
+		outer *= uint64(opDims[d])
+	}
+	d1 := uint64(opDims[p.axis1])
+	d2 := uint64(opDims[p.axis2])
+	k1 := uint64(idx1.shape.Size())
+	k2 := uint64(idx2.shape.Size())
+	inner := uint64(1)
+	for d := p.axis2 + 1; d < len(opDims); d++ {
+		inner *= uint64(opDims[d])
+	}
+
+	elemBytes := out.shape.DType.Size()
+	vecBytes := elemBytes
+	for _, targetBytes := range [4]int{16, 8, 4, 2} {
+		if targetBytes <= elemBytes || targetBytes%elemBytes != 0 {
+			continue
+		}
+		vec := uint64(targetBytes / elemBytes)
+		if uint64(opPtr)%uint64(targetBytes) == 0 && uint64(outPtr)%uint64(targetBytes) == 0 &&
+			inner%vec == 0 {
+			vecBytes = targetBytes
+			break
+		}
+	}
+	vec := uint64(vecBytes / elemBytes)
+	innerVec := inner / vec
+	total := outer * k1 * k2 * innerVec
+	if total > math.MaxUint32 || d1 > math.MaxUint32 || d2 > math.MaxUint32 ||
+		k1 > math.MaxUint32 || k2 > math.MaxUint32 || innerVec > math.MaxUint32 {
+		return errors.Errorf("backend %q: Gather2D dimensions exceed uint32 indexing", BackendName)
+	}
+
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, fmt.Sprintf("gather_2d_b%d", vecBytes))
+	if err != nil {
+		return err
+	}
+	mulInner, shiftInner := ptx.MagicDivU32(uint32(innerVec))
+	mulK2, shiftK2 := ptx.MagicDivU32(uint32(k2))
+	mulK1, shiftK1 := ptx.MagicDivU32(uint32(k1))
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(opPtr))
+	ka.PushUint64(uint64(idx1Ptr))
+	ka.PushUint64(uint64(idx2Ptr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint32(uint32(total))
+	ka.PushUint32(uint32(d1))
+	ka.PushUint32(uint32(d2))
+	ka.PushUint32(uint32(k1))
+	ka.PushUint32(uint32(k2))
+	ka.PushUint32(uint32(innerVec))
+	ka.PushUint32(mulInner)
+	ka.PushUint32(uint32(shiftInner))
+	ka.PushUint32(mulK2)
+	ka.PushUint32(uint32(shiftK2))
+	ka.PushUint32(mulK1)
+	ka.PushUint32(uint32(shiftK1))
+	ka.PushUint32(idx1DT)
+	ka.PushUint32(idx2DT)
+	grid := ptx.Grid1D(total, ptx.DefaultBlockSize)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
 func (e *Executable) execGatherInContext(node *irNode, operand, startIndices, out *Buffer, stream driver.Stream) error {
 	n := uint64(out.shape.Size())
 	if n == 0 {

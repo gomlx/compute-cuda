@@ -78,20 +78,23 @@ func TestGatherAxisFastPaths(t *testing.T) {
 		exec := execRaw.(*Executable)
 		defer exec.Finalize()
 
-		// Verify matcher hits on both Gather nodes.
-		matched := 0
-		for _, n := range exec.mainFn.nodes {
+		// Verify FuseGather2D merged both adjacent single-axis Gather nodes into 1 live Gather2D.
+		liveFused2D := 0
+		for i, n := range exec.mainFn.nodes {
+			if !exec.mainFn.live[i] {
+				continue
+			}
 			if n.opType == compute.OpTypeGather {
 				p := n.data.(gatherParams)
-				if _, _, _, _, ok := matchSingleAxisGather(p, n.inputs[0].shape, n.inputs[1].shape, n.shape); !ok {
-					t.Fatalf("expected matchSingleAxisGather=true for node %d (op=%s idx=%s out=%s)",
-						n.id, n.inputs[0].shape, n.inputs[1].shape, n.shape)
+				if !p.fused2D || p.axis1 != 2 || p.axis2 != 3 {
+					t.Fatalf("expected fused2D Gather(axes 2,3) for live node %d, got fused2D=%v axes=(%d,%d)",
+						n.id, p.fused2D, p.axis1, p.axis2)
 				}
-				matched++
+				liveFused2D++
 			}
 		}
-		if matched != 2 {
-			t.Fatalf("expected 2 matched Gather nodes, got %d", matched)
+		if liveFused2D != 1 {
+			t.Fatalf("expected 1 live fused Gather2D node, got %d", liveFused2D)
 		}
 
 		xData := make([]float32, opShape.Size())

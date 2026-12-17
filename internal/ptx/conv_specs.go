@@ -193,41 +193,44 @@ type ReduceWindowSpec struct {
 	Op            uint32
 }
 
-// ReduceWindow2DNCHWSpec matches struct ReduceWindow2DNCHWSpec in kernels/gomlx/conv_pool_bn.cu (56 bytes).
+// ReduceWindow2DNCHWSpec matches struct ReduceWindow2DNCHWSpec in kernels/gomlx/conv_pool_bn.cu (64 bytes).
 type ReduceWindow2DNCHWSpec struct {
-	BatchC  uint32
-	InH     uint32
-	InW     uint32
-	OutH    uint32
-	OutW    uint32
-	WinH    uint32
-	WinW    uint32
-	StrideH uint32
-	StrideW uint32
-	PadH    int32
-	PadW    int32
-	WinDilH uint32
-	WinDilW uint32
-	Op      uint32
+	BatchC    uint32
+	InH       uint32
+	InW       uint32
+	OutH      uint32
+	OutW      uint32
+	WinH      uint32
+	WinW      uint32
+	StrideH   uint32
+	StrideW   uint32
+	PadH      int32
+	PadW      int32
+	WinDilH   uint32
+	WinDilW   uint32
+	Op        uint32
+	PostScale float64
 }
 
-// ReduceWindow2DNHWCSpec matches struct ReduceWindow2DNHWCSpec in kernels/gomlx/conv_pool_bn.cu (60 bytes).
+// ReduceWindow2DNHWCSpec matches struct ReduceWindow2DNHWCSpec in kernels/gomlx/conv_pool_bn.cu (72 bytes).
 type ReduceWindow2DNHWCSpec struct {
-	Batch    uint32
-	Channels uint32
-	InH      uint32
-	InW      uint32
-	OutH     uint32
-	OutW     uint32
-	WinH     uint32
-	WinW     uint32
-	StrideH  uint32
-	StrideW  uint32
-	PadH     int32
-	PadW     int32
-	WinDilH  uint32
-	WinDilW  uint32
-	Op       uint32
+	Batch     uint32
+	Channels  uint32
+	InH       uint32
+	InW       uint32
+	OutH      uint32
+	OutW      uint32
+	WinH      uint32
+	WinW      uint32
+	StrideH   uint32
+	StrideW   uint32
+	PadH      int32
+	PadW      int32
+	WinDilH   uint32
+	WinDilW   uint32
+	Op        uint32
+	Pad0      uint32
+	PostScale float64
 }
 
 // SelectAndScatterSpec matches struct SelectAndScatterSpec in kernels/gomlx/conv_pool_bn.cu.

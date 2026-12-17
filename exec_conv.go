@@ -1497,7 +1497,7 @@ func (e *Executable) execReduceWindowInContext(node *irNode, in, out *Buffer, st
 				padZero = false
 			}
 		}
-		if w0 == 1 && w1 == 2 && w2 == 2 && w3 == 1 &&
+		if !p.hasPostScale && w0 == 1 && w1 == 2 && w2 == 2 && w3 == 1 &&
 			s0 == 1 && s1 == 2 && s2 == 2 && s3 == 1 &&
 			dilOK && padZero &&
 			in.shape.Dimensions[1] >= out.shape.Dimensions[1]*2 &&
@@ -1567,22 +1567,27 @@ func (e *Executable) execReduceWindowInContext(node *irNode, in, out *Buffer, st
 		if w0 == 1 && w3 == 1 && s0 == 1 && s3 == 1 && (w1 > 1 || w2 > 1 || s1 > 1 || s2 > 1 || padH != 0 || padW != 0) && baseDilOK && padBCZero {
 			C := out.shape.Dimensions[3]
 			oH, oW := out.shape.Dimensions[1], out.shape.Dimensions[2]
+			postScale := 1.0
+			if p.hasPostScale {
+				postScale = p.postScale
+			}
 			spec2D := ptx.ReduceWindow2DNHWCSpec{
-				Batch:    uint32(out.shape.Dimensions[0]),
-				Channels: uint32(C),
-				InH:      uint32(in.shape.Dimensions[1]),
-				InW:      uint32(in.shape.Dimensions[2]),
-				OutH:     uint32(oH),
-				OutW:     uint32(oW),
-				WinH:     uint32(w1),
-				WinW:     uint32(w2),
-				StrideH:  uint32(s1),
-				StrideW:  uint32(s2),
-				PadH:     padH,
-				PadW:     padW,
-				WinDilH:  uint32(wdH),
-				WinDilW:  uint32(wdW),
-				Op:       op,
+				Batch:     uint32(out.shape.Dimensions[0]),
+				Channels:  uint32(C),
+				InH:       uint32(in.shape.Dimensions[1]),
+				InW:       uint32(in.shape.Dimensions[2]),
+				OutH:      uint32(oH),
+				OutW:      uint32(oW),
+				WinH:      uint32(w1),
+				WinW:      uint32(w2),
+				StrideH:   uint32(s1),
+				StrideW:   uint32(s2),
+				PadH:      padH,
+				PadW:      padW,
+				WinDilH:   uint32(wdH),
+				WinDilW:   uint32(wdW),
+				Op:        op,
+				PostScale: postScale,
 			}
 			// 2D block-collaborative global spatial pool (oH==1 && oW==1 && window >= 32):
 			// splits H*W across 32 threads per channel vector for high SM occupancy.
@@ -1690,21 +1695,26 @@ func (e *Executable) execReduceWindowInContext(node *irNode, in, out *Buffer, st
 			batchC := uint64(out.shape.Dimensions[0]) * uint64(out.shape.Dimensions[1])
 			if batchC <= 0xFFFFFFFF {
 				outH, outW := out.shape.Dimensions[2], out.shape.Dimensions[3]
+				postScale := 1.0
+				if p.hasPostScale {
+					postScale = p.postScale
+				}
 				spec2D := ptx.ReduceWindow2DNCHWSpec{
-					BatchC:  uint32(batchC),
-					InH:     uint32(in.shape.Dimensions[2]),
-					InW:     uint32(in.shape.Dimensions[3]),
-					OutH:    uint32(outH),
-					OutW:    uint32(outW),
-					WinH:    uint32(w2),
-					WinW:    uint32(w3),
-					StrideH: uint32(s2),
-					StrideW: uint32(s3),
-					PadH:    padH,
-					PadW:    padW,
-					WinDilH: uint32(wdH),
-					WinDilW: uint32(wdW),
-					Op:      op,
+					BatchC:    uint32(batchC),
+					InH:       uint32(in.shape.Dimensions[2]),
+					InW:       uint32(in.shape.Dimensions[3]),
+					OutH:      uint32(outH),
+					OutW:      uint32(outW),
+					WinH:      uint32(w2),
+					WinW:      uint32(w3),
+					StrideH:   uint32(s2),
+					StrideW:   uint32(s3),
+					PadH:      padH,
+					PadW:      padW,
+					WinDilH:   uint32(wdH),
+					WinDilW:   uint32(wdW),
+					Op:        op,
+					PostScale: postScale,
 				}
 				if w2*w3 >= 32 && wdH == 1 && wdW == 1 && outH*outW <= 16 {
 					fnGlob, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, "reduce_window_2d_nchw_global_"+suffix)
