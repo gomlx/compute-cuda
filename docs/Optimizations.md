@@ -1307,6 +1307,73 @@ Profiling Meta's VITS Text-to-Speech model (`facebook/mms-tts-eng`, `go-huggingf
 
 *(Verified with `TestConv1DNLCFastPaths`, `TestElemVMReg8FastPathAndDynamicGraphDeferral`, `ptx_test.go` struct ABI assertions, full `CGO_ENABLED=0 go test ./...` & `go test -race ./...`, and `go-huggingface/modeltests` `facebook-mms-tts-eng` + `baai-bge-small-en-v1.5`.)*
 
+---
+
+## Follow-Up 25: Image Classification Vision Suite (`NCHW` Convs, 2D Depthwise, Pooling, Fusions, Full `ReduceMin`/`ReduceMax` & Quantized Dense) (`2026-12-17`)
+
+**Workload & Benchmark Command (RTX 5090 `sm_120`, 170 SMs, CUDA 13.5, ONNX Runtime v1.32.0 CUDA, PJRT XLA CUDA v0.116):**
+```bash
+GOMLX_BACKEND=<cuda|onnx:cuda|xla:cuda> go run -tags=onnx \
+  github.com/gomlx/go-huggingface/benchmarks/image_classification \
+  -model=<model> -limit=512 -batch=16 -preload -dtype=<dtype>
+```
+
+**Baseline Diagnosis (`GOMLX_OP_PROFILE=4`):**
+SafeTensors NHWC/transformer models (`microsoft/resnet-50` `5,293 img/s`, `google/vit-base-patch16-224` `2,066 img/s`) already beat both `onnx:cuda` (`2,785` / `1,882`) and `xla:cuda` (`5,031` / `1,903`). All six ONNX `NCHW` vision models (`mobilenet_v2`, `mobilenetv3_small`, `mobilenetv4_conv_small`, `convnext-tiny`, `PP-OCRv6_small_det_onnx`, `tasmania-mewc-hgnetv2-b4`) hit six clear bottlenecks:
+1. **No 2D depthwise conv kernel:** `ConvGeneral` routed 2D depthwise ops (`ChannelGroupCount == C_in`) through generic 64-bit divmod `im2col_b4` + `gc=C` `N=1` batched GEMM + `strided_copy` transpose (`ConvNeXt-Tiny:f32` `7×7` depthwise averaged `795.8 µs/call`, 83.7% of total GPU time).
+2. **No 2D `NCHW` standard/`1×1`/grouped/transposed conv fast paths:** All `NCHW` convolutions fell back to `im2col_b4` + `strided_copy` output transpose (`MobileNetV2:f32` 85.2%, `HGNetV2-B4:f32` 88.9%).
+3. **Slow N-D `ReduceWindow`:** `PP-OCRv6_small_det_onnx` spent `35.9%` (`584.2 µs/call`) in generic N-D `reduce_window`.
+4. **Unfused `NCHW` conv bias / residual / activation / `Clamp` (ReLU6):** `Clamp` alone took `12.1%` of `MobileNetV2:f32`, `FusedActivation`+`Add` took `13.5%` of `MobileNetV3-Small` and `12.6%` of `MobileNetV4-Small`.
+5. **Single-block full-tensor `ReduceMin`/`ReduceMax`:** `DynamicQuantizeLinear` in `q8`/`int8`/`uint8` models ran 1-block reductions over millions of floats (`92.2%` of `MobileNetV2:q8` at `1,166 µs/call`, `49.2%` of `ConvNeXt-Tiny:q8` at `2,095 µs/call`).
+6. **Large-`M` `QuantLinear`/`QuantNF4` `FusedQuantizedDense`:** `ConvNeXt-Tiny` (`M = 50,176`) fell back to naive scalar `quant_dense_linear_nf4_float` / `quant_dense_linear_int_matmul` (`94.3%` of `q4f16` at `8,102 µs/call`, `89.4%` of `bnb4` at `5,172 µs/call`, `47.1%` of `q8` at `6,378 µs/call`).
+
+### Step 1: Direct 2D Depthwise Convolution Kernels (`NCHW` & `NHWC`, `F32`/`F64`/`F16`/`BF16`/`I32`)
+
+- Added `Conv2DDepthwiseSpec` (`88 B`, `internal/ptx/conv_specs.go`), `exec_conv_dw2d.go` (`tryExecConv2DDepthwiseInContext` wired ahead of `im2col` in `exec_conv.go` so `Int32` `ConvInteger` depthwise is accelerated too), and 3 zero-im2col / zero-transpose CUDA kernel families in `kernels/gomlx/conv_pool_bn.cu`:
+  - `conv2d_depthwise_nchw_smem_{f32,f64,f16,bf16,i32}`: `blockDim=(32, 8)` computing `32×16` output tiles (2 rows/thread) with cooperative dynamic shared-memory input halo + kernel cache (converting `F16`/`BF16` → `F32` once per pixel instead of `kH×kW` times, zero inner-loop bounds checks, unrolled `3×3`/`5×5`/`7×7` stride-1 paths) for `oW >= 20 && smemBytes <= 16 KiB`.
+  - `conv2d_depthwise_nchw_{f32,f64,f16,bf16,i32}`: 1-thread-per-output coalesced kernel for small L1-resident spatial maps (`7×7`, `14×14`, `18×18`) with 100% active warp lanes.
+  - `conv2d_depthwise_nhwc_vec4_f32` & `conv2d_depthwise_nhwc_{f32,f64,f16,bf16,i32}`: coalesced channel-inner NHWC kernels with arbitrary kernel layouts (`OIHW`/`HWIO`/`HWOI`) and depth multipliers (`mult >= 1`).
+- Verified with `TestConv2DDepthwiseFastPaths` (17 cases including CUDA Graph capture/replay, `CGO_ENABLED=0`, `-race`) and end-to-end ArgMax/logit parity (`16/16` matches on `ConvNeXt-Tiny:f32/f16` vs `onnx:cuda`/`go`, `MobileNetV2:f32/f16`, `MobileNetV3-Small:f16`, `HGNetV2-B4:f32`). *(Note: on `ConvNeXt-Tiny:f16`, both `cuda` and `go` match `f32` predictions (`16/16`, `max |diff| = 0.029`), whereas `onnx:cuda` and `xla:cuda` suffer FP16 variance overflow in decomposed LayerNorm.)*
+
+#### Step 1 Results (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | **After Step 1** | Gain | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `resnet-50` | `f32` | 5,293.0 | **5,298.8** | 1.00× | 2,784.9 | 5,031.2 | **1.90×** | **1.05×** |
+| `vit-base-patch16-224` | `f32` | 2,065.5 | **2,071.6** | 1.00× | 1,881.7 | 1,903.3 | **1.10×** | **1.09×** |
+| `mobilenet_v2_1.0_224` | `f32` | 2,557.4 | **5,406.0** | **2.11×** | 5,658.3 | 10,843.3 | 0.96× | 0.50× |
+| `mobilenet_v2_1.0_224` | `f16` | 2,801.6 | **5,750.7** | **2.05×** | 4,593.9 | 13,919.0 | **1.25×** | 0.41× |
+| `mobilenet_v2_1.0_224` | `q8` | 121.5 | **123.0** | 1.01× | 2,035.2 | error | 0.06× | — |
+| `mobilenet_v2_1.0_224` | `int8` | 121.5 | **123.1** | 1.01× | 2,166.1 | error | 0.06× | — |
+| `mobilenet_v2_1.0_224` | `uint8` | 121.5 | **123.1** | 1.01× | 2,033.0 | error | 0.06× | — |
+| `mobilenet_v2_1.0_224` | `q4` | 2,560.3 | **5,409.2** | **2.11×** | 5,718.4 | 10,529.9 | 0.95× | 0.51× |
+| `mobilenet_v2_1.0_224` | `bnb4` | 2,568.0 | **5,410.0** | **2.11×** | 5,727.3 | 10,923.7 | 0.94× | 0.50× |
+| `mobilenetv3_small_100.lamb_in1k` | `f32` | 6,262.4 | **11,188.4** | **1.79×** | 6,745.4 | 15,247.6 | **1.66×** | 0.73× |
+| `mobilenetv3_small_100.lamb_in1k` | `f16` | 6,856.6 | **11,367.1** | **1.66×** | 6,440.4 | 15,477.7 | **1.76×** | 0.73× |
+| `mobilenetv3_small_100.lamb_in1k` | `q8` | 506.7 | **516.4** | 1.02× | 2,507.4 | error | 0.21× | — |
+| `mobilenetv3_small_100.lamb_in1k` | `int8` | 506.9 | **516.8** | 1.02× | 2,528.8 | error | 0.20× | — |
+| `mobilenetv3_small_100.lamb_in1k` | `uint8` | 506.8 | **516.2** | 1.02× | 2,495.3 | error | 0.21× | — |
+| `mobilenetv3_small_100.lamb_in1k` | `q4` | 6,244.4 | **11,201.2** | **1.79×** | 6,717.3 | 14,788.9 | **1.67×** | 0.76× |
+| `mobilenetv3_small_100.lamb_in1k` | `bnb4` | 6,271.8 | **11,160.2** | **1.78×** | 6,739.5 | 15,105.0 | **1.66×** | 0.74× |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `f32` | 6,056.2 | **9,736.5** | **1.61×** | 8,704.8 | 15,405.2 | **1.12×** | 0.63× |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `f16` | 6,809.3 | **10,631.5** | **1.56×** | 8,277.8 | 16,542.5 | **1.28×** | 0.64× |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `q8` | 372.8 | **377.3** | 1.01× | 3,535.1 | error | 0.11× | — |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `int8` | 373.2 | **377.5** | 1.01× | 3,559.2 | error | 0.11× | — |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `uint8` | 374.1 | **377.4** | 1.01× | 3,431.8 | error | 0.11× | — |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `q4` | 6,069.6 | **9,754.2** | **1.61×** | 8,593.1 | 17,390.1 | **1.14×** | 0.56× |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `bnb4` | 6,051.8 | **9,761.8** | **1.61×** | 8,615.9 | 15,624.3 | **1.13×** | 0.62× |
+| `convnext-tiny-224` | `f32` | 761.9 | **3,550.6** | **4.66×** | 3,079.2 | 4,690.3 | **1.15×** | 0.76× |
+| `convnext-tiny-224` | `f16` | 894.0 | **4,419.3** | **4.94×** | 4,742.1 | 7,394.8 | 0.93× | 0.60× |
+| `convnext-tiny-224` | `q8` | 32.1 | **32.6** | 1.02× | 225.9 | error | 0.14× | — |
+| `convnext-tiny-224` | `int8` | 37.9 | **38.5** | 1.02× | 235.3 | error | 0.16× | — |
+| `convnext-tiny-224` | `uint8` | 32.1 | **32.6** | 1.02× | 223.0 | error | 0.15× | — |
+| `convnext-tiny-224` | `q4f16` | 51.5 | **54.1** | **1.05×** | 4,323.9 | 7,158.6 | 0.01× | 0.01× |
+| `convnext-tiny-224` | `q4` | 51.8 | **54.8** | **1.06×** | 2,737.8 | 4,603.1 | 0.02× | 0.01× |
+| `convnext-tiny-224` | `bnb4` | 83.1 | **90.8** | **1.09×** | 2,796.9 | 4,569.1 | 0.03× | 0.02× |
+| `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | **1,522.2** | **1.39×** | 5,153.4 | 9,117.9 | 0.30× | 0.17× |
+| `tasmania-mewc-hgnetv2-b4` | `f32` | 954.5 | **1,423.4** | **1.49×** | 2,107.9 | 4,112.6 | 0.68× | 0.35× |
+| `tasmania-mewc-hgnetv2-b4` | `f16` | 1,125.9 | **1,642.7** | **1.46×** | 2,567.5 | 6,243.9 | 0.64× | 0.26× |
+
 
 
 

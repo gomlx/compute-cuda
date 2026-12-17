@@ -1,6 +1,9 @@
 ## Unreleased
 
 - 2026-12-17:
+  - **2D Depthwise Convolution Fast Paths (`kernels/gomlx/conv_pool_bn.cu`, `internal/ptx/{conv_specs,ptx_test}.go`, `internal/ptx/gen_conv_pool_bn.ptx`, `exec_conv_dw2d.go`, `exec_conv.go`, `conv2d_dw_test.go`):**
+    - Added direct zero-im2col / zero-transpose 2D depthwise kernels for both `NCHW` (`conv2d_depthwise_nchw_smem_*` 32×16 shared-memory tiled with unrolled `3×3`/`5×5`/`7×7` paths and `conv2d_depthwise_nchw_*` for small L1-resident spatial maps) and `NHWC` (`conv2d_depthwise_nhwc_vec4_f32` and `conv2d_depthwise_nhwc_*`), supporting `Float32`, `Float64`, `Float16`, `BFloat16`, and `Int32` (`ConvInteger`), arbitrary kernel layouts, and depth multipliers.
+    - Accelerates ONNX vision benchmarks on RTX 5090: `ConvNeXt-Tiny` `4.66×` (`f32`) / `4.94×` (`f16`), `MobileNetV2` `2.11×` (`f32`) / `2.05×` (`f16`), `MobileNetV3-Small` `1.79×` (`f32`), `MobileNetV4-Small` `1.61×` (`f32`), `HGNetV2-B4` `1.49×`, `PP-OCRv6` `1.39×` (documented in `docs/Optimizations.md` Follow-Up 25 Step 1).
   - `ops_quant.go`, `exec_quant.go`:
     - Wired `WeightQuantization.PackedDType` (`Int2`/`Uint2`/`Int4`/`Uint4` packed in `Uint8`) in `FusedQuantizedDense` and `FusedQuantizedDenseVJP`, passing the logical sub-byte dtype into the existing CUDA quantized PTX kernels (`PackedDType_SubByteUint8` compliance tests passing).
 

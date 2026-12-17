@@ -569,6 +569,435 @@ extern "C" __global__ void conv1d_depthwise_vec8_bf16(
     conv1d_depthwise_vec8_half_impl<true>(in, kernel, out, total_vec, s);
 }
 
+// ============================================================================
+// 1c. Direct 2D Depthwise Convolution (NCHW & NHWC, zero im2col, zero transpose)
+//     Supports Float32, Float64, Float16, BFloat16, and Int32, arbitrary kH x kW,
+//     strides, padding, kernel dilations, arbitrary kernel layouts, and depth
+//     multipliers (c_out = c_in * mult).
+// ============================================================================
+
+struct Conv2DDepthwiseSpec {
+    uint64_t k_sp_h_stride;
+    uint64_t k_sp_w_stride;
+    uint64_t k_chan_stride;
+    uint32_t batch;
+    uint32_t in_h;
+    uint32_t in_w;
+    uint32_t out_h;
+    uint32_t out_w;
+    uint32_t c_in;
+    uint32_t c_out;
+    uint32_t mult;
+    uint32_t k_h;
+    uint32_t k_w;
+    uint32_t stride_h;
+    uint32_t stride_w;
+    int32_t  pad_h;
+    int32_t  pad_w;
+    uint32_t k_dil_h;
+    uint32_t k_dil_w;
+};
+
+template <int MODE> struct DW2DTraits;
+template <> struct DW2DTraits<0> { // Float32
+    using T = float;
+    using AccT = float;
+    static __device__ __forceinline__ AccT zero() { return 0.0f; }
+    static __device__ __forceinline__ AccT load(T v) { return v; }
+    static __device__ __forceinline__ T store(AccT v) { return v; }
+    static __device__ __forceinline__ AccT fma_op(AccT a, AccT b, AccT c) { return fmaf(a, b, c); }
+};
+template <> struct DW2DTraits<1> { // Float64
+    using T = double;
+    using AccT = double;
+    static __device__ __forceinline__ AccT zero() { return 0.0; }
+    static __device__ __forceinline__ AccT load(T v) { return v; }
+    static __device__ __forceinline__ T store(AccT v) { return v; }
+    static __device__ __forceinline__ AccT fma_op(AccT a, AccT b, AccT c) { return fma(a, b, c); }
+};
+template <> struct DW2DTraits<2> { // Float16
+    using T = uint16_t;
+    using AccT = float;
+    static __device__ __forceinline__ AccT zero() { return 0.0f; }
+    static __device__ __forceinline__ AccT load(T v) { return f16_to_f32(v); }
+    static __device__ __forceinline__ T store(AccT v) { return f32_to_f16(v); }
+    static __device__ __forceinline__ AccT fma_op(AccT a, AccT b, AccT c) { return fmaf(a, b, c); }
+};
+template <> struct DW2DTraits<3> { // BFloat16
+    using T = uint16_t;
+    using AccT = float;
+    static __device__ __forceinline__ AccT zero() { return 0.0f; }
+    static __device__ __forceinline__ AccT load(T v) { return bf16_to_f32(v); }
+    static __device__ __forceinline__ T store(AccT v) { return f32_to_bf16(v); }
+    static __device__ __forceinline__ AccT fma_op(AccT a, AccT b, AccT c) { return fmaf(a, b, c); }
+};
+template <> struct DW2DTraits<4> { // Int32
+    using T = int32_t;
+    using AccT = int32_t;
+    static __device__ __forceinline__ AccT zero() { return 0; }
+    static __device__ __forceinline__ AccT load(T v) { return v; }
+    static __device__ __forceinline__ T store(AccT v) { return v; }
+    static __device__ __forceinline__ AccT fma_op(AccT a, AccT b, AccT c) { return a * b + c; }
+};
+
+template <int MODE, uint32_t K>
+__device__ __forceinline__ void dw2d_nchw_smem_fixed_k(
+    const typename DW2DTraits<MODE>::AccT* __restrict__ smem_in,
+    const typename DW2DTraits<MODE>::AccT* __restrict__ smem_k,
+    uint32_t smem_w, uint32_t tx, uint32_t ty,
+    typename DW2DTraits<MODE>::AccT& acc0,
+    typename DW2DTraits<MODE>::AccT& acc1
+) {
+    using Tr = DW2DTraits<MODE>;
+    using AccT = typename Tr::AccT;
+    #pragma unroll
+    for (uint32_t kh = 0U; kh < K; ++kh) {
+        const AccT* r0 = smem_in + (ty + kh) * smem_w + tx;
+        const AccT* r1 = smem_in + (ty + 8U + kh) * smem_w + tx;
+        const AccT* wk = smem_k + kh * K;
+        #pragma unroll
+        for (uint32_t kw = 0U; kw < K; ++kw) {
+            AccT w = wk[kw];
+            acc0 = Tr::fma_op(r0[kw], w, acc0);
+            acc1 = Tr::fma_op(r1[kw], w, acc1);
+        }
+    }
+}
+
+// Shared-memory tiled 2D NCHW depthwise kernel:
+// blockDim = (32, 8, 1), computes a 32x16 output spatial tile per CTA (2 vertical rows/thread).
+// gridDim = (ceil(out_w/32), ceil(out_h/16), min(batch*c_out, 65535)).
+// Dynamic shared memory = (smem_h * smem_w + k_h * k_w) * sizeof(AccT).
+template <int MODE>
+__device__ __forceinline__ void conv2d_depthwise_nchw_smem_impl(
+    const typename DW2DTraits<MODE>::T* __restrict__ in,
+    const typename DW2DTraits<MODE>::T* __restrict__ kernel,
+    typename DW2DTraits<MODE>::T* __restrict__ out,
+    Conv2DDepthwiseSpec s
+) {
+    using Tr = DW2DTraits<MODE>;
+    using AccT = typename Tr::AccT;
+    extern __shared__ uint64_t dw2d_smem_raw[];
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t tid = ty * 32U + tx;
+    uint32_t tile_ox = blockIdx.x * 32U;
+    uint32_t tile_oy = blockIdx.y * 16U;
+    uint32_t smem_w = 31U * s.stride_w + (s.k_w - 1U) * s.k_dil_w + 1U;
+    uint32_t smem_h = 15U * s.stride_h + (s.k_h - 1U) * s.k_dil_h + 1U;
+    uint32_t smem_in_elems = smem_h * smem_w;
+    uint32_t k_elems = s.k_h * s.k_w;
+    AccT* smem_in = reinterpret_cast<AccT*>(dw2d_smem_raw);
+    AccT* smem_k = smem_in + smem_in_elems;
+    int32_t base_ih = static_cast<int32_t>(tile_oy * s.stride_h) - s.pad_h;
+    int32_t base_iw = static_cast<int32_t>(tile_ox * s.stride_w) - s.pad_w;
+    int32_t in_h_i = static_cast<int32_t>(s.in_h);
+    int32_t in_w_i = static_cast<int32_t>(s.in_w);
+    uint64_t in_plane_sz = static_cast<uint64_t>(s.in_h) * s.in_w;
+    uint64_t out_plane_sz = static_cast<uint64_t>(s.out_h) * s.out_w;
+    uint32_t bc_total = s.batch * s.c_out;
+    uint32_t ox = tile_ox + tx;
+    uint32_t oy0 = tile_oy + ty;
+    uint32_t oy1 = tile_oy + ty + 8U;
+    for (uint32_t bc = blockIdx.z; bc < bc_total; bc += gridDim.z) {
+        uint32_t b = bc / s.c_out;
+        uint32_t co = bc - b * s.c_out;
+        uint32_t ci = (s.mult == 1U) ? co : (co / s.mult);
+        uint64_t in_plane = (static_cast<uint64_t>(b) * s.c_in + ci) * in_plane_sz;
+        uint64_t k_base = static_cast<uint64_t>(co) * s.k_chan_stride;
+        for (uint32_t i = tid; i < smem_in_elems; i += 256U) {
+            uint32_t sh = i / smem_w;
+            uint32_t sw = i - sh * smem_w;
+            int32_t ih = base_ih + static_cast<int32_t>(sh);
+            int32_t iw = base_iw + static_cast<int32_t>(sw);
+            AccT v = Tr::zero();
+            if (ih >= 0 && ih < in_h_i && iw >= 0 && iw < in_w_i) {
+                v = Tr::load(in[in_plane + static_cast<uint64_t>(ih) * s.in_w + static_cast<uint64_t>(iw)]);
+            }
+            smem_in[i] = v;
+        }
+        for (uint32_t i = tid; i < k_elems; i += 256U) {
+            uint32_t kh = i / s.k_w;
+            uint32_t kw = i - kh * s.k_w;
+            smem_k[i] = Tr::load(kernel[k_base + static_cast<uint64_t>(kh) * s.k_sp_h_stride +
+                                        static_cast<uint64_t>(kw) * s.k_sp_w_stride]);
+        }
+        __syncthreads();
+        AccT acc0 = Tr::zero();
+        AccT acc1 = Tr::zero();
+        if (s.stride_h == 1U && s.stride_w == 1U && s.k_dil_h == 1U && s.k_dil_w == 1U) {
+            if (s.k_h == 3U && s.k_w == 3U) {
+                dw2d_nchw_smem_fixed_k<MODE, 3U>(smem_in, smem_k, smem_w, tx, ty, acc0, acc1);
+            } else if (s.k_h == 5U && s.k_w == 5U) {
+                dw2d_nchw_smem_fixed_k<MODE, 5U>(smem_in, smem_k, smem_w, tx, ty, acc0, acc1);
+            } else if (s.k_h == 7U && s.k_w == 7U) {
+                dw2d_nchw_smem_fixed_k<MODE, 7U>(smem_in, smem_k, smem_w, tx, ty, acc0, acc1);
+            } else {
+                for (uint32_t kh = 0U; kh < s.k_h; ++kh) {
+                    const AccT* r0 = smem_in + (ty + kh) * smem_w + tx;
+                    const AccT* r1 = smem_in + (ty + 8U + kh) * smem_w + tx;
+                    const AccT* wk = smem_k + kh * s.k_w;
+                    for (uint32_t kw = 0U; kw < s.k_w; ++kw) {
+                        AccT w = wk[kw];
+                        acc0 = Tr::fma_op(r0[kw], w, acc0);
+                        acc1 = Tr::fma_op(r1[kw], w, acc1);
+                    }
+                }
+            }
+        } else {
+            uint32_t by0 = ty * s.stride_h;
+            uint32_t by1 = (ty + 8U) * s.stride_h;
+            uint32_t bx = tx * s.stride_w;
+            for (uint32_t kh = 0U; kh < s.k_h; ++kh) {
+                const AccT* r0 = smem_in + (by0 + kh * s.k_dil_h) * smem_w + bx;
+                const AccT* r1 = smem_in + (by1 + kh * s.k_dil_h) * smem_w + bx;
+                const AccT* wk = smem_k + kh * s.k_w;
+                for (uint32_t kw = 0U; kw < s.k_w; ++kw) {
+                    AccT w = wk[kw];
+                    uint32_t xo = kw * s.k_dil_w;
+                    acc0 = Tr::fma_op(r0[xo], w, acc0);
+                    acc1 = Tr::fma_op(r1[xo], w, acc1);
+                }
+            }
+        }
+        uint64_t out_plane = static_cast<uint64_t>(bc) * out_plane_sz;
+        if (ox < s.out_w) {
+            if (oy0 < s.out_h) {
+                out[out_plane + static_cast<uint64_t>(oy0) * s.out_w + ox] = Tr::store(acc0);
+            }
+            if (oy1 < s.out_h) {
+                out[out_plane + static_cast<uint64_t>(oy1) * s.out_w + ox] = Tr::store(acc1);
+            }
+        }
+        if (bc + gridDim.z < bc_total) {
+            __syncthreads();
+        }
+    }
+}
+
+#define DEFINE_CONV2D_DW_NCHW_SMEM(SUFFIX, MODE)                                                          \
+    extern "C" __global__ void conv2d_depthwise_nchw_smem_##SUFFIX(                                       \
+        const DW2DTraits<MODE>::T* __restrict__ in,                                                       \
+        const DW2DTraits<MODE>::T* __restrict__ kernel,                                                   \
+        DW2DTraits<MODE>::T* __restrict__ out,                                                            \
+        Conv2DDepthwiseSpec s                                                                             \
+    ) {                                                                                                   \
+        conv2d_depthwise_nchw_smem_impl<MODE>(in, kernel, out, s);                                        \
+    }
+
+DEFINE_CONV2D_DW_NCHW_SMEM(f32,  0)
+DEFINE_CONV2D_DW_NCHW_SMEM(f64,  1)
+DEFINE_CONV2D_DW_NCHW_SMEM(f16,  2)
+DEFINE_CONV2D_DW_NCHW_SMEM(bf16, 3)
+DEFINE_CONV2D_DW_NCHW_SMEM(i32,  4)
+
+// General 1-thread-per-output 2D NCHW depthwise kernel (ideal for small spatial maps like 7x7 / 14x14
+// where planes fit in L1 cache and 100% of warp lanes stay active, or when smem tile exceeds budget).
+template <int MODE>
+__device__ __forceinline__ void conv2d_depthwise_nchw_impl(
+    const typename DW2DTraits<MODE>::T* __restrict__ in,
+    const typename DW2DTraits<MODE>::T* __restrict__ kernel,
+    typename DW2DTraits<MODE>::T* __restrict__ out,
+    uint64_t total,
+    Conv2DDepthwiseSpec s
+) {
+    using Tr = DW2DTraits<MODE>;
+    using AccT = typename Tr::AccT;
+    uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx64 >= total) return;
+    uint32_t ow, oh, co, b;
+    if (idx64 <= 0xFFFFFFFFULL) {
+        uint32_t idx = static_cast<uint32_t>(idx64);
+        uint32_t t0 = idx / s.out_w;
+        ow = idx - t0 * s.out_w;
+        uint32_t bc = t0 / s.out_h;
+        oh = t0 - bc * s.out_h;
+        b = bc / s.c_out;
+        co = bc - b * s.c_out;
+    } else {
+        uint64_t t0 = idx64 / s.out_w;
+        ow = static_cast<uint32_t>(idx64 - t0 * s.out_w);
+        uint64_t bc = t0 / s.out_h;
+        oh = static_cast<uint32_t>(t0 - bc * s.out_h);
+        uint64_t b64 = bc / s.c_out;
+        b = static_cast<uint32_t>(b64);
+        co = static_cast<uint32_t>(bc - b64 * s.c_out);
+    }
+    uint32_t ci = (s.mult == 1U) ? co : (co / s.mult);
+    uint64_t in_plane = (static_cast<uint64_t>(b) * s.c_in + ci) *
+                        (static_cast<uint64_t>(s.in_h) * s.in_w);
+    uint64_t k_base = static_cast<uint64_t>(co) * s.k_chan_stride;
+    int32_t base_ih = static_cast<int32_t>(oh * s.stride_h) - s.pad_h;
+    int32_t base_iw = static_cast<int32_t>(ow * s.stride_w) - s.pad_w;
+    int32_t in_h_i = static_cast<int32_t>(s.in_h);
+    int32_t in_w_i = static_cast<int32_t>(s.in_w);
+    AccT acc = Tr::zero();
+    for (uint32_t kh = 0U; kh < s.k_h; ++kh) {
+        int32_t ih = base_ih + static_cast<int32_t>(kh * s.k_dil_h);
+        if (ih < 0 || ih >= in_h_i) continue;
+        uint64_t in_row = in_plane + static_cast<uint64_t>(ih) * s.in_w;
+        uint64_t k_row = k_base + static_cast<uint64_t>(kh) * s.k_sp_h_stride;
+        for (uint32_t kw = 0U; kw < s.k_w; ++kw) {
+            int32_t iw = base_iw + static_cast<int32_t>(kw * s.k_dil_w);
+            if (iw >= 0 && iw < in_w_i) {
+                AccT iv = Tr::load(in[in_row + static_cast<uint64_t>(iw)]);
+                AccT kv = Tr::load(kernel[k_row + static_cast<uint64_t>(kw) * s.k_sp_w_stride]);
+                acc = Tr::fma_op(iv, kv, acc);
+            }
+        }
+    }
+    out[idx64] = Tr::store(acc);
+}
+
+#define DEFINE_CONV2D_DW_NCHW(SUFFIX, MODE)                                                               \
+    extern "C" __global__ void conv2d_depthwise_nchw_##SUFFIX(                                            \
+        const DW2DTraits<MODE>::T* __restrict__ in,                                                       \
+        const DW2DTraits<MODE>::T* __restrict__ kernel,                                                   \
+        DW2DTraits<MODE>::T* __restrict__ out,                                                            \
+        uint64_t total,                                                                                   \
+        Conv2DDepthwiseSpec s                                                                             \
+    ) {                                                                                                   \
+        conv2d_depthwise_nchw_impl<MODE>(in, kernel, out, total, s);                                      \
+    }
+
+DEFINE_CONV2D_DW_NCHW(f32,  0)
+DEFINE_CONV2D_DW_NCHW(f64,  1)
+DEFINE_CONV2D_DW_NCHW(f16,  2)
+DEFINE_CONV2D_DW_NCHW(bf16, 3)
+DEFINE_CONV2D_DW_NCHW(i32,  4)
+
+// Coalesced 2D NHWC depthwise kernels (adjacent threads process adjacent channels).
+template <int MODE>
+__device__ __forceinline__ void conv2d_depthwise_nhwc_impl(
+    const typename DW2DTraits<MODE>::T* __restrict__ in,
+    const typename DW2DTraits<MODE>::T* __restrict__ kernel,
+    typename DW2DTraits<MODE>::T* __restrict__ out,
+    uint64_t total,
+    Conv2DDepthwiseSpec s
+) {
+    using Tr = DW2DTraits<MODE>;
+    using AccT = typename Tr::AccT;
+    uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx64 >= total) return;
+    uint32_t co, ow, oh, b;
+    if (idx64 <= 0xFFFFFFFFULL) {
+        uint32_t idx = static_cast<uint32_t>(idx64);
+        uint32_t t0 = idx / s.c_out;
+        co = idx - t0 * s.c_out;
+        uint32_t t1 = t0 / s.out_w;
+        ow = t0 - t1 * s.out_w;
+        b = t1 / s.out_h;
+        oh = t1 - b * s.out_h;
+    } else {
+        uint64_t t0 = idx64 / s.c_out;
+        co = static_cast<uint32_t>(idx64 - t0 * s.c_out);
+        uint64_t t1 = t0 / s.out_w;
+        ow = static_cast<uint32_t>(t0 - t1 * s.out_w);
+        uint64_t b64 = t1 / s.out_h;
+        b = static_cast<uint32_t>(b64);
+        oh = static_cast<uint32_t>(t1 - b64 * s.out_h);
+    }
+    uint32_t ci = (s.mult == 1U) ? co : (co / s.mult);
+    uint64_t in_batch_base = static_cast<uint64_t>(b) * s.in_h * s.in_w * s.c_in + ci;
+    uint64_t in_row_stride = static_cast<uint64_t>(s.in_w) * s.c_in;
+    uint64_t k_base = static_cast<uint64_t>(co) * s.k_chan_stride;
+    int32_t base_ih = static_cast<int32_t>(oh * s.stride_h) - s.pad_h;
+    int32_t base_iw = static_cast<int32_t>(ow * s.stride_w) - s.pad_w;
+    int32_t in_h_i = static_cast<int32_t>(s.in_h);
+    int32_t in_w_i = static_cast<int32_t>(s.in_w);
+    AccT acc = Tr::zero();
+    for (uint32_t kh = 0U; kh < s.k_h; ++kh) {
+        int32_t ih = base_ih + static_cast<int32_t>(kh * s.k_dil_h);
+        if (ih < 0 || ih >= in_h_i) continue;
+        uint64_t in_row = in_batch_base + static_cast<uint64_t>(ih) * in_row_stride;
+        uint64_t k_row = k_base + static_cast<uint64_t>(kh) * s.k_sp_h_stride;
+        for (uint32_t kw = 0U; kw < s.k_w; ++kw) {
+            int32_t iw = base_iw + static_cast<int32_t>(kw * s.k_dil_w);
+            if (iw >= 0 && iw < in_w_i) {
+                AccT iv = Tr::load(in[in_row + static_cast<uint64_t>(iw) * s.c_in]);
+                AccT kv = Tr::load(kernel[k_row + static_cast<uint64_t>(kw) * s.k_sp_w_stride]);
+                acc = Tr::fma_op(iv, kv, acc);
+            }
+        }
+    }
+    out[idx64] = Tr::store(acc);
+}
+
+#define DEFINE_CONV2D_DW_NHWC(SUFFIX, MODE)                                                               \
+    extern "C" __global__ void conv2d_depthwise_nhwc_##SUFFIX(                                            \
+        const DW2DTraits<MODE>::T* __restrict__ in,                                                       \
+        const DW2DTraits<MODE>::T* __restrict__ kernel,                                                   \
+        DW2DTraits<MODE>::T* __restrict__ out,                                                            \
+        uint64_t total,                                                                                   \
+        Conv2DDepthwiseSpec s                                                                             \
+    ) {                                                                                                   \
+        conv2d_depthwise_nhwc_impl<MODE>(in, kernel, out, total, s);                                      \
+    }
+
+DEFINE_CONV2D_DW_NHWC(f32,  0)
+DEFINE_CONV2D_DW_NHWC(f64,  1)
+DEFINE_CONV2D_DW_NHWC(f16,  2)
+DEFINE_CONV2D_DW_NHWC(bf16, 3)
+DEFINE_CONV2D_DW_NHWC(i32,  4)
+
+// 128-bit vectorized NHWC Float32 2D depthwise (mult == 1, c_out % 4 == 0, k_chan_stride == 1).
+extern "C" __global__ void conv2d_depthwise_nhwc_vec4_f32(
+    const float4* __restrict__ in,
+    const float4* __restrict__ kernel,
+    float4* __restrict__ out,
+    uint64_t total_vec,
+    Conv2DDepthwiseSpec s
+) {
+    uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx64 >= total_vec) return;
+    uint32_t c_vec = s.c_out >> 2;
+    uint64_t k_h_vec = s.k_sp_h_stride >> 2;
+    uint64_t k_w_vec = s.k_sp_w_stride >> 2;
+    uint32_t c, ow, oh, b;
+    if (idx64 <= 0xFFFFFFFFULL) {
+        uint32_t idx = static_cast<uint32_t>(idx64);
+        uint32_t t0 = idx / c_vec;
+        c = idx - t0 * c_vec;
+        uint32_t t1 = t0 / s.out_w;
+        ow = t0 - t1 * s.out_w;
+        b = t1 / s.out_h;
+        oh = t1 - b * s.out_h;
+    } else {
+        uint64_t t0 = idx64 / c_vec;
+        c = static_cast<uint32_t>(idx64 - t0 * c_vec);
+        uint64_t t1 = t0 / s.out_w;
+        ow = static_cast<uint32_t>(t0 - t1 * s.out_w);
+        uint64_t b64 = t1 / s.out_h;
+        b = static_cast<uint32_t>(b64);
+        oh = static_cast<uint32_t>(t1 - b64 * s.out_h);
+    }
+    uint64_t in_batch_base = static_cast<uint64_t>(b) * s.in_h * s.in_w * c_vec + c;
+    uint64_t in_row_stride = static_cast<uint64_t>(s.in_w) * c_vec;
+    int32_t base_ih = static_cast<int32_t>(oh * s.stride_h) - s.pad_h;
+    int32_t base_iw = static_cast<int32_t>(ow * s.stride_w) - s.pad_w;
+    int32_t in_h_i = static_cast<int32_t>(s.in_h);
+    int32_t in_w_i = static_cast<int32_t>(s.in_w);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint32_t kh = 0U; kh < s.k_h; ++kh) {
+        int32_t ih = base_ih + static_cast<int32_t>(kh * s.k_dil_h);
+        if (ih < 0 || ih >= in_h_i) continue;
+        uint64_t in_row = in_batch_base + static_cast<uint64_t>(ih) * in_row_stride;
+        uint64_t k_row = static_cast<uint64_t>(kh) * k_h_vec + c;
+        for (uint32_t kw = 0U; kw < s.k_w; ++kw) {
+            int32_t iw = base_iw + static_cast<int32_t>(kw * s.k_dil_w);
+            if (iw >= 0 && iw < in_w_i) {
+                float4 iv = in[in_row + static_cast<uint64_t>(iw) * c_vec];
+                float4 kv = kernel[k_row + static_cast<uint64_t>(kw) * k_w_vec];
+                a0 = fmaf(iv.x, kv.x, a0);
+                a1 = fmaf(iv.y, kv.y, a1);
+                a2 = fmaf(iv.z, kv.z, a2);
+                a3 = fmaf(iv.w, kv.w, a3);
+            }
+        }
+    }
+    out[idx64] = make_float4(a0, a1, a2, a3);
+}
+
 // Direct shared-memory 3x3 stride-1 pad-1 NHWC Float32 forward convolution for small C_in <= 4
 // and C_out <= 64, with optional fused bias and activation (0=None, 1=ReLU, 2=GELUApprox).
 // Eliminates im2col global memory traffic completely and produces 100% coalesced NHWC stores.

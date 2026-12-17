@@ -53,6 +53,9 @@ func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel, bias,
 		}
 		return nil
 	}
+	if handled, err := e.tryExecConv2DDepthwiseInContext(p, input, kernel, bias, res, out, stream); err != nil || handled {
+		return err
+	}
 
 	nativeBF16 := e.backend.devCtx.Info().SupportsNativeBF16()
 	canUseIm2ColGEMM := p.BatchGroupCount == 1 &&

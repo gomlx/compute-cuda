@@ -201,6 +201,9 @@ func TestShapeMultiSpecSizes(t *testing.T) {
 	if sz := unsafe.Sizeof(ptx.Conv1DDepthwiseSpec{}); sz != 56 {
 		t.Fatalf("sizeof(Conv1DDepthwiseSpec) = %d, want 56", sz)
 	}
+	if sz := unsafe.Sizeof(ptx.Conv2DDepthwiseSpec{}); sz != 88 {
+		t.Fatalf("sizeof(Conv2DDepthwiseSpec) = %d, want 88", sz)
+	}
 	if sz := unsafe.Sizeof(ptx.Col2Im1DNLCSpec{}); sz != 48 {
 		t.Fatalf("sizeof(Col2Im1DNLCSpec) = %d, want 48", sz)
 	}

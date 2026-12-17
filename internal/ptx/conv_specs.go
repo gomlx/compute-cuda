@@ -21,6 +21,29 @@ type Conv1DDepthwiseSpec struct {
 	_           uint32
 }
 
+// Conv2DDepthwiseSpec matches struct Conv2DDepthwiseSpec in kernels/gomlx/conv_pool_bn.cu (88 bytes, 8-byte aligned).
+type Conv2DDepthwiseSpec struct {
+	KSpHStride  uint64
+	KSpWStride  uint64
+	KChanStride uint64
+	Batch       uint32
+	InH         uint32
+	InW         uint32
+	OutH        uint32
+	OutW        uint32
+	CIn         uint32
+	COut        uint32
+	Mult        uint32
+	KH          uint32
+	KW          uint32
+	StrideH     uint32
+	StrideW     uint32
+	PadH        int32
+	PadW        int32
+	KDilH       uint32
+	KDilW       uint32
+}
+
 // Im2Col2DNHWCSpec matches struct Im2Col2DNHWCSpec in kernels/gomlx/conv_pool_bn.cu (64 bytes, 4-byte aligned).
 type Im2Col2DNHWCSpec struct {
 	Batch   uint32
