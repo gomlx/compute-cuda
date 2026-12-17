@@ -1745,6 +1745,32 @@ On `PP-OCRv6_small_det_onnx:f32`, Step 18 eliminated **27 kernel launches per ba
 
 (Note: adding the `ElemVMModeOuterInner` switch arm to `elem_vm_input_index` caused a minor `~1.0–1.5%` dip on the 12 8-bit `q8`/`int8`/`uint8` models due to one extra branch in `gen_elem_vm.ptx`, still `1.35×–9.11×` faster than `onnx:cuda`.) After Step 18, `"cuda"` beats `"onnx:cuda"` on **34/34** cases (`1.11×–9.11×`) and beats `"xla:cuda"` on **20/22** non-error cases (`1.02×–1.20×`), with both remaining cases within **`1%`** (`PP-OCRv6:f32` only `11 µs/batch` behind, `ConvNeXt-Tiny:q4f16` only `28 µs/batch` behind).
 
+#### Step 19: Fast 2D `NHWC` Transposed Convolution (`col2im_2d_nhwc` + In-Register Epilogue + `layout_opt.go` Propagation) & Decomposed `HardSigmoid(alpha, 0.5)` Fusion
+
+Profiling `PP-OCRv6_small_det_onnx:f32` (`9,056 img/s` vs `xla:cuda` `9,118 img/s`, `11 µs/batch` gap) after Step 18 revealed two remaining inefficiencies shared by vision decoders and PyTorch/Paddle SE-block models:
+1. **Mid-graph `NHWC → NCHW` boundary transpose before `ConvTranspose`**: `layout_opt.go` rejected `InputDilations > 1` in `isNCHWConvSeed`, forcing a `19.3 MB` `[16, 56, 56, 96] → [16, 96, 56, 56]` transpose right before the 2 DBNet transposed convs (each of which then transposed its kernel at runtime, ran strided-batched GEMM, ran `col2im_2d_nchw`, and launched a separate epilogue). Meanwhile, 2D `NHWC` `InputDilations > 1` convs (both `ConvTranspose` and strided-conv `dInput` in training) previously fell back to `(inDilH*inDilW)x` zero-filled `im2col_2d_nhwc` + wasted GEMM FLOPs.
+2. **Unfused custom-alpha `HardSigmoid(alpha=1/6, beta=0.5)`**: PyTorch/Paddle models (`PP-OCRv6`, `MobileNetV3-Small`) emit `HardSigmoid(alpha=1/6, beta=0.5)` in SE blocks, which GoMLX decomposes into `Clamp(0, Add(Mul(x, 1/6), 0.5), 1)` (leaving 5 extra `FusedElemVM` launches on `PP-OCRv6` and 7+ on `MobileNetV3-Small` right after `Conv1x1 + Bias`).
+
+What was implemented:
+1. **Fast 2D `NHWC` Transposed Convolution (`kernels/gomlx/conv_pool_bn.cu`, `exec_conv.go`, `layout_opt.go`, `graph_arena.go`, `internal/passes/fuse_conv_bias_act.go`):**
+   - Added zero-atomic coalesced `col2im_2d_nhwc_{f32,f64,f16,bf16}` and 128-bit vectorized `col2im_2d_nhwc_vec{4_f32,8_f16,8_bf16,2_f64}` kernels with full in-register `ConvEpilogueSpec` fusion (bias, residual, all 11 activations, and clamp — zero extra epilogue pass).
+   - Wired `tryExecConv2DNHWCInContext` (`exec_conv.go`) for `gc == 1 && (inDilH > 1 || inDilW > 1) && sH == 1 && sW == 1 && kDilH == 1 && kDilW == 1` across `HWOI` (zero kernel transpose), `HWIO`, and `OHWI` kernels using a single `cublasGemmEx` `input[B*iH*iW, cIn] @ W_hwoi[kH*kW*cOut, cIn]^T` + `col2im_2d_nhwc*` (also accelerating 2D `NHWC` strided-conv `dInput` in training), and added 4D transposed `col2im` scratch sizing in `graph_arena.go`.
+   - Enabled `InputDilations > 1` in `layout_opt.go` (`isNCHWConvSeed` + cached `OIHW → HWOI` kernel transposition) and added `HWOI` support to `FuseConvBiasAct`, eliminating the `19.3 MB` mid-graph transpose (and the final `[B, 224, 224, 1] → [B, 1, 224, 224]` output is zero-copy `isIdentityPermIgnoringOnes`).
+2. **Parameterized `HardSigmoid(alpha, 0.5)` Fusion (`kernels/gomlx/{conv_epilogue.cuh,fused.cu}`, `internal/passes/fuse_conv_bias_act.go`):**
+   - Extended `conv_ep_apply_act_{f32,f64}` and `apply_act_{f32,f64}_param` so `ActivationHardSigmoid` honors custom non-zero `act_param` (`alpha`, defaulting to `0.2`).
+   - Added `matchDecomposedHardSigmoid` in `FuseConvBiasAct` to fuse `Clamp(0, Add(Mul(conv, alpha), 0.5), 1)` directly into `ConvGeneral`, eliminating all 5 `Clamp` (`FusedElemVM`) launches in `PP-OCRv6` and all SE-block `HardSigmoid` launches in `MobileNetV3-Small`.
+3. **Verification:** Added `TestConv2DNHWCTransposedAndEpilogues`, `TestConvDecomposedHardSigmoidFusion`, and `TestLayoutOptTransposedConvPropagation` (`conv2d_nhwc_transposed_test.go`). Both `CGO_ENABLED=0 go test -count=1 ./...` and `go test -race -count=1 ./...` pass; `PP-OCRv6:f32` matches `xla:cuda` `16/16` ArgMax (`max |logit diff| = 0.00651`).
+
+| Model | DType | Baseline `cuda` | Step 18 `cuda` | **After Step 19** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | 9,056.3 | **9,218.1** | **1.02×** | **8.43×** | 5,153.4 | 9,117.9 | **1.79×** | **1.01×** |
+| `mobilenetv3_small` | `f32` | 6,262.4 | 16,469.7 | **16,937.0** | **1.03×** | **2.70×** | 6,745.4 | 15,247.6 | **2.51×** | **1.11×** |
+| `mobilenetv3_small` | `f16` | 6,856.6 | 17,644.4 | **18,104.6** | **1.03×** | **2.64×** | 6,440.4 | 15,477.7 | **2.81×** | **1.17×** |
+| `mobilenetv3_small` | `q4` / `bnb4` | 6,258 | 16,552–16,587 | **16,848–16,859** | **1.02×** | **2.69–2.70×** | 6,717–6,740 | 14,789–15,105 | **2.50–2.51×** | **1.12–1.14×** |
+| `mobilenet_v2_1.0_224` | `f16` | 2,801.6 | 14,241.7 | **14,333.2** | **1.01×** | **5.12×** | 4,593.9 | 13,919.0 | **3.12×** | **1.03×** |
+
+After Step 19, `"cuda"` beats `"onnx:cuda"` on **34/34** cases (`1.11×–9.10×`) and beats `"xla:cuda"` on **21/22** non-error cases (`1.01×–1.20×`, including `PP-OCRv6:f32`), leaving only **`ConvNeXt-Tiny:q4f16`** (`7,075` vs `7,159`, `26 µs/batch` gap) for a 22/22 sweep!
+
 
 
 

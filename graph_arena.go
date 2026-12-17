@@ -405,6 +405,23 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 						}
 					}
 				}
+			} else if p, ok := node.data.(convGeneralParams); ok && node.shape.Rank() == 4 && p.ChannelGroupCount <= 1 {
+				// 2D transposed conv col2im scratch: [B*inH*inW, kH*kW*cOut].
+				hasInDil := false
+				for _, d := range p.InputDilations {
+					if d > 1 {
+						hasInDil = true
+						break
+					}
+				}
+				kShape := node.inputs[1].shape
+				if hasInDil && kShape.Rank() == 4 && !kShape.IsDynamic() && len(p.Axes.KernelSpatial) == 2 {
+					kSp := uintptr(kShape.Dimensions[p.Axes.KernelSpatial[0]]) * uintptr(kShape.Dimensions[p.Axes.KernelSpatial[1]])
+					inBytes := resolveBytes(node.inputs[0].shape)
+					cIn := uintptr(max(kShape.Dimensions[p.Axes.KernelInputChannels], 1))
+					cOut := uintptr(max(kShape.Dimensions[p.Axes.KernelOutputChannels], 1))
+					scratch = alignUp256((inBytes / cIn) * kSp * cOut)
+				}
 			}
 		} else if node.opType == compute.OpTypeFusedScaledDotProductAttention {
 			// BHSD transposes + attention scores (capped at 64 MiB in hybrid SDPA).

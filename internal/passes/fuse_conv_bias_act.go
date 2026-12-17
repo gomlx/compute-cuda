@@ -31,10 +31,11 @@ func isFusibleForwardConvNode(node *Node) (chanAxis int, ok bool) {
 	}
 	a := p.Axes
 	if rank == 4 {
-		// 2D NHWC [B, H, W, C] with HWIO or OHWI kernel (standard, depthwise, or grouped).
+		// 2D NHWC [B, H, W, C] with HWIO, HWOI, or OHWI kernel (standard, depthwise, grouped, or transposed).
 		if a.InputBatch == 0 && len(a.InputSpatial) == 2 && a.InputSpatial[0] == 1 && a.InputSpatial[1] == 2 && a.InputChannels == 3 &&
 			a.OutputBatch == 0 && len(a.OutputSpatial) == 2 && a.OutputSpatial[0] == 1 && a.OutputSpatial[1] == 2 && a.OutputChannels == 3 &&
 			((len(a.KernelSpatial) == 2 && a.KernelSpatial[0] == 0 && a.KernelSpatial[1] == 1 && a.KernelInputChannels == 2 && a.KernelOutputChannels == 3) ||
+				(len(a.KernelSpatial) == 2 && a.KernelSpatial[0] == 0 && a.KernelSpatial[1] == 1 && a.KernelOutputChannels == 2 && a.KernelInputChannels == 3) ||
 				(a.KernelOutputChannels == 0 && len(a.KernelSpatial) == 2 && a.KernelSpatial[0] == 1 && a.KernelSpatial[1] == 2 && a.KernelInputChannels == 3)) {
 			if node.Shape.Dimensions[3] <= 0 {
 				return 0, false
@@ -242,6 +243,69 @@ func matchDecomposedLeakyRelu(whereNode *Node, state *State, useCount []int) (co
 	return x, cond, negBranch, alphaF64, true
 }
 
+// matchDecomposedHardSigmoid checks if clampNode computes HardSigmoid(x, alpha, beta=0.5):
+//
+//	Clamp(0, Add(Mul(x, alpha), 0.5), 1)
+//
+// (as emitted by GoMLX activation.HardSigmoidWith for custom alpha such as PyTorch/Paddle 1/6)
+// where x is a live eligible ConvGeneral node whose only consumer is this pattern.
+func matchDecomposedHardSigmoid(clampNode *Node, state *State, useCount []int) (convNode, mulNode, addNode *Node, alpha float64, ok bool) {
+	if clampNode.OpType != compute.OpTypeClamp || len(clampNode.Inputs) != 3 {
+		return nil, nil, nil, 0, false
+	}
+	loVal, okLo := extractHostFloatScalar(clampNode.Inputs[0])
+	hiVal, okHi := extractHostFloatScalar(clampNode.Inputs[2])
+	if !okLo || !okHi || loVal != 0.0 || hiVal != 1.0 {
+		return nil, nil, nil, 0, false
+	}
+	add := clampNode.Inputs[1]
+	if !state.Live[add.ID] || state.IsOutput[add.ID] || add.IsCaptured || useCount[add.ID] != 1 {
+		return nil, nil, nil, 0, false
+	}
+	if add.OpType != compute.OpTypeAdd || len(add.Inputs) != 2 || !ShapesMatchForBinaryFusion(clampNode.Shape, add.Shape) {
+		return nil, nil, nil, 0, false
+	}
+	var mul *Node
+	var betaVal float64
+	if b, okB := extractHostFloatScalar(add.Inputs[1]); okB && b == 0.5 {
+		mul, betaVal = add.Inputs[0], b
+	} else if b, okB := extractHostFloatScalar(add.Inputs[0]); okB && b == 0.5 {
+		mul, betaVal = add.Inputs[1], b
+	} else {
+		return nil, nil, nil, 0, false
+	}
+	_ = betaVal
+	if !state.Live[mul.ID] || state.IsOutput[mul.ID] || mul.IsCaptured || useCount[mul.ID] != 1 {
+		return nil, nil, nil, 0, false
+	}
+	if mul.OpType != compute.OpTypeMul || len(mul.Inputs) != 2 || !ShapesMatchForBinaryFusion(add.Shape, mul.Shape) {
+		return nil, nil, nil, 0, false
+	}
+	var conv *Node
+	var alphaVal float64
+	if a, okA := extractHostFloatScalar(mul.Inputs[1]); okA {
+		conv, alphaVal = mul.Inputs[0], a
+	} else if a, okA := extractHostFloatScalar(mul.Inputs[0]); okA {
+		conv, alphaVal = mul.Inputs[1], a
+	} else {
+		return nil, nil, nil, 0, false
+	}
+	if alphaVal == 0.0 || math.IsNaN(alphaVal) || math.IsInf(alphaVal, 0) {
+		return nil, nil, nil, 0, false
+	}
+	if !state.Live[conv.ID] || state.IsOutput[conv.ID] || conv.IsCaptured || useCount[conv.ID] != 1 {
+		return nil, nil, nil, 0, false
+	}
+	if _, okConv := isFusibleForwardConvNode(conv); !okConv || !ShapesMatchForBinaryFusion(mul.Shape, conv.Shape) {
+		return nil, nil, nil, 0, false
+	}
+	p := conv.Data.(ConvGeneralParams)
+	if p.Activation != compute.ActivationNone || p.HasClamp {
+		return nil, nil, nil, 0, false
+	}
+	return conv, mul, add, alphaVal, true
+}
+
 // FuseConvBiasAct performs compile-time fusion of 1D NLC/KIO, 2D NHWC/HWIO, and
 // 2D NCHW/OIHW ConvGeneral with:
 //  1. Channel-broadcast bias Add (Conv + Broadcast(bias)).
@@ -381,8 +445,23 @@ func (*FuseConvBiasAct) Apply(g *Graph, state *State) bool {
 			continue
 		}
 
-		// 3b. Clamp(scalarMin, conv, scalarMax) (e.g. ReLU6 = Clamp(0, x, 6), constant or Parameter bounds).
+		// 3b. Decomposed HardSigmoid(alpha, beta=0.5): Clamp(0, Add(Mul(conv, alpha), 0.5), 1)
+		//     or plain Clamp(scalarMin, conv, scalarMax) (e.g. ReLU6 = Clamp(0, x, 6)).
 		if node.OpType == compute.OpTypeClamp && len(node.Inputs) == 3 {
+			if convNode, mulNode, addNode, alpha, ok := matchDecomposedHardSigmoid(node, state, useCount); ok {
+				p := convNode.Data.(ConvGeneralParams)
+				p.Activation = compute.ActivationHardSigmoid
+				p.ActivationParam = alpha
+				node.OpType = compute.OpTypeConvGeneral
+				node.Inputs = convNode.Inputs
+				node.Data = p
+				state.Live[convNode.ID] = false
+				state.Live[mulNode.ID] = false
+				state.Live[addNode.ID] = false
+				actModified = true
+				modified = true
+				continue
+			}
 			convNode := node.Inputs[1]
 			if !state.Live[convNode.ID] || state.IsOutput[convNode.ID] || useCount[convNode.ID] != 1 {
 				continue
@@ -506,6 +585,8 @@ func (*FuseConvBiasAct) Apply(g *Graph, state *State) bool {
 		p.Activation = act
 		if act == compute.ActivationLeakyRelu {
 			p.ActivationParam = 0.3
+		} else if act == compute.ActivationHardSigmoid {
+			p.ActivationParam = 0.2
 		}
 		node.OpType = compute.OpTypeConvGeneral
 		node.Inputs = convNode.Inputs

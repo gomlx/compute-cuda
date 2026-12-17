@@ -667,12 +667,22 @@ __device__ __forceinline__ float apply_act_f32_param(float x, uint32_t act, floa
     if (act == ACT_LEAKY_RELU) {
         return x >= 0.0f ? x : param * x;
     }
+    if (act == ACT_HARD_SIGMOID) {
+        float alpha = (param != 0.0f) ? param : 0.2f;
+        float v = alpha * x + 0.5f;
+        return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+    }
     return apply_act_f32(x, act);
 }
 
 __device__ __forceinline__ double apply_act_f64_param(double x, uint32_t act, double param) {
     if (act == ACT_LEAKY_RELU) {
         return x >= 0.0 ? x : param * x;
+    }
+    if (act == ACT_HARD_SIGMOID) {
+        double alpha = (param != 0.0) ? param : 0.2;
+        double v = alpha * x + 0.5;
+        return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
     }
     return apply_act_f64(x, act);
 }

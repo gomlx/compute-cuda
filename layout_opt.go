@@ -52,10 +52,32 @@ func isNCHWConvSeed(node *irNode) bool {
 	if !ok || p.BatchGroupCount != 1 {
 		return false
 	}
+	hasInDil := false
 	for _, d := range p.InputDilations {
 		if d > 1 {
-			// Transposed 2D NCHW convolutions use a specialized zero-atomic col2im_2d_nchw path.
+			hasInDil = true
+			break
+		}
+	}
+	if hasInDil {
+		// Transposed 2D NHWC convs use our fast zero-atomic col2im_2d_nhwc path when
+		// ChannelGroupCount == 1, Stride == 1, and KernelDilation == 1.
+		gc := p.ChannelGroupCount
+		if gc < 1 {
+			gc = 1
+		}
+		if gc != 1 {
 			return false
+		}
+		for _, s := range p.Strides {
+			if s > 1 {
+				return false
+			}
+		}
+		for _, d := range p.KernelDilations {
+			if d > 1 {
+				return false
+			}
 		}
 	}
 	a := p.Axes
@@ -609,8 +631,30 @@ func convertNCHWToNHWCPass(fn *Function, livePtr *[]bool, isOutputPtr *[]bool, o
 				gc = 1
 			}
 			isDW := gc == cIn && kIn == 1 && cIn > 0
+			isTransposed := false
+			for _, d := range p.InputDilations {
+				if d > 1 {
+					isTransposed = true
+					break
+				}
+			}
 			var kNode *irNode
-			if isDW {
+			if isTransposed {
+				// Transposed 2D NHWC conv: HWOI ([kH, kW, C_out, C_in]) — zero runtime kernel
+				// transpose for single-GEMM input[B*iH*iW, C_in] @ W[kH*kW*C_out, C_in]^T + col2im_2d_nhwc.
+				kNode = getWeightTransposed(kOrig, [4]int{2, 3, 0, 1})
+				p.Axes = compute.ConvolveAxesConfig{
+					InputBatch:           0,
+					InputSpatial:         []int{1, 2},
+					InputChannels:        3,
+					KernelSpatial:        []int{0, 1},
+					KernelOutputChannels: 2,
+					KernelInputChannels:  3,
+					OutputBatch:          0,
+					OutputSpatial:        []int{1, 2},
+					OutputChannels:       3,
+				}
+			} else if isDW {
 				// Depthwise: HWIO ([kH, kW, 1, C_out]) so KChanStride == 1 for 128-bit coalesced loads.
 				kNode = getWeightTransposed(kOrig, [4]int{2, 3, 1, 0})
 				p.Axes = compute.ConvolveAxesConfig{

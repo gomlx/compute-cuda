@@ -300,6 +300,382 @@ DEFINE_COL2IM_2D_NCHW(f16,  uint16_t, float,  0.0f, f16_to_f32,  f32_to_f16)
 DEFINE_COL2IM_2D_NCHW(bf16, uint16_t, float,  0.0f, bf16_to_f32, f32_to_bf16)
 
 // ============================================================================
+// 1b. Fast 2D NHWC Transposed Convolution Col2Im (InputDilation > 1, Stride == 1, KDilation == 1)
+//     cols layout: [B, in_h, in_w, k_h, k_w, c_out]
+//                  (produced by single GEMM input[B*in_h*in_w, c_in] @ W_hwoi[k_h*k_w*c_out, c_in]^T)
+//     out  layout: [B, out_h, out_w, c_out]
+//     Zero atomics, 100% coalesced channel loads/stores, full in-register ConvEpilogueSpec fusion.
+// ============================================================================
+
+#define DEFINE_COL2IM_2D_NHWC_SCALAR(SUFFIX, T, ACC_T, ZERO_EXPR, LOAD_EXPR, STORE_EXPR, EP_FN)           \
+    extern "C" __global__ void col2im_2d_nhwc_##SUFFIX(                                                   \
+        const T* __restrict__ cols,                                                                       \
+        const T* __restrict__ bias,                                                                       \
+        const T* __restrict__ res,                                                                        \
+        const T* __restrict__ clamp_min,                                                                  \
+        const T* __restrict__ clamp_max,                                                                  \
+        T* __restrict__ out,                                                                              \
+        uint64_t total,                                                                                   \
+        Col2Im2DNCHWSpec s,                                                                               \
+        ConvEpilogueSpec ep                                                                               \
+    ) {                                                                                                   \
+        uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                    \
+        if (idx64 >= total) return;                                                                       \
+        uint32_t c, ow, oh, b;                                                                            \
+        if (idx64 <= 0xFFFFFFFFULL) {                                                                     \
+            uint32_t idx = static_cast<uint32_t>(idx64);                                                  \
+            uint32_t t0;                                                                                  \
+            if (s.c_out == 1U) {                                                                          \
+                t0 = idx;                                                                                 \
+                c = 0U;                                                                                   \
+            } else {                                                                                      \
+                t0 = idx / s.c_out;                                                                       \
+                c = idx - t0 * s.c_out;                                                                   \
+            }                                                                                             \
+            uint32_t t1 = t0 / s.out_w;                                                                   \
+            ow = t0 - t1 * s.out_w;                                                                       \
+            b = t1 / s.out_h;                                                                             \
+            oh = t1 - b * s.out_h;                                                                        \
+        } else {                                                                                          \
+            uint64_t t0 = (s.c_out == 1U) ? idx64 : (idx64 / s.c_out);                                    \
+            c = (s.c_out == 1U) ? 0U : static_cast<uint32_t>(idx64 - t0 * s.c_out);                       \
+            uint64_t t1 = t0 / s.out_w;                                                                   \
+            ow = static_cast<uint32_t>(t0 - t1 * s.out_w);                                                \
+            uint64_t b64 = t1 / s.out_h;                                                                  \
+            b = static_cast<uint32_t>(b64);                                                               \
+            oh = static_cast<uint32_t>(t1 - b64 * s.out_h);                                               \
+        }                                                                                                 \
+        int32_t dh = static_cast<int32_t>(s.in_dil_h);                                                    \
+        int32_t dw = static_cast<int32_t>(s.in_dil_w);                                                    \
+        int32_t diff_h = static_cast<int32_t>(oh) - s.pad_h;                                              \
+        int32_t rem_h = diff_h % dh;                                                                      \
+        if (rem_h < 0) rem_h += dh;                                                                       \
+        uint32_t kh0 = (rem_h == 0) ? 0U : static_cast<uint32_t>(dh - rem_h);                             \
+        int32_t ih0 = (diff_h + static_cast<int32_t>(kh0)) / dh;                                          \
+        int32_t diff_w = static_cast<int32_t>(ow) - s.pad_w;                                              \
+        int32_t rem_w = diff_w % dw;                                                                      \
+        if (rem_w < 0) rem_w += dw;                                                                       \
+        uint32_t kw0 = (rem_w == 0) ? 0U : static_cast<uint32_t>(dw - rem_w);                             \
+        int32_t iw0_init = (diff_w + static_cast<int32_t>(kw0)) / dw;                                     \
+        int32_t in_h_i = static_cast<int32_t>(s.in_h);                                                    \
+        int32_t in_w_i = static_cast<int32_t>(s.in_w);                                                    \
+        uint64_t kw_stride = static_cast<uint64_t>(s.c_out);                                              \
+        uint64_t kh_stride = static_cast<uint64_t>(s.k_w) * kw_stride;                                    \
+        uint64_t iw_stride = static_cast<uint64_t>(s.k_h) * kh_stride;                                    \
+        uint64_t ih_stride = static_cast<uint64_t>(s.in_w) * iw_stride;                                   \
+        uint64_t b_base = static_cast<uint64_t>(b) * s.in_h * ih_stride + c;                              \
+        ACC_T acc = ZERO_EXPR;                                                                            \
+        for (uint32_t kh = kh0; kh < s.k_h; kh += s.in_dil_h, ++ih0) {                                    \
+            if (ih0 < 0 || ih0 >= in_h_i) continue;                                                       \
+            uint64_t row_base = b_base + static_cast<uint64_t>(ih0) * ih_stride                           \
+                              + static_cast<uint64_t>(kh) * kh_stride;                                    \
+            int32_t iw0 = iw0_init;                                                                       \
+            for (uint32_t kw = kw0; kw < s.k_w; kw += s.in_dil_w, ++iw0) {                                \
+                if (iw0 >= 0 && iw0 < in_w_i) {                                                           \
+                    acc += LOAD_EXPR(cols[row_base + static_cast<uint64_t>(iw0) * iw_stride               \
+                                          + static_cast<uint64_t>(kw) * kw_stride]);                      \
+                }                                                                                         \
+            }                                                                                             \
+        }                                                                                                 \
+        if (ep.flags & CONV_EP_BIAS) acc += LOAD_EXPR(bias[c]);                                           \
+        if (ep.flags & CONV_EP_RES)  acc += LOAD_EXPR(res[idx64]);                                        \
+        if ((ep.flags & CONV_EP_CLAMP) || ep.act != 0U) {                                                 \
+            ACC_T cmin = (ep.flags & CONV_EP_CLAMP) ? LOAD_EXPR(clamp_min[0]) : ZERO_EXPR;                \
+            ACC_T cmax = (ep.flags & CONV_EP_CLAMP) ? LOAD_EXPR(clamp_max[0]) : ZERO_EXPR;                \
+            acc = EP_FN(acc, cmin, cmax, ep);                                                             \
+        }                                                                                                 \
+        out[idx64] = STORE_EXPR(acc);                                                                     \
+    }
+
+DEFINE_COL2IM_2D_NHWC_SCALAR(f32,  float,    float,  0.0f, (float),     (float),     conv_ep_act_clamp_f32)
+DEFINE_COL2IM_2D_NHWC_SCALAR(f64,  double,   double, 0.0,  (double),    (double),    conv_ep_act_clamp_f64)
+DEFINE_COL2IM_2D_NHWC_SCALAR(f16,  uint16_t, float,  0.0f, f16_to_f32,  f32_to_f16,  conv_ep_act_clamp_f32)
+DEFINE_COL2IM_2D_NHWC_SCALAR(bf16, uint16_t, float,  0.0f, bf16_to_f32, f32_to_bf16, conv_ep_act_clamp_f32)
+
+extern "C" __global__ void col2im_2d_nhwc_vec4_f32(
+    const float4* __restrict__ cols,
+    const float4* __restrict__ bias,
+    const float4* __restrict__ res,
+    const float* __restrict__ clamp_min,
+    const float* __restrict__ clamp_max,
+    float4* __restrict__ out,
+    uint64_t total_vec,
+    Col2Im2DNCHWSpec s,
+    ConvEpilogueSpec ep
+) {
+    uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx64 >= total_vec) return;
+    uint32_t c_vec = s.c_out >> 2;
+    uint32_t c, ow, oh, b;
+    if (idx64 <= 0xFFFFFFFFULL) {
+        uint32_t idx = static_cast<uint32_t>(idx64);
+        uint32_t t0 = idx / c_vec;
+        c = idx - t0 * c_vec;
+        uint32_t t1 = t0 / s.out_w;
+        ow = t0 - t1 * s.out_w;
+        b = t1 / s.out_h;
+        oh = t1 - b * s.out_h;
+    } else {
+        uint64_t t0 = idx64 / c_vec;
+        c = static_cast<uint32_t>(idx64 - t0 * c_vec);
+        uint64_t t1 = t0 / s.out_w;
+        ow = static_cast<uint32_t>(t0 - t1 * s.out_w);
+        uint64_t b64 = t1 / s.out_h;
+        b = static_cast<uint32_t>(b64);
+        oh = static_cast<uint32_t>(t1 - b64 * s.out_h);
+    }
+    int32_t dh = static_cast<int32_t>(s.in_dil_h);
+    int32_t dw = static_cast<int32_t>(s.in_dil_w);
+    int32_t diff_h = static_cast<int32_t>(oh) - s.pad_h;
+    int32_t rem_h = diff_h % dh;
+    if (rem_h < 0) rem_h += dh;
+    uint32_t kh0 = (rem_h == 0) ? 0U : static_cast<uint32_t>(dh - rem_h);
+    int32_t ih0 = (diff_h + static_cast<int32_t>(kh0)) / dh;
+    int32_t diff_w = static_cast<int32_t>(ow) - s.pad_w;
+    int32_t rem_w = diff_w % dw;
+    if (rem_w < 0) rem_w += dw;
+    uint32_t kw0 = (rem_w == 0) ? 0U : static_cast<uint32_t>(dw - rem_w);
+    int32_t iw0_init = (diff_w + static_cast<int32_t>(kw0)) / dw;
+    int32_t in_h_i = static_cast<int32_t>(s.in_h);
+    int32_t in_w_i = static_cast<int32_t>(s.in_w);
+    uint64_t kw_stride = static_cast<uint64_t>(c_vec);
+    uint64_t kh_stride = static_cast<uint64_t>(s.k_w) * kw_stride;
+    uint64_t iw_stride = static_cast<uint64_t>(s.k_h) * kh_stride;
+    uint64_t ih_stride = static_cast<uint64_t>(s.in_w) * iw_stride;
+    uint64_t b_base = static_cast<uint64_t>(b) * s.in_h * ih_stride + c;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint32_t kh = kh0; kh < s.k_h; kh += s.in_dil_h, ++ih0) {
+        if (ih0 < 0 || ih0 >= in_h_i) continue;
+        uint64_t row_base = b_base + static_cast<uint64_t>(ih0) * ih_stride
+                          + static_cast<uint64_t>(kh) * kh_stride;
+        int32_t iw0 = iw0_init;
+        for (uint32_t kw = kw0; kw < s.k_w; kw += s.in_dil_w, ++iw0) {
+            if (iw0 >= 0 && iw0 < in_w_i) {
+                float4 v = cols[row_base + static_cast<uint64_t>(iw0) * iw_stride
+                                + static_cast<uint64_t>(kw) * kw_stride];
+                a0 += v.x;
+                a1 += v.y;
+                a2 += v.z;
+                a3 += v.w;
+            }
+        }
+    }
+    if (ep.flags & CONV_EP_BIAS) {
+        float4 bv = bias[c];
+        a0 += bv.x; a1 += bv.y; a2 += bv.z; a3 += bv.w;
+    }
+    if (ep.flags & CONV_EP_RES) {
+        float4 rv = res[idx64];
+        a0 += rv.x; a1 += rv.y; a2 += rv.z; a3 += rv.w;
+    }
+    if ((ep.flags & CONV_EP_CLAMP) || ep.act != 0U) {
+        float cmin = (ep.flags & CONV_EP_CLAMP) ? clamp_min[0] : 0.0f;
+        float cmax = (ep.flags & CONV_EP_CLAMP) ? clamp_max[0] : 0.0f;
+        a0 = conv_ep_act_clamp_f32(a0, cmin, cmax, ep);
+        a1 = conv_ep_act_clamp_f32(a1, cmin, cmax, ep);
+        a2 = conv_ep_act_clamp_f32(a2, cmin, cmax, ep);
+        a3 = conv_ep_act_clamp_f32(a3, cmin, cmax, ep);
+    }
+    out[idx64] = make_float4(a0, a1, a2, a3);
+}
+
+extern "C" __global__ void col2im_2d_nhwc_vec2_f64(
+    const double2* __restrict__ cols,
+    const double2* __restrict__ bias,
+    const double2* __restrict__ res,
+    const double* __restrict__ clamp_min,
+    const double* __restrict__ clamp_max,
+    double2* __restrict__ out,
+    uint64_t total_vec,
+    Col2Im2DNCHWSpec s,
+    ConvEpilogueSpec ep
+) {
+    uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx64 >= total_vec) return;
+    uint32_t c_vec = s.c_out >> 1;
+    uint32_t c, ow, oh, b;
+    if (idx64 <= 0xFFFFFFFFULL) {
+        uint32_t idx = static_cast<uint32_t>(idx64);
+        uint32_t t0 = idx / c_vec;
+        c = idx - t0 * c_vec;
+        uint32_t t1 = t0 / s.out_w;
+        ow = t0 - t1 * s.out_w;
+        b = t1 / s.out_h;
+        oh = t1 - b * s.out_h;
+    } else {
+        uint64_t t0 = idx64 / c_vec;
+        c = static_cast<uint32_t>(idx64 - t0 * c_vec);
+        uint64_t t1 = t0 / s.out_w;
+        ow = static_cast<uint32_t>(t0 - t1 * s.out_w);
+        uint64_t b64 = t1 / s.out_h;
+        b = static_cast<uint32_t>(b64);
+        oh = static_cast<uint32_t>(t1 - b64 * s.out_h);
+    }
+    int32_t dh = static_cast<int32_t>(s.in_dil_h);
+    int32_t dw = static_cast<int32_t>(s.in_dil_w);
+    int32_t diff_h = static_cast<int32_t>(oh) - s.pad_h;
+    int32_t rem_h = diff_h % dh;
+    if (rem_h < 0) rem_h += dh;
+    uint32_t kh0 = (rem_h == 0) ? 0U : static_cast<uint32_t>(dh - rem_h);
+    int32_t ih0 = (diff_h + static_cast<int32_t>(kh0)) / dh;
+    int32_t diff_w = static_cast<int32_t>(ow) - s.pad_w;
+    int32_t rem_w = diff_w % dw;
+    if (rem_w < 0) rem_w += dw;
+    uint32_t kw0 = (rem_w == 0) ? 0U : static_cast<uint32_t>(dw - rem_w);
+    int32_t iw0_init = (diff_w + static_cast<int32_t>(kw0)) / dw;
+    int32_t in_h_i = static_cast<int32_t>(s.in_h);
+    int32_t in_w_i = static_cast<int32_t>(s.in_w);
+    uint64_t kw_stride = static_cast<uint64_t>(c_vec);
+    uint64_t kh_stride = static_cast<uint64_t>(s.k_w) * kw_stride;
+    uint64_t iw_stride = static_cast<uint64_t>(s.k_h) * kh_stride;
+    uint64_t ih_stride = static_cast<uint64_t>(s.in_w) * iw_stride;
+    uint64_t b_base = static_cast<uint64_t>(b) * s.in_h * ih_stride + c;
+    double a0 = 0.0, a1 = 0.0;
+    for (uint32_t kh = kh0; kh < s.k_h; kh += s.in_dil_h, ++ih0) {
+        if (ih0 < 0 || ih0 >= in_h_i) continue;
+        uint64_t row_base = b_base + static_cast<uint64_t>(ih0) * ih_stride
+                          + static_cast<uint64_t>(kh) * kh_stride;
+        int32_t iw0 = iw0_init;
+        for (uint32_t kw = kw0; kw < s.k_w; kw += s.in_dil_w, ++iw0) {
+            if (iw0 >= 0 && iw0 < in_w_i) {
+                double2 v = cols[row_base + static_cast<uint64_t>(iw0) * iw_stride
+                                 + static_cast<uint64_t>(kw) * kw_stride];
+                a0 += v.x;
+                a1 += v.y;
+            }
+        }
+    }
+    if (ep.flags & CONV_EP_BIAS) {
+        double2 bv = bias[c];
+        a0 += bv.x; a1 += bv.y;
+    }
+    if (ep.flags & CONV_EP_RES) {
+        double2 rv = res[idx64];
+        a0 += rv.x; a1 += rv.y;
+    }
+    if ((ep.flags & CONV_EP_CLAMP) || ep.act != 0U) {
+        double cmin = (ep.flags & CONV_EP_CLAMP) ? clamp_min[0] : 0.0;
+        double cmax = (ep.flags & CONV_EP_CLAMP) ? clamp_max[0] : 0.0;
+        a0 = conv_ep_act_clamp_f64(a0, cmin, cmax, ep);
+        a1 = conv_ep_act_clamp_f64(a1, cmin, cmax, ep);
+    }
+    out[idx64] = make_double2(a0, a1);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void col2im_2d_nhwc_vec8_half_impl(
+    const uint4* __restrict__ cols,
+    const uint4* __restrict__ bias,
+    const uint4* __restrict__ res,
+    const uint16_t* __restrict__ clamp_min,
+    const uint16_t* __restrict__ clamp_max,
+    uint4* __restrict__ out,
+    uint64_t total_vec,
+    Col2Im2DNCHWSpec s,
+    ConvEpilogueSpec ep
+) {
+    uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx64 >= total_vec) return;
+    uint32_t c_vec = s.c_out >> 3;
+    uint32_t c, ow, oh, b;
+    if (idx64 <= 0xFFFFFFFFULL) {
+        uint32_t idx = static_cast<uint32_t>(idx64);
+        uint32_t t0 = idx / c_vec;
+        c = idx - t0 * c_vec;
+        uint32_t t1 = t0 / s.out_w;
+        ow = t0 - t1 * s.out_w;
+        b = t1 / s.out_h;
+        oh = t1 - b * s.out_h;
+    } else {
+        uint64_t t0 = idx64 / c_vec;
+        c = static_cast<uint32_t>(idx64 - t0 * c_vec);
+        uint64_t t1 = t0 / s.out_w;
+        ow = static_cast<uint32_t>(t0 - t1 * s.out_w);
+        uint64_t b64 = t1 / s.out_h;
+        b = static_cast<uint32_t>(b64);
+        oh = static_cast<uint32_t>(t1 - b64 * s.out_h);
+    }
+    int32_t dh = static_cast<int32_t>(s.in_dil_h);
+    int32_t dw = static_cast<int32_t>(s.in_dil_w);
+    int32_t diff_h = static_cast<int32_t>(oh) - s.pad_h;
+    int32_t rem_h = diff_h % dh;
+    if (rem_h < 0) rem_h += dh;
+    uint32_t kh0 = (rem_h == 0) ? 0U : static_cast<uint32_t>(dh - rem_h);
+    int32_t ih0 = (diff_h + static_cast<int32_t>(kh0)) / dh;
+    int32_t diff_w = static_cast<int32_t>(ow) - s.pad_w;
+    int32_t rem_w = diff_w % dw;
+    if (rem_w < 0) rem_w += dw;
+    uint32_t kw0 = (rem_w == 0) ? 0U : static_cast<uint32_t>(dw - rem_w);
+    int32_t iw0_init = (diff_w + static_cast<int32_t>(kw0)) / dw;
+    int32_t in_h_i = static_cast<int32_t>(s.in_h);
+    int32_t in_w_i = static_cast<int32_t>(s.in_w);
+    uint64_t kw_stride = static_cast<uint64_t>(c_vec);
+    uint64_t kh_stride = static_cast<uint64_t>(s.k_w) * kw_stride;
+    uint64_t iw_stride = static_cast<uint64_t>(s.k_h) * kh_stride;
+    uint64_t ih_stride = static_cast<uint64_t>(s.in_w) * iw_stride;
+    uint64_t b_base = static_cast<uint64_t>(b) * s.in_h * ih_stride + c;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t kh = kh0; kh < s.k_h; kh += s.in_dil_h, ++ih0) {
+        if (ih0 < 0 || ih0 >= in_h_i) continue;
+        uint64_t row_base = b_base + static_cast<uint64_t>(ih0) * ih_stride
+                          + static_cast<uint64_t>(kh) * kh_stride;
+        int32_t iw0 = iw0_init;
+        for (uint32_t kw = kw0; kw < s.k_w; kw += s.in_dil_w, ++iw0) {
+            if (iw0 >= 0 && iw0 < in_w_i) {
+                uint4 v_raw = cols[row_base + static_cast<uint64_t>(iw0) * iw_stride
+                                   + static_cast<uint64_t>(kw) * kw_stride];
+                const uint16_t* vp = reinterpret_cast<const uint16_t*>(&v_raw);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    acc[j] += IS_BF16 ? bf16_to_f32(vp[j]) : f16_to_f32(vp[j]);
+                }
+            }
+        }
+    }
+    if (ep.flags & CONV_EP_BIAS) {
+        uint4 b_raw = bias[c];
+        const uint16_t* bp = reinterpret_cast<const uint16_t*>(&b_raw);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] += IS_BF16 ? bf16_to_f32(bp[j]) : f16_to_f32(bp[j]);
+    }
+    if (ep.flags & CONV_EP_RES) {
+        uint4 r_raw = res[idx64];
+        const uint16_t* rp = reinterpret_cast<const uint16_t*>(&r_raw);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] += IS_BF16 ? bf16_to_f32(rp[j]) : f16_to_f32(rp[j]);
+    }
+    if ((ep.flags & CONV_EP_CLAMP) || ep.act != 0U) {
+        float cmin = (ep.flags & CONV_EP_CLAMP) ? (IS_BF16 ? bf16_to_f32(clamp_min[0]) : f16_to_f32(clamp_min[0])) : 0.0f;
+        float cmax = (ep.flags & CONV_EP_CLAMP) ? (IS_BF16 ? bf16_to_f32(clamp_max[0]) : f16_to_f32(clamp_max[0])) : 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] = conv_ep_act_clamp_f32(acc[j], cmin, cmax, ep);
+    }
+    uint4 out_raw;
+    uint16_t* op = reinterpret_cast<uint16_t*>(&out_raw);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) op[j] = IS_BF16 ? f32_to_bf16(acc[j]) : f32_to_f16(acc[j]);
+    out[idx64] = out_raw;
+}
+
+extern "C" __global__ void col2im_2d_nhwc_vec8_f16(
+    const uint4* __restrict__ cols, const uint4* __restrict__ bias,
+    const uint4* __restrict__ res, const uint16_t* __restrict__ clamp_min,
+    const uint16_t* __restrict__ clamp_max, uint4* __restrict__ out,
+    uint64_t total_vec, Col2Im2DNCHWSpec s, ConvEpilogueSpec ep
+) {
+    col2im_2d_nhwc_vec8_half_impl<false>(cols, bias, res, clamp_min, clamp_max, out, total_vec, s, ep);
+}
+
+extern "C" __global__ void col2im_2d_nhwc_vec8_bf16(
+    const uint4* __restrict__ cols, const uint4* __restrict__ bias,
+    const uint4* __restrict__ res, const uint16_t* __restrict__ clamp_min,
+    const uint16_t* __restrict__ clamp_max, uint4* __restrict__ out,
+    uint64_t total_vec, Col2Im2DNCHWSpec s, ConvEpilogueSpec ep
+) {
+    col2im_2d_nhwc_vec8_half_impl<true>(cols, bias, res, clamp_min, clamp_max, out, total_vec, s, ep);
+}
+
+// ============================================================================
 // 1a. Fast 1D NLC Transposed Convolution Col2Im (InputDilation > 1, Stride == 1, KDilation == 1)
 //     cols layout: [B, in_s, k_size, c_out] (produced by GEMM input[B*in_s, c_in] @ W[c_in, k_size*c_out])
 //     out  layout: [B, out_s, c_out]

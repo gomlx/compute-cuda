@@ -32,8 +32,9 @@ __device__ __forceinline__ float conv_ep_apply_act_f32(float x, uint32_t act, fl
             return x > 0.0f ? x : 0.0f;
         case 2U: // Sigmoid
             return 1.0f / (1.0f + expf(-x));
-        case 3U: { // HardSigmoid
-            float v = 0.2f * x + 0.5f;
+        case 3U: { // HardSigmoid (default alpha=0.2, beta=0.5; custom alpha via param != 0)
+            float alpha = (param != 0.0f) ? param : 0.2f;
+            float v = alpha * x + 0.5f;
             return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
         }
         case 4U: // LeakyReLU
@@ -71,8 +72,9 @@ __device__ __forceinline__ double conv_ep_apply_act_f64(double x, uint32_t act, 
             return x > 0.0 ? x : 0.0;
         case 2U: // Sigmoid
             return 1.0 / (1.0 + exp(-x));
-        case 3U: { // HardSigmoid
-            double v = 0.2 * x + 0.5;
+        case 3U: { // HardSigmoid (default alpha=0.2, beta=0.5; custom alpha via param != 0)
+            double alpha = (param != 0.0) ? param : 0.2;
+            double v = alpha * x + 0.5;
             return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
         }
         case 4U: // LeakyReLU

@@ -1026,6 +1026,106 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 			return true, e.launchConvEpilogueInContext(p, out, epBufs, stream)
 		}
 
+		// Fast 2D NHWC transposed convolution (InputDilation > 1, Stride == 1, KDilation == 1, gc == 1):
+		// Single GEMM input[B*iH*iW, cIn] @ W_hwoi[kH*kW*cOut, cIn]^T -> cols[B, iH, iW, kH, kW, cOut]
+		// followed by zero-atomic coalesced col2im_2d_nhwc with in-register fused bias/res/act/clamp.
+		// Eliminates (inDilH*inDilW)x wasted im2col scratch & GEMM FLOPs for ConvTranspose and dInput.
+		if gc == 1 && (inDilH > 1 || inDilW > 1) && sH == 1 && sW == 1 && kDilH == 1 && kDilW == 1 {
+			if suffix, ok := ptx.DTypeSuffix(dt); ok {
+				wBuf := kernel
+				var wTemp *Buffer
+				if !isHWOI {
+					var wPerm []int
+					if isHWIO {
+						wPerm = []int{0, 1, 3, 2}
+					} else { // isOHWI: [cOut, kH, kW, cIn] -> [kH, kW, cOut, cIn]
+						wPerm = []int{1, 2, 0, 3}
+					}
+					if !isIdentityPermIgnoringOnes(kernel.shape.Dimensions, wPerm) {
+						var err error
+						wTemp, err = e.transposeTempInContext(kernel, wPerm, deviceNum, stream)
+						if err != nil {
+							return true, err
+						}
+						defer func() { _ = wTemp.finalizeOnStreamInContextLocked(stream) }()
+						wBuf = wTemp
+					}
+				}
+				M := B * iH * iW
+				N := kH * kW * cOut
+				colBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dt, M, N), stream)
+				if err != nil {
+					return true, err
+				}
+				defer func() { _ = colBuf.finalizeOnStreamInContextLocked(stream) }()
+
+				if err := e.execCuBLASGemmInContext(input, wBuf, colBuf, 1, M, N, cIn, false, true, accDT, stream); err != nil {
+					return true, err
+				}
+
+				colPtr, err := colBuf.devicePtrLocked()
+				if err != nil {
+					return true, err
+				}
+				outPtr, err := out.devicePtrLocked()
+				if err != nil {
+					return true, err
+				}
+				biasPtr, resPtr, clampMinPtr, clampMaxPtr, err := epBufs.devicePtrsLocked()
+				if err != nil {
+					return true, err
+				}
+				spec := ptx.Col2Im2DNCHWSpec{
+					Batch: uint32(B), InH: uint32(iH), InW: uint32(iW),
+					OutH: uint32(oH), OutW: uint32(oW), COut: uint32(cOut),
+					KH: uint32(kH), KW: uint32(kW),
+					InDilH: inDilH, InDilW: inDilW,
+					PadH: padH, PadW: padW,
+				}
+				epSpec := buildConvEpilogueSpec(p, epBufs)
+
+				var vecElems int
+				var vecName string
+				switch dt {
+				case dtypes.Float32:
+					vecElems, vecName = 4, "col2im_2d_nhwc_vec4_f32"
+				case dtypes.Float64:
+					vecElems, vecName = 2, "col2im_2d_nhwc_vec2_f64"
+				case dtypes.Float16:
+					vecElems, vecName = 8, "col2im_2d_nhwc_vec8_f16"
+				case dtypes.BFloat16:
+					vecElems, vecName = 8, "col2im_2d_nhwc_vec8_bf16"
+				}
+				aligned16 := (uint64(colPtr)&15) == 0 && (uint64(outPtr)&15) == 0 &&
+					(biasPtr == 0 || (uint64(biasPtr)&15) == 0) &&
+					(resPtr == 0 || (uint64(resPtr)&15) == 0)
+				kName := "col2im_2d_nhwc_" + suffix
+				total := uint64(out.shape.Size())
+				if vecElems > 0 && cOut%vecElems == 0 && aligned16 {
+					kName = vecName
+					total /= uint64(vecElems)
+				}
+				fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, kName)
+				if err != nil {
+					return true, err
+				}
+				ka := arena.GetKernelArgs()
+				defer arena.PutKernelArgs(ka)
+				ka.PushUint64(uint64(colPtr))
+				ka.PushUint64(uint64(biasPtr))
+				ka.PushUint64(uint64(resPtr))
+				ka.PushUint64(uint64(clampMinPtr))
+				ka.PushUint64(uint64(clampMaxPtr))
+				ka.PushUint64(uint64(outPtr))
+				ka.PushUint64(total)
+				arena.PushValue(ka, spec)
+				arena.PushValue(ka, epSpec)
+				err = e.backend.api.LaunchKernel(fn, ptx.Grid1D(total, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				return true, err
+			}
+		}
+
 		// Direct shared-memory 3x3 stride-1 pad-1 kernel for small C_in (zero im2col!).
 		if gc == 1 && epBufs.res == nil && !epBufs.hasClamp() && isHWIO && kH == 3 && kW == 3 && sH == 1 && sW == 1 &&
 			inDilH == 1 && inDilW == 1 && kDilH == 1 && kDilW == 1 &&
