@@ -43,7 +43,27 @@ const (
 
 	// MaxHoistTotalBytes is the maximum total hoisted VRAM per compiled executable.
 	MaxHoistTotalBytes = 32 << 20 // 32 MiB
+
+	// MaxHoistWeightSingleTensorBytes is the per-tensor limit for compact weight preprocessing
+	// (e.g. OIHW->OHWI filter transposes and 4-bit/8-bit packed-weight nibble swaps).
+	MaxHoistWeightSingleTensorBytes = 16 << 20 // 16 MiB
 )
+
+// IsCompactWeightPreprocOp reports whether an op on Uint8/Int8 tensors represents compact
+// packed-weight preprocessing (e.g. MatMulBnb4 nibble swap) eligible for compile-time hoisting
+// up to MaxHoistWeightSingleTensorBytes.
+func IsCompactWeightPreprocOp(opType compute.OpType, dt dtypes.DType) bool {
+	if dt != dtypes.Uint8 && dt != dtypes.Int8 {
+		return false
+	}
+	switch opType {
+	case compute.OpTypeBitwiseOr, compute.OpTypeBitwiseAnd,
+		compute.OpTypeShiftRightLogical, compute.OpTypeShiftLeft:
+		return true
+	default:
+		return false
+	}
+}
 
 // LayerNormResidualMode selects whether FusedLayerNorm folds a pre-norm, post-norm, or gated op.
 const (
@@ -113,6 +133,13 @@ type QuantizedDenseBiasActMutator interface {
 	WithFusedQuantizedDenseResidual(residualIdx int) any
 	CanFuseQuantizedDenseActivation() bool
 	WithFusedQuantizedDenseActivation(cfg compute.ActivationConfig) any
+}
+
+// DotGeneralDenseInfo is implemented by cudabackend's dotGeneralParams so FuseDenseBiasAct
+// can upgrade trailing-contracting MatMul DotGeneral + Bias/Scale/Residual/Activation chains
+// into OpTypeFusedDense (enabling cuBLASLt Tensor Core epilogues).
+type DotGeneralDenseInfo interface {
+	DenseEquivalentLayout(lhsRank, rhsRank int, lhsDT, rhsDT, outDT dtypes.DType) (compute.DenseLayout, bool)
 }
 
 // QuantizedDenseLinear4BitInfo is implemented by cudabackend's fusedQuantizedDenseParams so
@@ -590,7 +617,11 @@ func ComputeConstExprMask(g *Graph, state *State) []bool {
 				continue
 			}
 		}
-		if node.Shape.ByteSize() > MaxHoistSingleTensorBytes {
+		maxSingle := int64(MaxHoistSingleTensorBytes)
+		if IsCompactWeightPreprocOp(node.OpType, node.Shape.DType) {
+			maxSingle = MaxHoistWeightSingleTensorBytes
+		}
+		if node.Shape.ByteSize() > maxSingle {
 			continue
 		}
 		allConst := true

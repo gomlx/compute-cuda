@@ -1689,6 +1689,31 @@ What was implemented:
 
 After Step 16, `"cuda"` beats `"onnx:cuda"` on all **34/34** cases (`1.11×–9.20×`) and beats `"xla:cuda"` on **19/22** non-error cases (`1.02×–1.20×`, including `ConvNeXt-Tiny:f32/f16/q4`), with the remaining 3 cases within `1–3%` (`ConvNeXt-Tiny:q4f16` `0.99×`, `ConvNeXt-Tiny:bnb4` `0.98×`, `PP-OCRv6:f32` `0.97×`).
 
+#### Step 17: `DotGeneral → FusedDense` Fusion, Compact Packed-Weight Constant Hoisting & Zero-Division 4-Bit/8-Bit Dequantization
+
+Profiling `ConvNeXt-Tiny:bnb4` after Step 16 showed two remaining inefficiencies:
+1. 6 of the 33 `MatMulBnb4` nibble-swap `BitwiseOr(ShiftRightLogical, ShiftLeft)` ops on `[3072, 384]` `Uint8` packed weights (`1.18 MiB` each) exceeded `MaxHoistSingleTensorBytes` (`1 MiB`), so `FuseElementwiseSubgraphs` fused them into runtime `FusedElemVM` launches instead of hoisting them at compile time (`~36 µs/batch`).
+2. The 3 stage-0 `pwconv1` layers (`K=96`, not divisible by `block_size=64`) fell back to `DotGeneral + Add(bias) + FusedActivation(GELU)` (plus the final classifier `DotGeneral + Add(bias)` across all vision models), missing `cuBLASLt` fused bias epilogues (`~170 µs/batch` on `bnb4`).
+
+What was implemented:
+1. **`DotGeneral → FusedDense` Upgrading in `FuseDenseBiasAct` (`ops_dot.go`, `internal/passes/{passes,fuse_dense_bias_act}.go`, `exec_dynamic.go`):**
+   - Implemented `DotGeneralDenseInfo.DenseEquivalentLayout` on `dotGeneralParams` so trailing-contracting float `DotGeneral` ops (`lhs[..., K] @ rhs[K, N]` or `rhs[N, K]`) followed by trailing bias `Add`, channel-scale `Mul`, equal-shaped residual `Add`, or pointwise `FusedActivation` automatically upgrade to `OpTypeFusedDense` and use `cuBLASLt` fused epilogues.
+   - Updated `exec_dynamic.go` `OpTypeFusedDense` dynamic shape inference to pass `shapes.Invalid()` for bias so leading-ones fused channel biases (e.g., `[1, 1, 1, N]`) work cleanly under dynamic batch sizes.
+2. **Compact Packed-Weight Preprocessing Hoisting (`internal/passes/passes.go`, `const_hoist.go`):**
+   - Added `passes.IsCompactWeightPreprocOp` (`Uint8`/`Int8` bitwise ops up to `16 MiB` single tensor, counted against the `128 MiB` weight-hoist budget) in both `ComputeConstExprMask` and `hoistConstExprsLocked`, eliminating all 6 runtime `BitwiseOr` nibble-swap launches on `ConvNeXt-Tiny:bnb4` with zero net VRAM overhead (DCE immediately releases the un-swapped original constant).
+3. **Zero-Division Addressing in `quant_dequant_{4bit,8bit}_vec_to_float` (`kernels/gomlx/quant.cu`, `exec_quant_dequant_gemm.go`):**
+   - Replaced all 5 runtime integer divisions per thread with `ptx.MagicDivU32(cols8)` and power-of-two shift indexing for `ws_col_blk`/`wz_col_blk`, plus `fmaf` fusion for `(q - wz) * ws`. (Note: `ConvNeXt-Tiny:q4f16` remained ~`7,050 img/s` because the 8-element coalesced dequantizer is already memory-bandwidth bound on RTX 5090.)
+   - Verified with `TestFuseDotGeneralToFusedDense` (including dynamic-batch 4D leading-ones bias), `CGO_ENABLED=0 go test -count=1 ./...`, `go test -race -count=1 ./...`, and end-to-end parity (`ConvNeXt-Tiny:bnb4` `16/16` vs `xla:cuda`, `q4f16` `16/16` vs `go`).
+
+| Model | DType | Baseline `cuda` | Step 16 `cuda` | **After Step 17** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `convnext-tiny-224` | `bnb4` | 83.1 | 4,487.2 | **4,763.4** | **1.06×** | **57.32×** | 2,796.9 | 4,569.1 | **1.70×** | **1.04×** |
+| `mobilenetv4_conv_small` | `f32` / `q4` | 6,056 | 17,705–17,728 | **17,889–17,923** | **1.01×** | **2.95–2.96×** | 8,593–8,705 | 15,405–17,390 | **2.06–2.08×** | **1.03–1.16×** |
+| `mobilenetv3_small` | `f32` / `bnb4` | 6,262 | 16,230–16,267 | **16,367–16,418** | **1.01×** | **2.61–2.62×** | 6,740–6,745 | 15,105–15,248 | **2.43–2.44×** | **1.07–1.09×** |
+
+After Step 17, `"cuda"` beats `"onnx:cuda"` on all **34/34** cases (`1.11×–9.18×`) and beats `"xla:cuda"` on **20/22** non-error cases (`1.02×–1.20×`, including `ConvNeXt-Tiny:bnb4` at `1.04×`), with only 2 cases slightly behind (`ConvNeXt-Tiny:q4f16` `0.98×` and `PP-OCRv6:f32` `0.97×`).
+
+
 
 
 

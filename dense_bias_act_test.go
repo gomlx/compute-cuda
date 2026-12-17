@@ -706,3 +706,171 @@ func TestFuseQuantizedDenseColScaleAndResidual(t *testing.T) {
 		})
 	}
 }
+
+func TestFuseDotGeneralToFusedDense(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1,notf32,graph=true")
+	defer b.Finalize()
+
+	for _, tc := range []struct {
+		name      string
+		dt        dtypes.DType
+		rhsConAx  int
+		withAct   bool
+		withRes   bool
+		constW    bool
+		dynBatch  bool
+	}{
+		{"f32_kn_bias_gelu", dtypes.Float32, 0, true, false, false, false},
+		{"f32_kn_dynbatch_4d_bias_gelu", dtypes.Float32, 0, true, false, false, true},
+		{"f16_nk_bias_gelu", dtypes.Float16, 1, true, false, false, false},
+		{"f32_kn_bias_scale_res", dtypes.Float32, 0, false, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const B, S, K, N = 4, 8, 16, 32
+			M := B * S
+			xVals := make([]float64, M*K)
+			wVals := make([]float64, K*N)
+			bVals := make([]float64, N)
+			sVals := make([]float64, N)
+			rVals := make([]float64, M*N)
+			for i := range xVals {
+				xVals[i] = float64((i*5+1)%13-6) * 0.1
+			}
+			for i := range wVals {
+				wVals[i] = float64((i*7+3)%15-7) * 0.08
+			}
+			for i := range N {
+				bVals[i] = float64((i*3+2)%11-5) * 0.1
+				sVals[i] = 0.2 + float64(i%5)*0.15
+			}
+			for i := range rVals {
+				rVals[i] = float64((i*11+1)%17-8) * 0.05
+			}
+
+			wDims := []int{K, N}
+			if tc.rhsConAx == 1 {
+				wDims = []int{N, K}
+			}
+
+			bldr := b.Builder("dg_dense_" + tc.name)
+			fn := bldr.Main()
+			xParamShape := shapes.Make(tc.dt, B, S, K)
+			if tc.dynBatch {
+				xParamShape = shapes.MakeDynamic(tc.dt, []int{shapes.DynamicDim, S, K}, []string{"batch", "", ""})
+			}
+			px, _ := fn.Parameter("x", xParamShape, nil)
+			bx := mmqBufFromFloat64s(t, b, tc.dt, xVals, B, S, K)
+			defer bx.Finalize()
+			params := []compute.Buffer{bx}
+
+			var pw, pb compute.Value
+			if tc.constW {
+				pw, _ = fn.Constant(denseFloat64sToTypedFlat(tc.dt, wVals), wDims...)
+				pb, _ = fn.Constant(denseFloat64sToTypedFlat(tc.dt, bVals), N)
+			} else {
+				pw, _ = fn.Parameter("w", shapes.Make(tc.dt, wDims...), nil)
+				bShape := shapes.Make(tc.dt, N)
+				bDims := []int{N}
+				if tc.dynBatch {
+					// Exercise leading-ones channel bias (e.g. [1, 1, N]) under dynamic shapes.
+					bShape = shapes.Make(tc.dt, 1, 1, N)
+					bDims = []int{1, 1, N}
+				}
+				pb, _ = fn.Parameter("b", bShape, nil)
+				bw := mmqBufFromFloat64s(t, b, tc.dt, wVals, wDims...)
+				defer bw.Finalize()
+				bb := mmqBufFromFloat64s(t, b, tc.dt, bVals, bDims...)
+				defer bb.Finalize()
+				params = append(params, bw, bb)
+			}
+
+			cur, err := fn.DotGeneral(px, []int{2}, nil, pw, []int{tc.rhsConAx}, nil, compute.DotGeneralConfig{})
+			if err != nil {
+				t.Fatalf("DotGeneral: %+v", err)
+			}
+			bView := pb
+			if !tc.dynBatch {
+				bView, _ = fn.Reshape(pb, 1, 1, N)
+			}
+			cur, _ = fn.Add(cur, bView)
+			if tc.withAct {
+				cur, _ = fn.FusedActivation(cur, compute.ActivationConfig{Type: compute.ActivationGelu})
+			}
+			if tc.withRes {
+				ps, _ := fn.Constant(denseFloat64sToTypedFlat(tc.dt, sVals), N)
+				sView, _ := fn.Reshape(ps, 1, 1, N)
+				cur, _ = fn.Mul(cur, sView)
+				pr, _ := fn.Parameter("r", shapes.Make(tc.dt, B, S, N), nil)
+				br := mmqBufFromFloat64s(t, b, tc.dt, rVals, B, S, N)
+				defer br.Finalize()
+				params = append(params, br)
+				cur, _ = fn.Add(cur, pr)
+			}
+			_ = fn.Return([]compute.Value{cur}, nil)
+
+			execIface, err := bldr.Compile()
+			if err != nil {
+				t.Fatalf("Compile: %+v", err)
+			}
+			defer execIface.Finalize()
+			exec := execIface.(*Executable)
+			liveDense := 0
+			for i, n := range exec.mainFn.nodes {
+				if !exec.mainFn.live[i] {
+					continue
+				}
+				if n.opType == compute.OpTypeDotGeneral || n.opType == compute.OpTypeAdd || n.opType == compute.OpTypeMul || n.opType == compute.OpTypeFusedActivation {
+					t.Errorf("expected %s to fuse into FusedDense, still live at %d", n.opType, i)
+				}
+				if n.opType == compute.OpTypeFusedDense {
+					liveDense++
+				}
+			}
+			if liveDense != 1 {
+				t.Fatalf("expected 1 live FusedDense, got %d", liveDense)
+			}
+
+			outs, err := exec.Execute(params, nil, 0)
+			if err != nil {
+				t.Fatalf("Execute 1: %+v", err)
+			}
+			outs[0].Finalize()
+			outs, err = exec.Execute(params, nil, 0)
+			if err != nil {
+				t.Fatalf("Execute 2: %+v", err)
+			}
+			defer outs[0].Finalize()
+			got := bufferToFloat64s(t, outs[0])
+
+			tol := 2e-4
+			if tc.dt == dtypes.Float16 {
+				tol = 6e-3
+			}
+			maxDiff := 0.0
+			for m := range M {
+				for n := range N {
+					sum := bVals[n]
+					for k := range K {
+						wv := wVals[k*N+n]
+						if tc.rhsConAx == 1 {
+							wv = wVals[n*K+k]
+						}
+						sum += xVals[m*K+k] * wv
+					}
+					if tc.withAct {
+						sum = 0.5 * sum * (1.0 + math.Erf(sum/math.Sqrt2))
+					}
+					if tc.withRes {
+						sum = sum*sVals[n] + rVals[m*N+n]
+					}
+					if d := math.Abs(got[m*N+n] - sum); d > maxDiff {
+						maxDiff = d
+					}
+				}
+			}
+			if maxDiff > tol {
+				t.Errorf("%s: maxDiff=%g > tol=%g", tc.name, maxDiff, tol)
+			}
+		})
+	}
+}

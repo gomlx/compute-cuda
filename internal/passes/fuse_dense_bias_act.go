@@ -33,6 +33,26 @@ func isExcludedBySiblingFusion(state *State, id int) bool {
 	return false
 }
 
+func dotGeneralAsFusedDense(node *Node) (FusedDenseParams, bool) {
+	if node.OpType != compute.OpTypeDotGeneral || len(node.Inputs) != 2 {
+		return FusedDenseParams{}, false
+	}
+	info, ok := node.Data.(DotGeneralDenseInfo)
+	if !ok {
+		return FusedDenseParams{}, false
+	}
+	layout, ok := info.DenseEquivalentLayout(
+		node.Inputs[0].Shape.Rank(), node.Inputs[1].Shape.Rank(),
+		node.Inputs[0].Shape.DType, node.Inputs[1].Shape.DType, node.Shape.DType,
+	)
+	if !ok {
+		return FusedDenseParams{}, false
+	}
+	return FusedDenseParams{
+		Options: compute.DenseConfig{WeightLayout: layout},
+	}, true
+}
+
 func canFuseDenseBiasNode(node *Node, state *State) bool {
 	if !IsFusedFloatDType(node.Shape.DType) || node.Shape.Rank() < 1 || node.IsCaptured {
 		return false
@@ -44,6 +64,9 @@ func canFuseDenseBiasNode(node *Node, state *State) bool {
 	case compute.OpTypeFusedDense:
 		p, ok := node.Data.(FusedDenseParams)
 		return ok && !p.HasBias && !p.HasColScale && !p.HasResidual && p.Options.Activation.Type == compute.ActivationNone
+	case compute.OpTypeDotGeneral:
+		_, ok := dotGeneralAsFusedDense(node)
+		return ok
 	case compute.OpTypeFusedQuantizedDense:
 		m, ok := node.Data.(QuantizedDenseBiasActMutator)
 		return ok && m.CanFuseQuantizedDenseBias()
@@ -63,6 +86,9 @@ func canFuseDenseColScaleNode(node *Node, state *State) bool {
 	case compute.OpTypeFusedDense:
 		p, ok := node.Data.(FusedDenseParams)
 		return ok && !p.HasColScale && !p.HasResidual && p.Options.Activation.Type == compute.ActivationNone
+	case compute.OpTypeDotGeneral:
+		_, ok := dotGeneralAsFusedDense(node)
+		return ok
 	case compute.OpTypeFusedQuantizedDense:
 		m, ok := node.Data.(QuantizedDenseBiasActMutator)
 		return ok && m.CanFuseQuantizedDenseColScale()
@@ -82,6 +108,9 @@ func canFuseDenseResidualNode(node *Node, state *State) bool {
 	case compute.OpTypeFusedDense:
 		p, ok := node.Data.(FusedDenseParams)
 		return ok && !p.HasResidual && p.Options.Activation.Type == compute.ActivationNone
+	case compute.OpTypeDotGeneral:
+		_, ok := dotGeneralAsFusedDense(node)
+		return ok
 	case compute.OpTypeFusedQuantizedDense:
 		m, ok := node.Data.(QuantizedDenseBiasActMutator)
 		return ok && m.CanFuseQuantizedDenseResidual()
@@ -101,6 +130,9 @@ func canFuseDenseActNode(node *Node, state *State) bool {
 	case compute.OpTypeFusedDense:
 		p, ok := node.Data.(FusedDenseParams)
 		return ok && !p.HasColScale && !p.HasResidual && p.Options.Activation.Type == compute.ActivationNone
+	case compute.OpTypeDotGeneral:
+		_, ok := dotGeneralAsFusedDense(node)
+		return ok
 	case compute.OpTypeFusedQuantizedDense:
 		m, ok := node.Data.(QuantizedDenseBiasActMutator)
 		return ok && m.CanFuseQuantizedDenseActivation()
@@ -144,6 +176,12 @@ func (*FuseDenseBiasAct) Apply(g *Graph, state *State) bool {
 		switch denseNode.OpType {
 		case compute.OpTypeFusedDense:
 			p := denseNode.Data.(FusedDenseParams)
+			p.HasBias = true
+			node.OpType = compute.OpTypeFusedDense
+			node.Inputs = newInputs
+			node.Data = p
+		case compute.OpTypeDotGeneral:
+			p, _ := dotGeneralAsFusedDense(denseNode)
 			p.HasBias = true
 			node.OpType = compute.OpTypeFusedDense
 			node.Inputs = newInputs
@@ -199,6 +237,12 @@ func (*FuseDenseBiasAct) Apply(g *Graph, state *State) bool {
 			node.OpType = compute.OpTypeFusedDense
 			node.Inputs = newInputs
 			node.Data = p
+		case compute.OpTypeDotGeneral:
+			p, _ := dotGeneralAsFusedDense(denseNode)
+			p.HasColScale = true
+			node.OpType = compute.OpTypeFusedDense
+			node.Inputs = newInputs
+			node.Data = p
 		case compute.OpTypeFusedQuantizedDense:
 			m := denseNode.Data.(QuantizedDenseBiasActMutator)
 			node.OpType = compute.OpTypeFusedQuantizedDense
@@ -249,6 +293,12 @@ func (*FuseDenseBiasAct) Apply(g *Graph, state *State) bool {
 			node.OpType = compute.OpTypeFusedDense
 			node.Inputs = newInputs
 			node.Data = p
+		case compute.OpTypeDotGeneral:
+			p, _ := dotGeneralAsFusedDense(denseNode)
+			p.HasResidual = true
+			node.OpType = compute.OpTypeFusedDense
+			node.Inputs = newInputs
+			node.Data = p
 		case compute.OpTypeFusedQuantizedDense:
 			m := denseNode.Data.(QuantizedDenseBiasActMutator)
 			node.OpType = compute.OpTypeFusedQuantizedDense
@@ -285,6 +335,12 @@ func (*FuseDenseBiasAct) Apply(g *Graph, state *State) bool {
 		switch denseNode.OpType {
 		case compute.OpTypeFusedDense:
 			p := denseNode.Data.(FusedDenseParams)
+			p.Options.Activation = actCfg
+			node.OpType = compute.OpTypeFusedDense
+			node.Inputs = denseNode.Inputs
+			node.Data = p
+		case compute.OpTypeDotGeneral:
+			p, _ := dotGeneralAsFusedDense(denseNode)
 			p.Options.Activation = actCfg
 			node.OpType = compute.OpTypeFusedDense
 			node.Inputs = denseNode.Inputs

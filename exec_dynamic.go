@@ -103,11 +103,9 @@ func resolveConcreteShape(node *irNode, inBufs []*Buffer) (shapes.Shape, error) 
 
 	case node.opType == compute.OpTypeFusedDense:
 		p := node.data.(fusedDenseParams)
-		biasShape := shapes.Invalid()
-		if p.HasBias {
-			biasShape = inBufs[2].shape
-		}
-		return shapeinference.FusedDense(inBufs[0].shape, inBufs[1].shape, biasShape, p.Options)
+		// Pass Invalid biasShape because FuseDenseBiasAct may attach a reshaped/leading-ones
+		// channel bias (e.g. [1, 1, 1, N]) whose size equals N without changing the output shape.
+		return shapeinference.FusedDense(inBufs[0].shape, inBufs[1].shape, shapes.Invalid(), p.Options)
 
 	case node.opType == compute.OpTypeQuantizedGather:
 		p := node.data.(quantGatherParams)

@@ -193,8 +193,10 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 			if tp, ok := node.data.(transposeParams); ok && tp.cacheWeight {
 				// Pre-transposed conv filter weights (e.g. OIHW -> OHWI/HWIO) are compact,
 				// immutable model weights rather than expanded broadcasts; allow up to 16 MiB.
-				maxSingle = 16 << 20
+				maxSingle = passes.MaxHoistWeightSingleTensorBytes
 			}
+		} else if passes.IsCompactWeightPreprocOp(node.opType, node.shape.DType) {
+			maxSingle = passes.MaxHoistWeightSingleTensorBytes
 		}
 		if node.shape.ByteSize() > maxSingle {
 			continue
@@ -247,7 +249,8 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 		}
 		node := cf.nodes[id]
 		sz := node.shape.ByteSize()
-		isWt := node.opType == compute.OpTypeTranspose && node.data.(transposeParams).cacheWeight
+		isWt := (node.opType == compute.OpTypeTranspose && node.data.(transposeParams).cacheWeight) ||
+			passes.IsCompactWeightPreprocOp(node.opType, node.shape.DType)
 		if isWt {
 			if weightBytes+sz > maxHoistWeightTotalBytes {
 				continue

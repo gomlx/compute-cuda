@@ -785,15 +785,35 @@ __device__ __forceinline__ void store_vec8_float_elems(uint8_t* out, uint32_t ve
     }
 }
 
+__device__ __forceinline__ uint32_t quant_magic_div_u32(uint32_t n, uint32_t magic, uint32_t shift, uint32_t d) {
+    if (d <= 1U || shift == 0U) return n;
+    uint32_t hi = __umulhi(magic, n);
+    return (hi + ((n - hi) >> 1)) >> (shift - 1U);
+}
+
+__device__ __forceinline__ uint64_t quant_block_idx_fast(
+    uint32_t d0, uint32_t d1,
+    uint32_t col_shift, uint32_t row_blk, uint32_t col_blk, uint32_t num_cb
+) {
+    if (col_shift < 32U) {
+        return static_cast<uint64_t>(d0) * num_cb + (d1 >> col_shift);
+    }
+    if (col_shift == 32U) {
+        return static_cast<uint64_t>(d0);
+    }
+    return static_cast<uint64_t>(d0 / row_blk) * num_cb + (d1 / col_blk);
+}
+
 // Vectorized 8-elements/thread dequantizer for packed 4-bit (Uint4/Int4) QuantLinear & QuantNF4
 // weights into float32/f16/bf16 with optional per-output-channel col_scale[N] folding.
-// Requires cols % 8 == 0, ws_col_blk % 8 == 0 (or >= cols), (!has_w_zp || wz_col_blk % 8 == 0 or >= cols),
-// 4-byte aligned w, and 16-byte aligned out.
+// Uses precomputed MagicDivU32 for cols8 and bit-shift addressing for power-of-two block sizes
+// (zero hardware integer divisions in the common case).
 extern "C" __global__ void quant_dequant_4bit_vec_to_float(
     const uint32_t* __restrict__ w, const uint8_t* __restrict__ w_scale, const uint8_t* __restrict__ w_zp,
     const uint8_t* __restrict__ col_scale,
     uint8_t* __restrict__ out, QuantDenseSpec spec, uint32_t out_dt, uint32_t col_scale_dt,
-    uint32_t total_vec8, uint32_t cols8
+    uint32_t total_vec8, uint32_t cols8, uint32_t cols8_magic, uint32_t cols8_shift,
+    uint32_t ws_col_shift, uint32_t wz_col_shift
 ) {
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t stride = gridDim.x * blockDim.x;
@@ -805,16 +825,16 @@ extern "C" __global__ void quant_dequant_4bit_vec_to_float(
     uint32_t wz_num_cb  = static_cast<uint32_t>(spec.wz_num_col_blks);
 
     for (; idx < total_vec8; idx += stride) {
-        uint32_t d0 = idx / cols8;
+        uint32_t d0 = quant_magic_div_u32(idx, cols8_magic, cols8_shift, cols8);
         uint32_t d1 = (idx - d0 * cols8) * 8U;
-        uint64_t ws_idx = static_cast<uint64_t>(d0 / ws_row_blk) * ws_num_cb + (d1 / ws_col_blk);
+        uint64_t ws_idx = quant_block_idx_fast(d0, d1, ws_col_shift, ws_row_blk, ws_col_blk, ws_num_cb);
         float ws = load_any_f32(w_scale, ws_idx, spec.ws_dt);
         if (col_scale != nullptr && spec.weight_layout != 0U) {
             ws *= load_any_f32(col_scale, static_cast<uint64_t>(d0), col_scale_dt);
         }
         float wz = 0.0f;
         if (spec.scheme != QSCHEME_NF4 && spec.has_w_zp) {
-            uint64_t wz_idx = static_cast<uint64_t>(d0 / wz_row_blk) * wz_num_cb + (d1 / wz_col_blk);
+            uint64_t wz_idx = quant_block_idx_fast(d0, d1, wz_col_shift, wz_row_blk, wz_col_blk, wz_num_cb);
             wz = load_any_f32(w_zp, wz_idx, spec.wz_dt);
         }
 
@@ -826,17 +846,19 @@ extern "C" __global__ void quant_dequant_4bit_vec_to_float(
                 v[i] = kNF4LUT[(packed >> (i * 4)) & 0x0FU] * ws;
             }
         } else if (spec.w_dt == QDT_INT4) {
+            float bias_off = -wz * ws;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 uint32_t nib = (packed >> (i * 4)) & 0x0FU;
                 float qf = static_cast<float>(static_cast<int32_t>(nib) - ((nib >= 8U) ? 16 : 0));
-                v[i] = (qf - wz) * ws;
+                v[i] = fmaf(qf, ws, bias_off);
             }
         } else {
+            float bias_off = -wz * ws;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 float qf = static_cast<float>((packed >> (i * 4)) & 0x0FU);
-                v[i] = (qf - wz) * ws;
+                v[i] = fmaf(qf, ws, bias_off);
             }
         }
         if (col_scale != nullptr && spec.weight_layout == 0U) {
@@ -854,7 +876,8 @@ extern "C" __global__ void quant_dequant_8bit_vec_to_float(
     const uint2* __restrict__ w, const uint8_t* __restrict__ w_scale, const uint8_t* __restrict__ w_zp,
     const uint8_t* __restrict__ col_scale,
     uint8_t* __restrict__ out, QuantDenseSpec spec, uint32_t out_dt, uint32_t col_scale_dt,
-    uint32_t total_vec8, uint32_t cols8
+    uint32_t total_vec8, uint32_t cols8, uint32_t cols8_magic, uint32_t cols8_shift,
+    uint32_t ws_col_shift, uint32_t wz_col_shift
 ) {
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t stride = gridDim.x * blockDim.x;
@@ -866,18 +889,19 @@ extern "C" __global__ void quant_dequant_8bit_vec_to_float(
     uint32_t wz_num_cb  = static_cast<uint32_t>(spec.wz_num_col_blks);
 
     for (; idx < total_vec8; idx += stride) {
-        uint32_t d0 = idx / cols8;
+        uint32_t d0 = quant_magic_div_u32(idx, cols8_magic, cols8_shift, cols8);
         uint32_t d1 = (idx - d0 * cols8) * 8U;
-        uint64_t ws_idx = static_cast<uint64_t>(d0 / ws_row_blk) * ws_num_cb + (d1 / ws_col_blk);
+        uint64_t ws_idx = quant_block_idx_fast(d0, d1, ws_col_shift, ws_row_blk, ws_col_blk, ws_num_cb);
         float ws = load_any_f32(w_scale, ws_idx, spec.ws_dt);
         if (col_scale != nullptr && spec.weight_layout != 0U) {
             ws *= load_any_f32(col_scale, static_cast<uint64_t>(d0), col_scale_dt);
         }
         float wz = 0.0f;
         if (spec.has_w_zp) {
-            uint64_t wz_idx = static_cast<uint64_t>(d0 / wz_row_blk) * wz_num_cb + (d1 / wz_col_blk);
+            uint64_t wz_idx = quant_block_idx_fast(d0, d1, wz_col_shift, wz_row_blk, wz_col_blk, wz_num_cb);
             wz = load_any_f32(w_zp, wz_idx, spec.wz_dt);
         }
+        float bias_off = -wz * ws;
         uint2 raw = w[idx];
         uint32_t words[2] = {raw.x, raw.y};
         float v[8];
@@ -888,7 +912,7 @@ extern "C" __global__ void quant_dequant_8bit_vec_to_float(
                 #pragma unroll
                 for (int b = 0; b < 4; ++b) {
                     int8_t q = static_cast<int8_t>((wd >> (b * 8)) & 0xFFU);
-                    v[w_i * 4 + b] = (static_cast<float>(q) - wz) * ws;
+                    v[w_i * 4 + b] = fmaf(static_cast<float>(q), ws, bias_off);
                 }
             }
         } else {
@@ -898,7 +922,7 @@ extern "C" __global__ void quant_dequant_8bit_vec_to_float(
                 #pragma unroll
                 for (int b = 0; b < 4; ++b) {
                     uint8_t q = static_cast<uint8_t>((wd >> (b * 8)) & 0xFFU);
-                    v[w_i * 4 + b] = (static_cast<float>(q) - wz) * ws;
+                    v[w_i * 4 + b] = fmaf(static_cast<float>(q), ws, bias_off);
                 }
             }
         }

@@ -3,6 +3,7 @@
 package cudabackend
 
 import (
+	"math/bits"
 	"runtime"
 
 	"github.com/gomlx/compute"
@@ -12,6 +13,19 @@ import (
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
 )
+
+func quantBlockColShift(rowBlk, colBlk, cols uint64) uint32 {
+	if rowBlk != 1 {
+		return 0xFF
+	}
+	if colBlk >= cols {
+		return 32
+	}
+	if colBlk > 0 && (colBlk&(colBlk-1)) == 0 && colBlk < (1<<31) {
+		return uint32(bits.TrailingZeros64(colBlk))
+	}
+	return 0xFF
+}
 
 // execLinearNF4DequantGemmInContext accelerates large-M (M >= 8) QuantLinear (both float X and
 // pre-quantized Int8/Uint8 X) and QuantNF4 FusedQuantizedDense calls by dequantizing W (and X when
@@ -117,6 +131,9 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 		}
 		totalVec8 := uint32(wTotal / 8)
 		cols8 := uint32(cols / 8)
+		cols8Magic, cols8Shift := ptx.MagicDivU32(cols8)
+		wsColShift := quantBlockColShift(spec.WSRowBlk, spec.WSColBlk, cols)
+		wzColShift := quantBlockColShift(spec.WZRowBlk, spec.WZColBlk, cols)
 		kaW := arena.GetKernelArgs()
 		kaW.PushUint64(uint64(wPtr))
 		kaW.PushUint64(uint64(wScalePtr))
@@ -128,6 +145,10 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 		kaW.PushUint32(colScaleDT)
 		kaW.PushUint32(totalVec8)
 		kaW.PushUint32(cols8)
+		kaW.PushUint32(cols8Magic)
+		kaW.PushUint32(uint32(cols8Shift))
+		kaW.PushUint32(wsColShift)
+		kaW.PushUint32(wzColShift)
 		err = e.backend.api.LaunchKernel(fnDeqW, ptx.Grid1D(uint64(totalVec8), ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, kaW.ParamsPtr())
 		runtime.KeepAlive(kaW)
 		arena.PutKernelArgs(kaW)
