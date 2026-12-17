@@ -1555,6 +1555,38 @@ After Step 10, `"cuda"` beats `"onnx:cuda"` on **all 34 out of 34** benchmark ca
 - Verified with `TestGatherAxisFastPaths` (4D NCHW `H`/`W` Resize gathers with OOB clamping and CUDA Graph replay, axis-0 2D embedding lookups across all 5 byte widths `Uint8`/`Float16`/`Float32`/`Float64`/`Complex128` aligned & odd `D`, and non-matching layout fallback under `CGO_ENABLED=0` and `-race`) and `16/16` ArgMax parity on `PP-OCRv6` vs `xla:cuda`.
 - Result on RTX 5090: `Gather` average latency on `PP-OCRv6` dropped **`4.34×`** (`26.9 → 6.2 µs/op`), lifting `PP-OCRv6_small_det_onnx:f32` by **`+12.4%`** (`7,434.9 → 8,356.7 img/s`, **`7.64×`** vs baseline, **`1.62×`** vs `onnx:cuda`, **`0.92×`** of `xla:cuda`).
 
+### Step 12: Adaptive `R=4` Vertical-Sliding-Window 2D `NCHW` Depthwise Kernels (`kernels/gomlx/conv_pool_bn.cu`, `exec_conv_dw2d.go`, `conv2d_dw_test.go`)
+
+- **Discarded / Neutral Experiments Investigated Before Step 12:**
+  1. **`cuDNN FindEx` Autotuning (`cudnnFindConvolutionForwardAlgorithmEx` + global cache + pre-capture tuning):** Tested on RTX 5090 with `perfs [16]` and `64 MiB` workspace. While `FindEx` beat `GetV7` on isolated dense `5×5` `FP32` convs, on real vision models (`HGNetV2-B4` uses `5×5` depthwise convs + `3×3` standard convs) `GetV7` already selected the fastest `TensorNCHW` algorithm: `HGNetV2-B4:{f32,f16}`, `ResNet-50:f32`, and `ConvNeXt-Tiny:f16` showed `0%` steady-state change and `PP-OCRv6:f32` gained only `+0.8%` (`8,357 → 8,437 img/s`) for `+30 ms` extra warmup and ~300 lines of complexity. Reverted.
+  2. **Double-Buffered Pinned H2D Staging (`BufferFromFlatData` via `cuMemHostAlloc` + parallel 4–8 thread `copy` + `cuMemcpyHtoDAsync`):** Microbenchmarked on `9.19 MiB` (`224×224` batch 16) and `15.93 MiB` (`288×288` batch 16). Direct pageable `cuMemcpyHtoDAsync` already pipelines internally at `25.8–26.5 GB/s` (`373 µs` / `600 µs`). Write-combined pinned staging was slightly slower (`383 µs` / `614 µs`) and cached pinned `1 MiB × 2` with 8 CPU copy threads gained only `14–61 µs` (`26.9–29.6 GB/s`, constrained by host DDR5 contention between parallel `copy` and simultaneous PCIe DMA read, while `xla:cuda` pays the same pageable upload cost). Reverted.
+- **Root Cause Found in 2D Depthwise Microbenchmarks:**
+  - Microbenchmarking `ConvNeXt-Tiny` (`7×7` DW) and `HGNetV2-B4` (`5×5` DW) revealed our 2D depthwise kernels ran at only `90–229 GB/s` (`5–12%` of RTX 5090 peak):
+    1. `exec_conv_dw2d.go` gated `conv2d_depthwise_nchw_smem_*` on `oW >= 20`, so `14×14` (9 of 18 blocks in `ConvNeXt-Tiny`), `7×7`, `18×18` (12 blocks in `HGNetV2-B4`), and `9×9` all fell back to the uncached dynamic-loop scalar kernel `conv2d_depthwise_nchw_*` (`90–188 GB/s`).
+    2. `conv2d_depthwise_nchw_smem_*` computed 2 rows **8 rows apart** (`oy0 = ty`, `oy1 = ty+8` — zero vertical reuse: `73.5` shared-memory loads per output pixel for `7×7`) and loaded the input tile with a 1D loop doing integer division `i / smem_w` per pixel and uncoalesced cross-row reads.
+- **Optimization Implemented:**
+  - Rewrote `conv2d_depthwise_nchw_smem_impl` (`kernels/gomlx/conv_pool_bn.cu`) to compute **`R = 4` consecutive vertical output rows per thread** (`oy = tile_oy + 4*ty + 0..3`) with:
+    - A **coalesced zero-division 2D cooperative tile loader** (`for sh = ty; sh < smem_h; sh += ty_dim`, `for sw = tx; sw < smem_w; sw += tw`).
+    - **Vertical sliding-window register reuse** (`dw2d_nchw_smem_fixed_k_r4<MODE, K>` for `K ∈ {3, 5, 7}`): for each `kw`, loads `K + 3` vertically adjacent shared-memory values into registers (`x[0..K+2]`) and broadcasts each `smem_k[kh*K + kw]` across 4 FMAs (`acc0..acc3`), cutting total shared-memory loads **`2.0–2.8×`** (`73.5 → 29.75` LDS/pixel for `7×7`) while actually **reducing register count from `48 → 40`** (0 spills, verified via `ptxas -v`).
+  - Updated `exec_conv_dw2d.go` to launch adaptive CTA shapes `blockDim = (16|32, clamp(ceil(oH/4), 2, 8))` covering `oW >= 5 || oH >= 5` (`7×7` → `16×2` 1-warp CTA, `9×9` → `16×3`, `14×14` → `16×4`, `18×18` → `32×5`, `28×28` → `32×7`, `56×56` → `32×8` with 2× fewer vertical tiles), shrinking `blockY` if needed to stay within `24 KiB` shared memory.
+- Verified with expanded `TestConv2DDepthwiseFastPaths` (+5 adaptive-CTA subtests across `56×56`, `18×18`, `9×9`, `7×7`, and `4×4` fallback under `CGO_ENABLED=0` and `-race`) and end-to-end parity across `ConvNeXt-Tiny`, `HGNetV2-B4`, and `PP-OCRv6`.
+
+#### Step 12 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 11 `cuda` | **After Step 12** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `convnext-tiny-224` | `f16` | 894.0 | 5,452.7 | **6,390.4** | **1.17×** | **7.15×** | 4,742.1 | 7,394.8 | **1.35×** | 0.86× |
+| `convnext-tiny-224` | `q4f16` | 51.5 | 5,059.2 | **5,864.7** | **1.16×** | **113.88×** | 4,323.9 | 7,158.6 | **1.36×** | 0.82× |
+| `convnext-tiny-224` | `f32` | 761.9 | 4,011.2 | **4,463.2** | **1.11×** | **5.86×** | 3,079.2 | 4,690.3 | **1.45×** | 0.95× |
+| `convnext-tiny-224` | `q4` | 51.8 | 3,821.1 | **4,236.8** | **1.11×** | **81.79×** | 2,737.8 | 4,603.1 | **1.55×** | 0.92× |
+| `convnext-tiny-224` | `bnb4` | 83.1 | 3,645.0 | **4,026.6** | **1.10×** | **48.45×** | 2,796.9 | 4,569.1 | **1.44×** | 0.88× |
+| `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32–38 | 1,414–1,419 | **1,466–1,470** | **1.04×** | **38.8–45.7×** | 223–235 | error | **6.25–6.58×** | — |
+| `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | 8,356.7 | **8,709.0** | **1.04×** | **7.96×** | 5,153.4 | 9,117.9 | **1.69×** | 0.96× |
+| `tasmania-mewc-hgnetv2-b4` | `f16` | 1,125.9 | 4,570.7 | **4,756.6** | **1.04×** | **4.22×** | 2,567.5 | 6,243.9 | **1.85×** | 0.76× |
+| `tasmania-mewc-hgnetv2-b4` | `f32` | 954.5 | 3,475.2 | **3,567.1** | **1.03×** | **3.74×** | 2,107.9 | 4,112.6 | **1.69×** | 0.87× |
+| `mobilenet_v2_1.0_224` | `f16` | 2,801.6 | 13,193.0 | **13,527.1** | **1.03×** | **4.83×** | 4,593.9 | 13,919.0 | **2.94×** | 0.97× |
+| `mobilenetv3_small_100` | `f16` | 6,856.6 | 17,691.1 | **18,087.4** | **1.02×** | **2.64×** | 6,440.4 | 15,477.7 | **2.81×** | **1.17×** |
+
 
 
 

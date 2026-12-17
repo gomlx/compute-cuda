@@ -1,6 +1,9 @@
 ## Unreleased
 
 - 2026-12-17:
+  - **Adaptive `R=4` Vertical-Sliding-Window 2D `NCHW` Depthwise Kernels (`kernels/gomlx/conv_pool_bn.cu`, `internal/ptx/gen_conv_pool_bn.ptx`, `exec_conv_dw2d.go`, `conv2d_dw_test.go`):**
+    - Upgraded `conv2d_depthwise_nchw_smem_*` to compute `R = 4` consecutive vertical output rows per thread using a zero-division coalesced 2D tile loader and vertical sliding-window register reuse for `3×3`/`5×5`/`7×7` (`2.0–2.8×` fewer shared-memory loads, dropping register usage `48 → 40` with 0 spills), and launched adaptive `(16|32) × (2..8)` CTAs covering `oW >= 5 || oH >= 5` (`7×7`, `9×9`, `14×14`, `18×18`, `28×28`, `56×56+`).
+    - Accelerates depthwise-heavy vision models on RTX 5090: `ConvNeXt-Tiny` **`+17.2%`** (`f16` `6,390 img/s`), **`+15.9%`** (`q4f16` `5,865 img/s`, **`113.9×`** vs baseline), **`+11.3%`** (`f32` `4,463 img/s`, `0.95×` of `xla:cuda`), **`+10.5–10.9%`** (`q4`/`bnb4`); `PP-OCRv6:f32` **`+4.2%`** (`8,709 img/s`, `0.96×` of `xla:cuda`); `HGNetV2-B4` **`+2.6–4.1%`**; `MobileNetV2:f16` **`+2.5%`** (`13,527 img/s`, `0.97×` of `xla:cuda`); `MobileNetV3-Small:f16` **`18,087 img/s`** (`1.17×` vs `xla:cuda`; documented in `docs/Optimizations.md` Follow-Up 25 Step 12).
   - **Fast Single-Axis `Gather` (`kernels/gomlx/shape.cu`, `internal/ptx/gen_shape.ptx`, `exec_shape.go`, `gather_axis_test.go`):**
     - Added `matchSingleAxisGather` and `gather_axis_b{1,2,4,8,16}` kernels with 32-bit magic division (`ptx.MagicDivU32`) and up to 128-bit coalesced vectorization along `Inner` across all 15 GoMLX dtypes and all integer index dtypes, accelerating `GatherAxis` (ONNX `Resize` H/W gathers, embedding lookups, KV-cache indexing).
     - Cuts `Gather` latency `4.34×` (`26.9 → 6.2 µs/op`) and lifts `PP-OCRv6_small_det_onnx:f32` **`+12.4%`** (`7,435 → 8,357 img/s`, **`7.64×`** vs baseline, **`1.62×`** vs `onnx:cuda`, `0.92×` of `xla:cuda`; documented in `docs/Optimizations.md` Follow-Up 25 Step 11).

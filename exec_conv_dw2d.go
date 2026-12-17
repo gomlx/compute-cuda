@@ -155,17 +155,31 @@ func (e *Executable) tryExecConv2DDepthwiseInContext(
 		}
 		ep := buildConvEpilogueSpec(p, epBufs)
 
-		smemW := 31*sW + (kW-1)*kDilW + 1
-		smemH := 15*sH + (kH-1)*kDilH + 1
-		smemBytes := (smemH*smemW + kH*kW) * accBytes
-		const maxDW2DSmemBytes = 16384
-		if oW >= 20 && smemBytes <= maxDW2DSmemBytes && uint64(B)*uint64(cOut) <= 0xFFFFFFFF {
+		blockX := 32
+		if oW <= 16 {
+			blockX = 16
+		}
+		blockY := min(8, max(2, (oH+3)/4))
+		calcSmem := func(bx, by int) int {
+			smemW := (bx-1)*sW + (kW-1)*kDilW + 1
+			smemH := (by*4-1)*sH + (kH-1)*kDilH + 1
+			return (smemH*smemW + kH*kW) * accBytes
+		}
+		const maxDW2DSmemBytes = 24576
+		smemBytes := calcSmem(blockX, blockY)
+		for smemBytes > maxDW2DSmemBytes && blockY > 2 {
+			blockY--
+			smemBytes = calcSmem(blockX, blockY)
+		}
+		if (oW >= 5 || oH >= 5) && smemBytes <= maxDW2DSmemBytes && uint64(B)*uint64(cOut) <= 0xFFFFFFFF {
 			fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, "conv2d_depthwise_nchw_smem_"+suffix)
 			if err != nil {
 				return true, err
 			}
-			gridX := uint32((oW + 31) / 32)
-			gridY := uint32((oH + 15) / 16)
+			tileW := blockX
+			tileH := blockY * 4
+			gridX := uint32((oW + tileW - 1) / tileW)
+			gridY := uint32((oH + tileH - 1) / tileH)
 			gridZ := uint32(B * cOut)
 			if gridZ > 65535 {
 				gridZ = 65535
@@ -181,7 +195,7 @@ func (e *Executable) tryExecConv2DDepthwiseInContext(
 			ka.PushUint64(uint64(outPtr))
 			arena.PushValue(ka, spec)
 			arena.PushValue(ka, ep)
-			err = e.backend.api.LaunchKernel(fn, gridX, gridY, gridZ, 32, 8, 1, uint32(smemBytes), stream, ka.ParamsPtr())
+			err = e.backend.api.LaunchKernel(fn, gridX, gridY, gridZ, uint32(blockX), uint32(blockY), 1, uint32(smemBytes), stream, ka.ParamsPtr())
 			runtime.KeepAlive(ka)
 			return true, err
 		}

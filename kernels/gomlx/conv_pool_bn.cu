@@ -805,32 +805,41 @@ template <> struct DW2DEpilogue<4> { // Int32 (no float epilogue)
 };
 
 template <int MODE, uint32_t K>
-__device__ __forceinline__ void dw2d_nchw_smem_fixed_k(
+__device__ __forceinline__ void dw2d_nchw_smem_fixed_k_r4(
     const typename DW2DTraits<MODE>::AccT* __restrict__ smem_in,
     const typename DW2DTraits<MODE>::AccT* __restrict__ smem_k,
     uint32_t smem_w, uint32_t tx, uint32_t ty,
     typename DW2DTraits<MODE>::AccT& acc0,
-    typename DW2DTraits<MODE>::AccT& acc1
+    typename DW2DTraits<MODE>::AccT& acc1,
+    typename DW2DTraits<MODE>::AccT& acc2,
+    typename DW2DTraits<MODE>::AccT& acc3
 ) {
     using Tr = DW2DTraits<MODE>;
     using AccT = typename Tr::AccT;
+    uint32_t y_base = ty * 4U;
     #pragma unroll
-    for (uint32_t kh = 0U; kh < K; ++kh) {
-        const AccT* r0 = smem_in + (ty + kh) * smem_w + tx;
-        const AccT* r1 = smem_in + (ty + 8U + kh) * smem_w + tx;
-        const AccT* wk = smem_k + kh * K;
+    for (uint32_t kw = 0U; kw < K; ++kw) {
+        const AccT* col = smem_in + y_base * smem_w + tx + kw;
+        AccT x[K + 3U];
         #pragma unroll
-        for (uint32_t kw = 0U; kw < K; ++kw) {
-            AccT w = wk[kw];
-            acc0 = Tr::fma_op(r0[kw], w, acc0);
-            acc1 = Tr::fma_op(r1[kw], w, acc1);
+        for (uint32_t r = 0U; r < K + 3U; ++r) {
+            x[r] = col[r * smem_w];
+        }
+        #pragma unroll
+        for (uint32_t kh = 0U; kh < K; ++kh) {
+            AccT w = smem_k[kh * K + kw];
+            acc0 = Tr::fma_op(x[kh + 0U], w, acc0);
+            acc1 = Tr::fma_op(x[kh + 1U], w, acc1);
+            acc2 = Tr::fma_op(x[kh + 2U], w, acc2);
+            acc3 = Tr::fma_op(x[kh + 3U], w, acc3);
         }
     }
 }
 
-// Shared-memory tiled 2D NCHW depthwise kernel:
-// blockDim = (32, 8, 1), computes a 32x16 output spatial tile per CTA (2 vertical rows/thread).
-// gridDim = (ceil(out_w/32), ceil(out_h/16), min(batch*c_out, 65535)).
+// Shared-memory tiled 2D NCHW depthwise kernel with R=4 consecutive vertical rows/thread:
+// blockDim = (TW, TY, 1) where TW in {16, 32} and TY in [2..8], computing a TW x (4*TY) output tile.
+// Coalesced zero-division 2D cooperative loader + vertical sliding-window register reuse for
+// K=3/5/7 cuts shared-memory loads by 2.0-2.8x and covers 7x7/9x9/14x14/18x18/28x28/56x56+.
 // Dynamic shared memory = (smem_h * smem_w + k_h * k_w) * sizeof(AccT).
 template <int MODE>
 __device__ __forceinline__ void conv2d_depthwise_nchw_smem_impl(
@@ -849,11 +858,16 @@ __device__ __forceinline__ void conv2d_depthwise_nchw_smem_impl(
     extern __shared__ uint64_t dw2d_smem_raw[];
     uint32_t tx = threadIdx.x;
     uint32_t ty = threadIdx.y;
-    uint32_t tid = ty * 32U + tx;
-    uint32_t tile_ox = blockIdx.x * 32U;
-    uint32_t tile_oy = blockIdx.y * 16U;
-    uint32_t smem_w = 31U * s.stride_w + (s.k_w - 1U) * s.k_dil_w + 1U;
-    uint32_t smem_h = 15U * s.stride_h + (s.k_h - 1U) * s.k_dil_h + 1U;
+    uint32_t tw = blockDim.x;
+    uint32_t ty_dim = blockDim.y;
+    uint32_t block_threads = tw * ty_dim;
+    uint32_t tid = ty * tw + tx;
+    uint32_t tile_w = tw;
+    uint32_t tile_h = ty_dim * 4U;
+    uint32_t tile_ox = blockIdx.x * tile_w;
+    uint32_t tile_oy = blockIdx.y * tile_h;
+    uint32_t smem_w = (tile_w - 1U) * s.stride_w + (s.k_w - 1U) * s.k_dil_w + 1U;
+    uint32_t smem_h = (tile_h - 1U) * s.stride_h + (s.k_h - 1U) * s.k_dil_h + 1U;
     uint32_t smem_in_elems = smem_h * smem_w;
     uint32_t k_elems = s.k_h * s.k_w;
     AccT* smem_in = reinterpret_cast<AccT*>(dw2d_smem_raw);
@@ -866,26 +880,29 @@ __device__ __forceinline__ void conv2d_depthwise_nchw_smem_impl(
     uint64_t out_plane_sz = static_cast<uint64_t>(s.out_h) * s.out_w;
     uint32_t bc_total = s.batch * s.c_out;
     uint32_t ox = tile_ox + tx;
-    uint32_t oy0 = tile_oy + ty;
-    uint32_t oy1 = tile_oy + ty + 8U;
+    uint32_t oy0 = tile_oy + ty * 4U;
     for (uint32_t bc = blockIdx.z; bc < bc_total; bc += gridDim.z) {
         uint32_t b = bc / s.c_out;
         uint32_t co = bc - b * s.c_out;
         uint32_t ci = (s.mult == 1U) ? co : (co / s.mult);
         uint64_t in_plane = (static_cast<uint64_t>(b) * s.c_in + ci) * in_plane_sz;
         uint64_t k_base = static_cast<uint64_t>(co) * s.k_chan_stride;
-        for (uint32_t i = tid; i < smem_in_elems; i += 256U) {
-            uint32_t sh = i / smem_w;
-            uint32_t sw = i - sh * smem_w;
+        // Coalesced zero-division 2D cooperative tile load.
+        for (uint32_t sh = ty; sh < smem_h; sh += ty_dim) {
             int32_t ih = base_ih + static_cast<int32_t>(sh);
-            int32_t iw = base_iw + static_cast<int32_t>(sw);
-            AccT v = Tr::zero();
-            if (ih >= 0 && ih < in_h_i && iw >= 0 && iw < in_w_i) {
-                v = Tr::load(in[in_plane + static_cast<uint64_t>(ih) * s.in_w + static_cast<uint64_t>(iw)]);
+            bool h_ok = (ih >= 0 && ih < in_h_i);
+            uint64_t row_off = h_ok ? (in_plane + static_cast<uint64_t>(ih) * s.in_w) : 0ULL;
+            AccT* dst_row = smem_in + sh * smem_w;
+            for (uint32_t sw = tx; sw < smem_w; sw += tw) {
+                int32_t iw = base_iw + static_cast<int32_t>(sw);
+                AccT v = Tr::zero();
+                if (h_ok && iw >= 0 && iw < in_w_i) {
+                    v = Tr::load(in[row_off + static_cast<uint64_t>(iw)]);
+                }
+                dst_row[sw] = v;
             }
-            smem_in[i] = v;
         }
-        for (uint32_t i = tid; i < k_elems; i += 256U) {
+        for (uint32_t i = tid; i < k_elems; i += block_threads) {
             uint32_t kh = i / s.k_w;
             uint32_t kw = i - kh * s.k_w;
             smem_k[i] = Tr::load(kernel[k_base + static_cast<uint64_t>(kh) * s.k_sp_h_stride +
@@ -894,38 +911,49 @@ __device__ __forceinline__ void conv2d_depthwise_nchw_smem_impl(
         __syncthreads();
         AccT acc0 = Tr::zero();
         AccT acc1 = Tr::zero();
+        AccT acc2 = Tr::zero();
+        AccT acc3 = Tr::zero();
         if (s.stride_h == 1U && s.stride_w == 1U && s.k_dil_h == 1U && s.k_dil_w == 1U) {
             if (s.k_h == 3U && s.k_w == 3U) {
-                dw2d_nchw_smem_fixed_k<MODE, 3U>(smem_in, smem_k, smem_w, tx, ty, acc0, acc1);
+                dw2d_nchw_smem_fixed_k_r4<MODE, 3U>(smem_in, smem_k, smem_w, tx, ty, acc0, acc1, acc2, acc3);
             } else if (s.k_h == 5U && s.k_w == 5U) {
-                dw2d_nchw_smem_fixed_k<MODE, 5U>(smem_in, smem_k, smem_w, tx, ty, acc0, acc1);
+                dw2d_nchw_smem_fixed_k_r4<MODE, 5U>(smem_in, smem_k, smem_w, tx, ty, acc0, acc1, acc2, acc3);
             } else if (s.k_h == 7U && s.k_w == 7U) {
-                dw2d_nchw_smem_fixed_k<MODE, 7U>(smem_in, smem_k, smem_w, tx, ty, acc0, acc1);
+                dw2d_nchw_smem_fixed_k_r4<MODE, 7U>(smem_in, smem_k, smem_w, tx, ty, acc0, acc1, acc2, acc3);
             } else {
+                uint32_t y_base = ty * 4U;
                 for (uint32_t kh = 0U; kh < s.k_h; ++kh) {
-                    const AccT* r0 = smem_in + (ty + kh) * smem_w + tx;
-                    const AccT* r1 = smem_in + (ty + 8U + kh) * smem_w + tx;
+                    const AccT* r0 = smem_in + (y_base + 0U + kh) * smem_w + tx;
+                    const AccT* r1 = smem_in + (y_base + 1U + kh) * smem_w + tx;
+                    const AccT* r2 = smem_in + (y_base + 2U + kh) * smem_w + tx;
+                    const AccT* r3 = smem_in + (y_base + 3U + kh) * smem_w + tx;
                     const AccT* wk = smem_k + kh * s.k_w;
                     for (uint32_t kw = 0U; kw < s.k_w; ++kw) {
                         AccT w = wk[kw];
                         acc0 = Tr::fma_op(r0[kw], w, acc0);
                         acc1 = Tr::fma_op(r1[kw], w, acc1);
+                        acc2 = Tr::fma_op(r2[kw], w, acc2);
+                        acc3 = Tr::fma_op(r3[kw], w, acc3);
                     }
                 }
             }
         } else {
-            uint32_t by0 = ty * s.stride_h;
-            uint32_t by1 = (ty + 8U) * s.stride_h;
+            uint32_t by = ty * 4U;
             uint32_t bx = tx * s.stride_w;
             for (uint32_t kh = 0U; kh < s.k_h; ++kh) {
-                const AccT* r0 = smem_in + (by0 + kh * s.k_dil_h) * smem_w + bx;
-                const AccT* r1 = smem_in + (by1 + kh * s.k_dil_h) * smem_w + bx;
+                uint32_t kh_off = kh * s.k_dil_h;
+                const AccT* r0 = smem_in + ((by + 0U) * s.stride_h + kh_off) * smem_w + bx;
+                const AccT* r1 = smem_in + ((by + 1U) * s.stride_h + kh_off) * smem_w + bx;
+                const AccT* r2 = smem_in + ((by + 2U) * s.stride_h + kh_off) * smem_w + bx;
+                const AccT* r3 = smem_in + ((by + 3U) * s.stride_h + kh_off) * smem_w + bx;
                 const AccT* wk = smem_k + kh * s.k_w;
                 for (uint32_t kw = 0U; kw < s.k_w; ++kw) {
                     AccT w = wk[kw];
                     uint32_t xo = kw * s.k_dil_w;
                     acc0 = Tr::fma_op(r0[xo], w, acc0);
                     acc1 = Tr::fma_op(r1[xo], w, acc1);
+                    acc2 = Tr::fma_op(r2[xo], w, acc2);
+                    acc3 = Tr::fma_op(r3[xo], w, acc3);
                 }
             }
         }
@@ -935,15 +963,16 @@ __device__ __forceinline__ void conv2d_depthwise_nchw_smem_impl(
         AccT cmin = (ep.flags & CONV_EP_CLAMP) ? Tr::load(clamp_min[0]) : Tr::zero();
         AccT cmax = (ep.flags & CONV_EP_CLAMP) ? Tr::load(clamp_max[0]) : Tr::zero();
         if (ox < s.out_w) {
-            if (oy0 < s.out_h) {
-                uint64_t pos0 = out_plane + static_cast<uint64_t>(oy0) * s.out_w + ox;
-                if (has_ep) acc0 = DW2DEpilogue<MODE>::apply(acc0, bval, res, pos0, cmin, cmax, ep);
-                out[pos0] = Tr::store(acc0);
-            }
-            if (oy1 < s.out_h) {
-                uint64_t pos1 = out_plane + static_cast<uint64_t>(oy1) * s.out_w + ox;
-                if (has_ep) acc1 = DW2DEpilogue<MODE>::apply(acc1, bval, res, pos1, cmin, cmax, ep);
-                out[pos1] = Tr::store(acc1);
+            AccT accs[4] = {acc0, acc1, acc2, acc3};
+            #pragma unroll
+            for (uint32_t r = 0U; r < 4U; ++r) {
+                uint32_t oy = oy0 + r;
+                if (oy < s.out_h) {
+                    uint64_t pos = out_plane + static_cast<uint64_t>(oy) * s.out_w + ox;
+                    AccT v = accs[r];
+                    if (has_ep) v = DW2DEpilogue<MODE>::apply(v, bval, res, pos, cmin, cmax, ep);
+                    out[pos] = Tr::store(v);
+                }
             }
         }
         if (bc + gridDim.z < bc_total) {

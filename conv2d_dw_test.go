@@ -93,6 +93,11 @@ func TestConv2DDepthwiseFastPaths(t *testing.T) {
 		{"NCHW_5x5_S1_F64_Smem", dtypes.Float64, true, true, 1, 24, 24, 4, 1, 5, 5, 1, 1, 2, 2, 2, 2, 1, 1},
 		{"NCHW_7x7_S1_Small14_F32", dtypes.Float32, true, true, 2, 14, 14, 16, 1, 7, 7, 1, 1, 3, 3, 3, 3, 1, 1},
 		{"NCHW_5x5_S2_Small7_F16", dtypes.Float16, true, true, 2, 14, 14, 16, 1, 5, 5, 2, 2, 2, 2, 2, 2, 1, 1},
+		{"NCHW_7x7_S1_56x56_F16_SmemR4", dtypes.Float16, true, true, 1, 56, 56, 8, 1, 7, 7, 1, 1, 3, 3, 3, 3, 1, 1},
+		{"NCHW_5x5_S1_18x18_F16_SmemR4", dtypes.Float16, true, true, 2, 18, 18, 12, 1, 5, 5, 1, 1, 2, 2, 2, 2, 1, 1},
+		{"NCHW_7x7_S1_7x7_F16_SmemR4", dtypes.Float16, true, true, 2, 7, 7, 16, 1, 7, 7, 1, 1, 3, 3, 3, 3, 1, 1},
+		{"NCHW_5x5_S1_9x9_BF16_SmemR4", dtypes.BFloat16, true, true, 2, 9, 9, 12, 1, 5, 5, 1, 1, 2, 2, 2, 2, 1, 1},
+		{"NCHW_3x3_S1_Tiny4x4_F32_Fallback", dtypes.Float32, true, true, 2, 4, 4, 8, 1, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1},
 		{"NCHW_3x3_Dil2_Mult2_F32", dtypes.Float32, true, false, 2, 24, 24, 4, 2, 3, 3, 1, 1, 2, 2, 2, 2, 2, 2},
 		{"NCHW_2x4_S1_F32_Smem", dtypes.Float32, true, true, 1, 24, 24, 4, 1, 2, 4, 1, 1, 0, 1, 1, 2, 1, 1},
 		// Int32 ConvInteger depthwise (both smem and general)
