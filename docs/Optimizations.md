@@ -1490,6 +1490,14 @@ SafeTensors NHWC/transformer models (`microsoft/resnet-50` `5,293 img/s`, `googl
 | `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | 6,580.9 | **7,418.6** | **1.13×** | **6.78×** | 5,153.4 | 9,117.9 | **1.44×** | 0.81× |
 | `tasmania-mewc-hgnetv2-b4` | `f32` / `f16` | 955 / 1,126 | 2,980 / 3,936 | **3,285 / 4,568** | **1.10–1.16×** | **3.44× / 4.06×** | 2,108 / 2,568 | 4,113 / 6,244 | **1.56× / 1.78×** | 0.80× / 0.73× |
 
+### Step 7: Adaptive Large-Input CUDA Graph Staging (`exec_cudagraph.go`, `cudagraph_test.go`)
+
+- Previously, `maxGraphStageInputBytes` was capped at `4 MiB`, so changing image-batch inputs larger than `4 MiB` (e.g., `HGNetV2-B4` `[16, 3, 288, 288]` `Float32` = `15.9 MiB`, or `224×224` batch-16 `Float32` = `9.2 MiB` when device addresses vary across calls) could never be promoted to fixed arena staging slots and forced full `cuStreamBeginCapture` + `cuGraphExecUpdate_v2` (~`400–800 µs`) on every pointer change instead of a `~5–10 µs` D2D staging copy.
+- Raised `maxGraphStageInputBytes` from `4 MiB` to `64 MiB` with a per-graph `maxGraphTotalStagedBytes = 128 MiB` cap (`exec_cudagraph.go`). Stable model weights/biases still never promote (zero copies), and in-place donated outputs (KV caches, optimizer state) remain excluded.
+- Verified with `TestCUDAGraphLargeChangingInputPromotion` (12 MiB changing input + 12 MiB stable weight asserting promotion on call #2 and zero-update `GraphExec` reuse on call #3 under `CGO_ENABLED=0` and `-race`).
+- Result on RTX 5090: `HGNetV2-B4:f32` improved **`+5.9%`** (`3,285 → 3,478 img/s`, **`3.64×`** vs baseline, **`1.65×`** vs `onnx:cuda`, p95 batch latency dropped from `5.28 ms` to `4.62 ms` with `19 µs` spread), and `MobileNetV2:f32` (`11,414 img/s`, `1.05×` vs `xla:cuda`) & `MobileNetV4-Small:f32` (`15,803 img/s`, `1.03×` vs `xla:cuda`) gained `+1.4–2.0%`.
+
+
 
 
 

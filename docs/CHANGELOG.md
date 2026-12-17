@@ -1,6 +1,8 @@
 ## Unreleased
 
 - 2026-12-17:
+  - **Adaptive Large-Input CUDA Graph Staging (`exec_cudagraph.go`, `cudagraph_test.go`):**
+    - Raised adaptive changing-input CUDA Graph staging cap from `4 MiB` to `64 MiB` per input (`128 MiB` total per graph), eliminating per-batch `cuGraphExecUpdate_v2` / recapture stalls on high-resolution vision batches (e.g., `HGNetV2-B4:f32` `15.9 MiB` input improved **`+5.9%`** `3,285 → 3,478 img/s` with p95 dropping `5.28 → 4.62 ms`; documented in `docs/Optimizations.md` Follow-Up 25 Step 7).
   - **2D `NCHW` & `NHWC` `FuseConvBiasAct` + `Clamp` (ReLU6) & In-Kernel Epilogue Fusion (`internal/passes/{passes,fuse_conv_bias_act}.go`, `kernels/gomlx/{conv_epilogue.cuh,conv_pool_bn.cu,fused.cu}`, `internal/ptx/{conv_specs,ptx_test}.go`, `internal/ptx/gen_{conv_pool_bn,fused}.ptx`, `exec_conv_epilogue.go`, `exec_conv_{dw2d,nchw}.go`, `exec_{conv,cudnn}.go`, `executable.go`, `conv2d_nchw_epilogue_test.go`):**
     - Extended `FuseConvBiasAct` to all 2D `NCHW` (`OIHW`) and `NHWC` (`HWIO`) float `ConvGeneral` ops (standard, `1×1`, depthwise, grouped, transposed) fusing channel bias `Add`, residual `Add`, all 11 pointwise `FusedActivation` ops, decomposed `LeakyReLU`, and `Clamp(scalarMin, conv, scalarMax)` (ReLU6) with both compile-time `Constant` and runtime `Parameter` scalar bounds.
     - Fused the full epilogue directly in registers inside `conv2d_depthwise_nchw[_smem]_*` (zero extra memory pass) and added zero-div/mod 3D-grid 128-bit vectorized `NCHW` epilogue kernels (`fused_bias_act_nchw_{vec4_f32,vec8_f16,vec8_bf16,vec4_f16,vec4_bf16,f32,f64,f16,bf16}`) plus channels-last `fused_bias_act_cl_ep_*`.

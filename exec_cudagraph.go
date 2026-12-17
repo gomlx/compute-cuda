@@ -18,11 +18,15 @@ import (
 var debugCUDAGraph = os.Getenv("GOMLX_CUDA_GRAPH_DEBUG") != ""
 
 const (
-	// Maximum size of an input that may be promoted to a fixed arena staging slot when its
-	// device pointer changes across calls (e.g. changing activation inputs or small recurrent
-	// states). Model weights, biases, and gammas keep stable pointers across calls and stay
-	// bound directly with zero copies.
-	maxGraphStageInputBytes uintptr = 4 << 20
+	// Maximum size of a single non-donated (or read-only donated) input that may be promoted
+	// to a fixed arena staging slot when its device pointer changes across calls (e.g., vision
+	// image batches of 9–32 MiB, audio waveforms, or changing activations). On modern GPUs a
+	// 16 MiB D2D copy takes ~10 µs, whereas re-capturing + cuGraphExecUpdate_v2 on every batch
+	// costs 400–800 µs. Model weights, biases, and gammas keep stable pointers across calls and
+	// stay bound directly with zero copies; in-place donated outputs (KV caches, optimizer state)
+	// are excluded from promotion.
+	maxGraphStageInputBytes  uintptr = 64 << 20
+	maxGraphTotalStagedBytes uintptr = 128 << 20
 
 	// Small integer/boolean inputs up to 64 KiB (token IDs, positions, attention masks) are
 	// pre-staged on the very first capture so call #2 is immediately a zero-update replay.
@@ -434,13 +438,18 @@ func (e *Executable) execWithCUDAGraphInContext(
 	//      never pre-stage float inputs (avoiding hundreds of MiB of redundant D2D weight copies!).
 	//    - Small integer/bool inputs (<= 64 KiB: tokens, positions, masks) are pre-staged on
 	//      capture #1.
-	//    - Any direct input <= 4 MiB whose pointer changed since the previous capture is
-	//      adaptively promoted to stagedParams so future calls hit the fast replay path.
+	//    - Any direct non-in-place-output input <= 64 MiB (up to 128 MiB total staged) whose
+	//      pointer changed since the previous capture is adaptively promoted to stagedParams so
+	//      future calls hit the fast zero-update replay path.
 	var stagedParams map[int]bool
+	var currentStagedBytes uintptr
 	if entry != nil && len(entry.stagedParams) > 0 {
 		stagedParams = make(map[int]bool, len(entry.stagedParams)+4)
 		for k := range entry.stagedParams {
 			stagedParams[k] = true
+			if k < len(paramBufs) {
+				currentStagedBytes += alignUp256(uintptr(paramBufs[k].shape.ByteSize()))
+			}
 		}
 	}
 	if entry != nil && entry.graphExec != 0 {
@@ -463,11 +472,13 @@ func (e *Executable) execWithCUDAGraphInContext(
 			ptr, pErr := paramBufs[di.paramIdx].devicePtrLocked()
 			if pErr == nil && ptr != di.ptr {
 				byteSize := uintptr(paramBufs[di.paramIdx].shape.ByteSize())
-				if byteSize > 0 && byteSize <= maxGraphStageInputBytes {
+				aligned := alignUp256(byteSize)
+				if byteSize > 0 && byteSize <= maxGraphStageInputBytes && currentStagedBytes+aligned <= maxGraphTotalStagedBytes {
 					if stagedParams == nil {
 						stagedParams = make(map[int]bool, 4)
 					}
 					stagedParams[di.paramIdx] = true
+					currentStagedBytes += aligned
 				}
 			}
 		}
