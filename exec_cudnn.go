@@ -71,7 +71,9 @@ func getOrCreateCuDNNPlan(lane *execLane, stream driver.Stream, api *cudnn.API, 
 // Returns (true, nil) if executed, (false, nil) to fall back to im2col + cuBLAS, or (true, err).
 func (e *Executable) tryExecCuDNNConv2DFwdInContext(
 	p convGeneralParams,
-	input, kernel, bias, res, out *Buffer,
+	input, kernel *Buffer,
+	epBufs convEpilogueBufs,
+	out *Buffer,
 	isHWOI bool,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
@@ -109,7 +111,7 @@ func (e *Executable) tryExecCuDNNConv2DFwdInContext(
 		kPerm = []int{2, 0, 1, 3}
 	}
 	return e.tryExecCuDNNConvFwdNHWCInContext(
-		p, input, kernel, bias, res, out,
+		p, input, kernel, epBufs, out,
 		B, iH, iW, cIn, oH, oW, cOut, kH, kW, padH, padW, sH, sW, dH, dW,
 		kPerm, deviceNum, stream,
 	)
@@ -156,7 +158,7 @@ func (e *Executable) tryExecCuDNNConv1DFwdInContext(
 		kPerm = []int{1, 0, 2}
 	}
 	return e.tryExecCuDNNConvFwdNHWCInContext(
-		p, input, kernel, bias, res, out,
+		p, input, kernel, convEpilogueBufs{bias: bias, res: res}, out,
 		B, 1, iW, cIn, 1, oW, cOut, 1, kW, 0, padW, 1, sW, 1, dW,
 		kPerm, deviceNum, stream,
 	)
@@ -164,7 +166,9 @@ func (e *Executable) tryExecCuDNNConv1DFwdInContext(
 
 func (e *Executable) tryExecCuDNNConvFwdNHWCInContext(
 	p convGeneralParams,
-	input, kernel, bias, res, out *Buffer,
+	input, kernel *Buffer,
+	epBufs convEpilogueBufs,
+	out *Buffer,
 	B, iH, iW, cIn, oH, oW, cOut, kH, kW, padH, padW, sH, sW, dH, dW int,
 	kPerm []int,
 	deviceNum compute.DeviceNum,
@@ -204,7 +208,7 @@ func (e *Executable) tryExecCuDNNConvFwdNHWCInContext(
 	// Ampere/Hopper/Blackwell) + vectorized fused_bias_act rather than cuDNN's deprecated
 	// cudnnConvolutionBiasActivationForward (which falls back to slower non-Tensor-Core kernels
 	// on newer GPUs — e.g. 59.8us vs 23.3us + 4us on RTX 5090).
-	postBiasAct := bias != nil || res != nil || p.Activation != compute.ActivationNone
+	postBiasAct := hasConvEpilogue(p, epBufs)
 	key := cudnn.Conv2DPlanKey{
 		Kind:        cudnn.Conv2DFwd,
 		DataType:    cudnnDT,
@@ -260,8 +264,7 @@ func (e *Executable) tryExecCuDNNConvFwdNHWCInContext(
 		return true, err
 	}
 	if postBiasAct {
-		M := B * oH * oW
-		return true, e.launchConvBiasActInContext(out, bias, res, M, cOut, p.Activation, p.ActivationParam, stream)
+		return true, e.launchConvEpilogueInContext(p, out, epBufs, stream)
 	}
 	return true, nil
 }

@@ -5,6 +5,20 @@ package ptx
 // MaxSpatialRank is the maximum spatial dimensionality supported by ConvGeneral kernels.
 const MaxSpatialRank = 6
 
+// ConvEpilogueSpec flags matching CONV_EP_* in kernels/gomlx/conv_epilogue.cuh.
+const (
+	ConvEpilogueBias  uint32 = 1
+	ConvEpilogueRes   uint32 = 2
+	ConvEpilogueClamp uint32 = 4
+)
+
+// ConvEpilogueSpec matches struct ConvEpilogueSpec in kernels/gomlx/conv_epilogue.cuh (16 bytes, 8-byte aligned).
+type ConvEpilogueSpec struct {
+	ActParam float64
+	Flags    uint32
+	Act      uint32
+}
+
 // Conv1DDepthwiseSpec matches struct Conv1DDepthwiseSpec in kernels/gomlx/conv_pool_bn.cu (56 bytes, 8-byte aligned).
 type Conv1DDepthwiseSpec struct {
 	KSpStride   uint64

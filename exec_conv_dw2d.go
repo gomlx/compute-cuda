@@ -5,7 +5,6 @@ package cudabackend
 import (
 	"runtime"
 
-	"github.com/gomlx/compute"
 	"github.com/gomlx/compute-cuda/internal/arena"
 	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/gomlx/compute-cuda/internal/ptx"
@@ -18,7 +17,9 @@ import (
 // im2col scratch and zero kernel/output transposes.
 func (e *Executable) tryExecConv2DDepthwiseInContext(
 	p convGeneralParams,
-	input, kernel, bias, res, out *Buffer,
+	input, kernel *Buffer,
+	epBufs convEpilogueBufs,
+	out *Buffer,
 	stream driver.Stream,
 ) (bool, error) {
 	if out.shape.Rank() != 4 || input.shape.Rank() != 4 || kernel.shape.Rank() != 4 {
@@ -60,8 +61,7 @@ func (e *Executable) tryExecConv2DDepthwiseInContext(
 	if !isNCHW && !isNHWC {
 		return false, nil
 	}
-	// If non-NHWC has fused bias/res/act (not currently emitted for NCHW), let caller handle fallback.
-	if isNCHW && (bias != nil || res != nil || p.Activation != compute.ActivationNone) {
+	if dt == dtypes.Int32 && hasConvEpilogue(p, epBufs) {
 		return false, nil
 	}
 
@@ -149,6 +149,12 @@ func (e *Executable) tryExecConv2DDepthwiseInContext(
 	}
 
 	if isNCHW {
+		biasPtr, resPtr, clampMinPtr, clampMaxPtr, err := epBufs.devicePtrsLocked()
+		if err != nil {
+			return true, err
+		}
+		ep := buildConvEpilogueSpec(p, epBufs)
+
 		smemW := 31*sW + (kW-1)*kDilW + 1
 		smemH := 15*sH + (kH-1)*kDilH + 1
 		smemBytes := (smemH*smemW + kH*kW) * accBytes
@@ -168,8 +174,13 @@ func (e *Executable) tryExecConv2DDepthwiseInContext(
 			defer arena.PutKernelArgs(ka)
 			ka.PushUint64(uint64(inPtr))
 			ka.PushUint64(uint64(kPtr))
+			ka.PushUint64(uint64(biasPtr))
+			ka.PushUint64(uint64(resPtr))
+			ka.PushUint64(uint64(clampMinPtr))
+			ka.PushUint64(uint64(clampMaxPtr))
 			ka.PushUint64(uint64(outPtr))
 			arena.PushValue(ka, spec)
+			arena.PushValue(ka, ep)
 			err = e.backend.api.LaunchKernel(fn, gridX, gridY, gridZ, 32, 8, 1, uint32(smemBytes), stream, ka.ParamsPtr())
 			runtime.KeepAlive(ka)
 			return true, err
@@ -184,9 +195,14 @@ func (e *Executable) tryExecConv2DDepthwiseInContext(
 		defer arena.PutKernelArgs(ka)
 		ka.PushUint64(uint64(inPtr))
 		ka.PushUint64(uint64(kPtr))
+		ka.PushUint64(uint64(biasPtr))
+		ka.PushUint64(uint64(resPtr))
+		ka.PushUint64(uint64(clampMinPtr))
+		ka.PushUint64(uint64(clampMaxPtr))
 		ka.PushUint64(uint64(outPtr))
 		ka.PushUint64(total)
 		arena.PushValue(ka, spec)
+		arena.PushValue(ka, ep)
 		err = e.backend.api.LaunchKernel(fn, ptx.Grid1D(total, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 		runtime.KeepAlive(ka)
 		return true, err
@@ -232,9 +248,8 @@ func (e *Executable) tryExecConv2DDepthwiseInContext(
 			return true, err
 		}
 	}
-	if bias != nil || res != nil || p.Activation != compute.ActivationNone {
-		M := out.shape.Size() / cOut
-		return true, e.launchConvBiasActInContext(out, bias, res, M, cOut, p.Activation, p.ActivationParam, stream)
+	if hasConvEpilogue(p, epBufs) {
+		return true, e.launchConvEpilogueInContext(p, out, epBufs, stream)
 	}
 	return true, nil
 }

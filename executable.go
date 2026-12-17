@@ -1413,17 +1413,22 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, err
 			}
-			var biasBuf, resBuf *Buffer
+			var epBufs convEpilogueBufs
 			cp := node.data.(convGeneralParams)
 			inIdx := 2
 			if cp.HasBias && inIdx < len(inBufs) {
-				biasBuf = inBufs[inIdx]
+				epBufs.bias = inBufs[inIdx]
 				inIdx++
 			}
 			if cp.HasResidual && inIdx < len(inBufs) {
-				resBuf = inBufs[inIdx]
+				epBufs.res = inBufs[inIdx]
+				inIdx++
 			}
-			if err = e.execConvGeneralInContext(node, inBufs[0], inBufs[1], biasBuf, resBuf, outBuf, deviceNum, stream); err != nil {
+			if cp.HasClamp && inIdx+1 < len(inBufs) {
+				epBufs.clampMin = inBufs[inIdx]
+				epBufs.clampMax = inBufs[inIdx+1]
+			}
+			if err = e.execConvGeneralInContext(node, inBufs[0], inBufs[1], epBufs, outBuf, deviceNum, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err

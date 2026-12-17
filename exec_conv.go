@@ -16,7 +16,7 @@ import (
 	"github.com/pkg/errors"
 )
 
-func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel, bias, res, out *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) error {
+func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel *Buffer, epBufs convEpilogueBufs, out *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) error {
 	if out.shape.IsZeroSize() {
 		return nil
 	}
@@ -34,10 +34,8 @@ func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel, bias,
 		if err := e.backend.api.MemsetD8Async(outPtr, 0, uintptr(out.shape.ByteSize()), stream); err != nil {
 			return err
 		}
-		if bias != nil || res != nil || p.Activation != compute.ActivationNone {
-			N := out.shape.Dimensions[p.Axes.OutputChannels]
-			M := out.shape.Size() / N
-			return e.launchConvBiasActInContext(out, bias, res, M, N, p.Activation, p.ActivationParam, stream)
+		if hasConvEpilogue(p, epBufs) {
+			return e.launchConvEpilogueInContext(p, out, epBufs, stream)
 		}
 		return nil
 	}
@@ -46,14 +44,12 @@ func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel, bias,
 	if handled, err := e.tryExecConv1DDepthwiseInContext(p, input, kernel, out, stream); err != nil {
 		return err
 	} else if handled {
-		if bias != nil || res != nil || p.Activation != compute.ActivationNone {
-			N := out.shape.Dimensions[p.Axes.OutputChannels]
-			M := out.shape.Size() / N
-			return e.launchConvBiasActInContext(out, bias, res, M, N, p.Activation, p.ActivationParam, stream)
+		if hasConvEpilogue(p, epBufs) {
+			return e.launchConvEpilogueInContext(p, out, epBufs, stream)
 		}
 		return nil
 	}
-	if handled, err := e.tryExecConv2DDepthwiseInContext(p, input, kernel, bias, res, out, stream); err != nil || handled {
+	if handled, err := e.tryExecConv2DDepthwiseInContext(p, input, kernel, epBufs, out, stream); err != nil || handled {
 		return err
 	}
 
@@ -63,13 +59,13 @@ func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel, bias,
 		(p.ChannelGroupCount == 1 || rank < ptx.MaxBroadcastRank)
 
 	if canUseIm2ColGEMM {
-		if handled, err := e.tryExecConv1DNLCInContext(p, input, kernel, bias, res, out, deviceNum, stream); err != nil || handled {
+		if handled, err := e.tryExecConv1DNLCInContext(p, input, kernel, epBufs, out, deviceNum, stream); err != nil || handled {
 			return err
 		}
-		if handled, err := e.tryExecConv2DNHWCInContext(p, input, kernel, bias, res, out, deviceNum, stream); err != nil || handled {
+		if handled, err := e.tryExecConv2DNHWCInContext(p, input, kernel, epBufs, out, deviceNum, stream); err != nil || handled {
 			return err
 		}
-		if handled, err := e.tryExecConv2DNCHWInContext(p, input, kernel, bias, res, out, deviceNum, stream); err != nil || handled {
+		if handled, err := e.tryExecConv2DNCHWInContext(p, input, kernel, epBufs, out, deviceNum, stream); err != nil || handled {
 			return err
 		}
 		if err := e.execConvIm2ColGEMMInContext(p, input, kernel, out, deviceNum, stream); err != nil {
@@ -80,10 +76,8 @@ func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel, bias,
 			return err
 		}
 	}
-	if bias != nil || res != nil || p.Activation != compute.ActivationNone {
-		N := out.shape.Dimensions[p.Axes.OutputChannels]
-		M := out.shape.Size() / N
-		return e.launchConvBiasActInContext(out, bias, res, M, N, p.Activation, p.ActivationParam, stream)
+	if hasConvEpilogue(p, epBufs) {
+		return e.launchConvEpilogueInContext(p, out, epBufs, stream)
 	}
 	return nil
 }
@@ -540,6 +534,9 @@ func (e *Executable) tryExecConv1DImplicitGemmTCInContext(
 	if im2colBytes < (8 << 20) {
 		return false, nil
 	}
+	if p.HasClamp {
+		return false, nil
+	}
 	switch p.Activation {
 	case compute.ActivationNone, compute.ActivationRelu, compute.ActivationLeakyRelu, compute.ActivationGeluApproximate:
 	default:
@@ -666,7 +663,9 @@ func (e *Executable) tryExecConv1DImplicitGemmTCInContext(
 //  4. 1D weight gradient (dKernel): im2col_2d_nhwc (H=1) + zero-transpose col^T @ dOut GEMM.
 func (e *Executable) tryExecConv1DNLCInContext(
 	p convGeneralParams,
-	input, kernel, bias, res, out *Buffer,
+	input, kernel *Buffer,
+	epBufs convEpilogueBufs,
+	out *Buffer,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) (bool, error) {
@@ -715,8 +714,8 @@ func (e *Executable) tryExecConv1DNLCInContext(
 			K := cIn
 			N := cOut
 			rhsTrans := isKOI
-			if res == nil && (bias != nil || p.Activation == compute.ActivationRelu || p.Activation == compute.ActivationGeluApproximate) {
-				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(input, kernel, out, bias, M, N, K, false, rhsTrans, accDT, p.Activation, stream); err != nil {
+			if epBufs.res == nil && !epBufs.hasClamp() && (epBufs.bias != nil || p.Activation == compute.ActivationRelu || p.Activation == compute.ActivationGeluApproximate) {
+				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(input, kernel, out, epBufs.bias, M, N, K, false, rhsTrans, accDT, p.Activation, stream); err != nil {
 					return true, err
 				} else if ok {
 					return true, nil
@@ -725,15 +724,12 @@ func (e *Executable) tryExecConv1DNLCInContext(
 			if err := e.execCuBLASGemmInContext(input, kernel, out, 1, M, N, K, false, rhsTrans, accDT, stream); err != nil {
 				return true, err
 			}
-			if bias != nil || res != nil || p.Activation != compute.ActivationNone {
-				return true, e.launchConvBiasActInContext(out, bias, res, M, N, p.Activation, p.ActivationParam, stream)
-			}
-			return true, nil
+			return true, e.launchConvEpilogueInContext(p, out, epBufs, stream)
 		}
 
 		// 2. Transposed 1D conv (InputDilation > 1, Stride == 1, KDilation == 1):
 		//    input[B*inS, cIn] @ W[cIn, K*cOut] -> cols[B, inS, K, cOut] -> col2im_1d_nlc -> out[B, outS, cOut].
-		if inDil > 1 && stride == 1 && kDil == 1 &&
+		if inDil > 1 && stride == 1 && kDil == 1 && !epBufs.hasClamp() &&
 			int64(outS) < math.MaxInt32 && int64(inS) < math.MaxInt32 &&
 			int64(kSize) < math.MaxInt32 && int64(cOut) < math.MaxInt32 &&
 			(p.Activation == compute.ActivationNone || p.Activation == compute.ActivationRelu ||
@@ -779,14 +775,14 @@ func (e *Executable) tryExecConv1DNLCInContext(
 				Act:      uint32(p.Activation),
 				ActParam: p.ActivationParam,
 			}
-			return true, e.launchCol2Im1DNLCInContext(colsBuf, bias, res, out, spec, stream)
+			return true, e.launchCol2Im1DNLCInContext(colsBuf, epBufs.bias, epBufs.res, out, spec, stream)
 		}
 
 		// 3. Standard & dilated 1D conv:
 		//    First try zero-im2col Ampere+ Tensor Core implicit-GEMM with fused bias/residual/activation.
-		if inDil == 1 {
+		if inDil == 1 && !epBufs.hasClamp() {
 			if handled, err := e.tryExecConv1DImplicitGemmTCInContext(
-				p, input, kernel, bias, res, out, isKOI,
+				p, input, kernel, epBufs.bias, epBufs.res, out, isKOI,
 				B, inS, cIn, outS, cOut, kSize, stride, kDil, padLow, deviceNum, stream,
 			); err != nil || handled {
 				return true, err
@@ -831,8 +827,8 @@ func (e *Executable) tryExecConv1DNLCInContext(
 					wBuf = tmp
 				}
 			}
-			if res == nil && (bias != nil || p.Activation == compute.ActivationRelu || p.Activation == compute.ActivationGeluApproximate) {
-				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(colBuf, wBuf, out, bias, M, N, K, false, false, accDT, p.Activation, stream); err != nil {
+			if epBufs.res == nil && !epBufs.hasClamp() && (epBufs.bias != nil || p.Activation == compute.ActivationRelu || p.Activation == compute.ActivationGeluApproximate) {
+				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(colBuf, wBuf, out, epBufs.bias, M, N, K, false, false, accDT, p.Activation, stream); err != nil {
 					return true, err
 				} else if ok {
 					return true, nil
@@ -841,10 +837,7 @@ func (e *Executable) tryExecConv1DNLCInContext(
 			if err := e.execCuBLASGemmInContext(colBuf, wBuf, out, 1, M, N, K, false, false, accDT, stream); err != nil {
 				return true, err
 			}
-			if bias != nil || res != nil || p.Activation != compute.ActivationNone {
-				return true, e.launchConvBiasActInContext(out, bias, res, M, N, p.Activation, p.ActivationParam, stream)
-			}
-			return true, nil
+			return true, e.launchConvEpilogueInContext(p, out, epBufs, stream)
 		}
 	}
 
@@ -900,7 +893,9 @@ func (e *Executable) tryExecConv1DNLCInContext(
 //     ZERO transpose of dOut and ZERO transpose of dK.
 func (e *Executable) tryExecConv2DNHWCInContext(
 	p convGeneralParams,
-	input, kernel, bias, res, out *Buffer,
+	input, kernel *Buffer,
+	epBufs convEpilogueBufs,
+	out *Buffer,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) (bool, error) {
@@ -952,8 +947,8 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 			K := cIn
 			N := cOut
 			rhsTrans := isHWOI
-			if res == nil && (bias != nil || p.Activation != compute.ActivationNone) {
-				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(input, kernel, out, bias, M, N, K, false, rhsTrans, accDT, p.Activation, stream); err != nil {
+			if epBufs.res == nil && !epBufs.hasClamp() && (epBufs.bias != nil || p.Activation != compute.ActivationNone) {
+				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(input, kernel, out, epBufs.bias, M, N, K, false, rhsTrans, accDT, p.Activation, stream); err != nil {
 					return true, err
 				} else if ok {
 					return true, nil
@@ -962,24 +957,21 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 			if err := e.execCuBLASGemmInContext(input, kernel, out, 1, M, N, K, false, rhsTrans, accDT, stream); err != nil {
 				return true, err
 			}
-			if bias != nil || res != nil || p.Activation != compute.ActivationNone {
-				return true, e.launchConvBiasActInContext(out, bias, res, M, N, p.Activation, p.ActivationParam, stream)
-			}
-			return true, nil
+			return true, e.launchConvEpilogueInContext(p, out, epBufs, stream)
 		}
 
 		// Direct shared-memory 3x3 stride-1 pad-1 kernel for small C_in (zero im2col!).
-		if res == nil && isHWIO && kH == 3 && kW == 3 && sH == 1 && sW == 1 &&
+		if epBufs.res == nil && !epBufs.hasClamp() && isHWIO && kH == 3 && kW == 3 && sH == 1 && sW == 1 &&
 			inDilH == 1 && inDilW == 1 && kDilH == 1 && kDilW == 1 &&
 			iH == oH && iW == oW && padH == 1 && padW == 1 &&
 			len(p.Paddings) >= 2 && p.Paddings[0][1] == 1 && p.Paddings[1][1] == 1 {
-			if handled, err := e.tryExecConv2D3x3SmallCInInContext(input, kernel, bias, out, B, iH, iW, cIn, cOut, p.Activation, stream); err != nil || handled {
+			if handled, err := e.tryExecConv2D3x3SmallCInInContext(input, kernel, epBufs.bias, out, B, iH, iW, cIn, cOut, p.Activation, stream); err != nil || handled {
 				return true, err
 			}
 		}
 
 		// Optional cuDNN implicit-GEMM / Tensor Core 2D NHWC convolution (zero im2col!).
-		if handled, err := e.tryExecCuDNNConv2DFwdInContext(p, input, kernel, bias, res, out, isHWOI, deviceNum, stream); err != nil || handled {
+		if handled, err := e.tryExecCuDNNConv2DFwdInContext(p, input, kernel, epBufs, out, isHWOI, deviceNum, stream); err != nil || handled {
 			return true, err
 		}
 
@@ -1020,8 +1012,8 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 				wBuf = tmp
 			}
 		}
-		if res == nil && (bias != nil || p.Activation != compute.ActivationNone) {
-			if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(colBuf, wBuf, out, bias, M, N, K, false, rhsTrans, accDT, p.Activation, stream); err != nil {
+		if epBufs.res == nil && !epBufs.hasClamp() && (epBufs.bias != nil || p.Activation != compute.ActivationNone) {
+			if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(colBuf, wBuf, out, epBufs.bias, M, N, K, false, rhsTrans, accDT, p.Activation, stream); err != nil {
 				return true, err
 			} else if ok {
 				return true, nil
@@ -1030,10 +1022,7 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 		if err := e.execCuBLASGemmInContext(colBuf, wBuf, out, 1, M, N, K, false, rhsTrans, accDT, stream); err != nil {
 			return true, err
 		}
-		if bias != nil || res != nil || p.Activation != compute.ActivationNone {
-			return true, e.launchConvBiasActInContext(out, bias, res, M, N, p.Activation, p.ActivationParam, stream)
-		}
-		return true, nil
+		return true, e.launchConvEpilogueInContext(p, out, epBufs, stream)
 	}
 
 	// Pattern 2: 2D NHWC weight gradient (dKernel):

@@ -1465,6 +1465,32 @@ SafeTensors NHWC/transformer models (`microsoft/resnet-50` `5,293 img/s`, `googl
 | `mobilenetv3_small_100` | `q8` / `int8` / `uint8` | 506.8 | 4,678–4,718 | **4,777–4,782** | 1.01–1.02× | **9.43×** | 2,495–2,529 | error | **1.89–1.91×** | — |
 | `mobilenetv4_conv_small` | `q8` / `int8` / `uint8` | 373.4 | 3,394–3,410 | **3,428–3,449** | 1.01× | **9.21×** | 3,432–3,559 | error | 0.97–1.00× | — |
 
+### Step 6: 2D `NCHW` & `NHWC` `FuseConvBiasAct` + `Clamp` (ReLU6) & Direct In-Kernel Epilogue Fusion (`internal/passes/fuse_conv_bias_act.go`, `kernels/gomlx/{conv_epilogue.cuh,conv_pool_bn.cu,fused.cu}`, `exec_conv_epilogue.go`, `exec_conv_{dw2d,nchw}.go`, `exec_{conv,cudnn}.go`)
+
+- Extended `FuseConvBiasAct` (`internal/passes/fuse_conv_bias_act.go`) from channels-last `1D NLC` / `2D NHWC` (`gc == 1`) to **all 2D `NCHW` (`OIHW`) and `NHWC` (`HWIO`) float `ConvGeneral` ops** (standard, `1×1`, depthwise, grouped, and transposed), matching:
+  - Channel-broadcast bias `Add` along axis 1 (`[1, C, 1, 1]`, `[C, 1, 1]`, or `BroadcastInDim`),
+  - Equal-shaped residual `Add`,
+  - All 11 pointwise `FusedActivation` ops (`Relu`, `Sigmoid`, `HardSigmoid`, `LeakyRelu`, `Selu`, `Silu`, `HardSwish`, `Tanh`, `Gelu`, `GeluApproximate`, `Softplus` `beta=1`) plus decomposed `LeakyReLU`,
+  - `Clamp(scalarMin, conv, scalarMax)` (e.g., ReLU6 = `Clamp(0, x, 6)`) supporting **both compile-time `Constant` and runtime `Parameter` scalar bounds** (required for ONNX opset 11+ `Clip` initializers in `MobileNetV2`, which previously ran scalar strided-broadcast `clamp_bcast_f16` for `47.4%` of total GPU time!).
+- Added shared `ConvEpilogueSpec` (`16 B`, `internal/ptx/conv_specs.go` + `kernels/gomlx/conv_epilogue.cuh`):
+  - **Zero-extra-pass in-register epilogue** directly inside `conv2d_depthwise_nchw_smem_*` and `conv2d_depthwise_nchw_*` (eliminating separate bias/residual/activation/clamp launches and global memory traffic for every 2D depthwise conv).
+  - **128-bit vectorized `NCHW` epilogue kernels** (`fused_bias_act_nchw_vec4_f32`, `fused_bias_act_nchw_vec8_{f16,bf16}`, `fused_bias_act_nchw_vec4_{f16,bf16}`, plus general `fused_bias_act_nchw_{f32,f64,f16,bf16}` and channels-last `fused_bias_act_cl_ep_*`) using a zero-div/mod 3D grid `(gridX, C, B)` with uniform-register `bias[blockIdx.y]` and scalar `clamp_min[0]`/`clamp_max[0]` loads.
+- Verified with `TestConv2DNCHWAndClampEpilogueFusion` (15 cases covering depthwise smem/small, `1×1` vec8/vec4/scalar/`HW=1`, cuDNN, im2col, grouped, transposed, `NHWC`, `Constant` & `Parameter` clamp bounds, `F32`/`F64`/`F16`/`BF16`, IR fusion assertions, and CUDA Graph replay under `CGO_ENABLED=0` and `-race`) and end-to-end parity across all affected vision models.
+
+#### Step 6 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 5 `cuda` | **After Step 6** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `mobilenet_v2_1.0_224` | `f32` | 2,557.4 | 8,440.8 | **11,194.9** | **1.33×** | **4.38×** | 5,658.3 | 10,843.3 | **1.98×** | **1.03×** |
+| `mobilenet_v2_1.0_224` | `f16` | 2,801.6 | 9,184.0 | **13,055.4** | **1.42×** | **4.66×** | 4,593.9 | 13,919.0 | **2.84×** | 0.94× |
+| `mobilenet_v2_1.0_224` | `q4` / `bnb4` | 2,564 | 8,364–8,462 | **11,354–11,370** | **1.34–1.36×** | **4.43×** | 5,718–5,727 | 10,530–10,924 | **1.98–1.99×** | **1.04–1.08×** |
+| `mobilenetv3_small_100` | `f32` / `f16` | 6,262 / 6,857 | 14,702 / 15,138 | **16,547 / 17,636** | **1.13–1.16×** | **2.64× / 2.57×** | 6,745 / 6,440 | 15,248 / 15,478 | **2.45× / 2.74×** | **1.09× / 1.14×** |
+| `mobilenetv4_conv_small` | `f32` / `f16` | 6,056 / 6,809 | 14,108 / 15,776 | **15,587 / 17,877** | **1.10–1.13×** | **2.57× / 2.63×** | 8,705 / 8,278 | 15,405 / 16,543 | **1.79× / 2.16×** | **1.01× / 1.08×** |
+| `convnext-tiny-224` | `f32` / `f16` | 762 / 894 | 3,533 / 4,559 | **3,647 / 4,754** | 1.03–1.04× | **4.79× / 5.32×** | 3,079 / 4,742 | 4,690 / 7,395 | **1.18× / 1.00×** | 0.78× / 0.64× |
+| `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | 6,580.9 | **7,418.6** | **1.13×** | **6.78×** | 5,153.4 | 9,117.9 | **1.44×** | 0.81× |
+| `tasmania-mewc-hgnetv2-b4` | `f32` / `f16` | 955 / 1,126 | 2,980 / 3,936 | **3,285 / 4,568** | **1.10–1.16×** | **3.44× / 4.06×** | 2,108 / 2,568 | 4,113 / 6,244 | **1.56× / 1.78×** | 0.80× / 0.73× |
+
+
 
 
 

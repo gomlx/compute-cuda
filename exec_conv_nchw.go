@@ -22,7 +22,9 @@ import (
 //  4. Coalesced im2col_2d_nchw + zero-transpose strided-batched GEMM (asymmetric pad / Float64 / nocudnn).
 func (e *Executable) tryExecConv2DNCHWInContext(
 	p convGeneralParams,
-	input, kernel, bias, res, out *Buffer,
+	input, kernel *Buffer,
+	epBufs convEpilogueBufs,
+	out *Buffer,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) (bool, error) {
@@ -30,9 +32,6 @@ func (e *Executable) tryExecConv2DNCHWInContext(
 		return false, nil
 	}
 	if p.BatchGroupCount != 1 {
-		return false, nil
-	}
-	if bias != nil || res != nil || p.Activation != compute.ActivationNone {
 		return false, nil
 	}
 	dt := out.shape.DType
@@ -103,17 +102,30 @@ func (e *Executable) tryExecConv2DNCHWInContext(
 		outHW := oH * oW
 		if outHW == 1 {
 			// [B, cIn] @ [cOut, cIn]^T -> [B, cOut]
-			return true, e.execCuBLASGemmInContext(input, kernel, out, 1, B, cOut, cIn, false, true, accDT, stream)
+			if epBufs.res == nil && !epBufs.hasClamp() && (epBufs.bias != nil || p.Activation != compute.ActivationNone) {
+				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(input, kernel, out, epBufs.bias, B, cOut, cIn, false, true, accDT, p.Activation, stream); err != nil {
+					return true, err
+				} else if ok {
+					return true, nil
+				}
+			}
+			if err := e.execCuBLASGemmInContext(input, kernel, out, 1, B, cOut, cIn, false, true, accDT, stream); err != nil {
+				return true, err
+			}
+			return true, e.launchConvEpilogueInContext(p, out, epBufs, stream)
 		}
 		// Batched across B: out[b, cOut, outHW] = kernel[cOut, cIn] @ input[b, cIn, outHW] (strideA=0 broadcasts kernel).
-		return true, e.execCuBLASGemmStridedInContext(
+		if err := e.execCuBLASGemmStridedInContext(
 			kernel, input, out,
 			B, cOut, outHW, cIn,
 			false, false,
 			int32(cIn), 0,
 			int32(outHW), int64(cIn)*int64(outHW),
 			accDT, stream,
-		)
+		); err != nil {
+			return true, err
+		}
+		return true, e.launchConvEpilogueInContext(p, out, epBufs, stream)
 	}
 
 	// 2. Transposed 2D NCHW convolution (InputDilation > 1, Stride == 1, KDilation == 1, gc == 1):
@@ -182,13 +194,18 @@ func (e *Executable) tryExecConv2DNCHWInContext(
 			arena.PushValue(ka, spec)
 			err = e.backend.api.LaunchKernel(fn, ptx.Grid1D(total, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 			runtime.KeepAlive(ka)
-			return true, err
+			if err != nil {
+				return true, err
+			}
+			return true, e.launchConvEpilogueInContext(p, out, epBufs, stream)
 		}
 	}
 
 	// 3. Optional cuDNN TensorNCHW (zero filter transpose, zero im2col, supports grouped convs).
-	if handled, err := e.tryExecCuDNNConv2DNCHWInContext(p, input, kernel, out, stream); err != nil || handled {
+	if handled, err := e.tryExecCuDNNConv2DNCHWInContext(p, input, kernel, out, stream); err != nil {
 		return true, err
+	} else if handled {
+		return true, e.launchConvEpilogueInContext(p, out, epBufs, stream)
 	}
 
 	// 4. Coalesced im2col_2d_nchw + zero-transpose batched GEMM (handles asymmetric padding,
@@ -237,12 +254,15 @@ func (e *Executable) tryExecConv2DNCHWInContext(
 	}
 
 	// out[b, cOut, outHW] = kernel[cOut, K] @ colBuf[b, K, outHW] (zero kernel & output transpose).
-	return true, e.execCuBLASGemmStridedInContext(
+	if err := e.execCuBLASGemmStridedInContext(
 		kernel, colBuf, out,
 		B, cOut, outHW, K,
 		false, false,
 		int32(K), 0,
 		int32(outHW), int64(K)*int64(outHW),
 		accDT, stream,
-	)
+	); err != nil {
+		return true, err
+	}
+	return true, e.launchConvEpilogueInContext(p, out, epBufs, stream)
 }

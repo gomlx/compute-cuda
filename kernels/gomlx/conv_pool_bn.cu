@@ -4,6 +4,7 @@
 // CUDA kernels for GoMLX. Compiled to compute_75 PTX.
 
 #include "common.cuh"
+#include "conv_epilogue.cuh"
 #include <limits.h>
 
 #define MAX_SPATIAL_RANK 6
@@ -775,6 +776,34 @@ template <> struct DW2DTraits<4> { // Int32
     static __device__ __forceinline__ AccT fma_op(AccT a, AccT b, AccT c) { return a * b + c; }
 };
 
+template <int MODE> struct DW2DEpilogue {
+    using Tr = DW2DTraits<MODE>;
+    using T = typename Tr::T;
+    using AccT = typename Tr::AccT;
+    static __device__ __forceinline__ AccT apply(AccT v, AccT bval, const T* __restrict__ res, uint64_t pos, AccT cmin, AccT cmax, const ConvEpilogueSpec& ep) {
+        if (ep.flags & CONV_EP_BIAS) v += bval;
+        if (ep.flags & CONV_EP_RES) v += Tr::load(res[pos]);
+        return conv_ep_act_clamp_f32(v, cmin, cmax, ep);
+    }
+};
+template <> struct DW2DEpilogue<1> { // Float64
+    using Tr = DW2DTraits<1>;
+    using T = double;
+    using AccT = double;
+    static __device__ __forceinline__ AccT apply(AccT v, AccT bval, const T* __restrict__ res, uint64_t pos, AccT cmin, AccT cmax, const ConvEpilogueSpec& ep) {
+        if (ep.flags & CONV_EP_BIAS) v += bval;
+        if (ep.flags & CONV_EP_RES) v += res[pos];
+        return conv_ep_act_clamp_f64(v, cmin, cmax, ep);
+    }
+};
+template <> struct DW2DEpilogue<4> { // Int32 (no float epilogue)
+    using T = int32_t;
+    using AccT = int32_t;
+    static __device__ __forceinline__ AccT apply(AccT v, AccT, const T*, uint64_t, AccT, AccT, const ConvEpilogueSpec&) {
+        return v;
+    }
+};
+
 template <int MODE, uint32_t K>
 __device__ __forceinline__ void dw2d_nchw_smem_fixed_k(
     const typename DW2DTraits<MODE>::AccT* __restrict__ smem_in,
@@ -807,8 +836,13 @@ template <int MODE>
 __device__ __forceinline__ void conv2d_depthwise_nchw_smem_impl(
     const typename DW2DTraits<MODE>::T* __restrict__ in,
     const typename DW2DTraits<MODE>::T* __restrict__ kernel,
+    const typename DW2DTraits<MODE>::T* __restrict__ bias,
+    const typename DW2DTraits<MODE>::T* __restrict__ res,
+    const typename DW2DTraits<MODE>::T* __restrict__ clamp_min,
+    const typename DW2DTraits<MODE>::T* __restrict__ clamp_max,
     typename DW2DTraits<MODE>::T* __restrict__ out,
-    Conv2DDepthwiseSpec s
+    Conv2DDepthwiseSpec s,
+    ConvEpilogueSpec ep
 ) {
     using Tr = DW2DTraits<MODE>;
     using AccT = typename Tr::AccT;
@@ -896,12 +930,20 @@ __device__ __forceinline__ void conv2d_depthwise_nchw_smem_impl(
             }
         }
         uint64_t out_plane = static_cast<uint64_t>(bc) * out_plane_sz;
+        bool has_ep = (ep.flags != 0U) || (ep.act != 0U);
+        AccT bval = (ep.flags & CONV_EP_BIAS) ? Tr::load(bias[co]) : Tr::zero();
+        AccT cmin = (ep.flags & CONV_EP_CLAMP) ? Tr::load(clamp_min[0]) : Tr::zero();
+        AccT cmax = (ep.flags & CONV_EP_CLAMP) ? Tr::load(clamp_max[0]) : Tr::zero();
         if (ox < s.out_w) {
             if (oy0 < s.out_h) {
-                out[out_plane + static_cast<uint64_t>(oy0) * s.out_w + ox] = Tr::store(acc0);
+                uint64_t pos0 = out_plane + static_cast<uint64_t>(oy0) * s.out_w + ox;
+                if (has_ep) acc0 = DW2DEpilogue<MODE>::apply(acc0, bval, res, pos0, cmin, cmax, ep);
+                out[pos0] = Tr::store(acc0);
             }
             if (oy1 < s.out_h) {
-                out[out_plane + static_cast<uint64_t>(oy1) * s.out_w + ox] = Tr::store(acc1);
+                uint64_t pos1 = out_plane + static_cast<uint64_t>(oy1) * s.out_w + ox;
+                if (has_ep) acc1 = DW2DEpilogue<MODE>::apply(acc1, bval, res, pos1, cmin, cmax, ep);
+                out[pos1] = Tr::store(acc1);
             }
         }
         if (bc + gridDim.z < bc_total) {
@@ -914,10 +956,15 @@ __device__ __forceinline__ void conv2d_depthwise_nchw_smem_impl(
     extern "C" __global__ void conv2d_depthwise_nchw_smem_##SUFFIX(                                       \
         const DW2DTraits<MODE>::T* __restrict__ in,                                                       \
         const DW2DTraits<MODE>::T* __restrict__ kernel,                                                   \
+        const DW2DTraits<MODE>::T* __restrict__ bias,                                                     \
+        const DW2DTraits<MODE>::T* __restrict__ res,                                                      \
+        const DW2DTraits<MODE>::T* __restrict__ clamp_min,                                                \
+        const DW2DTraits<MODE>::T* __restrict__ clamp_max,                                                \
         DW2DTraits<MODE>::T* __restrict__ out,                                                            \
-        Conv2DDepthwiseSpec s                                                                             \
+        Conv2DDepthwiseSpec s,                                                                            \
+        ConvEpilogueSpec ep                                                                               \
     ) {                                                                                                   \
-        conv2d_depthwise_nchw_smem_impl<MODE>(in, kernel, out, s);                                        \
+        conv2d_depthwise_nchw_smem_impl<MODE>(in, kernel, bias, res, clamp_min, clamp_max, out, s, ep);   \
     }
 
 DEFINE_CONV2D_DW_NCHW_SMEM(f32,  0)
@@ -932,9 +979,14 @@ template <int MODE>
 __device__ __forceinline__ void conv2d_depthwise_nchw_impl(
     const typename DW2DTraits<MODE>::T* __restrict__ in,
     const typename DW2DTraits<MODE>::T* __restrict__ kernel,
+    const typename DW2DTraits<MODE>::T* __restrict__ bias,
+    const typename DW2DTraits<MODE>::T* __restrict__ res,
+    const typename DW2DTraits<MODE>::T* __restrict__ clamp_min,
+    const typename DW2DTraits<MODE>::T* __restrict__ clamp_max,
     typename DW2DTraits<MODE>::T* __restrict__ out,
     uint64_t total,
-    Conv2DDepthwiseSpec s
+    Conv2DDepthwiseSpec s,
+    ConvEpilogueSpec ep
 ) {
     using Tr = DW2DTraits<MODE>;
     using AccT = typename Tr::AccT;
@@ -981,6 +1033,12 @@ __device__ __forceinline__ void conv2d_depthwise_nchw_impl(
             }
         }
     }
+    if (ep.flags != 0U || ep.act != 0U) {
+        AccT bval = (ep.flags & CONV_EP_BIAS) ? Tr::load(bias[co]) : Tr::zero();
+        AccT cmin = (ep.flags & CONV_EP_CLAMP) ? Tr::load(clamp_min[0]) : Tr::zero();
+        AccT cmax = (ep.flags & CONV_EP_CLAMP) ? Tr::load(clamp_max[0]) : Tr::zero();
+        acc = DW2DEpilogue<MODE>::apply(acc, bval, res, idx64, cmin, cmax, ep);
+    }
     out[idx64] = Tr::store(acc);
 }
 
@@ -988,11 +1046,16 @@ __device__ __forceinline__ void conv2d_depthwise_nchw_impl(
     extern "C" __global__ void conv2d_depthwise_nchw_##SUFFIX(                                            \
         const DW2DTraits<MODE>::T* __restrict__ in,                                                       \
         const DW2DTraits<MODE>::T* __restrict__ kernel,                                                   \
+        const DW2DTraits<MODE>::T* __restrict__ bias,                                                     \
+        const DW2DTraits<MODE>::T* __restrict__ res,                                                      \
+        const DW2DTraits<MODE>::T* __restrict__ clamp_min,                                                \
+        const DW2DTraits<MODE>::T* __restrict__ clamp_max,                                                \
         DW2DTraits<MODE>::T* __restrict__ out,                                                            \
         uint64_t total,                                                                                   \
-        Conv2DDepthwiseSpec s                                                                             \
+        Conv2DDepthwiseSpec s,                                                                            \
+        ConvEpilogueSpec ep                                                                               \
     ) {                                                                                                   \
-        conv2d_depthwise_nchw_impl<MODE>(in, kernel, out, total, s);                                      \
+        conv2d_depthwise_nchw_impl<MODE>(in, kernel, bias, res, clamp_min, clamp_max, out, total, s, ep); \
     }
 
 DEFINE_CONV2D_DW_NCHW(f32,  0)

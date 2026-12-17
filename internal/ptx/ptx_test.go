@@ -237,6 +237,9 @@ func TestShapeMultiSpecSizes(t *testing.T) {
 	if sz := unsafe.Sizeof(ptx.StridedCopySpec{}); sz != 272 {
 		t.Fatalf("sizeof(StridedCopySpec) = %d, want 272", sz)
 	}
+	if sz := unsafe.Sizeof(ptx.ConvEpilogueSpec{}); sz != 16 {
+		t.Fatalf("sizeof(ConvEpilogueSpec) = %d, want 16", sz)
+	}
 }
 
 func TestMagicDivU32(t *testing.T) {
