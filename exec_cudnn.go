@@ -403,3 +403,118 @@ func (e *Executable) tryExecCuDNNConv2DBwdFilterInContext(
 	}
 	return true, e.launchStridedKernelInContext("strided_copy", dwTemp, out, uint64(out.shape.Size()), spec, stream)
 }
+
+// tryExecCuDNNConv2DNCHWInContext executes a 2D NCHW forward convolution with OIHW filter
+// via optional cuDNN TensorNCHW implicit-GEMM/Winograd Tensor Core kernels. Unlike NHWC,
+// NCHW + OIHW matches cuDNN's native layout with zero filter transpose and zero im2col.
+func (e *Executable) tryExecCuDNNConv2DNCHWInContext(
+	p convGeneralParams,
+	input, kernel, out *Buffer,
+	stream driver.Stream,
+) (bool, error) {
+	if !e.backend.cfg.useCuDNN {
+		return false, nil
+	}
+	dt := out.shape.DType
+	cudnnDT, computeDT, ok := dtypeToCuDNN(dt)
+	if !ok {
+		return false, nil
+	}
+	if dt == dtypes.BFloat16 && !e.backend.devCtx.Info().SupportsNativeBF16() {
+		return false, nil
+	}
+	var padH, padW int
+	if len(p.Paddings) >= 2 {
+		if p.Paddings[0][0] != p.Paddings[0][1] || p.Paddings[1][0] != p.Paddings[1][1] ||
+			p.Paddings[0][0] < 0 || p.Paddings[1][0] < 0 {
+			return false, nil
+		}
+		padH, padW = p.Paddings[0][0], p.Paddings[1][0]
+	}
+	for _, d := range p.InputDilations {
+		if d > 1 {
+			return false, nil
+		}
+	}
+	sH, sW := 1, 1
+	if len(p.Strides) >= 2 {
+		if p.Strides[0] > 0 {
+			sH = p.Strides[0]
+		}
+		if p.Strides[1] > 0 {
+			sW = p.Strides[1]
+		}
+	}
+	dH, dW := 1, 1
+	if len(p.KernelDilations) >= 2 {
+		if p.KernelDilations[0] > 0 {
+			dH = p.KernelDilations[0]
+		}
+		if p.KernelDilations[1] > 0 {
+			dW = p.KernelDilations[1]
+		}
+	}
+
+	B := input.shape.Dimensions[0]
+	cIn, iH, iW := input.shape.Dimensions[1], input.shape.Dimensions[2], input.shape.Dimensions[3]
+	cOut, oH, oW := out.shape.Dimensions[1], out.shape.Dimensions[2], out.shape.Dimensions[3]
+	kH, kW := kernel.shape.Dimensions[2], kernel.shape.Dimensions[3]
+	gc := p.ChannelGroupCount
+	if gc < 1 {
+		gc = 1
+	}
+
+	effKH := dH*(kH-1) + 1
+	effKW := dW*(kW-1) + 1
+	if (iH+2*padH-effKH)/sH+1 != oH || (iW+2*padW-effKW)/sW+1 != oW {
+		return false, nil
+	}
+
+	lane := e.backend.laneForStream(stream)
+	api, h, ws, wsSize := lane.initCuDNNOnStreamInContext(stream)
+	if api == nil {
+		return false, nil
+	}
+
+	key := cudnn.Conv2DPlanKey{
+		Kind:        cudnn.Conv2DFwd,
+		IsNCHW:      true,
+		DataType:    cudnnDT,
+		ComputeType: computeDT,
+		MathType:    e.cudnnMathType(dt),
+		Groups:      int32(gc),
+		B:           int32(B),
+		InH:         int32(iH),
+		InW:         int32(iW),
+		CIn:         int32(cIn),
+		OutH:        int32(oH),
+		OutW:        int32(oW),
+		COut:        int32(cOut),
+		KH:          int32(kH),
+		KW:          int32(kW),
+		PadH:        int32(padH),
+		PadW:        int32(padW),
+		StrideH:     int32(sH),
+		StrideW:     int32(sW),
+		DilH:        int32(dH),
+		DilW:        int32(dW),
+	}
+	plan := getOrCreateCuDNNPlan(lane, stream, api, h, key, wsSize)
+	if plan == nil {
+		return false, nil
+	}
+
+	xPtr, err := input.devicePtrLocked()
+	if err != nil {
+		return true, err
+	}
+	wPtr, err := kernel.devicePtrLocked()
+	if err != nil {
+		return true, err
+	}
+	yPtr, err := out.devicePtrLocked()
+	if err != nil {
+		return true, err
+	}
+	return true, api.ExecuteConv2DPlan(h, plan, xPtr, wPtr, 0, yPtr, ws, wsSize)
+}

@@ -163,6 +163,141 @@ DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_b8,       uint64_t, 0,                     
 DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_vec8_b2,  uint4,    make_uint4(0U, 0U, 0U, 0U),    3)
 DEFINE_IM2COL_2D_NHWC(im2col_2d_nhwc_vec4_f32, uint4,    make_uint4(0U, 0U, 0U, 0U),    2)
 
+// Fast 2D NCHW im2col: output layout [B, C_in * kH * kW, oH * oW] (matches OIHW kernel directly
+// with zero kernel/output transpose). Innermost axis is oW so both reads and writes are coalesced.
+#define DEFINE_IM2COL_2D_NCHW(NAME, T, ZERO_EXPR)                                                        \
+    extern "C" __global__ void NAME(                                                                     \
+        const T* __restrict__ in, T* __restrict__ col, uint64_t total, Im2Col2DNHWCSpec s) {             \
+        uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                   \
+        if (idx64 >= total) return;                                                                      \
+        uint32_t out_hw = s.out_h * s.out_w;                                                             \
+        uint32_t kw_kh = s.kh * s.kw;                                                                    \
+        uint32_t k_total = s.c_in * kw_kh;                                                               \
+        uint32_t ow, oh, kw, kh, c, b;                                                                   \
+        if (idx64 <= 0xFFFFFFFFULL) {                                                                    \
+            uint32_t idx = static_cast<uint32_t>(idx64);                                                 \
+            uint32_t bk = idx / out_hw;                                                                  \
+            uint32_t hw = idx - bk * out_hw;                                                             \
+            oh = hw / s.out_w;                                                                           \
+            ow = hw - oh * s.out_w;                                                                      \
+            b = bk / k_total;                                                                            \
+            uint32_t k = bk - b * k_total;                                                               \
+            c = k / kw_kh;                                                                               \
+            uint32_t ksp = k - c * kw_kh;                                                                \
+            kh = ksp / s.kw;                                                                             \
+            kw = ksp - kh * s.kw;                                                                        \
+        } else {                                                                                         \
+            uint64_t bk = idx64 / out_hw;                                                                \
+            uint32_t hw = static_cast<uint32_t>(idx64 - bk * out_hw);                                    \
+            oh = hw / s.out_w;                                                                           \
+            ow = hw - oh * s.out_w;                                                                      \
+            uint64_t b64 = bk / k_total;                                                                 \
+            b = static_cast<uint32_t>(b64);                                                              \
+            uint32_t k = static_cast<uint32_t>(bk - b64 * k_total);                                      \
+            c = k / kw_kh;                                                                               \
+            uint32_t ksp = k - c * kw_kh;                                                                \
+            kh = ksp / s.kw;                                                                             \
+            kw = ksp - kh * s.kw;                                                                        \
+        }                                                                                                \
+        int32_t pos_h = static_cast<int32_t>(oh * s.stride_h + kh * s.k_dil_h) - s.pad_h;                \
+        int32_t pos_w = static_cast<int32_t>(ow * s.stride_w + kw * s.k_dil_w) - s.pad_w;                \
+        int32_t dil_h = static_cast<int32_t>((s.in_h - 1U) * s.in_dil_h + 1U);                           \
+        int32_t dil_w = static_cast<int32_t>((s.in_w - 1U) * s.in_dil_w + 1U);                           \
+        bool valid = (pos_h >= 0 && pos_h < dil_h && pos_w >= 0 && pos_w < dil_w);                       \
+        if (valid && s.in_dil_h > 1U) {                                                                  \
+            if (static_cast<uint32_t>(pos_h) % s.in_dil_h != 0U) valid = false;                          \
+            else pos_h /= static_cast<int32_t>(s.in_dil_h);                                              \
+        }                                                                                                \
+        if (valid && s.in_dil_w > 1U) {                                                                  \
+            if (static_cast<uint32_t>(pos_w) % s.in_dil_w != 0U) valid = false;                          \
+            else pos_w /= static_cast<int32_t>(s.in_dil_w);                                              \
+        }                                                                                                \
+        if (valid) {                                                                                     \
+            uint64_t in_idx = ((static_cast<uint64_t>(b) * s.c_in + c) * s.in_h +                        \
+                               static_cast<uint64_t>(pos_h)) * s.in_w + static_cast<uint64_t>(pos_w);    \
+            col[idx64] = in[in_idx];                                                                     \
+        } else {                                                                                         \
+            col[idx64] = ZERO_EXPR;                                                                      \
+        }                                                                                                \
+    }
+
+DEFINE_IM2COL_2D_NCHW(im2col_2d_nchw_b2, uint16_t, 0)
+DEFINE_IM2COL_2D_NCHW(im2col_2d_nchw_b4, uint32_t, 0)
+DEFINE_IM2COL_2D_NCHW(im2col_2d_nchw_b8, uint64_t, 0)
+
+// Fast 2D NCHW transposed convolution col2im (InputDilation > 1, Stride == 1, KDilation == 1).
+// cols layout: [B, c_out, k_h, k_w, in_h, in_w]; out layout: [B, c_out, out_h, out_w].
+struct Col2Im2DNCHWSpec {
+    uint32_t batch;
+    uint32_t in_h;
+    uint32_t in_w;
+    uint32_t out_h;
+    uint32_t out_w;
+    uint32_t c_out;
+    uint32_t k_h;
+    uint32_t k_w;
+    uint32_t in_dil_h;
+    uint32_t in_dil_w;
+    int32_t  pad_h;
+    int32_t  pad_w;
+};
+
+#define DEFINE_COL2IM_2D_NCHW(SUFFIX, T, ACC_T, ZERO_EXPR, LOAD_EXPR, STORE_EXPR)                        \
+    extern "C" __global__ void col2im_2d_nchw_##SUFFIX(                                                  \
+        const T* __restrict__ cols, T* __restrict__ out, uint64_t total, Col2Im2DNCHWSpec s) {           \
+        uint64_t idx64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;                   \
+        if (idx64 >= total) return;                                                                      \
+        uint32_t ow, oh, bc;                                                                             \
+        if (idx64 <= 0xFFFFFFFFULL) {                                                                    \
+            uint32_t idx = static_cast<uint32_t>(idx64);                                                 \
+            uint32_t t0 = idx / s.out_w;                                                                 \
+            ow = idx - t0 * s.out_w;                                                                     \
+            bc = t0 / s.out_h;                                                                           \
+            oh = t0 - bc * s.out_h;                                                                      \
+        } else {                                                                                         \
+            uint64_t t0 = idx64 / s.out_w;                                                               \
+            ow = static_cast<uint32_t>(idx64 - t0 * s.out_w);                                            \
+            uint64_t bc64 = t0 / s.out_h;                                                                \
+            bc = static_cast<uint32_t>(bc64);                                                            \
+            oh = static_cast<uint32_t>(t0 - bc64 * s.out_h);                                             \
+        }                                                                                                \
+        int32_t dh = static_cast<int32_t>(s.in_dil_h);                                                   \
+        int32_t dw = static_cast<int32_t>(s.in_dil_w);                                                   \
+        int32_t diff_h = static_cast<int32_t>(oh) - s.pad_h;                                             \
+        int32_t rem_h = diff_h % dh;                                                                     \
+        if (rem_h < 0) rem_h += dh;                                                                      \
+        uint32_t kh0 = (rem_h == 0) ? 0U : static_cast<uint32_t>(dh - rem_h);                            \
+        int32_t ih0 = (diff_h + static_cast<int32_t>(kh0)) / dh;                                         \
+        int32_t diff_w = static_cast<int32_t>(ow) - s.pad_w;                                             \
+        int32_t rem_w = diff_w % dw;                                                                     \
+        if (rem_w < 0) rem_w += dw;                                                                      \
+        uint32_t kw0 = (rem_w == 0) ? 0U : static_cast<uint32_t>(dw - rem_w);                            \
+        int32_t iw0_init = (diff_w + static_cast<int32_t>(kw0)) / dw;                                    \
+        int32_t in_h_i = static_cast<int32_t>(s.in_h);                                                   \
+        int32_t in_w_i = static_cast<int32_t>(s.in_w);                                                   \
+        uint64_t in_hw = static_cast<uint64_t>(s.in_h) * s.in_w;                                         \
+        uint64_t bc_base = static_cast<uint64_t>(bc) * s.k_h * s.k_w * in_hw;                            \
+        ACC_T acc = ZERO_EXPR;                                                                           \
+        for (uint32_t kh = kh0; kh < s.k_h; kh += s.in_dil_h, ++ih0) {                                   \
+            if (ih0 < 0 || ih0 >= in_h_i) continue;                                                      \
+            uint64_t kh_base = bc_base + static_cast<uint64_t>(kh) * s.k_w * in_hw;                      \
+            uint64_t ih_off = static_cast<uint64_t>(ih0) * s.in_w;                                       \
+            int32_t iw0 = iw0_init;                                                                      \
+            for (uint32_t kw = kw0; kw < s.k_w; kw += s.in_dil_w, ++iw0) {                               \
+                if (iw0 >= 0 && iw0 < in_w_i) {                                                          \
+                    acc += LOAD_EXPR(cols[kh_base + static_cast<uint64_t>(kw) * in_hw +                  \
+                                          ih_off + static_cast<uint64_t>(iw0)]);                         \
+                }                                                                                        \
+            }                                                                                            \
+        }                                                                                                \
+        out[idx64] = STORE_EXPR(acc);                                                                    \
+    }
+
+DEFINE_COL2IM_2D_NCHW(f32,  float,    float,  0.0f, (float),     (float))
+DEFINE_COL2IM_2D_NCHW(f64,  double,   double, 0.0,  (double),    (double))
+DEFINE_COL2IM_2D_NCHW(f16,  uint16_t, float,  0.0f, f16_to_f32,  f32_to_f16)
+DEFINE_COL2IM_2D_NCHW(bf16, uint16_t, float,  0.0f, bf16_to_f32, f32_to_bf16)
+
 // ============================================================================
 // 1a. Fast 1D NLC Transposed Convolution Col2Im (InputDilation > 1, Stride == 1, KDilation == 1)
 //     cols layout: [B, in_s, k_size, c_out] (produced by GEMM input[B*in_s, c_in] @ W[c_in, k_size*c_out])

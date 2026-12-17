@@ -79,6 +79,22 @@ type Col2Im1DNLCSpec struct {
 	ActParam float64
 }
 
+// Col2Im2DNCHWSpec matches struct Col2Im2DNCHWSpec in kernels/gomlx/conv_pool_bn.cu (48 bytes, 4-byte aligned).
+type Col2Im2DNCHWSpec struct {
+	Batch  uint32
+	InH    uint32
+	InW    uint32
+	OutH   uint32
+	OutW   uint32
+	COut   uint32
+	KH     uint32
+	KW     uint32
+	InDilH uint32
+	InDilW uint32
+	PadH   int32
+	PadW   int32
+}
+
 // Conv1DImplicitGemmSpec matches struct Conv1DImplicitGemmSpec in kernels/gomlx/conv1d_tc.cu (56 bytes, 4-byte aligned).
 type Conv1DImplicitGemmSpec struct {
 	Batch    uint32

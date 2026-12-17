@@ -69,6 +69,9 @@ func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel, bias,
 		if handled, err := e.tryExecConv2DNHWCInContext(p, input, kernel, bias, res, out, deviceNum, stream); err != nil || handled {
 			return err
 		}
+		if handled, err := e.tryExecConv2DNCHWInContext(p, input, kernel, bias, res, out, deviceNum, stream); err != nil || handled {
+			return err
+		}
 		if err := e.execConvIm2ColGEMMInContext(p, input, kernel, out, deviceNum, stream); err != nil {
 			return err
 		}

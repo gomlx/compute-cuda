@@ -1374,6 +1374,42 @@ SafeTensors NHWC/transformer models (`microsoft/resnet-50` `5,293 img/s`, `googl
 | `tasmania-mewc-hgnetv2-b4` | `f32` | 954.5 | **1,423.4** | **1.49×** | 2,107.9 | 4,112.6 | 0.68× | 0.35× |
 | `tasmania-mewc-hgnetv2-b4` | `f16` | 1,125.9 | **1,642.7** | **1.46×** | 2,567.5 | 6,243.9 | 0.64× | 0.26× |
 
+### Step 2: Fast 2D `NCHW` Standard, `1×1` Pointwise, Grouped & Transposed `ConvGeneral` (`exec_conv_nchw.go`, `exec_cudnn.go`, `internal/cudnn/cudnn.go`)
+
+- **Zero-copy `1×1` pointwise `NCHW` GEMM (`tryExecConv2DNCHWInContext`):**
+  - `outHW == 1` (e.g. Squeeze-and-Excite `[B, C_in, 1, 1] → [B, C_out, 1, 1]`): single `cuBLAS` GEMM `[B, C_in] @ [C_out, C_in]^T`.
+  - General `1×1` (`outHW > 1`): single `cublasGemmStridedBatchedEx` (`strideA = 0` broadcasting `kernel[C_out, C_in]` across all `B` batches directly into `out[B, C_out, outHW]` — zero im2col, zero scratch, zero transpose).
+- **Optional cuDNN `TensorNCHW` (`internal/cudnn/cudnn.go`, `exec_cudnn.go`):**
+  - Extended `Conv2DPlanKey` with `IsNCHW` and `Groups` (binding `cudnnSetConvolutionGroupCount`). Unlike `NHWC`, `NCHW` + `OIHW` matches cuDNN's native layout with **zero filter transpose** and **zero im2col**, unlocking Winograd / implicit-GEMM Tensor Core kernels across all symmetric-padded `Float32`/`Float16`/`BFloat16` standard & grouped convolutions.
+- **Transposed 2D `NCHW` (`col2im_2d_nchw_{f32,f64,f16,bf16}`) & Coalesced `im2col_2d_nchw_b{2,4,8}` (`kernels/gomlx/conv_pool_bn.cu`, `internal/ptx/conv_specs.go`):**
+  - For `InputDilation > 1` (`ConvTranspose`, e.g. `PP-OCRv6` `2×2` upsamplers): runs `[C_out*kH*kW, C_in] @ input` (`inDilH*inDilW`× fewer FLOPs & smaller scratch) + zero-atomic coalesced `col2im_2d_nchw_*`.
+  - For asymmetric padding, `Float64`, and `cuda:nocudnn`: coalesced `im2col_2d_nchw_b{2,4,8}` producing `[B, C_in*kH*kW, oH*oW]` + zero-transpose strided-batched GEMM.
+- Verified with `TestConv2DNCHWFastPaths` (24 cases across both `notf32` and `notf32,nocudnn`, `CGO_ENABLED=0`, `-race`, CUDA Graph capture/replay) and end-to-end ArgMax/logit parity (`16/16` matches on `MobileNetV2:f32/f16`, `MobileNetV3-Small:f32`, `MobileNetV4-Small:f32`, `PP-OCRv6:f32`, `HGNetV2-B4:f32`). *(Note: `cuda:nocudnn` also jumped strongly — `MobileNetV2:f32` `8,308 img/s`, `HGNetV2-B4:f32` `2,238 img/s`, `HGNetV2-B4:f16` `2,717 img/s`.)*
+
+#### Step 2 Results (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 1 `cuda` | **After Step 2** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `resnet-50` | `f32` | 5,293.0 | 5,298.8 | **5,303.8** | 1.00× | 1.00× | 2,784.9 | 5,031.2 | **1.90×** | **1.05×** |
+| `vit-base-patch16-224` | `f32` | 2,065.5 | 2,071.6 | **2,076.6** | 1.00× | 1.01× | 1,881.7 | 1,903.3 | **1.10×** | **1.09×** |
+| `mobilenet_v2_1.0_224` | `f32` | 2,557.4 | 5,406.0 | **8,282.0** | 1.53× | **3.24×** | 5,658.3 | 10,843.3 | **1.46×** | 0.76× |
+| `mobilenet_v2_1.0_224` | `f16` | 2,801.6 | 5,750.7 | **8,930.2** | 1.55× | **3.19×** | 4,593.9 | 13,919.0 | **1.94×** | 0.64× |
+| `mobilenet_v2_1.0_224` | `q4` | 2,560.3 | 5,409.2 | **8,338.3** | 1.54× | **3.26×** | 5,718.4 | 10,529.9 | **1.46×** | 0.79× |
+| `mobilenet_v2_1.0_224` | `bnb4` | 2,568.0 | 5,410.0 | **8,328.8** | 1.54× | **3.24×** | 5,727.3 | 10,923.7 | **1.45×** | 0.76× |
+| `mobilenetv3_small_100.lamb_in1k` | `f32` | 6,262.4 | 11,188.4 | **14,275.7** | 1.28× | **2.28×** | 6,745.4 | 15,247.6 | **2.12×** | 0.94× |
+| `mobilenetv3_small_100.lamb_in1k` | `f16` | 6,856.6 | 11,367.1 | **14,818.3** | 1.30× | **2.16×** | 6,440.4 | 15,477.7 | **2.30×** | 0.96× |
+| `mobilenetv3_small_100.lamb_in1k` | `q4` | 6,244.4 | 11,201.2 | **14,281.3** | 1.27× | **2.29×** | 6,717.3 | 14,788.9 | **2.13×** | 0.97× |
+| `mobilenetv3_small_100.lamb_in1k` | `bnb4` | 6,271.8 | 11,160.2 | **14,126.9** | 1.27× | **2.25×** | 6,739.5 | 15,105.0 | **2.10×** | 0.94× |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `f32` | 6,056.2 | 9,736.5 | **13,802.0** | 1.42× | **2.28×** | 8,704.8 | 15,405.2 | **1.59×** | 0.90× |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `f16` | 6,809.3 | 10,631.5 | **15,345.0** | 1.44× | **2.25×** | 8,277.8 | 16,542.5 | **1.85×** | 0.93× |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `q4` | 6,069.6 | 9,754.2 | **13,826.9** | 1.42× | **2.28×** | 8,593.1 | 17,390.1 | **1.61×** | 0.80× |
+| `mobilenetv4_conv_small.e2400_r224_in1k` | `bnb4` | 6,051.8 | 9,761.8 | **13,764.4** | 1.41× | **2.27×** | 8,615.9 | 15,624.3 | **1.60×** | 0.88× |
+| `convnext-tiny-224` | `f32` | 761.9 | 3,550.6 | **3,541.0** | 1.00× | **4.65×** | 3,079.2 | 4,690.3 | **1.15×** | 0.75× |
+| `convnext-tiny-224` | `f16` | 894.0 | 4,419.3 | **4,567.2** | 1.03× | **5.11×** | 4,742.1 | 7,394.8 | 0.96× | 0.62× |
+| `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | 1,522.2 | **2,097.6** | 1.38× | **1.92×** | 5,153.4 | 9,117.9 | 0.41× | 0.23× |
+| `tasmania-mewc-hgnetv2-b4` | `f32` | 954.5 | 1,423.4 | **2,848.2** | 2.00× | **2.98×** | 2,107.9 | 4,112.6 | **1.35×** | 0.69× |
+| `tasmania-mewc-hgnetv2-b4` | `f16` | 1,125.9 | 1,642.7 | **3,723.7** | 2.27× | **3.31×** | 2,567.5 | 6,243.9 | **1.45×** | 0.60× |
+
 
 
 
