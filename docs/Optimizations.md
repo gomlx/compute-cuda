@@ -1530,6 +1530,24 @@ SafeTensors NHWC/transformer models (`microsoft/resnet-50` `5,293 img/s`, `googl
 | `convnext-tiny-224` | `q4` | 51.8 | 3,445.1 | **3,816.2** | **1.11×** | **73.67×** | 2,737.8 | 4,603.1 | **1.39×** | 0.83× |
 | `convnext-tiny-224` | `bnb4` | 83.1 | 3,422.4 | **3,629.9** | **1.06×** | **43.68×** | 2,796.9 | 4,569.1 | **1.30×** | 0.79× |
 
+### Step 10: `FusedElemVM` Float-Scalar Cluster Fusion & `Round` Round-to-Nearest-Even Fix (`internal/passes/{elem_vm_ops,fuse_elem_vm}.go`, `exec_elem_vm.go`, `kernels/gomlx/{unary.cu,elem_vm_core.cuh}`, `elem_vm_dtypes_test.go`)
+
+- Previously, `elemVMNodeOp` rejected all scalar nodes (`node.Shape.IsScalar()`) to protect host-cached scalar `Int`/`Bool` propagation (`hasHostScalarInt` / `hasHostScalarBool`) and `hostOnly` dynamic-shape arithmetic. On `DynamicQuantizeLinear`-heavy 8-bit models (`q8`/`int8`/`uint8`), every layer runs an 8–10 op float-scalar chain (`Min`, `Max`, `Sub`, `Div`, `Equal`, `Where`, `Neg`, `Div`, `Round`, `Clamp`) computing `(scale, zero_point)` from `ReduceMin`/`ReduceMax` — generating ~420+ tiny scalar kernel launches per batch (`mobilenetv4_conv_small:q8`).
+- Allowed float-domain scalar nodes (`isElemVMFloatDomain(domain)`, including internal float comparisons such as `Equal(scale, 0)` feeding `Where`) in `elemVMNodeOp`, while guarding `compileClusterToElemVM` so no scalar cluster can emit escaping `Bool` or `Int` outputs (leaving `hasHostScalarInt`/`hasHostScalarBool`/`hostOnly` untouched) and using a single 32-thread warp (`blockSize = 32`) in `exec_elem_vm.go` when `launchCount <= 32`.
+- While verifying `q8` numerical parity against `go` and `onnx:cuda`, caught and fixed a rounding-mode bug in `kernels/gomlx/unary.cu` (`UNARY_ROUND`) and `kernels/gomlx/elem_vm_core.cuh` (`VM_OP_ROUND`): both used `roundf`/`round` (ties away from zero) instead of `rintf`/`rint` (round to nearest even, as specified by `compute.StandardOps.Round` and ONNX `Round`). Switching to `rintf`/`rint` slashed `mobilenetv4_conv_small:q8` logit error vs `go` `185×` (`1.749 → 0.0094`, `16/16` ArgMax matches) and `mobilenet_v2:q8` error `148×` (`0.250 → 0.0017`, `16/16` ArgMax matches).
+- Verified with `TestElemVMFloatScalarClusterFusion` (4 subtests: `DynamicQuantizeLinearScalarChain`, `EscapingBoolScalarNotFused`, `IntScalarNotFused`, `RoundToNearestEven` across standalone + `ElemVM` `F32`/`F64`, passing under `CGO_ENABLED=0` and `-race`).
+
+#### Step 10 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 9 `cuda` | **After Step 10** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `mobilenetv3_small_100` | `q8` / `int8` / `uint8` | 506.8 | 4,770–4,780 | **5,107–5,118** | **1.07×** | **10.07–10.10×** | 2,495–2,529 | error | **2.02–2.05×** | — |
+| `mobilenetv4_conv_small` | `q8` / `int8` / `uint8` | 373.4 | 3,444–3,448 | **3,596–3,611** | **1.04–1.05×** | **9.63–9.68×** | 3,432–3,559 | error | **1.01–1.05×** | — |
+| `mobilenet_v2_1.0_224` | `q8` / `int8` / `uint8` | 121.5 | 2,278–2,280 | **2,356–2,357** | **1.03×** | **19.39–19.40×** | 2,033–2,166 | error | **1.09–1.16×** | — |
+| `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32–38 | 1,389–1,392 | **1,410–1,416** | **1.01–1.02×** | **37.2–44.1×** | 223–235 | error | **5.99–6.35×** | — |
+
+After Step 10, `"cuda"` beats `"onnx:cuda"` on **all 34 out of 34** benchmark cases (`1.01×` to `6.35×`).
+
 
 
 

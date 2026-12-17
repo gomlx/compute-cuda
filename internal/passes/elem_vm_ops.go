@@ -135,12 +135,25 @@ func elemVMDTypeMatchesDomain(dt dtypes.DType, domain uint8) bool {
 
 // elemVMNodeOp maps an eligible IR node to its ElemVM opcode and compute domain.
 // Returns ok=false if the node cannot be represented inside an ElemVM cluster.
-// Scalar nodes are excluded so host-cached scalar int/bool propagation (hasHostScalarInt /
-// hasHostScalarBool) and hostOnly dynamic-shape arithmetic remain intact.
+// Integer and pure-Bool scalar nodes are excluded so host-cached scalar int/bool propagation
+// (hasHostScalarInt / hasHostScalarBool) and hostOnly dynamic-shape arithmetic remain intact,
+// while float-domain scalar chains (e.g. DynamicQuantizeLinear scale/zero-point computation)
+// are allowed to fuse as long as no non-float scalar escapes the cluster.
 func elemVMNodeOp(node *Node) (op uint8, domain uint8, ok bool) {
-	if !node.Shape.Ok() || node.Shape.IsScalar() || node.Shape.IsZeroSize() {
+	if !node.Shape.Ok() || node.Shape.IsZeroSize() {
 		return 0, 0, false
 	}
+	op, domain, ok = elemVMNodeOpCore(node)
+	if !ok {
+		return 0, 0, false
+	}
+	if node.Shape.IsScalar() && !isElemVMFloatDomain(domain) {
+		return 0, 0, false
+	}
+	return op, domain, true
+}
+
+func elemVMNodeOpCore(node *Node) (op uint8, domain uint8, ok bool) {
 	dt := node.Shape.DType
 	d, dOK := elemVMDomainForDType(dt)
 	if !dOK {

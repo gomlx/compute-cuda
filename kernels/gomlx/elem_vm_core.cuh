@@ -317,7 +317,7 @@ __device__ __forceinline__ float elem_vm_exec_f32(
             }
             case VM_OP_FLOOR:       r[dst] = floorf(r[src0]); break;
             case VM_OP_CEIL:        r[dst] = ceilf(r[src0]); break;
-            case VM_OP_ROUND:       r[dst] = roundf(r[src0]); break;
+            case VM_OP_ROUND:       r[dst] = rintf(r[src0]); break;
             case VM_OP_ERF:         r[dst] = erff(r[src0]); break;
             case VM_OP_LOGICAL_NOT: r[dst] = (r[src0] == 0.0f) ? 1.0f : 0.0f; break;
             case VM_OP_TO_BOOL:     r[dst] = (r[src0] != 0.0f) ? 1.0f : 0.0f; break;
@@ -462,7 +462,7 @@ __device__ __forceinline__ double elem_vm_exec_f64(
             }
             case VM_OP_FLOOR:       r[dst] = floor(r[src0]); break;
             case VM_OP_CEIL:        r[dst] = ceil(r[src0]); break;
-            case VM_OP_ROUND:       r[dst] = round(r[src0]); break;
+            case VM_OP_ROUND:       r[dst] = rint(r[src0]); break;
             case VM_OP_ERF:         r[dst] = erf(r[src0]); break;
             case VM_OP_LOGICAL_NOT: r[dst] = (r[src0] == 0.0) ? 1.0 : 0.0; break;
             case VM_OP_TO_BOOL:     r[dst] = (r[src0] != 0.0) ? 1.0 : 0.0; break;
@@ -1033,7 +1033,7 @@ __device__ __forceinline__ ElemVMVec<float, 4> elem_vm_exec_f32_vec4_rf(
             case VM_OP_ROUND: {
                 ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
-                for (int k = 0; k < 4; ++k) o.v[k] = roundf(a.v[k]);
+                for (int k = 0; k < 4; ++k) o.v[k] = rintf(a.v[k]);
                 rf.set(dst, o);
                 break;
             }
@@ -1467,7 +1467,7 @@ __device__ __forceinline__ ElemVMVec<double, 2> elem_vm_exec_f64_vec2(
             case VM_OP_ROUND: {
                 ElemVMVec<double, 2> a = r[src0], o;
                 #pragma unroll
-                for (int k = 0; k < 2; ++k) o.v[k] = round(a.v[k]);
+                for (int k = 0; k < 2; ++k) o.v[k] = rint(a.v[k]);
                 r[dst] = o;
                 break;
             }

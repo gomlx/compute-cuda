@@ -67,8 +67,12 @@ func (e *Executable) execFusedElemVMInContext(
 	arena.PushValue(ka, ptrs)
 	ka.PushUint64(launchCount)
 
-	grid := ptx.Grid1D(launchCount, ptx.DefaultBlockSize)
-	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	blockSize := uint32(ptx.DefaultBlockSize)
+	if launchCount <= 32 {
+		blockSize = 32
+	}
+	grid := ptx.Grid1D(launchCount, blockSize)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, blockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err
 }

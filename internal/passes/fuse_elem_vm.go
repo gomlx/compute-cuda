@@ -111,6 +111,18 @@ func compileClusterToElemVM(
 	if len(outIDs) == 0 || len(outIDs) > ptx.ElemVMMaxOutputs {
 		return FusedElemVMSpec{}, false, false
 	}
+	if targetShape.IsScalar() {
+		// Float-scalar clusters (e.g. DynamicQuantizeLinear scale/zero-point math) must never
+		// emit escaping Bool or Int scalars so host-cached scalar bool/int propagation stays intact.
+		if !isElemVMFloatDomain(concreteDomain) {
+			return FusedElemVMSpec{}, false, false
+		}
+		for _, os := range outShapes {
+			if !os.DType.IsFloat() {
+				return FusedElemVMSpec{}, false, false
+			}
+		}
+	}
 
 	// 2. Resolve operands of every member node into internal refs, inline constants, or external inputs.
 	type operandRef struct {
