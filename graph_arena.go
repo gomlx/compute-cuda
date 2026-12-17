@@ -365,11 +365,15 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 				live += sb
 			}
 		} else if node.opType == compute.OpTypeFusedQuantizedDense && len(node.inputs) >= 2 {
-			// BF16/FP32 dequantized weight scratch [N, K] + Split-K partial buffer (up to 32 MiB) + x aux.
+			// BF16/FP32 dequantized weight scratch [N, K] + Split-K partial buffer (up to 32 MiB) + x aux/dequant.
 			wShape := node.inputs[1].shape
 			if wShape.Rank() == 2 && !wShape.IsDynamic() {
-				// Worst-case 4x expansion from Q4 to BF16/F32.
-				scratch = alignUp256(uintptr(wShape.ByteSize()) * 4)
+				// Worst-case 8x expansion from packed 4-bit (Uint8 half-width) to Float32.
+				scratch = alignUp256(uintptr(wShape.ByteSize()) * 8)
+			}
+			if qp, ok := node.data.(fusedQuantizedDenseParams); ok && qp.xHasQuant {
+				// Pre-quantized Int8/Uint8 X dequantized to Float32 (4x expansion).
+				scratch += alignUp256(nodeBytes[node.inputs[0].id] * 4)
 			}
 			splitKPeak := min(alignUp256(nodeBytes[step]*32), uintptr(32<<20))
 			if splitKPeak > scratch {

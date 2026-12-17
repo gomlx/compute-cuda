@@ -721,6 +721,69 @@ extern "C" __global__ void quant_dense_linear_prequant(
 }
 
 // ============================================================================
+// 4b. Dequantization Kernels for Large-M QuantLinear & QuantNF4 cuBLAS GEMM
+// ============================================================================
+
+// Element-wise dequantizer for QuantLinear / QuantNF4 weights into float32/f16/bf16,
+// preserving WeightLayout ([K, N] when weight_layout==0, [N, K] when weight_layout==1).
+extern "C" __global__ void quant_dequant_linear_nf4_to_float(
+    const uint8_t* w, const uint8_t* w_scale, const uint8_t* w_zp,
+    uint8_t* out, QuantDenseSpec spec, uint32_t out_dt
+) {
+    uint64_t total = spec.K * spec.N;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    uint64_t cols = spec.weight_layout ? spec.K : spec.N;
+
+    for (; idx < total; idx += stride) {
+        uint64_t d0 = idx / cols;
+        uint64_t d1 = idx % cols;
+        int32_t q = load_int_elem(w, idx, spec.w_dt);
+        uint64_t ws_idx = (d0 / spec.ws_row_blk) * spec.ws_num_col_blks + (d1 / spec.ws_col_blk);
+        float ws = load_any_f32(w_scale, ws_idx, spec.ws_dt);
+        float wv;
+        if (spec.scheme == QSCHEME_NF4) {
+            wv = kNF4LUT[q & 0x0F] * ws;
+        } else {
+            float wz = 0.0f;
+            if (spec.has_w_zp) {
+                uint64_t wz_idx = (d0 / spec.wz_row_blk) * spec.wz_num_col_blks + (d1 / spec.wz_col_blk);
+                wz = load_any_f32(w_zp, wz_idx, spec.wz_dt);
+            }
+            wv = (static_cast<float>(q) - wz) * ws;
+        }
+        store_float_elem(out, idx, out_dt, wv);
+    }
+}
+
+// Element-wise dequantizer for pre-quantized activations x[M, K] into float32/f16/bf16.
+extern "C" __global__ void quant_dequant_x_to_float(
+    const uint8_t* x, const uint8_t* x_scale, const uint8_t* x_zp,
+    uint8_t* out, QuantDenseSpec spec, uint32_t out_dt
+) {
+    uint64_t total = spec.M * spec.K;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+
+    for (; idx < total; idx += stride) {
+        uint64_t m = idx / spec.K;
+        uint64_t k = idx % spec.K;
+        int32_t xv = load_int_elem(x, idx, spec.x_dt);
+        int32_t xzp = 0;
+        if (spec.xz_kind != ACT_PARAM_NONE) {
+            uint64_t xz_idx = act_param_index(spec.xz_kind, spec.xz_col_blk, spec.xz_num_col_blks, m, k);
+            xzp = load_int_elem(x_zp, xz_idx, spec.xz_dt);
+        }
+        float xs = 1.0f;
+        if (spec.xs_kind != ACT_PARAM_NONE) {
+            uint64_t xs_idx = act_param_index(spec.xs_kind, spec.xs_col_blk, spec.xs_num_col_blks, m, k);
+            xs = load_any_f32(x_scale, xs_idx, spec.xs_dt);
+        }
+        store_float_elem(out, idx, out_dt, static_cast<float>(xv - xzp) * xs);
+    }
+}
+
+// ============================================================================
 // 5. FusedQuantizedDense — QuantGGML (Float X & Pre-Quantized Q8_0 / Q8_K X)
 //    + Fast Warp-Per-Block Dequantization for Prefill / Batch cuBLAS GEMM
 // ============================================================================

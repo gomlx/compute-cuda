@@ -1443,6 +1443,29 @@ SafeTensors NHWC/transformer models (`microsoft/resnet-50` `5,293 img/s`, `googl
 | `mobilenetv4_conv_small` | `q8` / `int8` / `uint8` | 373.4 | 377.7 | **3,394 / 3,410 / 3,397** | **9.0×** | **9.1×** | 3,535 / 3,559 / 3,432 | 0.96× / 0.96× / 0.99× |
 | `convnext-tiny-224` | `q8` / `int8` / `uint8` | 32.1 / 37.9 / 32.1 | 32.6 / 38.5 / 32.6 | **62.4 / 91.5 / 62.3** | **1.91–2.38×** | **1.94–2.41×** | 225.9 / 235.3 / 223.0 | 0.28× / 0.39× / 0.28× |
 
+### Step 5: Large-`M` Dequant + `cuBLASLt` Tensor Core GEMM for `QuantLinear` & `QuantNF4` (`kernels/gomlx/quant.cu`, `exec_quant_dequant_gemm.go`, `exec_quant.go`, `graph_arena.go`)
+
+- Previously, `FusedQuantizedDense` with `QuantLinear` (when `QuantizedMatmul=false`, e.g., ONNX `MatMulNBits` `q4`/`q4f16`, or pre-quantized 8-bit `X` `q8`/`int8`/`uint8`) and `QuantNF4` (`bnb4`) fell through to warp-per-output scalar kernels (`quant_dense_linear_nf4_float` / `quant_dense_linear_prequant`) that re-read and dequantized `W` `M` separate times (`M` up to `50,176` in `ConvNeXt-Tiny`), taking `92–94%` of total runtime (`~54–91 img/s`).
+- Added two general coalesced dequantization kernels in `kernels/gomlx/quant.cu`:
+  - `quant_dequant_linear_nf4_to_float`: dequantizes `QuantLinear` (`Int8`/`Uint8`/`Int4`/`Uint4`/`Int2`/`Uint2`, packed or unpacked, with arbitrary block scale/zero-point) and `QuantNF4` weights into `Float32`/`Float16`/`BFloat16`, preserving `WeightLayout` (`[K, N]` or `[N, K]`) with zero transpose.
+  - `quant_dequant_x_to_float`: dequantizes pre-quantized `Int8`/`Uint8` activations `x[M, K]` (per-tensor, per-row, per-col-block, or per-row-col-block scales & zero-points) into `Float32`/`Float16`/`BFloat16`.
+- Added `execLinearNF4DequantGemmInContext` (`exec_quant_dequant_gemm.go`) for `M >= 8` (float output, non-`Int32` bias, non-`SwiGLU`), dispatching to `cuBLASLt` Tensor Core GEMM with fused bias/ReLU/GELU epilogue (falling back to `cuBLAS` GEMM + `fused_bias_act`), and updated `graph_arena.go` scratch estimates for CUDA Graph capture.
+- Verified with `TestLinearNF4LargeMDequantGemm` & `TestPreQuantizedXLargeMDequantGemm` (covering `Uint4`/`Int4` packed, `Int8`/`Uint8`, `NF4`, `F32`/`F16`/`BF16`, both weight layouts, pre-quantized `X`, activations, and CUDA Graph capture/replay under `CGO_ENABLED=0` and `-race`) and `16/16` ArgMax parity on `ConvNeXt-Tiny` (`q4`/`bnb4` vs `xla:cuda` max diff `0.002–0.003`, `q4f16` vs `go` max diff `0.057`, `q8`/`int8`/`uint8` vs `onnx:cuda` `16/16`).
+
+#### Step 5 Highlights (`img/s`, `-limit=512 -batch=16 -preload`, RTX 5090)
+
+| Model | DType | Baseline `cuda` | Step 4 `cuda` | **After Step 5** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `convnext-tiny-224` | `q4f16` | 51.5 | 54.1 | **3,800.0** | **70.24×** | **73.79×** | 4,323.9 | 7,158.6 | 0.88× | 0.53× |
+| `convnext-tiny-224` | `q4` | 51.8 | 54.7 | **3,098.3** | **56.64×** | **59.81×** | 2,737.8 | 4,603.1 | **1.13×** | 0.67× |
+| `convnext-tiny-224` | `bnb4` | 83.1 | 90.4 | **3,078.6** | **34.06×** | **37.05×** | 2,796.9 | 4,569.1 | **1.10×** | 0.67× |
+| `convnext-tiny-224` | `q8` | 32.1 | 62.4 | **1,341.3** | **21.50×** | **41.79×** | 225.9 | error | **5.94×** | — |
+| `convnext-tiny-224` | `int8` | 37.9 | 91.5 | **1,345.9** | **14.71×** | **35.51×** | 235.3 | error | **5.72×** | — |
+| `convnext-tiny-224` | `uint8` | 32.1 | 62.3 | **1,340.0** | **21.51×** | **41.74×** | 223.0 | error | **6.01×** | — |
+| `mobilenetv3_small_100` | `q8` / `int8` / `uint8` | 506.8 | 4,678–4,718 | **4,777–4,782** | 1.01–1.02× | **9.43×** | 2,495–2,529 | error | **1.89–1.91×** | — |
+| `mobilenetv4_conv_small` | `q8` / `int8` / `uint8` | 373.4 | 3,394–3,410 | **3,428–3,449** | 1.01× | **9.21×** | 3,432–3,559 | error | 0.97–1.00× | — |
+
+
 
 
 

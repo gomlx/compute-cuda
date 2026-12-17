@@ -444,6 +444,12 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 
 	// Path 2: QuantLinear Pre-Quantized X
 	if p.xHasQuant {
+		outDTVal := out.shape.DType
+		isFloatOut := outDTVal == dtypes.Float32 || outDTVal == dtypes.Float16 || outDTVal == dtypes.BFloat16
+		if !p.outHasQuant && spec.BiasIsI32 == 0 && M >= 8 && isFloatOut &&
+			p.activation.Type != compute.ActivationSwiGLU {
+			return e.execLinearNF4DequantGemmInContext(p, xBuf, inBufs, out, spec, xPtr, wPtr, wScalePtr, wZPPtr, xScalePtr, xZPPtr, M, K, N, deviceNum, stream)
+		}
 		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, "quant_dense_linear_prequant")
 		if err != nil {
 			return err
@@ -513,6 +519,19 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 		kBlkAligned := (wsKBlk >= K || wsKBlk%32 == 0) && (spec.HasWZP == 0 || wzKBlk >= K || wzKBlk%32 == 0)
 		if isFloatX && isFloatOut && isLinearIntW && isFloatWS && isFloatBias && isValidWZP && kBlkAligned {
 			return e.execLinearMMQInContext(xBuf, wPtr, wScalePtr, wZPPtr, biasPtr, outPtr, spec, xQ8Cached, keepXAux, xQ8Produced, M, K, N, deviceNum, stream)
+		}
+	}
+
+	// Large-M dequant + cuBLASLt Tensor Core GEMM fast path for QuantLinear (when MMQ does not apply,
+	// e.g. QuantizedMatmul=false or non-multiple-of-32 K) and QuantNF4 (bnb4).
+	{
+		xDTVal := xBuf.shape.DType
+		outDTVal := out.shape.DType
+		isFloatX := xDTVal == dtypes.Float32 || xDTVal == dtypes.Float16 || xDTVal == dtypes.BFloat16
+		isFloatOut := outDTVal == dtypes.Float32 || outDTVal == dtypes.Float16 || outDTVal == dtypes.BFloat16
+		if !p.outHasQuant && spec.BiasIsI32 == 0 && M >= 8 && isFloatX && isFloatOut &&
+			p.activation.Type != compute.ActivationSwiGLU {
+			return e.execLinearNF4DequantGemmInContext(p, xBuf, inBufs, out, spec, xPtr, wPtr, wScalePtr, wZPPtr, xScalePtr, xZPPtr, M, K, N, deviceNum, stream)
 		}
 	}
 
