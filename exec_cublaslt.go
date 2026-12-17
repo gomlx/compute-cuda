@@ -13,23 +13,46 @@ import (
 
 const maxCachedLtPlans = 512
 
-func cublasLtEpilogue(hasBias bool, act compute.ActivationType) (cublas.LtEpilogue, bool) {
+func cublasLtEpilogue(hasBias, hasResidual bool, act compute.ActivationType, outDT dtypes.DType) (cublas.LtEpilogue, bool) {
 	switch act {
 	case compute.ActivationNone:
 		if hasBias {
 			return cublas.LtEpilogueBias, true
 		}
+		if hasResidual {
+			return cublas.LtEpilogueDefault, true
+		}
 		return cublas.LtEpilogueDefault, false
 	case compute.ActivationRelu:
+		// cuBLASLt ReluBias with non-zero beta (C != D) picks slower TF32 kernels on ResNet-50 1x1 convs
+		// than cublasGemmEx + fused_bias_act_res_vec4; restrict cuBLASLt residual fusion to ActivationNone.
+		if hasResidual {
+			return cublas.LtEpilogueDefault, false
+		}
 		if hasBias {
 			return cublas.LtEpilogueReluBias, true
 		}
 		return cublas.LtEpilogueRelu, true
 	case compute.ActivationGeluApproximate:
+		if hasResidual {
+			return cublas.LtEpilogueDefault, false
+		}
 		if hasBias {
 			return cublas.LtEpilogueGeluBias, true
 		}
 		return cublas.LtEpilogueGelu, true
+	case compute.ActivationGelu:
+		// In Float16 and BFloat16, cuBLASLt's tanh-approximated GELU epilogue differs from
+		// exact erf-based GELU by at most 0.000288 (< 0.6 ULP of FP16 near |x|~0.68 and
+		// < 0.08 ULP of BF16), so fusing it into the GEMM epilogue preserves sub-ULP accuracy
+		// while eliminating a full VRAM round-trip. Keep exact erf for Float32/Float64.
+		if !hasResidual && (outDT == dtypes.Float16 || outDT == dtypes.BFloat16) {
+			if hasBias {
+				return cublas.LtEpilogueGeluBias, true
+			}
+			return cublas.LtEpilogueGelu, true
+		}
+		return cublas.LtEpilogueDefault, false
 	default:
 		return cublas.LtEpilogueDefault, false
 	}
@@ -37,13 +60,14 @@ func cublasLtEpilogue(hasBias bool, act compute.ActivationType) (cublas.LtEpilog
 
 // tryExecCuBLASLtGemmEpilogueInContext attempts to execute row-major
 //
-//	out[M, N] = act(op(lhs)[M, K] @ op(rhs)[K, N] + bias[N])
+//	out[M, N] = act(op(lhs)[M, K] @ op(rhs)[K, N] + res[M, N] + bias[N])
 //
-// in a single fused cuBLASLt Tensor Core call. Returns (true, nil) if executed via cuBLASLt,
+// in a single fused cuBLASLt Tensor Core call (with optional bias and optional equal-shaped
+// residual res added before act via beta=1.0). Returns (true, nil) if executed via cuBLASLt,
 // (false, nil) if unsupported (caller should fall back to cublasGemmEx + fused_bias_act),
 // or (false, err) on runtime error.
 func (e *Executable) tryExecCuBLASLtGemmEpilogueInContext(
-	lhs, rhs, out, bias *Buffer,
+	lhs, rhs, out, bias, res *Buffer,
 	M, N, K int,
 	lhsTrans, rhsTrans bool,
 	accDT dtypes.DType,
@@ -53,13 +77,16 @@ func (e *Executable) tryExecCuBLASLtGemmEpilogueInContext(
 	if M <= 0 || N <= 0 || K <= 0 {
 		return false, nil
 	}
-	epilogue, ok := cublasLtEpilogue(bias != nil, act)
+	inDT := lhs.shape.DType
+	outDT := out.shape.DType
+	epilogue, ok := cublasLtEpilogue(bias != nil, res != nil, act, outDT)
 	if !ok {
 		return false, nil
 	}
-	inDT := lhs.shape.DType
-	outDT := out.shape.DType
 	if rhs.shape.DType != inDT {
+		return false, nil
+	}
+	if res != nil && (res.shape.DType != outDT || res.shape.Size() != out.shape.Size()) {
 		return false, nil
 	}
 	if inDT == dtypes.BFloat16 && !e.backend.devCtx.Info().SupportsNativeBF16() {
@@ -116,7 +143,14 @@ func (e *Executable) tryExecCuBLASLtGemmEpilogueInContext(
 			return false, err
 		}
 	}
-	if uint64(lhsPtr)%16 != 0 || uint64(rhsPtr)%16 != 0 || uint64(outPtr)%16 != 0 || uint64(biasPtr)%16 != 0 {
+	var resPtr driver.DevicePtr
+	if res != nil {
+		resPtr, err = res.devicePtrLocked()
+		if err != nil {
+			return false, err
+		}
+	}
+	if uint64(lhsPtr)%16 != 0 || uint64(rhsPtr)%16 != 0 || uint64(outPtr)%16 != 0 || uint64(biasPtr)%16 != 0 || uint64(resPtr)%16 != 0 {
 		return false, nil
 	}
 
@@ -175,10 +209,15 @@ func (e *Executable) tryExecCuBLASLtGemmEpilogueInContext(
 
 	alpha := float32(1.0)
 	beta := float32(0.0)
+	cPtr := outPtr
+	if res != nil {
+		beta = float32(1.0)
+		cPtr = resPtr
+	}
 	if err := ltAPI.ExecutePlan(
 		ltHandle, plan,
 		unsafe.Pointer(&alpha), unsafe.Pointer(&beta),
-		rhsPtr, lhsPtr, outPtr, biasPtr,
+		rhsPtr, lhsPtr, cPtr, outPtr, biasPtr,
 		ws, wsSize,
 		stream,
 	); err != nil {

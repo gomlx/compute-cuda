@@ -102,11 +102,15 @@ type QuantizedDenseGGMLInfo interface {
 }
 
 // QuantizedDenseBiasActMutator is implemented by cudabackend's fusedQuantizedDenseParams
-// so FuseDenseBiasAct can fuse trailing bias Add and FusedActivation ops directly into
-// FusedQuantizedDense without importing root-package types.
+// so FuseDenseBiasAct can fuse trailing bias Add, channel-scale Mul, residual Add, and
+// FusedActivation ops directly into FusedQuantizedDense without importing root-package types.
 type QuantizedDenseBiasActMutator interface {
 	CanFuseQuantizedDenseBias() bool
 	WithFusedQuantizedDenseBias(biasIdx int) any
+	CanFuseQuantizedDenseColScale() bool
+	WithFusedQuantizedDenseColScale(colScaleIdx int) any
+	CanFuseQuantizedDenseResidual() bool
+	WithFusedQuantizedDenseResidual(residualIdx int) any
 	CanFuseQuantizedDenseActivation() bool
 	WithFusedQuantizedDenseActivation(cfg compute.ActivationConfig) any
 }
@@ -165,10 +169,13 @@ type FusedActivationVJPParams struct {
 	HasX bool
 }
 
-// FusedDenseParams holds immutable parameters for OpTypeFusedDense.
+// FusedDenseParams holds immutable parameters (and pass-fused epilogue flags) for OpTypeFusedDense.
+// Input order is [x, w, (bias if HasBias), (colScale if HasColScale), (residual if HasResidual)].
 type FusedDenseParams struct {
-	Options compute.DenseConfig
-	HasBias bool
+	Options     compute.DenseConfig
+	HasBias     bool
+	HasColScale bool
+	HasResidual bool
 }
 
 // FusedLayerNormParams holds immutable parameters (and pass-fused residual/norm modes) for OpTypeFusedLayerNorm.

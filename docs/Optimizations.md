@@ -1656,6 +1656,40 @@ After Step 14, `"cuda"` beats `"onnx:cuda"` on all **34/34** cases by **`1.10×`
 
 After Step 15, `"cuda"` beats `"onnx:cuda"` on all **34/34** cases (`1.10×–9.13×`) and beats or matches `"xla:cuda"` on **17/22** non-error cases (now including `HGNetV2-B4` `f32`/`f16`, `MobileNetV2:f16`, and `MobileNetV4-Small:q4`). Note: on `MobileNetV3-Small` (a tiny `0.9 ms` model dominated by 9 small SE blocks), the single `[16, 3, 224, 224]` input transpose adds ~`45 µs`, settling at `16,121–17,289 img/s` (still **1.06–1.12×** faster than `xla:cuda` and **2.39–2.68×** faster than `onnx:cuda`).
 
+#### Step 16: `cuBLASLt` `Float16`/`BFloat16` `GELU` Epilogue, `beta=1.0` Residual & LayerScale Folding, and Vectorized 4-Bit/8-Bit Weight Dequantization
+
+Steady-state profiling of the remaining trailing `ConvNeXt-Tiny` variants (`f16`, `q4f16`, `q4`, `bnb4`) after Step 15 showed three remaining bottlenecks across all 18 blocks:
+1. All 18 `pwconv1` (`FusedDense`/`FusedQuantizedDense`) layers used exact `ActivationGelu` (`erf`), forcing `cuBLASLt(Bias)` + a separate `fused_act_vec_f16` kernel pass (`~549 MB` of extra VRAM traffic = `~350 µs/batch`). For `Float16` and `BFloat16`, `cuBLASLt`'s tanh-approximated `GELU` epilogue differs from exact `erf` `GELU` by at most `0.000288` (`< 0.6` ULP of `FP16`, `< 0.08` ULP of `BF16`).
+2. All 18 `pwconv2` layers executed `FusedDense/FusedQuantizedDense(bias) -> Mul(layer_scale[C]) -> Add(residual)`, costing 15 `Add` (`FusedElemVM`) + 3 `Mul` launches (`~220–240 µs/batch`).
+3. `quant_dequant_linear_nf4_to_float` dequantized 1 element per thread with 64-bit integer divisions and byte loads (`~180–230 µs` across 36 quantized layers).
+
+What was implemented:
+1. **`cuBLASLt` `Float16`/`BFloat16` `GELU` Epilogue & `beta=1.0` Residual Support (`internal/cublas/lt.go`, `exec_cublaslt.go`, `exec_conv.go`, `exec_conv_nchw.go`):**
+   - Extended `LtAPI.ExecutePlan` and `tryExecCuBLASLtGemmEpilogueInContext` with an optional residual buffer `C` (`beta = 1.0`, out-of-place `C != D` and in-place `C == D`) for `ActivationNone`, fusing trailing residuals into `FusedDense`, `FusedQuantizedDense`, and `1×1`/im2col `ConvGeneral` (`MobileNetV2`/`V3`/`V4` inverted-residual projections).
+   - Mapped `ActivationGelu` to `LtEpilogueGelu`/`LtEpilogueGeluBias` for `Float16`/`BFloat16` outputs (preserving exact `erf` for `Float32`/`Float64`).
+   - *Evaluated and discarded*: enabling `cuBLASLt` `LtEpilogueReluBias` with `beta=1.0` on `ResNet-50:f32`'s TF32 `1×1 Conv + Bias + Residual + ReLU` blocks regressed `resnet-50:f32` by `-6%` (`5,584 → 5,250 img/s`) because cuBLASLt's heuristic chose slower TF32 kernels for `ReluBias` with non-zero `beta`. Restricting `cuBLASLt` residual fusion to `ActivationNone` immediately restored `resnet-50:f32` to `5,586 img/s` (`1.11×` vs `xla:cuda`).
+2. **Channel-Scale `Mul` & Residual `Add` Fusion in `FuseDenseBiasAct` + Compile-Time Weight/Bias Pre-Folding (`internal/passes/{passes,fuse_dense_bias_act}.go`, `exec_dense_epilogue.go`, `builder.go`, `executable.go`, `exec_fused.go`, `ops_quant.go`, `graph_arena.go`, `kernels/gomlx/fused.cu`):**
+   - Extended `FuseDenseBiasAct` (priority 82) to fuse trailing channel-scale `Mul(dense, scale[C])` and equal-shaped residual `Add(dense, residual)` into `FusedDense` and `FusedQuantizedDense` (eliminating all 15 `Add` and 3 `Mul` ops on `ConvNeXt-Tiny`).
+   - Added `preFoldScaledDenseLocked` in `exec_dense_epilogue.go` to pre-multiply compile-time constant `W' = W * colScale` and `bias' = bias * colScale` once at `Compile()` time (with FP16 host-side magnitude verification `|v| <= 16.0` + residual guard to prevent FP16 overflow/subnormal underflow), plus runtime weight-scaling (`K*4 < M`) and 128-bit `fused_scale_res[_vec4_f32|_vec8_{f16,bf16}]` fallbacks for parameter weights.
+3. **Vectorized 8-Elements/Thread 4-Bit & 8-Bit Weight Dequantization with In-Kernel `colScale` Folding (`kernels/gomlx/quant.cu`, `exec_quant_dequant_gemm.go`, `exec_quant.go`):**
+   - Added `quant_dequant_4bit_vec_to_float` (32-bit packed nibble loads, 32-bit integer arithmetic, 1 scale/zp/colScale load per 8 elements, 128-bit `float4`/`uint4` stores for `QuantLinear` `Uint4`/`Int4` and `QuantNF4`) and `quant_dequant_8bit_vec_to_float` (`uint2` loads for `Int8`/`Uint8`), plus optional `col_scale` support in scalar `quant_dequant_linear_nf4_to_float`.
+   - Verified with `TestCuBLASLtResidualBetaOne`, `TestFuseDenseColScaleAndResidual`, and `TestFuseQuantizedDenseColScaleAndResidual` (27 subtests across `F32`/`F64`/`F16`/`BF16`, constant & parameter weights, `QuantLinear` 4-bit/8-bit, `QuantNF4`, `M=1` & `M=32`, CUDA Graph capture/replay) under both `CGO_ENABLED=0` and `-race`, plus 9-model end-to-end numerical parity.
+
+| Model | DType | Baseline `cuda` | Step 15 `cuda` | **After Step 16** | Step | Cumul. | `onnx:cuda` | `xla:cuda` | vs `onnx:cuda` | vs `xla:cuda` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `convnext-tiny-224` | `q4f16` | 51.5 | 6,152.4 | **7,061.7** | **1.15×** | **137.12×** | 4,323.9 | 7,158.6 | **1.63×** | 0.99× |
+| `convnext-tiny-224` | `f16` | 894.0 | 6,686.2 | **7,545.0** | **1.13×** | **8.44×** | 4,742.1 | 7,394.8 | **1.59×** | **1.02×** |
+| `convnext-tiny-224` | `q4` | 51.8 | 4,441.7 | **4,793.9** | **1.08×** | **92.55×** | 2,737.8 | 4,603.1 | **1.75×** | **1.04×** |
+| `convnext-tiny-224` | `bnb4` | 83.1 | 4,215.4 | **4,487.2** | **1.06×** | **54.00×** | 2,796.9 | 4,569.1 | **1.60×** | 0.98× |
+| `convnext-tiny-224` | `f32` | 761.9 | 4,677.7 | **4,784.3** | **1.02×** | **6.28×** | 3,079.2 | 4,690.3 | **1.55×** | **1.02×** |
+| `mobilenet_v2_1.0_224` | `f16` | 2,801.6 | 13,974.6 | **14,232.4** | **1.02×** | **5.08×** | 4,593.9 | 13,919.0 | **3.10×** | **1.02×** |
+| `mobilenet_v2_1.0_224` | `f32` / `q4` / `bnb4` | 2,560 | 11,936–11,940 | **12,095–12,133** | **1.01–1.02×** | **4.71–4.74×** | 5,658–5,727 | 10,530–10,924 | **2.11–2.14×** | **1.11–1.15×** |
+| `mobilenetv4_conv_small` | `f16` | 6,809.3 | 19,633.9 | **19,898.7** | **1.01×** | **2.92×** | 8,277.8 | 16,542.5 | **2.40×** | **1.20×** |
+| `PP-OCRv6_small_det_onnx` | `f32` | 1,093.7 | 8,734.1 | **8,816.0** | **1.01×** | **8.06×** | 5,153.4 | 9,117.9 | **1.71×** | 0.97× |
+
+After Step 16, `"cuda"` beats `"onnx:cuda"` on all **34/34** cases (`1.11×–9.20×`) and beats `"xla:cuda"` on **19/22** non-error cases (`1.02×–1.20×`, including `ConvNeXt-Tiny:f32/f16/q4`), with the remaining 3 cases within `1–3%` (`ConvNeXt-Tiny:q4f16` `0.99×`, `ConvNeXt-Tiny:bnb4` `0.98×`, `PP-OCRv6:f32` `0.97×`).
+
+
 
 
 

@@ -113,8 +113,8 @@ func (e *Executable) tryExecConv2DNCHWInContext(
 		}
 		if outHW == 1 {
 			// [B, cIn] @ [cOut, cIn]^T -> [B, cOut]
-			if epBufs.res == nil && !epBufs.hasClamp() && (epBufs.bias != nil || p.Activation != compute.ActivationNone) {
-				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(input, kernel, out, epBufs.bias, B, cOut, cIn, false, true, accDT, p.Activation, stream); err != nil {
+			if !epBufs.hasClamp() && (epBufs.bias != nil || epBufs.res != nil || p.Activation != compute.ActivationNone) {
+				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(input, kernel, out, epBufs.bias, epBufs.res, B, cOut, cIn, false, true, accDT, p.Activation, stream); err != nil {
 					return true, err
 				} else if ok {
 					return true, nil

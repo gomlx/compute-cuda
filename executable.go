@@ -55,6 +55,16 @@ func (e *Executable) Finalize() {
 				delete(cf.mergedWeights, id)
 			}
 			cf.mergedWeights = nil
+			for id, sb := range cf.scaledDenseWeights {
+				_ = sb.Finalize()
+				delete(cf.scaledDenseWeights, id)
+			}
+			cf.scaledDenseWeights = nil
+			for id, sb := range cf.scaledDenseBias {
+				_ = sb.Finalize()
+				delete(cf.scaledDenseBias, id)
+			}
+			cf.scaledDenseBias = nil
 		}
 		e.allCompiled = nil
 		e.compiledMap = nil
@@ -85,6 +95,16 @@ func (e *Executable) finalizeFromBackend() {
 				delete(cf.mergedWeights, id)
 			}
 			cf.mergedWeights = nil
+			for id, sb := range cf.scaledDenseWeights {
+				_ = sb.Finalize()
+				delete(cf.scaledDenseWeights, id)
+			}
+			cf.scaledDenseWeights = nil
+			for id, sb := range cf.scaledDenseBias {
+				_ = sb.Finalize()
+				delete(cf.scaledDenseBias, id)
+			}
+			cf.scaledDenseBias = nil
 		}
 		e.allCompiled = nil
 		e.compiledMap = nil
@@ -1971,7 +1991,7 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, err
 			}
-			if err = e.execFusedDenseInContext(node, inBufs, outBuf, deviceNum, stream); err != nil {
+			if err = e.execFusedDenseInContext(node, inBufs, cf.scaledDenseWeights[node.id], cf.scaledDenseBias[node.id], outBuf, deviceNum, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
@@ -2151,7 +2171,7 @@ func (e *Executable) execFuncInContextWithProf(
 				xQ8Cached = q8QuantCache[xNodeID]
 			}
 			var xBF16Produced, xQ8Produced *Buffer
-			if err = e.execFusedQuantizedDenseInContext(node, inBufs, outBuf, xBF16Cached, xQ8Cached, cf.lastUse[xNodeID] > step, &xBF16Produced, &xQ8Produced, deviceNum, stream); err != nil {
+			if err = e.execFusedQuantizedDenseInContext(node, inBufs, cf.scaledDenseBias[node.id], cf.quantColScaleSafe[node.id], outBuf, xBF16Cached, xQ8Cached, cf.lastUse[xNodeID] > step, &xBF16Produced, &xQ8Produced, deviceNum, stream); err != nil {
 				if xBF16Produced != nil {
 					_ = xBF16Produced.finalizeOnStreamInContextLocked(stream)
 				}

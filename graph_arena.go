@@ -364,6 +364,11 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 				nodeBytes[p.ResidualSumOutID] = sb
 				live += sb
 			}
+		} else if node.opType == compute.OpTypeFusedDense && len(node.inputs) >= 2 {
+			if p, ok := node.data.(fusedDenseParams); ok && p.HasColScale && cf.scaledDenseWeights[step] == nil {
+				// Runtime parameter weight scaling scratch (W' + optional bias').
+				scratch = alignUp256(resolveBytes(node.inputs[1].shape)) + alignUp256(4096)
+			}
 		} else if node.opType == compute.OpTypeFusedQuantizedDense && len(node.inputs) >= 2 {
 			// BF16/FP32 dequantized weight scratch [N, K] + Split-K partial buffer (up to 32 MiB) + x aux/dequant.
 			wShape := node.inputs[1].shape

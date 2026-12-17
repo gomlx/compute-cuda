@@ -16,11 +16,13 @@ import (
 // execLinearNF4DequantGemmInContext accelerates large-M (M >= 8) QuantLinear (both float X and
 // pre-quantized Int8/Uint8 X) and QuantNF4 FusedQuantizedDense calls by dequantizing W (and X when
 // pre-quantized) into temporary stream-ordered float buffers and multiplying via cuBLASLt/cuBLAS
-// Tensor Core GEMM with fused bias+activation epilogue.
+// Tensor Core GEMM with fused bias/colScale/residual/activation epilogues.
 func (e *Executable) execLinearNF4DequantGemmInContext(
 	p fusedQuantizedDenseParams,
 	xBuf *Buffer,
 	inBufs []*Buffer,
+	scaledBias *Buffer,
+	colScaleFoldSafe bool,
 	out *Buffer,
 	spec ptx.QuantDenseSpec,
 	xPtr, wPtr, wScalePtr, wZPPtr, xScalePtr, xZPPtr driver.DevicePtr,
@@ -51,7 +53,28 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 		return err
 	}
 
-	// 1. Dequantize W into workDT preserving WeightLayout (zero transpose).
+	var colScaleBuf *Buffer
+	var foldColScale bool
+	var colScalePtr driver.DevicePtr
+	var colScaleDT uint32
+	if p.colScaleIdx >= 0 {
+		colScaleBuf = inBufs[p.colScaleIdx]
+		// Folding colScale directly into dequantized weights is safe for F32/BF16, and for FP16
+		// when compile-time inspection verified bounded magnitude with a residual add.
+		foldColScale = workDT != dtypes.Float16 || colScaleFoldSafe
+		if foldColScale {
+			colScalePtr, err = colScaleBuf.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			colScaleDT, err = mustQuantDTypeCode("FusedQuantizedDense(colScale)", colScaleBuf.shape.DType)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	// 1. Dequantize W into workDT preserving WeightLayout (zero transpose), with optional colScale folding.
 	rhsTrans := spec.WeightLayout != 0
 	wDeqShape := shapes.Make(workDT, int(K), int(N))
 	if rhsTrans {
@@ -66,23 +89,71 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 	if err != nil {
 		return err
 	}
-	fnDeqW, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, "quant_dequant_linear_nf4_to_float")
-	if err != nil {
-		return err
-	}
+
 	wTotal := K * N
-	kaW := arena.GetKernelArgs()
-	kaW.PushUint64(uint64(wPtr))
-	kaW.PushUint64(uint64(wScalePtr))
-	kaW.PushUint64(uint64(wZPPtr))
-	kaW.PushUint64(uint64(wDeqPtr))
-	arena.PushValue(kaW, spec)
-	kaW.PushUint32(workDTCode)
-	err = e.backend.api.LaunchKernel(fnDeqW, ptx.Grid1D(wTotal, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, kaW.ParamsPtr())
-	runtime.KeepAlive(kaW)
-	arena.PutKernelArgs(kaW)
-	if err != nil {
-		return err
+	cols := N
+	if rhsTrans {
+		cols = K
+	}
+	vecEligible := wTotal > 0 && cols%8 == 0 && wTotal/8 <= 0xFFFFFFFF &&
+		(spec.WSColBlk%8 == 0 || spec.WSColBlk >= cols) &&
+		(spec.HasWZP == 0 || spec.WZColBlk%8 == 0 || spec.WZColBlk >= cols) &&
+		uint64(wDeqPtr)%16 == 0
+	logicalWDType := inBufs[1].shape.DType
+	if p.wPackedDType != dtypes.InvalidDType {
+		logicalWDType = p.wPackedDType
+	}
+	is4Bit := p.wScheme == compute.QuantNF4 || logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4
+	is8Bit := p.wScheme == compute.QuantLinear && (logicalWDType == dtypes.Int8 || logicalWDType == dtypes.Uint8)
+
+	if vecEligible && ((is4Bit && uint64(wPtr)%4 == 0) || (is8Bit && uint64(wPtr)%8 == 0)) {
+		kname := "quant_dequant_4bit_vec_to_float"
+		if is8Bit {
+			kname = "quant_dequant_8bit_vec_to_float"
+		}
+		fnDeqW, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, kname)
+		if err != nil {
+			return err
+		}
+		totalVec8 := uint32(wTotal / 8)
+		cols8 := uint32(cols / 8)
+		kaW := arena.GetKernelArgs()
+		kaW.PushUint64(uint64(wPtr))
+		kaW.PushUint64(uint64(wScalePtr))
+		kaW.PushUint64(uint64(wZPPtr))
+		kaW.PushUint64(uint64(colScalePtr))
+		kaW.PushUint64(uint64(wDeqPtr))
+		arena.PushValue(kaW, spec)
+		kaW.PushUint32(workDTCode)
+		kaW.PushUint32(colScaleDT)
+		kaW.PushUint32(totalVec8)
+		kaW.PushUint32(cols8)
+		err = e.backend.api.LaunchKernel(fnDeqW, ptx.Grid1D(uint64(totalVec8), ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, kaW.ParamsPtr())
+		runtime.KeepAlive(kaW)
+		arena.PutKernelArgs(kaW)
+		if err != nil {
+			return err
+		}
+	} else {
+		fnDeqW, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, "quant_dequant_linear_nf4_to_float")
+		if err != nil {
+			return err
+		}
+		kaW := arena.GetKernelArgs()
+		kaW.PushUint64(uint64(wPtr))
+		kaW.PushUint64(uint64(wScalePtr))
+		kaW.PushUint64(uint64(wZPPtr))
+		kaW.PushUint64(uint64(colScalePtr))
+		kaW.PushUint64(uint64(wDeqPtr))
+		arena.PushValue(kaW, spec)
+		kaW.PushUint32(workDTCode)
+		kaW.PushUint32(colScaleDT)
+		err = e.backend.api.LaunchKernel(fnDeqW, ptx.Grid1D(wTotal, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, kaW.ParamsPtr())
+		runtime.KeepAlive(kaW)
+		arena.PutKernelArgs(kaW)
+		if err != nil {
+			return err
+		}
 	}
 
 	// 2. Prepare A buffer: dequantize pre-quantized X, or cast float X if needed.
@@ -137,20 +208,77 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 
 	var biasBuf *Buffer
 	if p.biasIdx >= 0 {
-		biasBuf = inBufs[p.biasIdx]
-		if biasBuf.shape.DType != cBuf.shape.DType {
-			biasBuf, err = e.convertTempInContext(biasBuf, cBuf.shape.DType, deviceNum, stream)
-			if err != nil {
-				return err
+		if foldColScale && scaledBias != nil && scaledBias.shape.DType == cBuf.shape.DType {
+			biasBuf = scaledBias
+		} else {
+			biasBuf = inBufs[p.biasIdx]
+			if biasBuf.shape.DType != cBuf.shape.DType {
+				biasBuf, err = e.convertTempInContext(biasBuf, cBuf.shape.DType, deviceNum, stream)
+				if err != nil {
+					return err
+				}
+				temps = append(temps, biasBuf)
 			}
-			temps = append(temps, biasBuf)
+			if foldColScale {
+				scaleForBias := colScaleBuf
+				if scaleForBias.shape.DType != cBuf.shape.DType {
+					scaleForBias, err = e.convertTempInContext(scaleForBias, cBuf.shape.DType, deviceNum, stream)
+					if err != nil {
+						return err
+					}
+					temps = append(temps, scaleForBias)
+				}
+				bTmp, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, biasBuf.shape, stream)
+				if err != nil {
+					return err
+				}
+				temps = append(temps, bTmp)
+				if err := e.launchScaleColsInContext(biasBuf, scaleForBias, bTmp, 1, int(N), false, stream); err != nil {
+					return err
+				}
+				biasBuf = bTmp
+			}
 		}
 	}
 
-	// 3. Run cuBLASLt Tensor Core GEMM + fused Bias/ReLU/GELU epilogue when supported.
-	if biasBuf != nil || p.activation.Type != compute.ActivationNone {
+	var resBuf *Buffer
+	if p.residualIdx >= 0 {
+		resBuf = inBufs[p.residualIdx]
+	}
+	pendingColScale := colScaleBuf
+	if foldColScale {
+		pendingColScale = nil
+	}
+	gemmResBuf := resBuf
+	var postOutResBuf *Buffer
+	if pendingColScale != nil {
+		// Apply residual after colScale on the final out buffer.
+		gemmResBuf = nil
+	} else if gemmResBuf != nil && gemmResBuf.shape.DType != cBuf.shape.DType {
+		// Mixed-precision path (cBuf != out): add residual on out after converting cBuf -> out.
+		postOutResBuf = gemmResBuf
+		gemmResBuf = nil
+	}
+
+	finishPost := func() error {
+		if cBuf != out {
+			if err := e.execConvertDTypeInContext(cBuf, out, stream); err != nil {
+				return err
+			}
+		}
+		if pendingColScale != nil {
+			return e.launchScaleResInContext(out, pendingColScale, resBuf, int(M), int(N), stream)
+		}
+		if postOutResBuf != nil {
+			return e.launchConvBiasActInContext(out, nil, postOutResBuf, int(M), int(N), compute.ActivationNone, 0.3, stream)
+		}
+		return nil
+	}
+
+	// 3. Run cuBLASLt Tensor Core GEMM + fused Bias/Residual/ReLU/GELU epilogue when supported.
+	if biasBuf != nil || gemmResBuf != nil || p.activation.Type != compute.ActivationNone {
 		handled, err := e.tryExecCuBLASLtGemmEpilogueInContext(
-			aBuf, wDeq, cBuf, biasBuf,
+			aBuf, wDeq, cBuf, biasBuf, gemmResBuf,
 			int(M), int(N), int(K),
 			false, rhsTrans,
 			dtypes.Float32, p.activation.Type,
@@ -160,14 +288,11 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 			return err
 		}
 		if handled {
-			if cBuf != out {
-				return e.execConvertDTypeInContext(cBuf, out, stream)
-			}
-			return nil
+			return finishPost()
 		}
-		if biasBuf != nil && p.activation.Type != compute.ActivationNone {
+		if (biasBuf != nil || gemmResBuf != nil) && p.activation.Type != compute.ActivationNone {
 			handledBias, err := e.tryExecCuBLASLtGemmEpilogueInContext(
-				aBuf, wDeq, cBuf, biasBuf,
+				aBuf, wDeq, cBuf, biasBuf, gemmResBuf,
 				int(M), int(N), int(K),
 				false, rhsTrans,
 				dtypes.Float32, compute.ActivationNone,
@@ -180,25 +305,19 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 				if err := e.execFusedActivationCfgInContext(p.activation, cBuf, cBuf, stream); err != nil {
 					return err
 				}
-				if cBuf != out {
-					return e.execConvertDTypeInContext(cBuf, out, stream)
-				}
-				return nil
+				return finishPost()
 			}
 		}
 	}
 
-	// Fallback: cuBLAS GEMM + fused_bias_act.
+	// Fallback: cuBLAS GEMM + fused_bias_act[_res].
 	if err := e.execCuBLASGemmInContext(aBuf, wDeq, cBuf, 1, int(M), int(N), int(K), false, rhsTrans, dtypes.Float32, stream); err != nil {
 		return err
 	}
-	if biasBuf != nil || p.activation.Type != compute.ActivationNone {
-		if err := e.launchConvBiasActInContext(cBuf, biasBuf, nil, int(M), int(N), p.activation.Type, 0.3, stream); err != nil {
+	if biasBuf != nil || gemmResBuf != nil || p.activation.Type != compute.ActivationNone {
+		if err := e.launchConvBiasActInContext(cBuf, biasBuf, gemmResBuf, int(M), int(N), p.activation.Type, 0.3, stream); err != nil {
 			return err
 		}
 	}
-	if cBuf != out {
-		return e.execConvertDTypeInContext(cBuf, out, stream)
-	}
-	return nil
+	return finishPost()
 }

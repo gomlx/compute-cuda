@@ -74,6 +74,9 @@ type compiledFunc struct {
 	qkvPrepSkipped      map[int]int
 	layerNormSumSkipped map[int]int
 	mergedWeights       map[int]*Buffer
+	scaledDenseWeights  map[int]*Buffer
+	scaledDenseBias     map[int]*Buffer
+	quantColScaleSafe   map[int]bool
 	cachedWeightNodes   []int
 	constHoisted        []bool
 
@@ -649,6 +652,9 @@ func (b *Builder) Compile() (compute.Executable, error) {
 		graphCaches: make([]*laneGraphCache, len(b.backend.allLanes)),
 	}
 	exec.hoistConstExprsLocked(mainCF, deviceNum)
+	for _, cf := range allCompiled {
+		exec.preFoldScaledDenseLocked(cf, deviceNum)
+	}
 	analyzeCUDAGraphEligibility(mainCF)
 	for _, cf := range allCompiled {
 		mergeCompiledFuncFusionAnnotations(cf)

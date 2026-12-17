@@ -770,8 +770,8 @@ func (e *Executable) tryExecConv1DNLCInContext(
 			K := cIn
 			N := cOut
 			rhsTrans := isKOI
-			if epBufs.res == nil && !epBufs.hasClamp() && (epBufs.bias != nil || p.Activation == compute.ActivationRelu || p.Activation == compute.ActivationGeluApproximate) {
-				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(input, kernel, out, epBufs.bias, M, N, K, false, rhsTrans, accDT, p.Activation, stream); err != nil {
+			if !epBufs.hasClamp() && (epBufs.bias != nil || epBufs.res != nil || p.Activation != compute.ActivationNone) {
+				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(input, kernel, out, epBufs.bias, epBufs.res, M, N, K, false, rhsTrans, accDT, p.Activation, stream); err != nil {
 					return true, err
 				} else if ok {
 					return true, nil
@@ -883,8 +883,8 @@ func (e *Executable) tryExecConv1DNLCInContext(
 					wBuf = tmp
 				}
 			}
-			if epBufs.res == nil && !epBufs.hasClamp() && (epBufs.bias != nil || p.Activation == compute.ActivationRelu || p.Activation == compute.ActivationGeluApproximate) {
-				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(colBuf, wBuf, out, epBufs.bias, M, N, K, false, false, accDT, p.Activation, stream); err != nil {
+			if !epBufs.hasClamp() && (epBufs.bias != nil || epBufs.res != nil || p.Activation != compute.ActivationNone) {
+				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(colBuf, wBuf, out, epBufs.bias, epBufs.res, M, N, K, false, false, accDT, p.Activation, stream); err != nil {
 					return true, err
 				} else if ok {
 					return true, nil
@@ -1013,8 +1013,8 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 			K := cIn
 			N := cOut
 			rhsTrans := isHWOI || isOHWI
-			if epBufs.res == nil && !epBufs.hasClamp() && (epBufs.bias != nil || p.Activation != compute.ActivationNone) {
-				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(input, kernel, out, epBufs.bias, M, N, K, false, rhsTrans, accDT, p.Activation, stream); err != nil {
+			if !epBufs.hasClamp() && (epBufs.bias != nil || epBufs.res != nil || p.Activation != compute.ActivationNone) {
+				if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(input, kernel, out, epBufs.bias, epBufs.res, M, N, K, false, rhsTrans, accDT, p.Activation, stream); err != nil {
 					return true, err
 				} else if ok {
 					return true, nil
@@ -1083,8 +1083,8 @@ func (e *Executable) tryExecConv2DNHWCInContext(
 				wBuf = tmp
 			}
 		}
-		if epBufs.res == nil && !epBufs.hasClamp() && (epBufs.bias != nil || p.Activation != compute.ActivationNone) {
-			if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(colBuf, wBuf, out, epBufs.bias, M, N, K, false, rhsTrans, accDT, p.Activation, stream); err != nil {
+		if !epBufs.hasClamp() && (epBufs.bias != nil || epBufs.res != nil || p.Activation != compute.ActivationNone) {
+			if ok, err := e.tryExecCuBLASLtGemmEpilogueInContext(colBuf, wBuf, out, epBufs.bias, epBufs.res, M, N, K, false, rhsTrans, accDT, p.Activation, stream); err != nil {
 				return true, err
 			} else if ok {
 				return true, nil
