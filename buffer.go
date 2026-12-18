@@ -248,13 +248,15 @@ type Buffer struct {
 	cleanup    runtime.Cleanup
 	hasCleanup bool
 
-	// Optional host-cached scalar int64/bool values for shape-query intermediates, scalar
-	// constants/arithmetic/comparisons, and While loop counters so dynamic shape ops, While
-	// conditions, and contiguous axis-0 Gather/DynamicUpdateSlice avoid GPU-CPU sync stalls.
+	// Optional host-cached scalar int64/bool values and small 1D integer vectors (<= 16 elems)
+	// for shape-query intermediates, constants, arithmetic/comparisons, and While loop counters
+	// so dynamic shape ops, While conditions, and contiguous axis-0 Gather/DynamicUpdateSlice
+	// avoid GPU-CPU sync stalls and stay CUDA-Graph capturable.
 	hasHostScalarInt  bool
 	hostScalarInt     int64
 	hasHostScalarBool bool
 	hostScalarBool    bool
+	hostIntVec        []int64
 
 	finMu     sync.Mutex
 	finalized bool
@@ -548,6 +550,24 @@ func (buf *Buffer) aliasWithShapeOffsetLocked(newShape shapes.Shape, addByteOffs
 	if buf.hasHostScalarInt && addByteOffset == 0 && newShape.Size() == 1 && newShape.DType == buf.shape.DType {
 		alias.hasHostScalarInt = true
 		alias.hostScalarInt = buf.hostScalarInt
+		if newShape.Rank() == 1 {
+			alias.hostIntVec = []int64{buf.hostScalarInt}
+		}
+	} else if len(buf.hostIntVec) > 0 && newShape.DType == buf.shape.DType {
+		elemBytes := uintptr(buf.shape.DType.Size())
+		if elemBytes > 0 && addByteOffset%elemBytes == 0 {
+			start := int(addByteOffset / elemBytes)
+			sz := newShape.Size()
+			if start >= 0 && start+sz <= len(buf.hostIntVec) {
+				if newShape.Rank() == 1 && sz <= maxHostIntVecLen {
+					alias.hostIntVec = buf.hostIntVec[start : start+sz]
+				}
+				if sz == 1 {
+					alias.hasHostScalarInt = true
+					alias.hostScalarInt = buf.hostIntVec[start]
+				}
+			}
+		}
 	}
 	if buf.hasHostScalarBool && addByteOffset == 0 && newShape.Size() == 1 && newShape.DType == dtypes.Bool {
 		alias.hasHostScalarBool = true

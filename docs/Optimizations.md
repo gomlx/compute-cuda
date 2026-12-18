@@ -1794,6 +1794,55 @@ What was implemented (`exec_quant_dequant_gemm.go`, `exec_quant.go`, `exec_multi
 
 `"cuda"` now beats **`"onnx:cuda"` on 34/34 cases (`1.11×–9.14×`)** AND beats **`"xla:cuda"` on ALL 22/22 non-error cases (`1.01×–1.21×`)** (while `xla:cuda` fails on all 12 `q8`/`int8`/`uint8` models), achieving up to **`141.4×`** speedup over the initial `"cuda"` baseline.
 
+---
+
+### Follow-Up 26: `PaddlePaddle/PP-LCNet_x1_0_textline_ori_onnx` — Compile-Time `Identity` Elimination, `Conv + BatchNorm / Channel-Affine` Folding & Host-Only Dynamic Shape Vectors (`batch=1, 16, 256`)
+
+Benchmark workload on RTX 5090 (`sm_120`, `80×160×3` NCHW Float32 ONNX classifier, `-limit=2048 -preload`):
+```bash
+GOMLX_BACKEND=cuda go run -tags=onnx github.com/gomlx/go-huggingface/benchmarks/image_classification \
+  -model=PaddlePaddle/PP-LCNet_x1_0_textline_ori_onnx -limit=2048 -batch=<1|16|256> -preload
+```
+
+#### Baseline Profiling Findings (`GOMLX_OP_PROFILE` + `GOMLX_CUDA_GRAPH_DEBUG=1`)
+
+Before optimization, `"cuda"` beat `"onnx:cuda"` across all three batch sizes but trailed `"xla:cuda"` by `15–30%` (`batch=1`: `2,714` vs `3,858–4,280 img/s`; `batch=16`: `16,311` vs `21,559–22,027 img/s`; `batch=256`: `18,387` vs `21,551–21,671 img/s`). Profiling immediately pinpointed three general bottlenecks:
+
+1. **Unfolded Decomposed Inference `BatchNormalization` After All 27 Convs (`66.1%` of GPU time at `batch=256`, `54.6%` at `batch=16`, `33.3%` at `batch=1`):**
+   - `onnx-gomlx` lowers ONNX `BatchNormalization` into `Sub(conv, mean) → Div(..., Sqrt(Add(var, eps))) → Mul(..., gamma) → Add(..., beta)`.
+   - `FuseElementwiseSubgraphs` fused each BN into a standalone `FusedElemVM` (`Add`, 27 launches/run = **`46.4%`** of GPU time at `batch=256`, `5.66 ms/batch`), AND blocked `FuseConvBiasAct` from seeing the trailing `FusedActivation(HardSwish)` (27 more separate launches = **`19.7%`** of GPU time at `batch=256`, `2.41 ms/batch`).
+2. **Stray `OpTypeIdentity` Ops Blocking SE-Block Epilogue Fusion:**
+   - Exported Paddle/ONNX `Identity` nodes sat between `Conv1x1 + Add(bias)` and `FusedActivation(Relu)` / decomposed `HardSigmoid(1/6, 0.5)` (`Clamp`), leaving 2 `Relu`, 2 `Clamp`, and 7 `Identity` ops unfused per batch.
+3. **Mid-Graph `cuStreamSynchronize` Breaking Dynamic-Batch CUDA Graph Capture (`-dynamic=true`):**
+   - `onnx-gomlx` translates dynamic ONNX `Shape → Slice → Concat([batch], [-1]) → Reshape` into `DynamicShape → Slice → Concatenate → Slice → Reshape([]) → Equal(0) → Where(eq, DynamicDimensionSize, val) → DynamicReshape`.
+   - Because `DynamicShape`, 1D `Slice`, 1D `Concatenate`, and `sharedConstData` 1D integer constants (`[-1]`) did not propagate host-cached integer vectors (`hostIntVec`), `DynamicReshape` fell back to `readScalarIntInContext` (`MemcpyDtoHAsync` + `StreamSynchronize`), which aborted CUDA Graph capture (`CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED (900)`) and forced eager dispatch (`+66 µs/batch` at `batch=1`).
+
+#### What Was Implemented
+
+1. **Compile-Time `Identity` Elimination (`builder.go`, `internal/passes/elim_identity.go`):**
+   - Added `elimIdentityNodes` in `builder.go` (before `convertNCHWToNHWCPass`) and priority-110 `ElimIdentity` in `internal/passes` to rewire consumers of non-captured `OpTypeIdentity` nodes directly to their underlying inputs and prune non-output `Identity` ops.
+2. **General Compile-Time `ConvGeneral + BatchNorm / Channel-Affine` Folding (`conv_affine_opt.go`, `layout_opt.go`, `const_hoist.go`, `builder.go`, `internal/passes/passes.go`):**
+   - Added `foldConvAffinePass` running right after `convertNCHWToNHWCPass` and before `runGraphPasses` for 1D (`NLC`) and 2D (`NHWC`/`NCHW`) float convolutions (`Float32`, `Float64`, `BFloat16`; excluding `Float16` to avoid narrow-exponent overflow/underflow from high-gain BN scales).
+   - Algebraically folds arbitrary single-consumer constant-parameter channel-affine chains (`Add`, `Sub`, `Mul`, `Div`, decomposed `BatchNormalization`, and native `OpTypeBatchNormForInference` — also propagated through `layout_opt.go` with `featureAxis` remapping) into pure const-expr IR nodes `W' = W * scale` (marked `hoistAsWeight = true`, eligible up to `16 MiB` single / `128 MiB` total in `ComputeConstExprMask` and `hoistConstExprsLocked`) and `Add(Conv(x, W'), bias')`.
+   - `FuseConvBiasAct` then automatically absorbs `Conv + Bias + HardSwish/ReLU/HardSigmoid/Clamp` (in-register for all 13 depthwise convs; fused epilogue for all pointwise/standard convs), and `hoistConstExprsLocked` evaluates `W'` and `bias'` once at compile time and frees the original unfolded weights and BN constants. (As a bonus, SE-block `Conv + Bias + Mul(1/6) + Add(0.5) + Clamp(0, 1)` folds the `1/6` scale and `0.5` offset directly into the conv weights and bias, leaving only a fused `[0, 1]` clamp!)
+3. **Host-Cached Small 1D Integer Shape Vectors & Extended `hostOnly` Analysis (`buffer.go`, `shared_const.go`, `builder.go`, `exec_dynamic.go`, `executable.go`):**
+   - Added `hostIntVec []int64` (`<= 16` elements) on `Buffer` and `sharedConstData` (plus scalar `Bool` caching on `sharedConstData`), propagated across `DynamicShape`, 1D `Slice`, 1D `Concatenate`, `Reshape` (including zero-copy views/slices), integer/bool scalar comparisons, `LogicalNot`, and scalar `Where`.
+   - Extended compile-time `hostOnly` analysis in `builder.go` across the full dynamic shape-vector chain, eliminating all 8 shape-op GPU launches and mid-graph `StreamSynchronize` stalls so dynamic-batch CUDA Graphs capture and replay with zero failures.
+4. **Verification (`conv_affine_test.go`):**
+   - Added `TestElimIdentityUnblocksConvFusion`, `TestFoldConvAffineAndBatchNorm` (4-conv NCHW→NHWC trunk with standard/depthwise/pointwise/pre-biased/native-BN + `Float64`/`BFloat16`/`Float16`-safety subtests), and `TestHostOnlyDynamicShapeVectorAndCUDAGraph` (verifying `hostOnly` flags and 0-failure CUDA Graph capture across dynamic batch sizes `1, 4, 16`).
+   - Verified `CGO_ENABLED=0 go test -count=1 ./...` and `go test -race -count=1 ./...` both pass, end-to-end `PP-LCNet` parity (`16/16` ArgMax vs `"go"`, `max |logit diff| = 0.000930`; `16/16` vs `"xla:cuda"`, `max |logit diff| = 0.000370`), and zero regressions on `PP-OCRv6_small_det_onnx` (`9,184 img/s`) and `ConvNeXt-Tiny:f16` (`7,498 img/s`).
+
+#### Results on `PaddlePaddle/PP-LCNet_x1_0_textline_ori_onnx` (`-limit=2048 -preload`, RTX 5090)
+
+| Batch | `cuda` Baseline | **`cuda` After** | **`cuda` Speedup** | `cuda:nocudnn` | `onnx:cuda` | `xla:cuda` | **`cuda` vs `onnx:cuda`** | **`cuda` vs `xla:cuda`** |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **1** | `2,714 img/s` (`368 µs`) | **`4,888 img/s`** (`205 µs`) | **1.80×** | `4,853 img/s` (`206 µs`) | `2,250 img/s` (`445 µs`) | `4,280 img/s` (`234 µs`) | **2.17× faster** | **1.14× faster** |
+| **16** | `16,311 img/s` (`981 µs`) | **`29,314 img/s`** (`546 µs`) | **1.80×** | `28,807 img/s` (`555 µs`) | `12,338 img/s` (`1,297 µs`) | `21,559 img/s` (`742 µs`) | **2.38× faster** | **1.36× faster** |
+| **256** | `18,387 img/s` (`13.92 ms`) | **`32,797 img/s`** (`7.81 ms`) | **1.78×** | `31,539 img/s` (`8.12 ms`) | `8,047 img/s` (`31.81 ms`) | `21,551 img/s` (`11.88 ms`) | **4.08× faster** | **1.52× faster** |
+
+*Warmup & memory: `cuda` compiles in `177–225 ms` (vs `xla:cuda` `2.15–2.98 s`, **12–13× faster**) using `1.3 GiB` MaxRSS (vs `xla:cuda` `2.4–2.7 GiB`, **~2× lower**). Post-optimization `GOMLX_OP_PROFILE` shows `Add`: `27→0`, `FusedActivation`: `29→0`, `Clamp`: `2→0`, `Identity`: `7→0`, with `ConvGeneral` now accounting for `79.2%` (`batch=1`), `87.0%` (`batch=16`), and `91.7%` (`batch=256`, `5.35 ms/batch`) of total GPU execution time.*
+
+
 
 
 

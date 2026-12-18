@@ -244,6 +244,51 @@ func resolveConcreteShape(node *irNode, inBufs []*Buffer) (shapes.Shape, error) 
 	}
 }
 
+const maxHostIntVecLen = 16
+
+func decodeHostIntVecBytes(shape shapes.Shape, raw []byte) ([]int64, bool) {
+	if shape.Rank() != 1 || shape.IsDynamic() || !shape.DType.IsInt() {
+		return nil, false
+	}
+	n := shape.Dimensions[0]
+	if n <= 0 || n > maxHostIntVecLen {
+		return nil, false
+	}
+	elemSize := shape.DType.Size()
+	if len(raw) < n*elemSize {
+		return nil, false
+	}
+	out := make([]int64, n)
+	for i := range n {
+		off := i * elemSize
+		switch shape.DType {
+		case dtypes.Int8:
+			out[i] = int64(*(*int8)(unsafe.Pointer(&raw[off])))
+		case dtypes.Int16:
+			out[i] = int64(*(*int16)(unsafe.Pointer(&raw[off])))
+		case dtypes.Int32:
+			out[i] = int64(*(*int32)(unsafe.Pointer(&raw[off])))
+		case dtypes.Int64:
+			out[i] = *(*int64)(unsafe.Pointer(&raw[off]))
+		case dtypes.Uint8:
+			out[i] = int64(*(*uint8)(unsafe.Pointer(&raw[off])))
+		case dtypes.Uint16:
+			out[i] = int64(*(*uint16)(unsafe.Pointer(&raw[off])))
+		case dtypes.Uint32:
+			out[i] = int64(*(*uint32)(unsafe.Pointer(&raw[off])))
+		case dtypes.Uint64:
+			u := *(*uint64)(unsafe.Pointer(&raw[off]))
+			if u > math.MaxInt64 {
+				return nil, false
+			}
+			out[i] = int64(u)
+		default:
+			return nil, false
+		}
+	}
+	return out, true
+}
+
 func decodeScalarIntBytes(shape shapes.Shape, raw []byte) (int64, bool) {
 	if !shape.IsScalar() || !shape.DType.IsInt() || len(raw) < shape.DType.Size() {
 		return 0, false
@@ -469,8 +514,28 @@ func (e *Executable) writeInlineI64InContext(vals []int64, dst *Buffer, stream d
 	return err
 }
 
-func (e *Executable) execDynamicShapeInContext(in *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
+func (e *Executable) execDynamicShapeInContext(cf *compiledFunc, node *irNode, in *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
 	rank := in.shape.Rank()
+	var dims []int64
+	if rank > 0 {
+		dims = make([]int64, rank)
+		for i, d := range in.shape.Dimensions {
+			dims[i] = int64(d)
+		}
+	}
+	if cf != nil && cf.hostOnly != nil && cf.hostOnly[node.id] {
+		buf := &Buffer{
+			backend:    e.backend,
+			shape:      shapes.Make(dtypes.Int64, rank),
+			deviceNum:  deviceNum,
+			hostIntVec: dims,
+		}
+		if rank == 1 {
+			buf.hasHostScalarInt = true
+			buf.hostScalarInt = dims[0]
+		}
+		return buf, nil
+	}
 	outBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Int64, rank), stream)
 	if err != nil {
 		return nil, err
@@ -478,19 +543,16 @@ func (e *Executable) execDynamicShapeInContext(in *Buffer, deviceNum compute.Dev
 	if rank == 0 {
 		return outBuf, nil
 	}
-	var dimsArr [ptx.MaxBroadcastRank]int64
-	var dims []int64
-	if rank <= ptx.MaxBroadcastRank {
-		dims = dimsArr[:rank]
-	} else {
-		dims = make([]int64, rank)
-	}
-	for i, d := range in.shape.Dimensions {
-		dims[i] = int64(d)
-	}
 	if err := e.writeInlineI64InContext(dims, outBuf, stream); err != nil {
 		_ = outBuf.finalizeOnStreamInContextLocked(stream)
 		return nil, err
+	}
+	if rank <= maxHostIntVecLen {
+		outBuf.hostIntVec = dims
+		if rank == 1 {
+			outBuf.hasHostScalarInt = true
+			outBuf.hostScalarInt = dims[0]
+		}
 	}
 	return outBuf, nil
 }
