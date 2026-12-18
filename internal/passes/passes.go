@@ -245,9 +245,10 @@ type Node struct {
 	Shape           shapes.Shape
 	Inputs          []*Node
 	ClosureCaptures [][]*Node
-	IsCaptured      bool
-	IsMultiOutput   bool
-	ParentNode      *Node
+	IsCaptured    bool
+	IsMultiOutput bool
+	HoistAsWeight bool
+	ParentNode    *Node
 	// ConstBytes holds the host constant payload only when backed by host bytes
 	// (nil for pre-uploaded GPU constBufs and cross-builder shared constants).
 	ConstBytes []byte
@@ -636,7 +637,7 @@ func ComputeConstExprMask(g *Graph, state *State) []bool {
 			}
 		}
 		maxSingle := int64(MaxHoistSingleTensorBytes)
-		if IsCompactWeightPreprocOp(node.OpType, node.Shape.DType) {
+		if node.HoistAsWeight || IsCompactWeightPreprocOp(node.OpType, node.Shape.DType) {
 			maxSingle = MaxHoistWeightSingleTensorBytes
 		}
 		if node.Shape.ByteSize() > maxSingle {

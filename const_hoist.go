@@ -55,12 +55,19 @@ func runGraphPasses(fn *Function, state *passes.State) {
 				hostConst = node.sharedConst.hostScalarBytes()
 			}
 		}
+		hoistAsWt := node.hoistAsWeight
+		if !hoistAsWt && node.opType == compute.OpTypeTranspose {
+			if tp, ok := node.data.(transposeParams); ok && tp.cacheWeight {
+				hoistAsWt = true
+			}
+		}
 		pNodes[i] = &passes.Node{
 			ID:            node.id,
 			OpType:        node.opType,
 			Shape:         node.shape,
 			IsCaptured:    node.isCaptured,
 			IsMultiOutput: node.isMultiOutput,
+			HoistAsWeight: hoistAsWt,
 			ConstBytes:    hostConst,
 			Data:          node.data,
 		}
@@ -189,7 +196,9 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 			continue
 		}
 		maxSingle := int64(passes.MaxHoistSingleTensorBytes)
-		if node.opType == compute.OpTypeTranspose {
+		if node.hoistAsWeight {
+			maxSingle = passes.MaxHoistWeightSingleTensorBytes
+		} else if node.opType == compute.OpTypeTranspose {
 			if tp, ok := node.data.(transposeParams); ok && tp.cacheWeight {
 				// Pre-transposed conv filter weights (e.g. OIHW -> OHWI/HWIO) are compact,
 				// immutable model weights rather than expanded broadcasts; allow up to 16 MiB.
@@ -249,7 +258,8 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 		}
 		node := cf.nodes[id]
 		sz := node.shape.ByteSize()
-		isWt := (node.opType == compute.OpTypeTranspose && node.data.(transposeParams).cacheWeight) ||
+		isWt := node.hoistAsWeight ||
+			(node.opType == compute.OpTypeTranspose && node.data.(transposeParams).cacheWeight) ||
 			passes.IsCompactWeightPreprocOp(node.opType, node.shape.DType)
 		if isWt {
 			if weightBytes+sz > maxHoistWeightTotalBytes {

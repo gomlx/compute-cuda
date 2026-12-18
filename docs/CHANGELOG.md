@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- 2026-12-18:
+  - **Compile-Time `Identity` Elimination, `Conv + BatchNorm / Channel-Affine` Folding & Host-Only Dynamic Shape Vectors (`conv_affine_opt.go`, `internal/passes/{elim_identity,passes}.go`, `layout_opt.go`, `const_hoist.go`, `buffer.go`, `shared_const.go`, `builder.go`, `exec_dynamic.go`, `executable.go`, `conv_affine_test.go`):**
+    - Added compile-time `Identity` elimination (`elimIdentityNodes` in `builder.go` before `layout_opt`, plus priority-110 `ElimIdentity` in `internal/passes`) so stray exported `Identity` ops never block epilogue fusion (`FuseConvBiasAct`, etc.).
+    - Added `foldConvAffinePass` (`conv_affine_opt.go`) folding constant-parameter channel-affine chains (decomposed ONNX `BatchNormalization` `Sub→Div→Mul→Add`, native `BatchNormForInference` with `layout_opt.go` `NHWC` `featureAxis` propagation, and `Mul`/`Div`/`Add`/`Sub` chains) into `ConvGeneral` weights (`hoistAsWeight` up to `16 MiB` single / `128 MiB` total) + trailing channel bias for `Float32`/`Float64`/`BFloat16` across 1D `NLC`, 2D `NHWC`, and 2D `NCHW`, letting `FuseConvBiasAct` absorb `Conv + BN + Activation` into a single op and `hoistConstExprsLocked` precompute folded weights once at compile time.
+    - Added host-cached small 1D integer vector propagation (`hostIntVec <= 16` elements on `Buffer` and `sharedConstData`, plus scalar `Bool` caching on `sharedConstData`) and extended `hostOnly` analysis across `DynamicShape`, 1D `Slice`, 1D `Concatenate`, `Reshape`, integer/bool scalar comparisons, `LogicalNot`, and scalar `Where`, eliminating mid-graph `cuStreamSynchronize` stalls so dynamic-batch ONNX `Shape→Slice→Concat→Reshape` models capture and replay cleanly in CUDA Graphs.
+    - Accelerates `PaddlePaddle/PP-LCNet_x1_0_textline_ori_onnx` by **`1.78–1.80×`** across all batch sizes on RTX 5090, beating both `onnx:cuda` (`2.17–4.08×`) and `xla:cuda` (`1.14–1.52×`): `batch=1` `2,714 → 4,888 img/s` (`205 µs`), `batch=16` `16,311 → 29,314 img/s` (`546 µs`), `batch=256` `18,387 → 32,797 img/s` (`7.81 ms`; documented in `docs/Optimizations.md` Follow-Up 26).
+
 - 2026-12-17:
   - **Double-Buffered Multi-Stream CUDA Graph Weight-Dequantization Prefetcher (`exec_quant_dequant_gemm.go`, `exec_quant.go`, `exec_multidense.go`, `executable.go`, `exec_cudagraph.go`, `graph_arena.go`, `quant_dequant_gemm_test.go`):**
     - Added `quantDequantPrefetcher` to pipeline static-weight `QuantLinear` and `QuantNF4` weight dequantization (`M >= 8`) onto `lane.forkStreams[0]` using a double-buffered 2-slot arena ring (`<= 32 MiB/slot`) during CUDA Graph capture, overlapping `dequant(W_{k+1})` with `cuBLASLt` GEMM, `DWConv`, and `LayerNorm` on stream 0 with strict RAW/WAR CUDA event synchronization.

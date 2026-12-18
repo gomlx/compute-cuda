@@ -42,6 +42,7 @@ type irNode struct {
 	multiOutputs    []*irNode        // projection nodes referencing this parent node
 	parentNode      *irNode                  // non-nil for projection nodes of a multi-output op
 	outputIdx       int                      // output index within parentNode.multiOutputs
+	hoistAsWeight   bool                     // pure const-expr weight preprocessing eligible up to 16 MiB hoisting
 	annotations     []profile.NodeAnnotation // Builder annotations attached at node creation & preserved across fusions
 }
 
@@ -204,6 +205,50 @@ func (b *Builder) OpShape(op compute.Value) (shapes.Shape, error) {
 	return n.shape.Clone(), nil
 }
 
+// elimIdentityNodes rewires consumers of no-op OpTypeIdentity nodes directly to their
+// underlying inputs and kills non-escaping Identity nodes before layout and fusion passes.
+func elimIdentityNodes(fn *Function, live, isOutput []bool) {
+	n := len(fn.nodes)
+	if n == 0 {
+		return
+	}
+	captured := make([]bool, n)
+	for id, node := range fn.nodes {
+		if !live[id] {
+			continue
+		}
+		if node.isCaptured {
+			captured[id] = true
+		}
+		for _, capList := range node.closureCaptures {
+			for _, cn := range capList {
+				captured[cn.id] = true
+			}
+		}
+	}
+	alias := make([]*irNode, n)
+	for i, node := range fn.nodes {
+		alias[i] = node
+	}
+	for id, node := range fn.nodes {
+		if !live[id] {
+			continue
+		}
+		for j, in := range node.inputs {
+			if target := alias[in.id]; target != in {
+				node.inputs[j] = target
+			}
+		}
+		if node.opType == compute.OpTypeIdentity && len(node.inputs) == 1 &&
+			!captured[id] && node.parentNode == nil && !node.isMultiOutput {
+			alias[id] = node.inputs[0]
+			if !isOutput[id] {
+				live[id] = false
+			}
+		}
+	}
+}
+
 func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNum) (*compiledFunc, error) {
 	inputNames := make([]string, len(fn.params))
 	inputShapes := make([]shapes.Shape, len(fn.params))
@@ -302,6 +347,7 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 					if !in.shape.Equal(node.shape) {
 						aliased.hasHostScalarInt = false
 						aliased.hasHostScalarBool = false
+						aliased.hostIntVec = nil
 					}
 					node.opType = compute.OpTypeConstant
 					node.constBuf = aliased
@@ -347,8 +393,17 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		}
 	}
 
+	// Eliminate stray no-op Identity nodes before layout conversion and fusion passes
+	// so ONNX/Paddle Identity ops never block Conv/Dense/LayerNorm epilogue fusion.
+	elimIdentityNodes(fn, live, isOutput)
+
 	// Convert float 2D NCHW vision trunks to NHWC layout before downstream fusion passes.
 	convertNCHWToNHWCPass(fn, &live, &isOutput, outputIDs)
+
+	// Fold constant channel-affine / BatchNorm chains into ConvGeneral weights + bias so
+	// FuseConvBiasAct can absorb Conv + BN + Activation into a single op and hoistConstExprsLocked
+	// precomputes the folded weights once at Compile() time.
+	foldConvAffinePass(fn, &live, &isOutput, outputIDs)
 
 	// Run registered compile-time IR pattern-matching / fusion passes in priority order.
 	optState := &passes.State{
@@ -392,11 +447,13 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		lastUse[outID] = len(fn.nodes)
 	}
 
-	// Identify DynamicDimensionSize nodes (and scalar integer arithmetic / ConvertDType derived
-	// purely from them and host-cached scalar constants) whose values are exclusively consumed on
-	// the host as dynamic dimension spec arguments (DynamicReshape, DynamicBroadcastInDim,
+	// Identify DynamicDimensionSize / DynamicShape nodes (and small integer shape vectors,
+	// scalar integer arithmetic/comparisons, Where, Reshape, Slice, Concatenate, ConvertDType
+	// derived purely from them and host-cached constants) whose values are exclusively consumed
+	// on the host as dynamic dimension spec arguments (DynamicReshape, DynamicBroadcastInDim,
 	// DynamicIota, DynamicPad, RNGBitGenerator) and never escape as outputs or closure captures.
-	// Such nodes skip VRAM allocation and GPU kernel launches completely.
+	// Such nodes skip VRAM allocation and GPU kernel launches completely and avoid mid-graph
+	// host-sync stalls so dynamic-shape graphs stay CUDA-Graph capturable.
 	isHostScalarConst := func(n *irNode) bool {
 		if n.opType != compute.OpTypeConstant || !n.shape.IsScalar() || !n.shape.DType.IsInt() {
 			return false
@@ -409,12 +466,74 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		}
 		return n.constBuf != nil && n.constBuf.hasHostScalarInt
 	}
+	isHostIntVecConst := func(n *irNode) bool {
+		if n.opType != compute.OpTypeConstant || n.shape.Rank() != 1 || n.shape.IsDynamic() ||
+			!n.shape.DType.IsInt() || n.shape.Size() <= 0 || n.shape.Size() > maxHostIntVecLen {
+			return false
+		}
+		if len(n.constBytes) >= n.shape.Size()*n.shape.DType.Size() {
+			return true
+		}
+		if n.sharedConst != nil && len(n.sharedConst.hostIntVec) == n.shape.Size() {
+			return true
+		}
+		return n.constBuf != nil && len(n.constBuf.hostIntVec) == n.shape.Size()
+	}
+	isHostBoolConst := func(n *irNode) bool {
+		if n.opType != compute.OpTypeConstant || !n.shape.IsScalar() || n.shape.DType != dtypes.Bool {
+			return false
+		}
+		if len(n.constBytes) >= 1 {
+			return true
+		}
+		if n.sharedConst != nil && n.sharedConst.hasScalarBool {
+			return true
+		}
+		return n.constBuf != nil && n.constBuf.hasHostScalarBool
+	}
 	hostOnly := make([]bool, len(fn.nodes))
 	for id, node := range fn.nodes {
 		if !live[id] || isOutput[id] {
 			continue
 		}
 		if node.opType == compute.OpTypeDynamicDimensionSize {
+			hostOnly[id] = true
+			continue
+		}
+		if node.opType == compute.OpTypeDynamicShape && node.shape.Rank() == 1 &&
+			!node.shape.IsDynamic() && node.shape.Size() <= maxHostIntVecLen {
+			hostOnly[id] = true
+			continue
+		}
+		if node.opType == compute.OpTypeSlice && len(node.inputs) == 1 &&
+			node.shape.Rank() == 1 && !node.shape.IsDynamic() && node.shape.Size() <= maxHostIntVecLen &&
+			node.shape.DType.IsInt() && hostOnly[node.inputs[0].id] {
+			hostOnly[id] = true
+			continue
+		}
+		if node.opType == compute.OpTypeConcatenate && len(node.inputs) >= 1 &&
+			node.shape.Rank() == 1 && !node.shape.IsDynamic() && node.shape.Size() <= maxHostIntVecLen &&
+			node.shape.DType.IsInt() {
+			if cp, okCP := node.data.(concatParams); okCP && cp.axis == 0 {
+				allHost := true
+				anyHostOnly := false
+				for _, in := range node.inputs {
+					if hostOnly[in.id] {
+						anyHostOnly = true
+					} else if !isHostIntVecConst(in) {
+						allHost = false
+						break
+					}
+				}
+				if allHost && anyHostOnly {
+					hostOnly[id] = true
+					continue
+				}
+			}
+		}
+		if node.opType == compute.OpTypeReshape && len(node.inputs) == 1 && hostOnly[node.inputs[0].id] &&
+			!node.shape.IsDynamic() && node.shape.DType.IsInt() && node.shape.DType == node.inputs[0].shape.DType &&
+			(node.shape.IsScalar() || (node.shape.Rank() == 1 && node.shape.Size() <= maxHostIntVecLen)) {
 			hostOnly[id] = true
 			continue
 		}
@@ -429,6 +548,47 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 					hostOnly[id] = true
 				}
 			case compute.OpTypeConvertDType:
+				if len(node.inputs) == 1 && hostOnly[node.inputs[0].id] {
+					hostOnly[id] = true
+				}
+			case compute.OpTypeWhere:
+				if len(node.inputs) == 3 &&
+					(hostOnly[node.inputs[0].id] || isHostBoolConst(node.inputs[0])) &&
+					(hostOnly[node.inputs[1].id] || isHostScalarConst(node.inputs[1])) &&
+					(hostOnly[node.inputs[2].id] || isHostScalarConst(node.inputs[2])) &&
+					(hostOnly[node.inputs[0].id] || hostOnly[node.inputs[1].id] || hostOnly[node.inputs[2].id]) {
+					hostOnly[id] = true
+				}
+			}
+		} else if node.shape.IsScalar() && node.shape.DType == dtypes.Bool {
+			switch node.opType {
+			case compute.OpTypeEqual, compute.OpTypeEqualTotalOrder,
+				compute.OpTypeNotEqual, compute.OpTypeNotEqualTotalOrder,
+				compute.OpTypeLessThan, compute.OpTypeLessThanTotalOrder,
+				compute.OpTypeLessOrEqual, compute.OpTypeLessOrEqualTotalOrder,
+				compute.OpTypeGreaterThan, compute.OpTypeGreaterThanTotalOrder,
+				compute.OpTypeGreaterOrEqual, compute.OpTypeGreaterOrEqualTotalOrder:
+				if len(node.inputs) == 2 && node.inputs[0].shape.DType == node.inputs[1].shape.DType {
+					if node.inputs[0].shape.DType.IsInt() &&
+						(hostOnly[node.inputs[0].id] || isHostScalarConst(node.inputs[0])) &&
+						(hostOnly[node.inputs[1].id] || isHostScalarConst(node.inputs[1])) &&
+						(hostOnly[node.inputs[0].id] || hostOnly[node.inputs[1].id]) {
+						hostOnly[id] = true
+					} else if node.inputs[0].shape.DType == dtypes.Bool &&
+						(hostOnly[node.inputs[0].id] || isHostBoolConst(node.inputs[0])) &&
+						(hostOnly[node.inputs[1].id] || isHostBoolConst(node.inputs[1])) &&
+						(hostOnly[node.inputs[0].id] || hostOnly[node.inputs[1].id]) {
+						hostOnly[id] = true
+					}
+				}
+			case compute.OpTypeLogicalAnd, compute.OpTypeLogicalOr, compute.OpTypeLogicalXor:
+				if len(node.inputs) == 2 &&
+					(hostOnly[node.inputs[0].id] || isHostBoolConst(node.inputs[0])) &&
+					(hostOnly[node.inputs[1].id] || isHostBoolConst(node.inputs[1])) &&
+					(hostOnly[node.inputs[0].id] || hostOnly[node.inputs[1].id]) {
+					hostOnly[id] = true
+				}
+			case compute.OpTypeLogicalNot:
 				if len(node.inputs) == 1 && hostOnly[node.inputs[0].id] {
 					hostOnly[id] = true
 				}
@@ -500,6 +660,7 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 				}
 				aliased.hasHostScalarInt = false
 				aliased.hasHostScalarBool = false
+				aliased.hostIntVec = nil
 				if scalarInt, ok := decodeScalarIntBytes(node.shape, node.sharedConst.hostScalarBytes()); ok {
 					aliased.hasHostScalarInt = true
 					aliased.hostScalarInt = scalarInt
@@ -515,6 +676,9 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 			continue
 		}
 		scalarIntVal, hasScalarInt := decodeScalarIntBytes(node.shape, node.constBytes)
+		hostIntVec, hasHostIntVec := decodeHostIntVecBytes(node.shape, node.constBytes)
+		hasScalarBool := node.shape.IsScalar() && node.shape.DType == dtypes.Bool && len(node.constBytes) >= 1
+		scalarBoolVal := hasScalarBool && node.constBytes[0] != 0
 		var cb *Buffer
 		err := b.backend.devCtx.WithContext(func() error {
 			copyStream := b.backend.devCtx.CopyStream()
@@ -549,6 +713,17 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		if hasScalarInt {
 			cb.hasHostScalarInt = true
 			cb.hostScalarInt = scalarIntVal
+		}
+		if hasHostIntVec {
+			cb.hostIntVec = hostIntVec
+			if len(hostIntVec) == 1 {
+				cb.hasHostScalarInt = true
+				cb.hostScalarInt = hostIntVec[0]
+			}
+		}
+		if hasScalarBool {
+			cb.hasHostScalarBool = true
+			cb.hostScalarBool = scalarBoolVal
 		}
 		node.constBytes = nil
 		constBufs[node.id] = cb
@@ -975,12 +1150,18 @@ func (f *Function) Constant(flat any, dims ...int) (compute.Value, error) {
 	copied := make([]byte, len(srcBytes))
 	copy(copied, srcBytes)
 	scalarIntVal, hasScalarInt := decodeScalarIntBytes(shape, copied)
+	hostIntVec, _ := decodeHostIntVecBytes(shape, copied)
+	hasScalarBool := shape.IsScalar() && shape.DType == dtypes.Bool && len(copied) >= 1
+	scalarBoolVal := hasScalarBool && copied[0] != 0
 	sc := &sharedConstData{
-		backend:      f.builder.backend,
-		shape:        shape.Clone(),
-		bytes:        copied,
-		hasScalarInt: hasScalarInt,
-		scalarIntVal: scalarIntVal,
+		backend:       f.builder.backend,
+		shape:         shape.Clone(),
+		bytes:         copied,
+		hasScalarInt:  hasScalarInt,
+		scalarIntVal:  scalarIntVal,
+		hasScalarBool: hasScalarBool,
+		scalarBoolVal: scalarBoolVal,
+		hostIntVec:    hostIntVec,
 	}
 	if shape.Size() == 1 && len(copied) > 0 && len(copied) <= len(sc.scalarBytes) {
 		copy(sc.scalarBytes[:], copied)

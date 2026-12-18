@@ -344,6 +344,13 @@ func convertNCHWToNHWCPass(fn *Function, livePtr *[]bool, isOutputPtr *[]bool, o
 				}
 			}
 
+		case node.opType == compute.OpTypeBatchNormForInference && len(node.inputs) == 5:
+			if isNHWC[node.inputs[0].id] && isFloatConvDType(node.shape.DType) {
+				if p, ok := node.data.(batchNormParams); ok && p.featureAxis >= 0 && p.featureAxis < 4 {
+					isNHWC[id] = true
+				}
+			}
+
 		case node.opType == compute.OpTypeSlice && len(node.inputs) == 1:
 			if isNHWC[node.inputs[0].id] {
 				isNHWC[id] = true
@@ -808,6 +815,16 @@ func convertNCHWToNHWCPass(fn *Function, livePtr *[]bool, isOutputPtr *[]bool, o
 				newAxes[j] = mapAxisNCHWToNHWC[a]
 			}
 			p.Axes = newAxes
+			cp.data = p
+			cp.inputs = make([]*irNode, len(orig.inputs))
+			cp.inputs[0] = getNHWC(orig.inputs[0])
+			for j := 1; j < len(orig.inputs); j++ {
+				cp.inputs[j] = mapped[orig.inputs[j].id]
+			}
+
+		case orig.opType == compute.OpTypeBatchNormForInference:
+			p := orig.data.(batchNormParams)
+			p.featureAxis = mapAxisNCHWToNHWC[p.featureAxis]
 			cp.data = p
 			cp.inputs = make([]*irNode, len(orig.inputs))
 			cp.inputs[0] = getNHWC(orig.inputs[0])
