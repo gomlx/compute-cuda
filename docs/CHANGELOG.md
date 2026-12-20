@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- 2026-12-20:
+  - **Fix Multi-Output Projection Slot Corruption in `layout_opt.go` and `conv_affine_opt.go` (`layout_opt.go`, `conv_affine_opt.go`, `controlflow_test.go`):**
+    - Preserved dead projection nodes (`orig.parentNode != nil && live[orig.parentNode.id]`) and exact `parent.multiOutputs` slot indices when rewriting graphs in `convertNCHWToNHWCPass` and `foldConvAffinePass`. Previously, skipping dead earlier projections shifted later live outputs into the wrong `multiOutputs` index (or left `nil` entries in `foldConvAffinePass`), causing downstream ops on multi-output nodes like `While` (e.g., `slanet-plus` ONNX model) to receive the wrong buffer/dtype.
+    - Added `TestMultiOutputDeadProjectionsSurviveLayoutAndConvAffinePasses` covering `LayoutOptOnly`, `ConvAffineOptOnly`, and `LayoutOptAndConvAffineOpt`.
+
 - 2026-12-18:
   - **Compile-Time `Identity` Elimination, `Conv + BatchNorm / Channel-Affine` Folding & Host-Only Dynamic Shape Vectors (`conv_affine_opt.go`, `internal/passes/{elim_identity,passes}.go`, `layout_opt.go`, `const_hoist.go`, `buffer.go`, `shared_const.go`, `builder.go`, `exec_dynamic.go`, `executable.go`, `conv_affine_test.go`):**
     - Added compile-time `Identity` elimination (`elimIdentityNodes` in `builder.go` before `layout_opt`, plus priority-110 `ElimIdentity` in `internal/passes`) so stray exported `Identity` ops never block epilogue fusion (`FuseConvBiasAct`, etc.).

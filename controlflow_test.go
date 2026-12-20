@@ -124,3 +124,150 @@ func TestControlFlowIfAndWhile(t *testing.T) {
 		}
 	})
 }
+
+// TestMultiOutputDeadProjectionsSurviveLayoutAndConvAffinePasses verifies that
+// convertNCHWToNHWCPass (layout_opt.go) and foldConvAffinePass (conv_affine_opt.go)
+// preserve exact multiOutputs slot indices (and non-nil entries) when a live
+// multi-output op (such as While) has dead/unused earlier projection outputs.
+func TestMultiOutputDeadProjectionsSurviveLayoutAndConvAffinePasses(t *testing.T) {
+	b, err := New("notf32")
+	if err != nil {
+		t.Skipf("CUDA backend unavailable: %v", err)
+	}
+	defer b.Finalize()
+
+	nchwAxes := compute.ConvolveAxesConfig{
+		InputBatch: 0, InputChannels: 1, InputSpatial: []int{2, 3},
+		KernelOutputChannels: 0, KernelInputChannels: 1, KernelSpatial: []int{2, 3},
+		OutputBatch: 0, OutputChannels: 1, OutputSpatial: []int{2, 3},
+	}
+
+	runCase := func(t *testing.T, numConvs int, withAffine bool) {
+		must := func(v compute.Value, err error) compute.Value {
+			t.Helper()
+			if err != nil {
+				t.Fatalf("builder op failed: %+v", err)
+			}
+			return v
+		}
+		builder := b.Builder("test_multioutput_dead_projs")
+		fn := builder.Main()
+		const C = 4
+		x := must(fn.Parameter("x", shapes.Make(dtypes.Float32, 1, C, 4, 4), nil))
+
+		// Identity 1x1 conv weights (C, C, 1, 1) as constant.
+		wData := make([]float32, C*C)
+		for i := range C {
+			wData[i*C+i] = 1
+		}
+		w := must(fn.Constant(wData, C, C, 1, 1))
+		scale := must(fn.Constant([]float32{1, 1, 1, 1}, 1, C, 1, 1))
+		bias := must(fn.Constant([]float32{0.5, 0.5, 0.5, 0.5}, 1, C, 1, 1))
+
+		cur := x
+		for range numConvs {
+			cur = must(fn.ConvGeneral(cur, w, nchwAxes, []int{1, 1}, nil, nil, nil, 1, 1))
+			if withAffine {
+				cur = must(fn.Mul(cur, scale))
+				cur = must(fn.Add(cur, bias))
+			}
+		}
+		// Reduce spatial dims -> [1, C]
+		feat := must(fn.ReduceSum(cur, 2, 3))
+
+		// While loop with 3 outputs: (Int64) iter [DEAD], (Bool) keep [DEAD], (Float32)[1, C] acc [LIVE].
+		iter0 := must(fn.Constant([]int64{0}))
+		keep0 := must(fn.Constant([]bool{true}))
+		limit := must(fn.Constant([]int64{3}))
+		oneI64 := must(fn.Constant([]int64{1}))
+
+		condFn, err := fn.Closure()
+		if err != nil {
+			t.Fatalf("cond closure: %v", err)
+		}
+		cIter := must(condFn.Parameter("i", shapes.Make(dtypes.Int64), nil))
+		cKeep := must(condFn.Parameter("keep", shapes.Make(dtypes.Bool), nil))
+		_ = must(condFn.Parameter("acc", shapes.Make(dtypes.Float32, 1, C), nil))
+		cLt := must(condFn.LessThan(cIter, limit))
+		cOut := must(condFn.LogicalAnd(cKeep, cLt))
+		if err := condFn.Return([]compute.Value{cOut}, nil); err != nil {
+			t.Fatalf("cond return: %v", err)
+		}
+
+		bodyFn, err := fn.Closure()
+		if err != nil {
+			t.Fatalf("body closure: %v", err)
+		}
+		bIter := must(bodyFn.Parameter("i", shapes.Make(dtypes.Int64), nil))
+		bKeep := must(bodyFn.Parameter("keep", shapes.Make(dtypes.Bool), nil))
+		bAcc := must(bodyFn.Parameter("acc", shapes.Make(dtypes.Float32, 1, C), nil))
+		nextIter := must(bodyFn.Add(bIter, oneI64))
+		nextAcc := must(bodyFn.Add(bAcc, feat))
+		if err := bodyFn.Return([]compute.Value{nextIter, bKeep, nextAcc}, nil); err != nil {
+			t.Fatalf("body return: %v", err)
+		}
+
+		whileOuts, err := fn.While(condFn, bodyFn, iter0, keep0, feat)
+		if err != nil {
+			t.Fatalf("While failed: %v", err)
+		}
+		// Only consume whileOuts[2]; whileOuts[0] (Int64) and whileOuts[1] (Bool) are dead!
+		// Gather along axis 1 to also exercise Gather shape validation on the projection output.
+		idx := must(fn.Constant([]int64{0, 2}, 2, 1))
+		gathered := must(fn.Gather(whileOuts[2], idx, 1, []int{0}, []int{1}, []int{1}, []int{1, 1}, true))
+		if err := fn.Return([]compute.Value{gathered}, nil); err != nil {
+			t.Fatalf("Return: %v", err)
+		}
+
+		exec, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		defer exec.Finalize()
+
+		inData := make([]float32, C*16)
+		for i := range inData {
+			inData[i] = 1
+		}
+		inBuf, err := b.BufferFromFlatData(0, inData, shapes.Make(dtypes.Float32, 1, C, 4, 4))
+		if err != nil {
+			t.Fatalf("BufferFromFlatData: %v", err)
+		}
+		defer inBuf.Finalize()
+
+		outs, err := exec.Execute([]compute.Buffer{inBuf}, nil, 0)
+		if err != nil {
+			t.Fatalf("Execute: %+v", err)
+		}
+		defer outs[0].Finalize()
+
+		gotAny, err := testutil.FromBuffer(b, outs[0])
+		if err != nil {
+			t.Fatalf("FromBuffer: %v", err)
+		}
+		got := gotAny.([][]float32)[0]
+		// Each spatial pixel starts at 1, adds 0.5 per conv when withAffine=true;
+		// ReduceSum over 16 pixels gives feat = 16*(1 + 0.5*numConvs);
+		// While runs 3 iterations starting from acc=feat -> final acc = 4*feat.
+		perPixel := float32(1)
+		if withAffine {
+			perPixel += 0.5 * float32(numConvs)
+		}
+		wantVal := 4 * 16 * perPixel
+		for i, v := range got {
+			if v != wantVal {
+				t.Fatalf("got[%d] = %g, want %g", i, v, wantVal)
+			}
+		}
+	}
+
+	t.Run("LayoutOptOnly", func(t *testing.T) {
+		runCase(t, 4, false)
+	})
+	t.Run("ConvAffineOptOnly", func(t *testing.T) {
+		runCase(t, 1, true)
+	})
+	t.Run("LayoutOptAndConvAffineOpt", func(t *testing.T) {
+		runCase(t, 4, true)
+	})
+}

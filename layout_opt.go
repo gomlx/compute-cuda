@@ -531,8 +531,10 @@ func convertNCHWToNHWCPass(fn *Function, livePtr *[]bool, isOutputPtr *[]bool, o
 		return &cp
 	}
 
+	deadProj := make(map[int]bool)
 	for id, orig := range fn.nodes {
-		if !live[id] {
+		keepDeadProj := !live[id] && orig.parentNode != nil && live[orig.parentNode.id]
+		if !live[id] && !keepDeadProj {
 			continue
 		}
 
@@ -605,9 +607,8 @@ func convertNCHWToNHWCPass(fn *Function, livePtr *[]bool, isOutputPtr *[]bool, o
 			}
 			emitted := emit(cp)
 			mapped[id] = emitted
-			if orig.parentNode != nil {
-				parent := mapped[orig.parentNode.id]
-				parent.multiOutputs = append(parent.multiOutputs, emitted)
+			if keepDeadProj {
+				deadProj[emitted.id] = true
 			}
 			continue
 		}
@@ -945,6 +946,17 @@ func convertNCHWToNHWCPass(fn *Function, livePtr *[]bool, isOutputPtr *[]bool, o
 		mapped[id] = emit(cp)
 	}
 
+	// Repair multiOutputs pointers for any copied multi-output nodes, preserving exact slot order.
+	for id, orig := range fn.nodes {
+		if orig.isMultiOutput && mapped[id] != nil && len(orig.multiOutputs) > 0 {
+			outs := make([]*irNode, len(orig.multiOutputs))
+			for j, mo := range orig.multiOutputs {
+				outs[j] = mapped[mo.id]
+			}
+			mapped[id].multiOutputs = outs
+		}
+	}
+
 	// Ensure every function output is in its original logical (NCHW) layout.
 	newOutputs := make([]*irNode, len(fn.outputs))
 	for i, origOut := range fn.outputs {
@@ -959,7 +971,7 @@ func convertNCHWToNHWCPass(fn *Function, livePtr *[]bool, isOutputPtr *[]bool, o
 
 	newLive := make([]bool, len(newNodes))
 	for i := range newLive {
-		newLive[i] = true
+		newLive[i] = !deadProj[i]
 	}
 	newIsOutput := make([]bool, len(newNodes))
 	for _, outID := range outputIDs {

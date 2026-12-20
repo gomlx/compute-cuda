@@ -451,7 +451,8 @@ func foldConvAffinePass(fn *Function, livePtr *[]bool, isOutputPtr *[]bool, outp
 	}
 
 	for id, orig := range fn.nodes {
-		if !live[id] {
+		keepDeadProj := !live[id] && orig.parentNode != nil && live[orig.parentNode.id]
+		if !live[id] && !keepDeadProj {
 			if orig.constBuf != nil {
 				_ = orig.constBuf.finalizeLocked()
 				orig.constBuf = nil
