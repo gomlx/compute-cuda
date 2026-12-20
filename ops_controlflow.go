@@ -5,6 +5,7 @@ package cudabackend
 import (
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/shapeinference"
 	"github.com/gomlx/compute/shapes"
 	"github.com/pkg/errors"
 )
@@ -19,8 +20,9 @@ type ifParams struct {
 }
 
 type whileParams struct {
-	cond *Function
-	body *Function
+	cond            *Function
+	body            *Function
+	hasVaryingShape bool
 }
 
 type sortParams struct {
@@ -159,34 +161,29 @@ func (f *Function) While(cond, body compute.Function, initialState ...compute.Va
 	if err != nil {
 		return nil, err
 	}
-	if len(condFn.params) != len(stateNodes) || len(bodyFn.params) != len(stateNodes) {
-		return nil, errors.Errorf("backend %q: While cond/body params must match %d initialState values", BackendName, len(stateNodes))
-	}
-	for i, st := range stateNodes {
-		if !condFn.params[i].shape.Equal(st.shape) {
-			return nil, errors.Errorf("backend %q: While cond param %d shape %s != state %s", BackendName, i, condFn.params[i].shape, st.shape)
+	nodesToShapes := func(nodes []*irNode) []shapes.Shape {
+		out := make([]shapes.Shape, len(nodes))
+		for i, n := range nodes {
+			out[i] = n.shape
 		}
-		if !bodyFn.params[i].shape.Equal(st.shape) {
-			return nil, errors.Errorf("backend %q: While body param %d shape %s != state %s", BackendName, i, bodyFn.params[i].shape, st.shape)
-		}
+		return out
 	}
-	if len(condFn.outputs) != 1 || !condFn.outputs[0].shape.IsScalar() || condFn.outputs[0].shape.DType != dtypes.Bool {
-		return nil, errors.Errorf("backend %q: While cond must return a single scalar Bool", BackendName)
-	}
-	if len(bodyFn.outputs) != len(stateNodes) {
-		return nil, errors.Errorf("backend %q: While body must return %d values, got %d", BackendName, len(stateNodes), len(bodyFn.outputs))
-	}
-	outShapes := make([]shapes.Shape, len(stateNodes))
-	for i, out := range bodyFn.outputs {
-		if !out.shape.Equal(stateNodes[i].shape) {
-			return nil, errors.Errorf("backend %q: While body output %d shape %s != state %s", BackendName, i, out.shape, stateNodes[i].shape)
-		}
-		outShapes[i] = stateNodes[i].shape.Clone()
+	outShapes, hasVaryingShape, err := shapeinference.While(
+		nodesToShapes(stateNodes),
+		nodesToShapes(condFn.params),
+		nodesToShapes(condFn.outputs),
+		nodesToShapes(bodyFn.params),
+		nodesToShapes(bodyFn.outputs),
+		true,
+	)
+	if err != nil {
+		return nil, errors.WithMessagef(err, "backend %q", BackendName)
 	}
 
 	projs := f.addMultiOutputNode(compute.OpTypeWhile, outShapes, stateNodes, whileParams{
-		cond: condFn,
-		body: bodyFn,
+		cond:            condFn,
+		body:            bodyFn,
+		hasVaryingShape: hasVaryingShape,
 	})
 	parent := projs[0].parentNode
 	parent.closureCaptures = [][]*irNode{condFn.capturedParents, bodyFn.capturedParents}

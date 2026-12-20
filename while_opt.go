@@ -542,7 +542,8 @@ func eliminateWhilePassThroughState(b *Builder, parentFn *Function, whileNode *i
 	isPassThrough := make([]bool, stateCount)
 	passThroughCount := 0
 	for i := range stateCount {
-		if bodyFn.outputs[i] == bodyFn.params[i] {
+		if bodyFn.outputs[i] == bodyFn.params[i] &&
+			bodyFn.params[i].shape.Equal(whileNode.inputs[i].shape) {
 			isPassThrough[i] = true
 			passThroughCount++
 		}
