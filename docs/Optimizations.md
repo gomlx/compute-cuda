@@ -1886,6 +1886,66 @@ After fixing multi-output dead-projection slot corruption in `layout_opt.go` and
 | `batch2_488` | 17 | `11.108 ms` | `10.427 ms` | `9.600 ms` | `5.116 ms` | **`4.765 ms`** *(min `4.638 ms`)* | `4.713 ms` | **`2.33×`** | `7.397 ms` | **`1.55×` faster** |
 | `batch16_488` | 102 | `65.056 ms` | `61.688 ms` | `57.561 ms` | `31.197 ms` | **`28.784 ms`** *(min `28.257 ms`)* | `28.733 ms` | **`2.26×`** | `56.394 ms` | **`1.96×` faster** |
 
+---
+
+### Follow-Up 28: `PP-FormulaNet_plus-M` (Varying-Shape In-Arena `While` CUDA Graphs, Pre-`While` Encoder Prefix Graphs, `FuseDecomposedSDPA` & Single-Pass Vectorized Decode SDPA) (2026-12-20)
+
+Benchmark workload on **NVIDIA GeForce RTX 5090** (`sm_120`, CUDA 13.5): `opendatalab/MinerU-4_models_onnx` (`MFR/pp_formulanet_plus_m/PP-FormulaNet_plus-M.onnx`, formula OCR encoder-decoder: 174-conv vision backbone + 12 precomputed cross-attention K/V projections + opset-14 varying-shape `Loop` 6-layer Transformer decoder with `d=512`, 16 heads, `head_dim=32`, 50,000-vocab LM head, and 12 growing KV-cache tensors `[B, 16, past, 32]` + growing `history [B, length]`), comparing warmed-up GoMLX `exec.Exec` (`cuda` in both `static` and `dynamic` batch modes) vs warmed-up ORT 1.32.0 CUDA `session.Run` (3 warmup runs, 10 timed iterations):
+- `batch1_384`: `[1, 1, 384, 384]` → `[1, 24]` (23 decoder loop steps)
+- `batch2_384`: `[2, 1, 384, 384]` → `[2, 24]` (23 decoder loop steps)
+- `batch8_384`: `[8, 1, 384, 384]` → `[8, 24]` (23 decoder loop steps)
+
+#### Baseline Profiling Findings (`GOMLX_OP_PROFILE=1`, `compute/profile`, Go `pprof`)
+
+At baseline (`6fb638c`), GoMLX `"cuda"` already beat ORT 1.32.0 CUDA (`18.90 / 21.96 / 29.48 ms` static vs ORT `21.50 / 30.46 / 40.52 ms`), but profiling revealed four major bottlenecks:
+1. **Varying-Shape `While` Body Forced Eager Execution (`~15.95–17.23 ms`, `56–85%` of total runtime)**: `execWhileInContext` skipped CUDA Graph capture whenever `whileParams.hasVaryingShape` was true, dispatching ~250 ops × 23 steps eagerly despite `bodyCF.graphCapturable == true`.
+2. **Per-Step Host Meta, Capture Staging & Allocation Overhead (`~3.5 ms` across 23 steps even after enabling per-step CUDA Graphs)**:
+   - `capIsConst` only checked `OpTypeConstant` (missing `OpTypeParameter` and `parentCF.constHoisted`), staging 149 model weights (~96 MiB) instead of 18 runtime captures (~3 MiB).
+   - `evalClosureHostMeta` walked ~900 nodes per step (`1.4 ms`), `replayCUDAGraphInContext` issued `759 MemcpyDtoDAsync` + `368 cuMemAllocAsync/cuMemFreeAsync` calls across the 23 steps (`1.5 ms`), and `buildClosureGraphCacheKey` / `directCapsMatch` re-serialized 151 capture shapes and locked 130 pointers every step (`0.5 ms`).
+   - `condCaps[limitCapIdx]` (`max_trip_count`) lacked `hasHostScalarInt`, causing `fastCond` to fall back to launching `condCF` (`LessThan` + `LogicalAnd`) on the GPU 24 times and blocking the in-arena fast loop.
+3. **Eager Pre-`While` Encoder Trunk**: `mainCF` rejected CUDA Graph capture at `OpTypeWhile` (step 1448), launching all 174 encoder Convs + 15 Concats + 13 Dense eagerly (also affecting `slanet-plus`'s 77-conv trunk).
+4. **12 Decomposed 3D Attention Blocks (`60` serial kernels/step → `1,380` launches/run)**: both self-attention (6 layers) and cross-attention (6 layers, whose `Transpose(K)` had been prematurely hoisted by LICM before fusion passes ran) ran `Mul(Q, scale) → Transpose(K) → DotGeneral(Q, K^T) → FusedSoftmax → DotGeneral(P, V)` as 5 separate kernels; furthermore, `FusedScaledDotProductAttention` ran 2-stage Split-KV for `kvLen >= 64` (2 kernels + scratch) or scalar `fused_sdpa_f32` (17 barriers/tile) for `kvLen < 64` / `totalRows > 64`.
+
+#### What Was Implemented
+
+1. **Per-Step Varying-Shape `While` CUDA Graph Capture & Self-Packing In-Arena Loop (`exec_while_graph.go`, `exec_controlflow.go`, `exec_cudagraph.go`, `executable.go`)**:
+   - Enabled `execClosureWithCUDAGraphInContext` for varying-shape `While` loops (`hasVaryingShape == true`) with deferred capture on `seenCount == 0`, upfront capture staging of non-constant activations at `arena[0..capPrefix)` (`capIsConst` recognizing `OpTypeConstant`, `OpTypeParameter`, and `parentCF.constHoisted`), and larger initial arena headroom (`min(max(2*needed, needed+8 MiB), 64 MiB)`) to avoid mid-loop arena resizes.
+   - Added `evalClosureHostMeta` support for multi-output projections (`node.parentNode != nil`), `FusedAttentionQKVProjection`, `fusedMultiDense`, `fusedGatedDense`, `layerNormSumSkipped`, and `elemVMSkipped`, and memoized `(dimSpecKey, outMeta)` per lane in `laneGraphCache.hostMetaCache` (eliminating `1.4 ms` of repeated host shape evaluation).
+   - Precomputed `whileLoopCapState` (`capShapeKey`, `capHostMetaKey`, `capPtrs`) once per `While` invocation, and read loop-invariant scalar integer bounds (`condCaps[limitCapIdx]`) once before iteration 0 into a race-free local copy of `fastWhileCond` (eliminating all 24 `condCF` GPU launches).
+   - Implemented **self-packing varying-shape graphs** (`inArenaNextReady`): before `StreamEndCapture`, each all-staged varying-shape step graph `entry[t]` packs its outputs directly into `[capPrefix .. capPrefix+nextStagedInBytes)` — matching `entry[t+1]`'s exact `stagedInputs` layout byte-for-byte — enabling **`tryRunInArenaVaryingWhileLoop`** to execute all 23 varying-shape steps back-to-back with **0 per-step host D2D copies and 0 per-step `cuMemAllocAsync`/`cuMemFreeAsync` calls**, dropping total host/driver overhead across the entire model to `~0.2–0.3 ms`.
+2. **Pre-`While` Encoder Prefix CUDA Graph Capture (`builder.go`, `exec_cudagraph.go`, `exec_while_graph.go`, `executable.go`)**:
+   - Extended `analyzeCUDAGraphEligibility` with `buildPrefixCompiledFunc`: when a top-level function's full-graph capture is blocked by a trailing control-flow op (`While`/`If`/`Call`/`Sort`/`NonZero`/`FusedTopK`) after `>= 16` live GPU ops, builds a lightweight `cf.prefixCF` view over `nodes[:splitStep]` with GPU frontier outputs plus host-evaluated `prefixHostOutIDs` (`hostOnly` dims crossing `splitStep`).
+   - Refactored `execWithCUDAGraphInContext` into shared `execCompiledFuncWithCUDAGraphInContext` supporting both full graphs and prefix graphs (sharing the lane's single VRAM arena and `cachedWeights`).
+   - Neutral on `PP-FormulaNet_plus-M` (where 174 heavy cuDNN convs already saturated the GPU queue, though cutting CPU enqueue from `1.8 ms → 0.2 ms`), and a massive **`-35% to -37%` bonus win on `slanet-plus`** (`batch1_488`: `2.654 → 2.412 ms` vs previous PR #12; `batch2_488`: `4.765 → 4.397 ms`; `batch16_488`: `28.784 → 26.967 ms`).
+3. **`FuseDecomposedSDPA` Pass, LICM Cross-Attention Preservation & Single-Pass Vectorized Decode SDPA (`internal/passes/{fuse_sdpa,passes}.go`, `while_opt.go`, `const_hoist.go`, `ops_{dot,fused}.go`, `exec_fused.go`, `kernels/gomlx/fused.cu`, `internal/ptx/gen_fused.ptx`)**:
+   - Added priority-79 `FuseDecomposedSDPA` pass matching 3D (`[BH, S, D]`) and 4D (`[B, H, S, D]`) decomposed attention `DotGeneral(FusedSoftmax(DotGeneral(Q, K_or_Kt) [* or / scale]), V)` across all 4 float dtypes, absorbing scalar pre-scale `Mul` on `Q` (even behind zero-copy `Reshape`/`DynamicReshape`/`Transpose` chains) and eliminating `Transpose(K^T)`, `Mul`, `DotGeneral`, and `FusedSoftmax` in favor of `OpTypeFusedScaledDotProductAttention`.
+   - Taught `hoistWhileBodyInvariants` (`while_opt.go`) not to prematurely hoist a single-consumer last-two-axis `Transpose(K)` feeding `DotGeneral → FusedSoftmax → DotGeneral`, allowing `FuseDecomposedSDPA` to fuse all 6 cross-attention blocks as well (collapsing all 12 decoder attention blocks = 60 kernels/step into 12 SDPA launches and eliminating 6 encoder transposes).
+   - Extended `execFusedSDPAInContext` to accept 3D `[BH, S, D]` inputs directly (zero `DynamicReshape` overhead).
+   - Added single-pass direct-out vectorized FlashDecoding kernels (`fused_sdpa_decode_gqa_vec{16,32}_{f32,f16,bf16}`, `DirectOut=true` specialization of `sdpa_splitkv_gqa_vec_impl`) using 128-bit `float4`/`uint4` loads, register-resident Q/O, zero inner-loop barriers, zero scratch workspace, and zero stage-2 reduce kernel for `kvLen < 256` or `totalRows > 64` (keeping 2-stage Split-KV for long-KV `kvLen >= 256, totalRows <= 64`).
+   - Also optimized fallback `sdpa_impl` (`fused_sdpa_{f32,f64,f16,bf16}`) to replace 14 shared-memory tree-reduction barriers with warp-shuffle reductions (4–5 barriers/tile total), bound the Q·K loop to `tile_len`, and parallelize V accumulation across all 4 warps when `head_dim <= 32`.
+
+#### Attempted & Discarded Ideas
+
+- **Raising `exec_cudnn.go`'s `im2col` fallback threshold for zero-transpose `OHWI` convs (`8 / 12 / 32 MiB`)**: Running `PP-FormulaNet_plus-M` with `cuda:nocudnn` was `0.47 ms` faster at `batch=2` (`14.86 ms` vs `15.33 ms`) because `batch=2`'s `im2col` buffers (`32–64 MiB`) still fit inside RTX 5090's 96 MB L2 cache, but lost **`3.9 ms`** at `batch=8` (`27.23 ms` vs `23.30 ms`). Testing `8 / 12 / 32 MiB` thresholds yielded `< 0.05 ms` change while risking L2/VRAM regressions on smaller-L2 GPUs (e.g., 2080Ti/3090); discarded.
+- **Using scalar `fused_sdpa_f32` instead of vectorized Split-KV/Decode for `kvLen = 144`**: Raising the Split-KV threshold from `64 → 256` without a vectorized single-pass kernel regressed `[1, 16, 1, 32] × [1, 16, 144, 32]` from `5.63 µs` to `17.81 µs` (`3.2×` slower), motivating the direct-out `fused_sdpa_decode_gqa_vec*` specialization above.
+
+#### Results (`PP-FormulaNet_plus-M.onnx`, RTX 5090, warmed-up median latency, `i64_exact=72` parity)
+
+| Case (Mode) | Baseline (`6fb638c`) | + Varying `While` Graph | + In-Arena Varying `While` + Prefix Graph | **+ `FuseDecomposedSDPA` + Single-Pass Decode Vec** | Total Speedup | ORT 1.32.0 CUDA | **`cuda` vs ORT CUDA** |
+| :--- | ---: | ---: | ---: | ---: | :---: | ---: | :---: |
+| `batch1_384` (static) | `18.904 ms` | `13.939 ms` | `11.800 ms` | **`11.299 ms`** *(min `11.272 ms`)* | **`1.67×`** | `21.496 ms` | **`1.90×` faster** |
+| `batch2_384` (static) | `21.955 ms` | `17.803 ms` | `15.663 ms` | **`15.335 ms`** *(min `15.307 ms`)* | **`1.43×`** | `30.464 ms` | **`1.99×` faster** |
+| `batch8_384` (static) | `29.478 ms` | `25.836 ms` | `23.708 ms` | **`23.137 ms`** *(min `23.082 ms`)* | **`1.27×`** | `40.523 ms` | **`1.75×` faster** |
+| `batch1_384` (dynamic) | `20.058 ms` | `14.168 ms` | `11.938 ms` | **`11.542 ms`** *(min `11.495 ms`)* | **`1.74×`** | `21.496 ms` | **`1.86×` faster** |
+| `batch2_384` (dynamic) | `23.473 ms` | `18.163 ms` | `15.882 ms` | **`15.508 ms`** *(min `15.480 ms`)* | **`1.51×`** | `30.464 ms` | **`1.96×` faster** |
+| `batch8_384` (dynamic) | `30.787 ms` | `26.259 ms` | `24.068 ms` | **`23.527 ms`** *(min `23.517 ms`)* | **`1.31×`** | `40.523 ms` | **`1.72×` faster** |
+
+Bonus impact on `slanet-plus.onnx` (RTX 5090, warmed-up median latency, via Pre-`While` Encoder Prefix CUDA Graph Capture):
+- `batch1_488`: `2.654 ms → 2.412 ms` (**`1.60×` faster** than ORT `3.849 ms`)
+- `batch2_488`: `4.765 ms → 4.397 ms` (**`1.68×` faster** than ORT `7.397 ms`)
+- `batch16_488`: `28.784 ms → 26.967 ms` (**`2.09×` faster** than ORT `56.394 ms`)
+
+
 
 
 

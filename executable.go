@@ -431,7 +431,51 @@ func (e *Executable) execFuncInContextWithProf(
 		return resolveConcreteShape(node, inBufs)
 	}
 
-	for step, node := range cf.nodes {
+	// If cf has a capturable pre-control-flow prefix (e.g. an encoder before a While loop),
+	// execute steps 0..prefixSplitStep-1 via a single CUDA Graph Launch and resume eagerly at prefixSplitStep.
+	startStep := 0
+	if cf.prefixCF != nil && profSteps == nil && b.cfg.useCUDAGraph && b.api.HasGraphAPI() {
+		if lane := b.laneForStream(baseStream); lane != nil && lane.activeArena == nil {
+			prefixOuts, prefixHostBufs, handled, pErr := e.execPrefixWithCUDAGraphInContext(cf.prefixCF, lane, paramBufs, donate, cachedWeights, deviceNum, consumedDonate)
+			if pErr != nil {
+				cleanupOnErr()
+				return nil, pErr
+			}
+			if handled {
+				splitStep := cf.prefixSplitStep
+				for id := range splitStep {
+					if !cf.live[id] || (cf.lastUse[id] < splitStep && !cf.isOutput[id]) {
+						continue
+					}
+					n := cf.nodes[id]
+					if n.opType == compute.OpTypeParameter {
+						if !consumedDonate[n.paramIdx] {
+							nodeBufs[id] = paramBufs[n.paramIdx]
+							owned[id] = false
+						}
+					} else if cw, ok := cachedWeights[id]; ok {
+						nodeBufs[id] = cw
+						owned[id] = false
+					} else if n.opType == compute.OpTypeConstant || (len(cf.constHoisted) > id && cf.constHoisted[id]) {
+						nodeBufs[id] = cf.constBufs[id]
+						owned[id] = false
+					}
+				}
+				for j, outID := range cf.prefixCF.outputIDs {
+					nodeBufs[outID] = prefixOuts[j]
+					owned[outID] = true
+				}
+				for j, hID := range cf.prefixCF.prefixHostOutIDs {
+					nodeBufs[hID] = prefixHostBufs[j]
+					owned[hID] = false
+				}
+				startStep = splitStep
+			}
+		}
+	}
+
+	for step := startStep; step < len(cf.nodes); step++ {
+		node := cf.nodes[step]
 		if node.parentNode != nil || !cf.live[node.id] {
 			continue
 		}
@@ -2064,7 +2108,7 @@ func (e *Executable) execFuncInContextWithProf(
 					nodeBufs[in.id] = nil
 				}
 			}
-			outs, err := e.execWhileInContext(node, initBufs, initOwned, capBufs, deviceNum, stream, profSteps)
+			outs, err := e.execWhileInContext(cf, node, initBufs, initOwned, capBufs, deviceNum, stream, profSteps)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err

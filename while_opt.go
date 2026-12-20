@@ -797,10 +797,57 @@ func hoistWhileBodyInvariants(b *Builder, parentFn *Function, whileNode *irNode,
 	}
 	live := computeLiveMaskInFn(bodyFn)
 
+	// Avoid hoisting a last-two-axis Transpose(K) that feeds a decomposed SDPA
+	// (DotGeneral(Q, Transpose(K)) -> FusedSoftmax -> DotGeneral(P, V)) inside bodyFn,
+	// so FuseDecomposedSDPA can fuse the full attention block and eliminate the Transpose completely.
+	skipForSDPA := make([]bool, n)
+	consumers := make([][]*irNode, n)
+	for id, node := range bodyFn.nodes {
+		if !live[id] {
+			continue
+		}
+		for _, in := range node.inputs {
+			consumers[in.id] = append(consumers[in.id], node)
+		}
+	}
+	for id, node := range bodyFn.nodes {
+		if !live[id] || node.opType != compute.OpTypeTranspose || len(consumers[id]) != 1 {
+			continue
+		}
+		rank := node.shape.Rank()
+		if rank != 3 && rank != 4 {
+			continue
+		}
+		perm := node.data.(transposeParams).permutation
+		if len(perm) != rank || perm[rank-2] != rank-1 || perm[rank-1] != rank-2 {
+			continue
+		}
+		leadOK := true
+		for i := range rank - 2 {
+			if perm[i] != i {
+				leadOK = false
+				break
+			}
+		}
+		if !leadOK {
+			continue
+		}
+		c := consumers[id][0]
+		if c.opType == compute.OpTypeDotGeneral && len(c.inputs) == 2 && c.inputs[1].id == id && len(consumers[c.id]) == 1 {
+			sc := consumers[c.id][0]
+			if (sc.opType == compute.OpTypeMul || sc.opType == compute.OpTypeDiv) && len(consumers[sc.id]) == 1 {
+				sc = consumers[sc.id][0]
+			}
+			if sc.opType == compute.OpTypeFusedSoftmax && len(consumers[sc.id]) == 1 && consumers[sc.id][0].opType == compute.OpTypeDotGeneral {
+				skipForSDPA[id] = true
+			}
+		}
+	}
+
 	isInv := make([]bool, n)
 	hasCompute := make([]bool, n)
 	for id, node := range bodyFn.nodes {
-		if !live[id] {
+		if !live[id] || skipForSDPA[id] {
 			continue
 		}
 		if node.isCaptured || node.opType == compute.OpTypeConstant {

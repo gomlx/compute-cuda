@@ -187,7 +187,7 @@ func (fc *fastWhileCond) evalIntGuard(state []*Buffer, condCaps []*Buffer) (bool
 	return evalHostScalarIntCompare(fc.cmpOp, sb.hostScalarInt, lim)
 }
 
-func (e *Executable) execWhileInContext(node *irNode, initBufs []*Buffer, initOwned []bool, capBufs [][]*Buffer, deviceNum compute.DeviceNum, stream driver.Stream, profSteps *[]profStep) ([]*Buffer, error) {
+func (e *Executable) execWhileInContext(parentCF *compiledFunc, node *irNode, initBufs []*Buffer, initOwned []bool, capBufs [][]*Buffer, deviceNum compute.DeviceNum, stream driver.Stream, profSteps *[]profStep) ([]*Buffer, error) {
 	p := node.data.(whileParams)
 	condCF, ok := e.compiledMap[p.cond]
 	if !ok {
@@ -220,14 +220,46 @@ func (e *Executable) execWhileInContext(node *irNode, initBufs []*Buffer, initOw
 	donate := make([]bool, len(state))
 	consumedDonate := make([]bool, len(state))
 	lane := e.backend.laneForStream(stream)
-	canGraphBody := !p.hasVaryingShape && lane != nil && profSteps == nil && e.backend.cfg.useCUDAGraph && e.backend.api.HasGraphAPI() && bodyCF.graphCapturable
-	var loopCapsCopied map[*capturedGraphEntry]bool
+	canGraphBody := lane != nil && profSteps == nil && e.backend.cfg.useCUDAGraph && e.backend.api.HasGraphAPI() && bodyCF.graphCapturable
+	var capIsConst []bool
+	var loopCapState *whileLoopCapState
+	if canGraphBody {
+		if len(node.closureCaptures) > 1 && len(node.closureCaptures[1]) == len(bodyCaps) {
+			capIsConst = make([]bool, len(bodyCaps))
+			for i, cn := range node.closureCaptures[1] {
+				// Constants, Parameters (model weights with stable device pointers), and
+				// constant-hoisted nodes keep identical VRAM pointers across calls; only
+				// runtime-computed activations (e.g. encoder K/V projections) need staging.
+				capIsConst[i] = cn.opType == compute.OpTypeConstant ||
+					cn.opType == compute.OpTypeParameter ||
+					(parentCF != nil && len(parentCF.constHoisted) > cn.id && parentCF.constHoisted[cn.id])
+			}
+		}
+		loopCapState = initWhileLoopCapState(bodyCaps)
+	}
 
 	// Detect fast-path counted / boolean-flag cond closures (e.g., `state[bool]` or
 	// `LogicalAnd(state[bool], LessThan(state[iter], limit))`) to skip condCF GPU launches.
 	var fastCond *fastWhileCond
 	if profSteps == nil {
-		fastCond = detectFastWhileCond(condCF)
+		if fc := detectFastWhileCond(condCF); fc != nil {
+			fcCopy := *fc
+			if fcCopy.hasIntCmp && fcCopy.limitIsCap {
+				cb := condCaps[fcCopy.limitCapIdx]
+				if cb != nil && cb.hasHostScalarInt {
+					fcCopy.limitIsCap = false
+					fcCopy.limitConst = cb.hostScalarInt
+				} else if cb != nil && cb.shape.Size() == 1 && cb.shape.DType.IsInt() {
+					// Read the loop-invariant trip-count bound once before iteration 0 (avoiding
+					// any mutation of shared capture buffers) so every iteration skips condCF GPU ops.
+					if limVal, rErr := e.readScalarIntInContext(cb, stream); rErr == nil {
+						fcCopy.limitIsCap = false
+						fcCopy.limitConst = int64(limVal)
+					}
+				}
+			}
+			fastCond = &fcCopy
+		}
 	}
 
 	for {
@@ -306,7 +338,14 @@ func (e *Executable) execWhileInContext(node *irNode, initBufs []*Buffer, initOw
 		}
 
 		if canGraphBody && fastCond != nil {
-			fastState, done, fErr := e.tryRunInArenaWhileLoop(bodyCF, lane, fastCond, condCaps, state, stateOwned, donate, bodyCaps, deviceNum, &loopCapsCopied)
+			var fastState []*Buffer
+			var done bool
+			var fErr error
+			if !p.hasVaryingShape {
+				fastState, done, fErr = e.tryRunInArenaWhileLoop(bodyCF, lane, fastCond, condCaps, state, stateOwned, donate, bodyCaps, deviceNum, loopCapState)
+			} else {
+				fastState, done, fErr = e.tryRunInArenaVaryingWhileLoop(bodyCF, lane, fastCond, condCaps, state, stateOwned, donate, bodyCaps, deviceNum, loopCapState)
+			}
 			if fErr != nil {
 				freeOwnedState(nil)
 				return nil, fErr
@@ -326,7 +365,7 @@ func (e *Executable) execWhileInContext(node *irNode, initBufs []*Buffer, initOw
 		var nextState []*Buffer
 		var handled bool
 		if canGraphBody {
-			nextState, handled, err = e.execClosureWithCUDAGraphInContext(bodyCF, lane, state, donate, bodyCaps, deviceNum, consumedDonate, &loopCapsCopied)
+			nextState, handled, err = e.execClosureWithCUDAGraphInContext(bodyCF, lane, state, donate, bodyCaps, capIsConst, p.hasVaryingShape, deviceNum, consumedDonate, loopCapState)
 		}
 		if !handled && err == nil {
 			nextState, err = e.execFuncInContextWithProf(bodyCF, state, donate, bodyCaps, nil, deviceNum, stream, consumedDonate, profSteps)

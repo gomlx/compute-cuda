@@ -172,6 +172,30 @@ type QuantizedDenseLinear4BitInfo interface {
 	)
 }
 
+// DotGeneralAxesInfo is implemented by cudabackend's dotGeneralParams so FuseDecomposedSDPA
+// can inspect batch/contracting axes and accumulator/output dtypes.
+type DotGeneralAxesInfo interface {
+	DotGeneralAxes() (lhsContract, lhsBatch, rhsContract, rhsBatch []int, accDT, outDT dtypes.DType)
+}
+
+// SoftmaxAxisInfo is implemented by cudabackend's fusedSoftmaxParams so FuseDecomposedSDPA
+// can verify the normalized softmax axis.
+type SoftmaxAxisInfo interface {
+	GetSoftmaxAxis() int
+}
+
+// FusedSDPAParams holds immutable parameters for OpTypeFusedScaledDotProductAttention.
+type FusedSDPAParams struct {
+	NumHeads   int
+	NumKVHeads int
+	AxesLayout compute.AttentionAxesLayout
+	Scale      float64
+	Causal     bool
+	HasMask    bool
+	HasSeqLens bool
+	HasBias    bool
+}
+
 // SliceParams holds immutable parameters for OpTypeSlice.
 type SliceParams struct {
 	Starts  []int

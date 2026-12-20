@@ -2691,53 +2691,57 @@ __device__ void sdpa_impl(
             // with all 32 lanes reading consecutive head_dim elements (100% coalesced).
             int warp_id = tid >> 5;
             int lane = tid & 31;
-            for (uint64_t j = static_cast<uint64_t>(warp_id); j < SDPA_BLOCK_SIZE; j += 4ULL) {
+            if (static_cast<uint64_t>(tid) >= tile_len) {
+                s_scores[tid] = static_cast<Acc>(-INFINITY);
+            }
+            for (uint64_t j = static_cast<uint64_t>(warp_id); j < tile_len; j += 4ULL) {
                 uint64_t k_pos = tile_start + j;
                 Acc score = static_cast<Acc>(-INFINITY);
-                if (k_pos < kv_limit) {
-                    bool valid = true;
-                    if (spec.mask_mode == 1U) {
-                        valid = (mask_raw[mask_row_base + k_pos * spec.mask_kv_stride] != 0);
+                bool valid = true;
+                if (spec.mask_mode == 1U) {
+                    valid = (mask_raw[mask_row_base + k_pos * spec.mask_kv_stride] != 0);
+                }
+                if (valid) {
+                    uint64_t k_off = kv_base + k_pos * spec.kv_seq_stride;
+                    Acc dot = static_cast<Acc>(0);
+                    for (uint64_t d = static_cast<uint64_t>(lane); d < head_dim; d += 32ULL) {
+                        dot += s_q[d] * load_norm_val<T, Acc, IsF16, IsBF16>(k, k_off + d);
                     }
-                    if (valid) {
-                        uint64_t k_off = kv_base + k_pos * spec.kv_seq_stride;
-                        Acc dot = static_cast<Acc>(0);
-                        for (uint64_t d = static_cast<uint64_t>(lane); d < head_dim; d += 32ULL) {
-                            dot += s_q[d] * load_norm_val<T, Acc, IsF16, IsBF16>(k, k_off + d);
+                    for (int off = 16; off > 0; off >>= 1) {
+                        dot += __shfl_down_sync(0xFFFFFFFFU, dot, off);
+                    }
+                    if (lane == 0) {
+                        score = dot * scale;
+                        if (spec.mask_mode == 2U) {
+                            score += load_norm_val<T, Acc, IsF16, IsBF16>(mask_typed, mask_row_base + k_pos * spec.mask_kv_stride);
                         }
-                        for (int off = 16; off > 0; off >>= 1) {
-                            dot += __shfl_down_sync(0xFFFFFFFFU, dot, off);
-                        }
-                        if (lane == 0) {
-                            score = dot * scale;
-                            if (spec.mask_mode == 2U) {
-                                score += load_norm_val<T, Acc, IsF16, IsBF16>(mask_typed, mask_row_base + k_pos * spec.mask_kv_stride);
-                            }
-                            if (spec.has_bias) {
-                                score += load_norm_val<T, Acc, IsF16, IsBF16>(bias, bias_row_base + k_pos * spec.bias_kv_stride);
-                            }
+                        if (spec.has_bias) {
+                            score += load_norm_val<T, Acc, IsF16, IsBF16>(bias, bias_row_base + k_pos * spec.bias_kv_stride);
                         }
                     }
                 }
                 if (lane == 0) {
                     s_scores[j] = score;
-                    s_red[j] = score;
                 }
             }
             __syncthreads();
 
-            for (int s = SDPA_BLOCK_SIZE / 2; s > 0; s >>= 1) {
-                if (tid < s) {
-                    Acc a = s_red[tid];
-                    Acc bval = s_red[tid + s];
-                    s_red[tid] = (bval > a || isnan(bval)) ? bval : a;
-                }
-                __syncthreads();
+            // Warp-shuffle tile max reduction across 4 warps (1 barrier instead of 7).
+            Acc v_max = s_scores[tid];
+            for (int off = 16; off > 0; off >>= 1) {
+                Acc other = __shfl_down_sync(0xFFFFFFFFU, v_max, off);
+                if (other > v_max || isnan(other)) v_max = other;
             }
-            Acc tile_max = s_red[0];
+            if (lane == 0) s_red[warp_id] = v_max;
             __syncthreads();
+            Acc tile_max = s_red[0];
+            for (int w = 1; w < 4; ++w) {
+                Acc other = s_red[w];
+                if (other > tile_max || isnan(other)) tile_max = other;
+            }
 
             if (tile_max == static_cast<Acc>(-INFINITY)) {
+                __syncthreads();
                 continue;
             }
 
@@ -2746,25 +2750,46 @@ __device__ void sdpa_impl(
 
             Acc p = (s_scores[tid] == static_cast<Acc>(-INFINITY)) ? static_cast<Acc>(0) : exp(s_scores[tid] - new_max);
             s_scores[tid] = p;
-            s_red[tid] = p;
+
+            // Warp-shuffle tile sum reduction across 4 warps (1 barrier instead of 7; also publishes s_scores).
+            Acc v_sum = p;
+            for (int off = 16; off > 0; off >>= 1) {
+                v_sum += __shfl_down_sync(0xFFFFFFFFU, v_sum, off);
+            }
+            if (lane == 0) s_red[warp_id] = v_sum;
+            __syncthreads();
+            Acc tile_sum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
             __syncthreads();
 
-            for (int s = SDPA_BLOCK_SIZE / 2; s > 0; s >>= 1) {
-                if (tid < s) s_red[tid] += s_red[tid + s];
-                __syncthreads();
-            }
-            Acc tile_sum = s_red[0];
-
-            for (uint64_t d = tid; d < head_dim; d += SDPA_BLOCK_SIZE) {
-                Acc acc = s_out[d] * alpha;
-                for (uint64_t j = 0; j < tile_len; ++j) {
-                    Acc w = s_scores[j];
-                    if (w != static_cast<Acc>(0)) {
-                        uint64_t v_off = kv_base + (tile_start + j) * spec.kv_seq_stride + d;
-                        acc += w * load_norm_val<T, Acc, IsF16, IsBF16>(v, v_off);
+            if (head_dim <= 32ULL) {
+                // All 4 warps accumulate disjoint key slices in parallel into s_red[warp_id*32 + lane].
+                Acc partial = static_cast<Acc>(0);
+                if (static_cast<uint64_t>(lane) < head_dim) {
+                    for (uint64_t j = static_cast<uint64_t>(warp_id); j < tile_len; j += 4ULL) {
+                        Acc w = s_scores[j];
+                        if (w != static_cast<Acc>(0)) {
+                            uint64_t v_off = kv_base + (tile_start + j) * spec.kv_seq_stride + static_cast<uint64_t>(lane);
+                            partial += w * load_norm_val<T, Acc, IsF16, IsBF16>(v, v_off);
+                        }
                     }
                 }
-                s_out[d] = acc;
+                s_red[warp_id * 32 + lane] = partial;
+                __syncthreads();
+                if (static_cast<uint64_t>(tid) < head_dim) {
+                    s_out[tid] = s_out[tid] * alpha + s_red[tid] + s_red[32 + tid] + s_red[64 + tid] + s_red[96 + tid];
+                }
+            } else {
+                for (uint64_t d = tid; d < head_dim; d += SDPA_BLOCK_SIZE) {
+                    Acc acc = s_out[d] * alpha;
+                    for (uint64_t j = 0; j < tile_len; ++j) {
+                        Acc w = s_scores[j];
+                        if (w != static_cast<Acc>(0)) {
+                            uint64_t v_off = kv_base + (tile_start + j) * spec.kv_seq_stride + d;
+                            acc += w * load_norm_val<T, Acc, IsF16, IsBF16>(v, v_off);
+                        }
+                    }
+                    s_out[d] = acc;
+                }
             }
             running_sum = running_sum * alpha + tile_sum;
             running_max = new_max;
@@ -3140,7 +3165,18 @@ extern "C" __global__ void fused_sdpa_splitkv_reduce_bf16(
 // - Bank-conflict-free transposed shared Q cache smem.q[4][VEC][SubLanes].
 // - Single __expf per KV token and 1-FMA online softmax update.
 // Mode: 0 = f32 (VEC=4), 1 = f16 (VEC=8), 2 = bf16 (VEC=8).
-template <int Mode, int SubLanes>
+template <int Mode>
+__device__ __forceinline__ void store_sdpa_out_val(void* out_raw, uint64_t idx, float val) {
+    if constexpr (Mode == 0) {
+        store_norm_val<float, float, false, false>(static_cast<float*>(out_raw), idx, val);
+    } else if constexpr (Mode == 1) {
+        store_norm_val<uint16_t, float, true, false>(static_cast<uint16_t*>(out_raw), idx, val);
+    } else {
+        store_norm_val<uint16_t, float, false, true>(static_cast<uint16_t*>(out_raw), idx, val);
+    }
+}
+
+template <int Mode, int SubLanes, bool DirectOut>
 __device__ void sdpa_splitkv_gqa_vec_impl(
     const uint4* __restrict__ q_vec,
     const uint4* __restrict__ k_vec,
@@ -3148,6 +3184,7 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
     const uint8_t* __restrict__ mask_raw,
     const int32_t* __restrict__ q_lens,
     const int32_t* __restrict__ kv_lens,
+    void* __restrict__ out_raw,
     float* __restrict__ part_out,
     float* __restrict__ part_max,
     float* __restrict__ part_sum,
@@ -3207,11 +3244,20 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
     if (end > kv_limit) end = kv_limit;
 
     if (padded_q || start >= end) {
-        if (static_cast<uint32_t>(tid) < g_cnt) {
-            const uint64_t row = (b * spec.num_heads + h_base + static_cast<uint64_t>(tid)) * spec.seq_len + q_pos;
-            const uint64_t part_idx = row * static_cast<uint64_t>(num_splits) + static_cast<uint64_t>(split);
-            part_max[part_idx] = -INFINITY;
-            part_sum[part_idx] = 0.0f;
+        if constexpr (DirectOut) {
+            for (uint32_t g = 0; g < g_cnt; ++g) {
+                const uint64_t q_base = b * spec.q_batch_stride + (h_base + static_cast<uint64_t>(g)) * spec.q_head_stride + q_pos * spec.q_seq_stride;
+                for (uint64_t d = static_cast<uint64_t>(tid); d < spec.head_dim; d += static_cast<uint64_t>(BLOCK_SIZE)) {
+                    store_sdpa_out_val<Mode>(out_raw, q_base + d, 0.0f);
+                }
+            }
+        } else {
+            if (static_cast<uint32_t>(tid) < g_cnt) {
+                const uint64_t row = (b * spec.num_heads + h_base + static_cast<uint64_t>(tid)) * spec.seq_len + q_pos;
+                const uint64_t part_idx = row * static_cast<uint64_t>(num_splits) + static_cast<uint64_t>(split);
+                part_max[part_idx] = -INFINITY;
+                part_sum[part_idx] = 0.0f;
+            }
         }
         return;
     }
@@ -3226,11 +3272,20 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
             }
         }
         if (!__syncthreads_or(local_valid)) {
-            if (static_cast<uint32_t>(tid) < g_cnt) {
-                const uint64_t row = (b * spec.num_heads + h_base + static_cast<uint64_t>(tid)) * spec.seq_len + q_pos;
-                const uint64_t part_idx = row * static_cast<uint64_t>(num_splits) + static_cast<uint64_t>(split);
-                part_max[part_idx] = -INFINITY;
-                part_sum[part_idx] = 0.0f;
+            if constexpr (DirectOut) {
+                for (uint32_t g = 0; g < g_cnt; ++g) {
+                    const uint64_t q_base = b * spec.q_batch_stride + (h_base + static_cast<uint64_t>(g)) * spec.q_head_stride + q_pos * spec.q_seq_stride;
+                    for (uint64_t d = static_cast<uint64_t>(tid); d < spec.head_dim; d += static_cast<uint64_t>(BLOCK_SIZE)) {
+                        store_sdpa_out_val<Mode>(out_raw, q_base + d, 0.0f);
+                    }
+                }
+            } else {
+                if (static_cast<uint32_t>(tid) < g_cnt) {
+                    const uint64_t row = (b * spec.num_heads + h_base + static_cast<uint64_t>(tid)) * spec.seq_len + q_pos;
+                    const uint64_t part_idx = row * static_cast<uint64_t>(num_splits) + static_cast<uint64_t>(split);
+                    part_max[part_idx] = -INFINITY;
+                    part_sum[part_idx] = 0.0f;
+                }
             }
             return;
         }
@@ -3390,9 +3445,16 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
             }
 
             if (g_max == -INFINITY) {
-                if (g_tid == 0) {
-                    part_max[part_idx] = -INFINITY;
-                    part_sum[part_idx] = 0.0f;
+                if constexpr (DirectOut) {
+                    const uint64_t q_base = b * spec.q_batch_stride + (h_base + static_cast<uint64_t>(g)) * spec.q_head_stride + q_pos * spec.q_seq_stride;
+                    for (uint64_t d = static_cast<uint64_t>(g_tid); d < head_dim; d += 64ULL) {
+                        store_sdpa_out_val<Mode>(out_raw, q_base + d, 0.0f);
+                    }
+                } else {
+                    if (g_tid == 0) {
+                        part_max[part_idx] = -INFINITY;
+                        part_sum[part_idx] = 0.0f;
+                    }
                 }
             } else {
                 float scales[NUM_WARPS];
@@ -3406,21 +3468,36 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
                         g_sum += s_wsum[g][w] * scales[w];
                     }
                 }
-                if (g_tid == 0) {
-                    part_max[part_idx] = g_max;
-                    part_sum[part_idx] = g_sum;
-                }
-                float* out_dst = part_out + part_idx * head_dim;
                 const float* wout_g = smem.wout + g * NUM_WARPS * MAX_D;
-                for (uint64_t d = static_cast<uint64_t>(g_tid); d < head_dim; d += 64ULL) {
-                    float acc = 0.0f;
-                    #pragma unroll
-                    for (int w = 0; w < NUM_WARPS; ++w) {
-                        if (scales[w] != 0.0f || isnan(scales[w])) {
-                            acc += wout_g[w * MAX_D + d] * scales[w];
+                if constexpr (DirectOut) {
+                    const float inv_sum = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
+                    const uint64_t q_base = b * spec.q_batch_stride + (h_base + static_cast<uint64_t>(g)) * spec.q_head_stride + q_pos * spec.q_seq_stride;
+                    for (uint64_t d = static_cast<uint64_t>(g_tid); d < head_dim; d += 64ULL) {
+                        float acc = 0.0f;
+                        #pragma unroll
+                        for (int w = 0; w < NUM_WARPS; ++w) {
+                            if (scales[w] != 0.0f || isnan(scales[w])) {
+                                acc += wout_g[w * MAX_D + d] * scales[w];
+                            }
                         }
+                        store_sdpa_out_val<Mode>(out_raw, q_base + d, acc * inv_sum);
                     }
-                    out_dst[d] = acc;
+                } else {
+                    if (g_tid == 0) {
+                        part_max[part_idx] = g_max;
+                        part_sum[part_idx] = g_sum;
+                    }
+                    float* out_dst = part_out + part_idx * head_dim;
+                    for (uint64_t d = static_cast<uint64_t>(g_tid); d < head_dim; d += 64ULL) {
+                        float acc = 0.0f;
+                        #pragma unroll
+                        for (int w = 0; w < NUM_WARPS; ++w) {
+                            if (scales[w] != 0.0f || isnan(scales[w])) {
+                                acc += wout_g[w * MAX_D + d] * scales[w];
+                            }
+                        }
+                        out_dst[d] = acc;
+                    }
                 }
             }
         }
@@ -3452,9 +3529,16 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
             }
 
             if (g_max == -INFINITY) {
-                if (tid == 0) {
-                    part_max[part_idx] = -INFINITY;
-                    part_sum[part_idx] = 0.0f;
+                if constexpr (DirectOut) {
+                    const uint64_t q_base = b * spec.q_batch_stride + (h_base + static_cast<uint64_t>(g)) * spec.q_head_stride + q_pos * spec.q_seq_stride;
+                    for (uint64_t d = static_cast<uint64_t>(tid); d < head_dim; d += static_cast<uint64_t>(BLOCK_SIZE)) {
+                        store_sdpa_out_val<Mode>(out_raw, q_base + d, 0.0f);
+                    }
+                } else {
+                    if (tid == 0) {
+                        part_max[part_idx] = -INFINITY;
+                        part_sum[part_idx] = 0.0f;
+                    }
                 }
             } else {
                 float scales[NUM_WARPS];
@@ -3468,20 +3552,35 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
                         g_sum += s_wsum[0][w] * scales[w];
                     }
                 }
-                if (tid == 0) {
-                    part_max[part_idx] = g_max;
-                    part_sum[part_idx] = g_sum;
-                }
-                float* out_dst = part_out + part_idx * head_dim;
-                for (uint64_t d = static_cast<uint64_t>(tid); d < head_dim; d += static_cast<uint64_t>(BLOCK_SIZE)) {
-                    float acc = 0.0f;
-                    #pragma unroll
-                    for (int w = 0; w < NUM_WARPS; ++w) {
-                        if (scales[w] != 0.0f || isnan(scales[w])) {
-                            acc += smem.wout[w * MAX_D + d] * scales[w];
+                if constexpr (DirectOut) {
+                    const float inv_sum = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
+                    const uint64_t q_base = b * spec.q_batch_stride + (h_base + static_cast<uint64_t>(g)) * spec.q_head_stride + q_pos * spec.q_seq_stride;
+                    for (uint64_t d = static_cast<uint64_t>(tid); d < head_dim; d += static_cast<uint64_t>(BLOCK_SIZE)) {
+                        float acc = 0.0f;
+                        #pragma unroll
+                        for (int w = 0; w < NUM_WARPS; ++w) {
+                            if (scales[w] != 0.0f || isnan(scales[w])) {
+                                acc += smem.wout[w * MAX_D + d] * scales[w];
+                            }
                         }
+                        store_sdpa_out_val<Mode>(out_raw, q_base + d, acc * inv_sum);
                     }
-                    out_dst[d] = acc;
+                } else {
+                    if (tid == 0) {
+                        part_max[part_idx] = g_max;
+                        part_sum[part_idx] = g_sum;
+                    }
+                    float* out_dst = part_out + part_idx * head_dim;
+                    for (uint64_t d = static_cast<uint64_t>(tid); d < head_dim; d += static_cast<uint64_t>(BLOCK_SIZE)) {
+                        float acc = 0.0f;
+                        #pragma unroll
+                        for (int w = 0; w < NUM_WARPS; ++w) {
+                            if (scales[w] != 0.0f || isnan(scales[w])) {
+                                acc += smem.wout[w * MAX_D + d] * scales[w];
+                            }
+                        }
+                        out_dst[d] = acc;
+                    }
                 }
             }
             if (g + 1 < static_cast<int>(g_cnt)) __syncthreads();
@@ -3496,9 +3595,18 @@ extern "C" __global__ __launch_bounds__(256, 2) void fused_sdpa_splitkv_gqa_##NA
     float* part_out, float* part_max, float* part_sum,                                              \
     uint32_t num_splits, SDPASpec spec                                                              \
 ) {                                                                                                 \
-    sdpa_splitkv_gqa_vec_impl<MODE, SUBLANES>(                                                      \
+    sdpa_splitkv_gqa_vec_impl<MODE, SUBLANES, false>(                                               \
         q_vec, k_vec, v_vec, mask_raw, q_lens, kv_lens,                                             \
-        part_out, part_max, part_sum, num_splits, spec);                                            \
+        nullptr, part_out, part_max, part_sum, num_splits, spec);                                   \
+}                                                                                                   \
+extern "C" __global__ __launch_bounds__(256, 2) void fused_sdpa_decode_gqa_##NAME(                  \
+    const uint4* q_vec, const uint4* k_vec, const uint4* v_vec,                                     \
+    const uint8_t* mask_raw, const int32_t* q_lens, const int32_t* kv_lens,                         \
+    void* out_raw, SDPASpec spec                                                                    \
+) {                                                                                                 \
+    sdpa_splitkv_gqa_vec_impl<MODE, SUBLANES, true>(                                                \
+        q_vec, k_vec, v_vec, mask_raw, q_lens, kv_lens,                                             \
+        out_raw, nullptr, nullptr, nullptr, 1U, spec);                                              \
 }
 
 DEFINE_SDPA_SPLITKV_GQA_VEC(vec16_f32,  0, 16)

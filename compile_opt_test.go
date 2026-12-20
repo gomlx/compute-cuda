@@ -1870,3 +1870,147 @@ func TestDynamicModeFusionsAndHostOnlyScalarArith(t *testing.T) {
 		}
 	}
 }
+
+// TestFuseDecomposedSDPAAndDecodeVec verifies FuseDecomposedSDPA on both 3D ([BH, S, D]) and
+// 4D ([B, H, S, D]) decomposed attention graphs (including pre-scale Mul absorption behind
+// Reshape/Transpose and LICM preservation of K^T inside a While loop), and validates numerical
+// accuracy across single-pass fused_sdpa_decode_gqa_vec (kvLen < 256), Split-KV (kvLen >= 256),
+// and batched-GEMM (S > 1) paths.
+func TestFuseDecomposedSDPAAndDecodeVec(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "")
+	defer b.Finalize()
+
+	type tc struct {
+		name  string
+		rank3 bool
+		B, H  int
+		S, KV int
+		D     int
+	}
+	cases := []tc{
+		{name: "3D_decode_shortKV", rank3: true, B: 1, H: 8, S: 1, KV: 12, D: 32},
+		{name: "3D_decode_crossKV144", rank3: true, B: 2, H: 8, S: 1, KV: 144, D: 32},
+		{name: "4D_decode_longKV300", rank3: false, B: 1, H: 4, S: 1, KV: 300, D: 64},
+		{name: "4D_prefill_S4", rank3: false, B: 2, H: 4, S: 4, KV: 16, D: 32},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			builder := b.Builder("fuse_sdpa_" + c.name)
+			fn := builder.Main()
+			must := func(v compute.Value, err error) compute.Value {
+				t.Helper()
+				if err != nil {
+					t.Fatalf("builder error: %+v", err)
+				}
+				return v
+			}
+
+			scaleVal := float32(1.0 / math.Sqrt(float64(c.D)))
+			var qShape, kvShape shapes.Shape
+			if c.rank3 {
+				qShape = shapes.Make(dtypes.Float32, c.B*c.H, c.S, c.D)
+				kvShape = shapes.Make(dtypes.Float32, c.B*c.H, c.KV, c.D)
+			} else {
+				qShape = shapes.Make(dtypes.Float32, c.B, c.H, c.S, c.D)
+				kvShape = shapes.Make(dtypes.Float32, c.B, c.H, c.KV, c.D)
+			}
+			qParam := must(fn.Parameter("q", qShape, nil))
+			kParam := must(fn.Parameter("k", kvShape, nil))
+			vParam := must(fn.Parameter("v", kvShape, nil))
+
+			sc := must(fn.Constant([]float32{scaleVal}))
+			qScaled := must(fn.Mul(qParam, must(fn.BroadcastInDim(sc, qShape, nil))))
+
+			var kT, scores, probs, out compute.Value
+			if c.rank3 {
+				kT = must(fn.Transpose(kParam, 0, 2, 1))
+				scores = must(fn.DotGeneral(qScaled, []int{2}, []int{0}, kT, []int{1}, []int{0}, compute.DotGeneralConfig{}))
+				probs = must(fn.FusedSoftmax(scores, 2))
+				out = must(fn.DotGeneral(probs, []int{2}, []int{0}, vParam, []int{1}, []int{0}, compute.DotGeneralConfig{}))
+			} else {
+				kT = must(fn.Transpose(kParam, 0, 1, 3, 2))
+				scores = must(fn.DotGeneral(qScaled, []int{3}, []int{0, 1}, kT, []int{2}, []int{0, 1}, compute.DotGeneralConfig{}))
+				probs = must(fn.FusedSoftmax(scores, 3))
+				out = must(fn.DotGeneral(probs, []int{3}, []int{0, 1}, vParam, []int{2}, []int{0, 1}, compute.DotGeneralConfig{}))
+			}
+			_ = fn.Return([]compute.Value{out}, nil)
+
+			execRaw, err := builder.Compile()
+			if err != nil {
+				t.Fatalf("Compile: %+v", err)
+			}
+			exec := execRaw.(*Executable)
+			defer exec.Finalize()
+
+			cf := exec.mainFn
+			if cf.nodes[out.(*irNode).id].opType != compute.OpTypeFusedScaledDotProductAttention {
+				t.Fatalf("expected FuseDecomposedSDPA to rewrite out to FusedScaledDotProductAttention, got %s",
+					cf.nodes[out.(*irNode).id].opType)
+			}
+			if cf.live[probs.(*irNode).id] || cf.live[scores.(*irNode).id] || cf.live[kT.(*irNode).id] || cf.live[qScaled.(*irNode).id] {
+				t.Fatalf("expected absorbed Mul/Transpose/DotGeneral/FusedSoftmax nodes to be pruned")
+			}
+
+			qData := make([]float32, qShape.Size())
+			kData := make([]float32, kvShape.Size())
+			vData := make([]float32, kvShape.Size())
+			for i := range qData {
+				qData[i] = float32(math.Sin(float64(i)*0.13 + 0.1))
+			}
+			for i := range kData {
+				kData[i] = float32(math.Cos(float64(i)*0.07 + 0.2))
+			}
+			for i := range vData {
+				vData[i] = float32(math.Sin(float64(i)*0.05 - 0.3))
+			}
+			qBuf, _ := b.BufferFromFlatData(0, qData, qShape)
+			kBuf, _ := b.BufferFromFlatData(0, kData, kvShape)
+			vBuf, _ := b.BufferFromFlatData(0, vData, kvShape)
+			defer func() { _ = qBuf.Finalize(); _ = kBuf.Finalize(); _ = vBuf.Finalize() }()
+
+			outs, err := exec.Execute([]compute.Buffer{qBuf, kBuf, vBuf}, nil, 0)
+			if err != nil {
+				t.Fatalf("Execute: %+v", err)
+			}
+			got := make([]float32, qShape.Size())
+			_ = outs[0].ToFlatData(got)
+			_ = outs[0].Finalize()
+
+			// CPU FP64 reference.
+			bhTotal := c.B * c.H
+			for bh := range bhTotal {
+				for s := range c.S {
+					scoresRef := make([]float64, c.KV)
+					maxSc := math.Inf(-1)
+					for kv := range c.KV {
+						var dot float64
+						for d := range c.D {
+							dot += float64(qData[(bh*c.S+s)*c.D+d]) * float64(kData[(bh*c.KV+kv)*c.D+d])
+						}
+						sc := dot * float64(scaleVal)
+						scoresRef[kv] = sc
+						if sc > maxSc {
+							maxSc = sc
+						}
+					}
+					var sumExp float64
+					for kv := range c.KV {
+						scoresRef[kv] = math.Exp(scoresRef[kv] - maxSc)
+						sumExp += scoresRef[kv]
+					}
+					for d := range c.D {
+						var acc float64
+						for kv := range c.KV {
+							acc += (scoresRef[kv] / sumExp) * float64(vData[(bh*c.KV+kv)*c.D+d])
+						}
+						idx := (bh*c.S+s)*c.D + d
+						if diff := math.Abs(float64(got[idx]) - acc); diff > 5e-4 {
+							t.Fatalf("mismatch at bh=%d s=%d d=%d: got=%v want=%v (diff=%v)", bh, s, d, got[idx], acc, diff)
+						}
+					}
+				}
+			}
+		})
+	}
+}

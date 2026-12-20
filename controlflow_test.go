@@ -572,6 +572,8 @@ func TestWhileOptimizationsAndCUDAGraph(t *testing.T) {
 			{0, []int64{10}},
 			{1, []int64{10, 1}},
 			{4, []int64{10, 1, 2, 3, 4}},
+			{4, []int64{10, 1, 2, 3, 4}},
+			{4, []int64{10, 1, 2, 3, 4}},
 		} {
 			bSteps, err := testutil.ToBuffer(b, tc.steps)
 			if err != nil {
@@ -599,13 +601,20 @@ func TestWhileOptimizationsAndCUDAGraph(t *testing.T) {
 			}
 		}
 
-		// Verify bodyCF never populated any closure CUDA Graph entries.
+		// Verify bodyCF captured per-step CUDA Graph entries after warmup for repeated varying shapes.
 		bodyCF := exec.compiledMap[wp.body]
-		for laneIdx, cmap := range exec.closureGraphCaches {
-			if cmap != nil && cmap[bodyCF] != nil && len(cmap[bodyCF].entries) > 0 {
-				t.Fatalf("lane %d unexpectedly captured %d CUDA Graph entries for varying-shape While body",
-					laneIdx, len(cmap[bodyCF].entries))
+		capturedGraphs := 0
+		for _, cmap := range exec.closureGraphCaches {
+			if cmap != nil && cmap[bodyCF] != nil {
+				for _, ent := range cmap[bodyCF].entries {
+					if ent != nil && ent.graphExec != 0 {
+						capturedGraphs++
+					}
+				}
 			}
+		}
+		if capturedGraphs < 4 {
+			t.Fatalf("expected >= 4 captured per-step CUDA Graph entries for repeated varying-shape While body, got %d", capturedGraphs)
 		}
 	})
 
@@ -691,4 +700,169 @@ func TestWhileOptimizationsAndCUDAGraph(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestVaryingShapeWhileCUDAGraphAndPrefix exercises:
+//  1. Pre-While encoder prefix CUDA Graph capture (including a hostOnly dim crossing splitStep),
+//  2. Varying-shape While body CUDA Graph capture with self-packed arena outputs,
+//  3. In-arena varying-shape While replay across multiple Execute() calls and dynamic batch sizes,
+//  4. Captured max-trip-count scalar bound + boolean continuation flag fast-path condition.
+func TestVaryingShapeWhileCUDAGraphAndPrefix(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "")
+	defer b.Finalize()
+
+	builder := b.Builder("varying_while_prefix_graph")
+	fn := builder.Main()
+	must := func(v compute.Value, err error) compute.Value {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("builder error: %+v", err)
+		}
+		return v
+	}
+
+	dynIn := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, 16}, []string{"B", ""})
+	x := must(fn.Parameter("x", dynIn, nil))
+	w := must(fn.Parameter("w", shapes.Make(dtypes.Float32, 16, 16), nil))
+	maxSteps := must(fn.Parameter("max_steps", shapes.Make(dtypes.Int64), nil))
+
+	// Build a >= 20 GPU-op encoder prefix so analyzeCUDAGraphEligibility enables prefixCF.
+	enc := x
+	stepScale := must(fn.Constant([]float32{0.1}))
+	for range 18 {
+		d := must(fn.DotGeneral(enc, []int{1}, nil, w, []int{0}, nil, compute.DotGeneralConfig{}))
+		enc = must(fn.Add(enc, must(fn.Mul(d, stepScale))))
+	}
+	// Host-only dynamic dimension that crosses splitStep and is used after While.
+	batchDim := must(fn.DynamicDimensionSize(x, 0))
+
+	// Initial empty growing state: [B, 0, 16] (zero-size on iteration 0, growing by +1 each step).
+	zeroF := must(fn.Constant([]float32{0}))
+	zeroDim := must(fn.Constant([]int64{0}))
+	initCache := must(fn.DynamicBroadcastInDim(zeroF, []int{},
+		compute.DynamicDimensionSpec{Name: "B", Value: batchDim},
+		compute.DynamicDimensionSpec{Name: "T", Value: zeroDim},
+		compute.DynamicDimensionSpec{Static: 16},
+	))
+	initIter := must(fn.Constant([]int64{0}))
+	initKeep := must(fn.Constant([]bool{true}))
+
+	dynCache := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, shapes.DynamicDim, 16}, []string{"B", "T", ""})
+
+	condFn, _ := fn.Closure()
+	ci := must(condFn.Parameter("i", shapes.Make(dtypes.Int64), nil))
+	ckeep := must(condFn.Parameter("keep", shapes.Make(dtypes.Bool), nil))
+	_ = must(condFn.Parameter("cache", dynCache, nil))
+	underLim := must(condFn.LessThan(ci, maxSteps))
+	condOut := must(condFn.LogicalAnd(ckeep, underLim))
+	_ = condFn.Return([]compute.Value{condOut}, nil)
+
+	bodyFn, _ := fn.Closure()
+	bi := must(bodyFn.Parameter("i", shapes.Make(dtypes.Int64), nil))
+	_ = must(bodyFn.Parameter("keep", shapes.Make(dtypes.Bool), nil))
+	bcache := must(bodyFn.Parameter("cache", dynCache, nil))
+	oneI64 := must(bodyFn.Constant([]int64{1}))
+	nextI := must(bodyFn.Add(bi, oneI64))
+	// Stop at iteration 4 via boolean flag (or earlier via maxSteps).
+	stopAt := must(bodyFn.Constant([]int64{4}))
+	nextKeep := must(bodyFn.LessThan(nextI, stopAt))
+
+	// Append a [B, 1, 16] slice derived from captured encoder output + weight parameter.
+	bDimBody := must(bodyFn.DynamicDimensionSize(enc, 0))
+	stepToken := must(bodyFn.DotGeneral(enc, []int{1}, nil, w, []int{0}, nil, compute.DotGeneralConfig{}))
+	stepToken3D := must(bodyFn.DynamicReshape(stepToken,
+		compute.DynamicDimensionSpec{Name: "B", Value: bDimBody},
+		compute.DynamicDimensionSpec{Static: 1},
+		compute.DynamicDimensionSpec{Static: 16},
+	))
+	nextCache := must(bodyFn.Concatenate(1, bcache, stepToken3D))
+	_ = bodyFn.Return([]compute.Value{nextI, nextKeep, nextCache}, nil)
+
+	outs, err := fn.While(condFn, bodyFn, initIter, initKeep, initCache)
+	if err != nil {
+		t.Fatalf("While: %+v", err)
+	}
+	// Reshape final cache using host-only batchDim crossing splitStep: [B, 4*16].
+	finalFlat := must(fn.DynamicReshape(outs[2],
+		compute.DynamicDimensionSpec{Name: "B", Value: batchDim},
+		compute.DynamicDimensionSpec{Static: 64},
+	))
+	_ = fn.Return([]compute.Value{outs[0], finalFlat}, nil)
+
+	execRaw, err := builder.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %+v", err)
+	}
+	exec := execRaw.(*Executable)
+	defer exec.Finalize()
+
+	if exec.mainFn.prefixCF == nil {
+		t.Fatalf("expected pre-While encoder prefixCF to be enabled")
+	}
+
+	// Identity weight matrix so every step multiplies by I and enc = (1.5)^18 * x.
+	wData := make([]float32, 16*16)
+	for i := range 16 {
+		wData[i*16+i] = 1.0
+	}
+	wBuf, err := b.BufferFromFlatData(0, wData, shapes.Make(dtypes.Float32, 16, 16))
+	if err != nil {
+		t.Fatalf("BufferFromFlatData(w): %+v", err)
+	}
+	defer wBuf.Finalize()
+
+	maxStepsBuf, err := testutil.ToBuffer(b, int64(10))
+	if err != nil {
+		t.Fatalf("ToBuffer(maxSteps): %+v", err)
+	}
+	defer maxStepsBuf.Finalize()
+
+	scale := float32(1.0)
+	for range 18 {
+		scale *= 1.1
+	}
+
+	// Run 4 iterations at B=1 (warmup -> capture -> in-arena varying replay x2) and 4 at B=2
+	// using fresh input buffers each call to exercise adaptive input staging too.
+	for _, batch := range []int{1, 2} {
+		for call := range 4 {
+			xData := make([]float32, batch*16)
+			for i := range xData {
+				xData[i] = float32(call+1) * 0.01 * float32(i+1)
+			}
+			xBuf, err := b.BufferFromFlatData(0, xData, shapes.Make(dtypes.Float32, batch, 16))
+			if err != nil {
+				t.Fatalf("BufferFromFlatData(x): %+v", err)
+			}
+			res, err := exec.Execute([]compute.Buffer{xBuf, wBuf, maxStepsBuf}, nil, 0)
+			_ = xBuf.Finalize()
+			if err != nil {
+				t.Fatalf("Execute(B=%d, call=%d): %+v", batch, call, err)
+			}
+			gotIter, _ := testutil.FromBuffer(b, res[0])
+			_ = res[0].Finalize()
+			if gotIter.(int64) != 4 {
+				t.Fatalf("B=%d call=%d: got iter=%v, want 4", batch, call, gotIter)
+			}
+			gotFlat := make([]float32, batch*64)
+			_ = res[1].ToFlatData(gotFlat)
+			_ = res[1].Finalize()
+			for bi := range batch {
+				for step := range 4 {
+					for c := range 16 {
+						want := xData[bi*16+c] * scale
+						got := gotFlat[bi*64+step*16+c]
+						absWant := want
+						if absWant < 0 {
+							absWant = -absWant
+						}
+						tol := float32(5e-3)*absWant + 1e-3
+						if diff := got - want; diff < -tol || diff > tol {
+							t.Fatalf("B=%d call=%d [%d,%d,%d]: got=%v want=%v (tol=%v)", batch, call, bi, step, c, got, want, tol)
+						}
+					}
+				}
+			}
+		}
+	}
 }
