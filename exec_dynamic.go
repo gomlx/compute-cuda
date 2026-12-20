@@ -319,6 +319,224 @@ func decodeScalarIntBytes(shape shapes.Shape, raw []byte) (int64, bool) {
 	}
 }
 
+func setBufferHostScalarInt(buf *Buffer, val int64) {
+	buf.hasHostScalarInt = true
+	buf.hostScalarInt = val
+	if buf.shape.Rank() == 1 && buf.shape.Dimensions[0] == 1 {
+		buf.hostIntVec = []int64{val}
+	}
+}
+
+func setBufferHostIntVec(buf *Buffer, vec []int64) {
+	buf.hostIntVec = vec
+	if len(vec) == 1 {
+		buf.hasHostScalarInt = true
+		buf.hostScalarInt = vec[0]
+	}
+}
+
+func propagateHostShapeMeta(dst, src *Buffer) {
+	if src == nil || dst == nil {
+		return
+	}
+	outShape := dst.shape
+	if src.hasHostScalarInt && outShape.Size() == 1 && outShape.DType == src.shape.DType {
+		setBufferHostScalarInt(dst, src.hostScalarInt)
+	} else if len(src.hostIntVec) > 0 && len(src.hostIntVec) == outShape.Size() && outShape.DType == src.shape.DType {
+		if outShape.Rank() == 1 {
+			setBufferHostIntVec(dst, src.hostIntVec)
+		} else if outShape.Size() == 1 {
+			setBufferHostScalarInt(dst, src.hostIntVec[0])
+		}
+	}
+	if src.hasHostScalarBool && outShape.Size() == 1 && outShape.DType == dtypes.Bool {
+		dst.hasHostScalarBool = true
+		dst.hostScalarBool = src.hostScalarBool
+	}
+	if src.hasHostScalarFloat && outShape.Size() == 1 && outShape.DType == src.shape.DType {
+		dst.hasHostScalarFloat = true
+		dst.hostScalarFloat = src.hostScalarFloat
+	}
+}
+
+func evalHostIntVecBinary(op compute.OpType, dtype dtypes.DType, a, b *Buffer, outLen int) ([]int64, bool) {
+	if outLen <= 0 || outLen > maxHostIntVecLen || (dtype != dtypes.Int64 && dtype != dtypes.Int32) {
+		return nil, false
+	}
+	aVec, bVec := a.hostIntVec, b.hostIntVec
+	aScalar, bScalar := a.hasHostScalarInt, b.hasHostScalarInt
+	if len(aVec) != outLen && !aScalar {
+		return nil, false
+	}
+	if len(bVec) != outLen && !bScalar {
+		return nil, false
+	}
+	out := make([]int64, outLen)
+	for i := range outLen {
+		av := a.hostScalarInt
+		if len(aVec) == outLen {
+			av = aVec[i]
+		}
+		bv := b.hostScalarInt
+		if len(bVec) == outLen {
+			bv = bVec[i]
+		}
+		v, ok := evalHostScalarIntBinary(op, dtype, av, bv)
+		if !ok {
+			return nil, false
+		}
+		out[i] = v
+	}
+	return out, true
+}
+
+func evalHostGather1D(gp gatherParams, operand, indices *Buffer, outShape shapes.Shape) ([]int64, bool) {
+	if gp.fused2D || operand.shape.Rank() != 1 || len(operand.hostIntVec) != operand.shape.Size() {
+		return nil, false
+	}
+	if len(gp.startIndexMap) != 1 || gp.startIndexMap[0] != 0 || len(gp.sliceSizes) != 1 || gp.sliceSizes[0] != 1 {
+		return nil, false
+	}
+	if !outShape.DType.IsInt() || outShape.Size() <= 0 || outShape.Size() > maxHostIntVecLen {
+		return nil, false
+	}
+	if outShape.Rank() > 1 {
+		return nil, false
+	}
+	n := len(operand.hostIntVec)
+	clampIdx := func(idx int64) int {
+		if idx < 0 {
+			return 0
+		}
+		if int(idx) >= n {
+			return n - 1
+		}
+		return int(idx)
+	}
+	if indices.hasHostScalarInt && outShape.Size() == 1 {
+		return []int64{operand.hostIntVec[clampIdx(indices.hostScalarInt)]}, true
+	}
+	if len(indices.hostIntVec) == outShape.Size() {
+		out := make([]int64, len(indices.hostIntVec))
+		for i, idx := range indices.hostIntVec {
+			out[i] = operand.hostIntVec[clampIdx(idx)]
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+func evalHostReduceIntVec(op compute.OpType, dtype dtypes.DType, vec []int64) (int64, bool) {
+	if len(vec) == 0 || (dtype != dtypes.Int64 && dtype != dtypes.Int32) {
+		return 0, false
+	}
+	var acc int64
+	switch op {
+	case compute.OpTypeReduceProduct:
+		acc = 1
+		for _, v := range vec {
+			acc *= v
+		}
+	case compute.OpTypeReduceSum:
+		for _, v := range vec {
+			acc += v
+		}
+	case compute.OpTypeReduceMin:
+		acc = vec[0]
+		for _, v := range vec[1:] {
+			if v < acc {
+				acc = v
+			}
+		}
+	case compute.OpTypeReduceMax:
+		acc = vec[0]
+		for _, v := range vec[1:] {
+			if v > acc {
+				acc = v
+			}
+		}
+	default:
+		return 0, false
+	}
+	return convertHostScalarInt(dtype, acc)
+}
+
+func decodeScalarFloatBytes(shape shapes.Shape, raw []byte) (float64, bool) {
+	if shape.IsDynamic() || shape.Size() != 1 || shape.Rank() > 1 || len(raw) < shape.DType.Size() {
+		return 0, false
+	}
+	switch shape.DType {
+	case dtypes.Float32:
+		return float64(*(*float32)(unsafe.Pointer(&raw[0]))), true
+	case dtypes.Float64:
+		return *(*float64)(unsafe.Pointer(&raw[0])), true
+	default:
+		return 0, false
+	}
+}
+
+func evalHostScalarFloatUnary(op compute.OpType, dtype dtypes.DType, v float64) (float64, bool) {
+	if dtype != dtypes.Float32 && dtype != dtypes.Float64 {
+		return 0, false
+	}
+	var res float64
+	switch op {
+	case compute.OpTypeCeil:
+		res = math.Ceil(v)
+	case compute.OpTypeFloor:
+		res = math.Floor(v)
+	case compute.OpTypeRound:
+		res = math.RoundToEven(v)
+	case compute.OpTypeNeg:
+		res = -v
+	case compute.OpTypeAbs:
+		res = math.Abs(v)
+	default:
+		return 0, false
+	}
+	if dtype == dtypes.Float32 {
+		res = float64(float32(res))
+	}
+	return res, true
+}
+
+func evalHostScalarFloatBinary(op compute.OpType, dtype dtypes.DType, a, b float64) (float64, bool) {
+	if dtype != dtypes.Float32 && dtype != dtypes.Float64 {
+		return 0, false
+	}
+	var res float64
+	switch op {
+	case compute.OpTypeAdd:
+		res = a + b
+	case compute.OpTypeSub:
+		res = a - b
+	case compute.OpTypeMul:
+		res = a * b
+	case compute.OpTypeDiv:
+		if b == 0 {
+			return 0, false
+		}
+		res = a / b
+	case compute.OpTypeMax:
+		res = math.Max(a, b)
+	case compute.OpTypeMin:
+		res = math.Min(a, b)
+	default:
+		return 0, false
+	}
+	if dtype == dtypes.Float32 {
+		res = float64(float32(res))
+	}
+	return res, true
+}
+
+func convertHostFloatToScalarInt(dtype dtypes.DType, v float64) (int64, bool) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return convertHostScalarInt(dtype, int64(v))
+}
+
 func convertHostScalarInt(dtype dtypes.DType, v int64) (int64, bool) {
 	switch dtype {
 	case dtypes.Int64:
@@ -625,7 +843,12 @@ func (e *Executable) execDynamicReshapeInContext(node *irNode, inBufs []*Buffer,
 	if targetShape.Size() != operand.shape.Size() {
 		return nil, errors.Errorf("backend %q: DynamicReshape size mismatch %s != %s", BackendName, targetShape, operand.shape)
 	}
-	return operand.aliasWithShapeOffsetLocked(targetShape, 0, false)
+	outBuf, err := operand.aliasWithShapeOffsetLocked(targetShape, 0, false)
+	if err != nil {
+		return nil, err
+	}
+	propagateHostShapeMeta(outBuf, operand)
+	return outBuf, nil
 }
 
 func (e *Executable) execDynamicBroadcastInDimInContext(node *irNode, inBufs []*Buffer, deviceNum compute.DeviceNum, stream driver.Stream) (*Buffer, error) {
@@ -675,7 +898,12 @@ func (e *Executable) execDynamicBroadcastInDimInContext(node *irNode, inBufs []*
 
 	// Zero-copy view when broadcast preserves element order and total size (only inserts/keeps size-1 dims).
 	if isZeroCopyBroadcast(operand.shape, targetShape, p.broadcastAxes) {
-		return operand.aliasWithShapeOffsetLocked(targetShape, 0, false)
+		outBuf, err := operand.aliasWithShapeOffsetLocked(targetShape, 0, false)
+		if err != nil {
+			return nil, err
+		}
+		propagateHostShapeMeta(outBuf, operand)
+		return outBuf, nil
 	}
 
 	outBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, targetShape, stream)
@@ -685,6 +913,14 @@ func (e *Executable) execDynamicBroadcastInDimInContext(node *irNode, inBufs []*
 	if err := e.execBroadcastWithAxesInContext(operand, outBuf, p.broadcastAxes, stream); err != nil {
 		_ = outBuf.finalizeOnStreamInContextLocked(stream)
 		return nil, err
+	}
+	if targetShape.Rank() == 1 && targetShape.Size() > 0 && targetShape.Size() <= maxHostIntVecLen &&
+		operand.hasHostScalarInt && targetShape.DType == operand.shape.DType {
+		vec := make([]int64, targetShape.Size())
+		for i := range vec {
+			vec[i] = operand.hostScalarInt
+		}
+		setBufferHostIntVec(outBuf, vec)
 	}
 	return outBuf, nil
 }
@@ -721,6 +957,13 @@ func (e *Executable) execDynamicIotaInContext(node *irNode, inBufs []*Buffer, de
 	if err := e.execIotaAxisInContext(p.iotaAxis, outBuf, stream); err != nil {
 		_ = outBuf.finalizeOnStreamInContextLocked(stream)
 		return nil, err
+	}
+	if targetShape.Rank() == 1 && targetShape.DType.IsInt() && targetShape.Size() > 0 && targetShape.Size() <= maxHostIntVecLen {
+		vec := make([]int64, targetShape.Size())
+		for i := range vec {
+			vec[i] = int64(i)
+		}
+		setBufferHostIntVec(outBuf, vec)
 	}
 	return outBuf, nil
 }

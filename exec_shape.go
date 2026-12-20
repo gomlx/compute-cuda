@@ -1759,7 +1759,9 @@ func (e *Executable) execDynamicUpdateSliceInContext(operand, update *Buffer, st
 		if maxStart0 < 0 {
 			maxStart0 = 0
 		}
-		if len(startBufs) == rank && startBufs[0].hasHostScalarInt {
+		lane := e.backend.laneForStream(stream)
+		isCapturing := lane != nil && lane.activeArena != nil
+		if !isCapturing && len(startBufs) == rank && startBufs[0].hasHostScalarInt {
 			idx0 := startBufs[0].hostScalarInt
 			if idx0 < 0 {
 				idx0 = 0

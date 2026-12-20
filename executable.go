@@ -16,12 +16,13 @@ import (
 
 // Executable represents a compiled CUDA computation ready to run.
 type Executable struct {
-	backend     *Backend
-	name        string
-	mainFn      *compiledFunc
-	compiledMap map[*Function]*compiledFunc
-	allCompiled []*compiledFunc
-	graphCaches []*laneGraphCache // indexed by execLane.index (exclusively owned while lane is acquired)
+	backend            *Backend
+	name               string
+	mainFn             *compiledFunc
+	compiledMap        map[*Function]*compiledFunc
+	allCompiled        []*compiledFunc
+	graphCaches        []*laneGraphCache                  // indexed by execLane.index (exclusively owned while lane is acquired)
+	closureGraphCaches []map[*compiledFunc]*laneGraphCache // indexed by execLane.index, per captured closure (e.g. While body)
 
 	lifecycle   xsync.Lifecycle
 	trackHandle *xsync.WeakHandle[Executable]
@@ -471,7 +472,8 @@ func (e *Executable) execFuncInContextWithProf(
 
 		var evStart driver.Event
 		isConst := node.opType == compute.OpTypeConstant || (len(cf.constHoisted) > node.id && cf.constHoisted[node.id])
-		if profSteps != nil && node.opType != compute.OpTypeParameter && !isConst {
+		isControlFlowContainer := node.opType == compute.OpTypeCall || node.opType == compute.OpTypeIf || node.opType == compute.OpTypeWhile
+		if profSteps != nil && node.opType != compute.OpTypeParameter && !isConst && !isControlFlowContainer {
 			if ev, evErr := b.api.EventCreate(driver.EventDefault); evErr == nil {
 				if b.api.EventRecord(ev, stream) == nil {
 					evStart = ev
@@ -659,9 +661,13 @@ func (e *Executable) execFuncInContextWithProf(
 			}
 			var hostScalarBoolVal bool
 			var hasHostScalarBool bool
-			if node.opType == compute.OpTypeLogicalNot && outShape.IsScalar() && outShape.DType == dtypes.Bool && inBufs[0].hasHostScalarBool {
+			var hostScalarFloatVal float64
+			var hasHostScalarFloat bool
+			if node.opType == compute.OpTypeLogicalNot && outShape.Size() == 1 && outShape.DType == dtypes.Bool && inBufs[0].hasHostScalarBool {
 				hostScalarBoolVal = !inBufs[0].hostScalarBool
 				hasHostScalarBool = true
+			} else if outShape.Size() == 1 && (outShape.DType == dtypes.Float32 || outShape.DType == dtypes.Float64) && inBufs[0].hasHostScalarFloat {
+				hostScalarFloatVal, hasHostScalarFloat = evalHostScalarFloatUnary(node.opType, outShape.DType, inBufs[0].hostScalarFloat)
 			}
 			if hasHostScalarBool && cf.hostOnly != nil && cf.hostOnly[node.id] {
 				nodeBufs[node.id] = &Buffer{
@@ -670,6 +676,17 @@ func (e *Executable) execFuncInContextWithProf(
 					deviceNum:         deviceNum,
 					hasHostScalarBool: true,
 					hostScalarBool:    hostScalarBoolVal,
+				}
+				owned[node.id] = true
+				break
+			}
+			if hasHostScalarFloat && cf.hostOnly != nil && cf.hostOnly[node.id] {
+				nodeBufs[node.id] = &Buffer{
+					backend:            b,
+					shape:              outShape,
+					deviceNum:          deviceNum,
+					hasHostScalarFloat: true,
+					hostScalarFloat:    hostScalarFloatVal,
 				}
 				owned[node.id] = true
 				break
@@ -697,6 +714,10 @@ func (e *Executable) execFuncInContextWithProf(
 			if hasHostScalarBool {
 				outBuf.hasHostScalarBool = true
 				outBuf.hostScalarBool = hostScalarBoolVal
+			}
+			if hasHostScalarFloat {
+				outBuf.hasHostScalarFloat = true
+				outBuf.hostScalarFloat = hostScalarFloatVal
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
@@ -727,11 +748,21 @@ func (e *Executable) execFuncInContextWithProf(
 			}
 			var hostScalarVal int64
 			var hasHostScalar bool
+			var hostVecVal []int64
 			var hostScalarBoolVal bool
 			var hasHostScalarBool bool
-			if outShape.IsScalar() && outShape.DType.IsInt() && inBufs[0].hasHostScalarInt && inBufs[1].hasHostScalarInt {
+			var hostScalarFloatVal float64
+			var hasHostScalarFloat bool
+			if outShape.Size() == 1 && outShape.DType.IsInt() && inBufs[0].hasHostScalarInt && inBufs[1].hasHostScalarInt {
 				hostScalarVal, hasHostScalar = evalHostScalarIntBinary(node.opType, outShape.DType, inBufs[0].hostScalarInt, inBufs[1].hostScalarInt)
-			} else if outShape.IsScalar() && outShape.DType == dtypes.Bool {
+			} else if outShape.Rank() == 1 && outShape.Size() > 1 && outShape.Size() <= maxHostIntVecLen && outShape.DType.IsInt() {
+				if v, ok := evalHostIntVecBinary(node.opType, outShape.DType, inBufs[0], inBufs[1], outShape.Size()); ok {
+					hostVecVal = v
+				}
+			} else if outShape.Size() == 1 && (outShape.DType == dtypes.Float32 || outShape.DType == dtypes.Float64) &&
+				inBufs[0].hasHostScalarFloat && inBufs[1].hasHostScalarFloat {
+				hostScalarFloatVal, hasHostScalarFloat = evalHostScalarFloatBinary(node.opType, outShape.DType, inBufs[0].hostScalarFloat, inBufs[1].hostScalarFloat)
+			} else if outShape.Size() == 1 && outShape.DType == dtypes.Bool {
 				if inBufs[0].hasHostScalarInt && inBufs[1].hasHostScalarInt && inBufs[0].shape.DType == inBufs[1].shape.DType {
 					hostScalarBoolVal, hasHostScalarBool = evalHostScalarIntCompare(node.opType, inBufs[0].hostScalarInt, inBufs[1].hostScalarInt)
 				} else if inBufs[0].hasHostScalarBool && inBufs[1].hasHostScalarBool {
@@ -739,12 +770,34 @@ func (e *Executable) execFuncInContextWithProf(
 				}
 			}
 			if hasHostScalar && cf.hostOnly != nil && cf.hostOnly[node.id] {
+				hb := &Buffer{
+					backend:   b,
+					shape:     outShape,
+					deviceNum: deviceNum,
+				}
+				setBufferHostScalarInt(hb, hostScalarVal)
+				nodeBufs[node.id] = hb
+				owned[node.id] = true
+				break
+			}
+			if hostVecVal != nil && cf.hostOnly != nil && cf.hostOnly[node.id] {
+				hb := &Buffer{
+					backend:   b,
+					shape:     outShape,
+					deviceNum: deviceNum,
+				}
+				setBufferHostIntVec(hb, hostVecVal)
+				nodeBufs[node.id] = hb
+				owned[node.id] = true
+				break
+			}
+			if hasHostScalarFloat && cf.hostOnly != nil && cf.hostOnly[node.id] {
 				nodeBufs[node.id] = &Buffer{
-					backend:          b,
-					shape:            outShape,
-					deviceNum:        deviceNum,
-					hasHostScalarInt: true,
-					hostScalarInt:    hostScalarVal,
+					backend:            b,
+					shape:              outShape,
+					deviceNum:          deviceNum,
+					hasHostScalarFloat: true,
+					hostScalarFloat:    hostScalarFloatVal,
 				}
 				owned[node.id] = true
 				break
@@ -805,12 +858,17 @@ func (e *Executable) execFuncInContextWithProf(
 				return nil, err
 			}
 			if hasHostScalar {
-				outBuf.hasHostScalarInt = true
-				outBuf.hostScalarInt = hostScalarVal
+				setBufferHostScalarInt(outBuf, hostScalarVal)
+			} else if hostVecVal != nil {
+				setBufferHostIntVec(outBuf, hostVecVal)
 			}
 			if hasHostScalarBool {
 				outBuf.hasHostScalarBool = true
 				outBuf.hostScalarBool = hostScalarBoolVal
+			}
+			if hasHostScalarFloat {
+				outBuf.hasHostScalarFloat = true
+				outBuf.hostScalarFloat = hostScalarFloatVal
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
@@ -824,7 +882,7 @@ func (e *Executable) execFuncInContextWithProf(
 			}
 			var hasHostScalar bool
 			var hostScalarVal int64
-			if outShape.IsScalar() && outShape.DType.IsInt() &&
+			if outShape.Size() == 1 && outShape.DType.IsInt() &&
 				inBufs[0].hasHostScalarBool && inBufs[1].hasHostScalarInt && inBufs[2].hasHostScalarInt {
 				hasHostScalar = true
 				if inBufs[0].hostScalarBool {
@@ -834,13 +892,13 @@ func (e *Executable) execFuncInContextWithProf(
 				}
 			}
 			if hasHostScalar && cf.hostOnly != nil && cf.hostOnly[node.id] {
-				nodeBufs[node.id] = &Buffer{
-					backend:          b,
-					shape:            outShape,
-					deviceNum:        deviceNum,
-					hasHostScalarInt: true,
-					hostScalarInt:    hostScalarVal,
+				hb := &Buffer{
+					backend:   b,
+					shape:     outShape,
+					deviceNum: deviceNum,
 				}
+				setBufferHostScalarInt(hb, hostScalarVal)
+				nodeBufs[node.id] = hb
 				owned[node.id] = true
 				break
 			}
@@ -867,8 +925,7 @@ func (e *Executable) execFuncInContextWithProf(
 				return nil, err
 			}
 			if hasHostScalar {
-				outBuf.hasHostScalarInt = true
-				outBuf.hostScalarInt = hostScalarVal
+				setBufferHostScalarInt(outBuf, hostScalarVal)
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
@@ -915,18 +972,64 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, sErr
 			}
-			if outShape.IsScalar() && outShape.DType.IsInt() && inBufs[0].hasHostScalarInt && cf.hostOnly != nil && cf.hostOnly[node.id] {
-				if v, ok := convertHostScalarInt(outShape.DType, inBufs[0].hostScalarInt); ok {
-					nodeBufs[node.id] = &Buffer{
-						backend:          b,
-						shape:            outShape,
-						deviceNum:        deviceNum,
-						hasHostScalarInt: true,
-						hostScalarInt:    v,
-					}
-					owned[node.id] = true
-					break
+			var convHostScalar int64
+			var hasConvHostScalar bool
+			var convHostFloat float64
+			var hasConvHostFloat bool
+			var convHostVec []int64
+			if outShape.Size() == 1 && outShape.DType.IsInt() {
+				if inBufs[0].hasHostScalarInt {
+					convHostScalar, hasConvHostScalar = convertHostScalarInt(outShape.DType, inBufs[0].hostScalarInt)
+				} else if inBufs[0].hasHostScalarFloat {
+					convHostScalar, hasConvHostScalar = convertHostFloatToScalarInt(outShape.DType, inBufs[0].hostScalarFloat)
 				}
+			} else if outShape.Size() == 1 && (outShape.DType == dtypes.Float32 || outShape.DType == dtypes.Float64) {
+				if inBufs[0].hasHostScalarInt {
+					convHostFloat = float64(inBufs[0].hostScalarInt)
+					if outShape.DType == dtypes.Float32 {
+						convHostFloat = float64(float32(convHostFloat))
+					}
+					hasConvHostFloat = true
+				} else if inBufs[0].hasHostScalarFloat {
+					convHostFloat = inBufs[0].hostScalarFloat
+					if outShape.DType == dtypes.Float32 {
+						convHostFloat = float64(float32(convHostFloat))
+					}
+					hasConvHostFloat = true
+				}
+			} else if outShape.Rank() == 1 && outShape.Size() > 1 && outShape.Size() <= maxHostIntVecLen &&
+				outShape.DType.IsInt() && len(inBufs[0].hostIntVec) == outShape.Size() {
+				vec := make([]int64, outShape.Size())
+				okAll := true
+				for i, v := range inBufs[0].hostIntVec {
+					cv, ok := convertHostScalarInt(outShape.DType, v)
+					if !ok {
+						okAll = false
+						break
+					}
+					vec[i] = cv
+				}
+				if okAll {
+					convHostVec = vec
+				}
+			}
+			if (hasConvHostScalar || hasConvHostFloat || convHostVec != nil) && cf.hostOnly != nil && cf.hostOnly[node.id] {
+				hb := &Buffer{
+					backend:   b,
+					shape:     outShape,
+					deviceNum: deviceNum,
+				}
+				if hasConvHostScalar {
+					setBufferHostScalarInt(hb, convHostScalar)
+				} else if hasConvHostFloat {
+					hb.hasHostScalarFloat = true
+					hb.hostScalarFloat = convHostFloat
+				} else {
+					setBufferHostIntVec(hb, convHostVec)
+				}
+				nodeBufs[node.id] = hb
+				owned[node.id] = true
+				break
 			}
 			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
@@ -938,11 +1041,13 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, err
 			}
-			if outShape.IsScalar() && outShape.DType.IsInt() && inBufs[0].hasHostScalarInt {
-				if v, ok := convertHostScalarInt(outShape.DType, inBufs[0].hostScalarInt); ok {
-					outBuf.hasHostScalarInt = true
-					outBuf.hostScalarInt = v
-				}
+			if hasConvHostScalar {
+				setBufferHostScalarInt(outBuf, convHostScalar)
+			} else if hasConvHostFloat {
+				outBuf.hasHostScalarFloat = true
+				outBuf.hostScalarFloat = convHostFloat
+			} else if convHostVec != nil {
+				setBufferHostIntVec(outBuf, convHostVec)
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
@@ -962,21 +1067,7 @@ func (e *Executable) execFuncInContextWithProf(
 					shape:     outShape,
 					deviceNum: deviceNum,
 				}
-				if inBufs[0].hasHostScalarInt && outShape.Size() == 1 {
-					hostBuf.hasHostScalarInt = true
-					hostBuf.hostScalarInt = inBufs[0].hostScalarInt
-					if outShape.Rank() == 1 {
-						hostBuf.hostIntVec = []int64{inBufs[0].hostScalarInt}
-					}
-				} else if len(inBufs[0].hostIntVec) == outShape.Size() {
-					if outShape.Rank() == 1 {
-						hostBuf.hostIntVec = inBufs[0].hostIntVec
-					}
-					if outShape.Size() == 1 {
-						hostBuf.hasHostScalarInt = true
-						hostBuf.hostScalarInt = inBufs[0].hostIntVec[0]
-					}
-				}
+				propagateHostShapeMeta(hostBuf, inBufs[0])
 				nodeBufs[node.id] = hostBuf
 				owned[node.id] = true
 				break
@@ -985,6 +1076,9 @@ func (e *Executable) execFuncInContextWithProf(
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
+			}
+			if node.opType != compute.OpTypeBitcast {
+				propagateHostShapeMeta(outBuf, inBufs[0])
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
@@ -1041,6 +1135,7 @@ func (e *Executable) execFuncInContextWithProf(
 					cleanupOnErr()
 					return nil, err
 				}
+				propagateHostShapeMeta(outBuf, inBuf)
 				nodeBufs[node.id] = outBuf
 				owned[node.id] = true
 				break
@@ -1054,6 +1149,14 @@ func (e *Executable) execFuncInContextWithProf(
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
+			}
+			if node.shape.Rank() == 1 && node.shape.Size() > 0 && node.shape.Size() <= maxHostIntVecLen &&
+				inBuf.hasHostScalarInt && node.shape.DType == inBuf.shape.DType {
+				vec := make([]int64, node.shape.Size())
+				for i := range vec {
+					vec[i] = inBuf.hostScalarInt
+				}
+				setBufferHostIntVec(outBuf, vec)
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
@@ -1227,6 +1330,9 @@ func (e *Executable) execFuncInContextWithProf(
 					cleanupOnErr()
 					return nil, err
 				}
+				if hostSliced != nil {
+					setBufferHostIntVec(outBuf, hostSliced)
+				}
 				nodeBufs[node.id] = outBuf
 				owned[node.id] = true
 				break
@@ -1386,9 +1492,28 @@ func (e *Executable) execFuncInContextWithProf(
 				owned[node.id] = true
 				break
 			}
+			hostGathered, hasHostGathered := evalHostGather1D(gp, inBufs[0], inBufs[1], outShape)
+			if hasHostGathered && cf.hostOnly != nil && cf.hostOnly[node.id] {
+				hb := &Buffer{
+					backend:   b,
+					shape:     outShape,
+					deviceNum: deviceNum,
+				}
+				if outShape.Rank() == 1 {
+					setBufferHostIntVec(hb, hostGathered)
+				} else {
+					setBufferHostScalarInt(hb, hostGathered[0])
+				}
+				nodeBufs[node.id] = hb
+				owned[node.id] = true
+				break
+			}
 			// Zero-copy sub-buffer view for contiguous axis-0 Gather when the scalar index is
-			// known on host (e.g., While loop chunk indexing).
-			if inBufs[1].hasHostScalarInt {
+			// known on host (e.g., While loop chunk indexing). Disabled during CUDA Graph capture
+			// unless the index is a compile-time constant so dynamic loop indices are never baked.
+			laneForGather := b.laneForStream(stream)
+			allowHostGatherAlias := laneForGather == nil || laneForGather.activeArena == nil || node.inputs[1].opType == compute.OpTypeConstant
+			if allowHostGatherAlias && inBufs[1].hasHostScalarInt {
 				if sliceStride, maxStart, ok := isContiguousAxis0Gather(gp, inBufs[0].shape, inBufs[1].shape, outShape); ok {
 					idx := inBufs[1].hostScalarInt
 					if idx < 0 {
@@ -1402,6 +1527,13 @@ func (e *Executable) execFuncInContextWithProf(
 					if aErr != nil {
 						cleanupOnErr()
 						return nil, aErr
+					}
+					if hasHostGathered {
+						if outShape.Rank() == 1 {
+							setBufferHostIntVec(outBuf, hostGathered)
+						} else {
+							setBufferHostScalarInt(outBuf, hostGathered[0])
+						}
 					}
 					nodeBufs[node.id] = outBuf
 					owned[node.id] = true
@@ -1417,6 +1549,13 @@ func (e *Executable) execFuncInContextWithProf(
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
+			}
+			if hasHostGathered {
+				if outShape.Rank() == 1 {
+					setBufferHostIntVec(outBuf, hostGathered)
+				} else {
+					setBufferHostScalarInt(outBuf, hostGathered[0])
+				}
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
@@ -1506,6 +1645,22 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, sErr
 			}
+			var hostRedVal int64
+			var hasHostRed bool
+			if outShape.Size() == 1 && outShape.DType.IsInt() && inBufs[0].shape.Rank() == 1 && len(inBufs[0].hostIntVec) == inBufs[0].shape.Size() {
+				hostRedVal, hasHostRed = evalHostReduceIntVec(node.opType, outShape.DType, inBufs[0].hostIntVec)
+			}
+			if hasHostRed && cf.hostOnly != nil && cf.hostOnly[node.id] {
+				hb := &Buffer{
+					backend:   b,
+					shape:     outShape,
+					deviceNum: deviceNum,
+				}
+				setBufferHostScalarInt(hb, hostRedVal)
+				nodeBufs[node.id] = hb
+				owned[node.id] = true
+				break
+			}
 			outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 			if err != nil {
 				cleanupOnErr()
@@ -1515,6 +1670,9 @@ func (e *Executable) execFuncInContextWithProf(
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
+			}
+			if hasHostRed {
+				setBufferHostScalarInt(outBuf, hostRedVal)
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
@@ -1849,7 +2007,7 @@ func (e *Executable) execFuncInContextWithProf(
 
 		// --- Functions & Control Flow ---
 		case node.opType == compute.OpTypeCall:
-			outs, err := e.execCallInContext(node, gatherInputs(node), deviceNum, stream)
+			outs, err := e.execCallInContext(node, gatherInputs(node), deviceNum, stream, profSteps)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -1858,7 +2016,7 @@ func (e *Executable) execFuncInContextWithProf(
 
 		case node.opType == compute.OpTypeIf:
 			capBufs := e.gatherClosureCaptures(node, nodeBufs)
-			outs, err := e.execIfInContext(node, nodeBufs[node.inputs[0].id], capBufs, deviceNum, stream)
+			outs, err := e.execIfInContext(node, nodeBufs[node.inputs[0].id], capBufs, deviceNum, stream, profSteps)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err
@@ -1906,7 +2064,7 @@ func (e *Executable) execFuncInContextWithProf(
 					nodeBufs[in.id] = nil
 				}
 			}
-			outs, err := e.execWhileInContext(node, initBufs, initOwned, capBufs, deviceNum, stream)
+			outs, err := e.execWhileInContext(node, initBufs, initOwned, capBufs, deviceNum, stream, profSteps)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err

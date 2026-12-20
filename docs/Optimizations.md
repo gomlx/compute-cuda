@@ -1842,6 +1842,51 @@ Before optimization, `"cuda"` beat `"onnx:cuda"` across all three batch sizes bu
 
 *Warmup & memory: `cuda` compiles in `177–225 ms` (vs `xla:cuda` `2.15–2.98 s`, **12–13× faster**) using `1.3 GiB` MaxRSS (vs `xla:cuda` `2.4–2.7 GiB`, **~2× lower**). Post-optimization `GOMLX_OP_PROFILE` shows `Add`: `27→0`, `FusedActivation`: `29→0`, `Clamp`: `2→0`, `Identity`: `7→0`, with `ConvGeneral` now accounting for `79.2%` (`batch=1`), `87.0%` (`batch=16`), and `91.7%` (`batch=256`, `5.35 ms/batch`) of total GPU execution time.*
 
+---
+
+### Follow-Up 27: `SLANet-plus` (`While` Control-Flow Optimizations, `If → Where`, Host-Cached Shape Propagation & In-Arena `While` Body CUDA Graph Capture) (2026-12-20)
+
+Benchmark workload on **NVIDIA GeForce RTX 5090** (`sm_120`, CUDA 13.5): `ms://RapidAI/RapidTable` (`slanet-plus.onnx`, PaddleOCR table-structure recognition: 77-conv CNN backbone + opset-14 `Loop` GRU/attention decoder), comparing warmed-up GoMLX `exec.Call` (`cuda` and `cuda:notf32`) vs warmed-up ORT 1.32.0 CUDA `session.Run` (3 warmup runs, 20 timed iterations for `batch=1,2`, 10 timed iterations for `batch=16`, identical seeded inputs as in `../compute/docs/Optimizations.md`):
+- `batch1_488`: `[1, 3, 488, 488]` → `[1, 10, 8]` + `[1, 10, 50]` (9 decoder loop steps)
+- `batch2_488`: `[2, 3, 488, 488]` → `[2, 18, 8]` + `[2, 18, 50]` (17 decoder loop steps)
+- `batch16_488`: `[16, 3, 488, 488]` → `[16, 103, 8]` + `[16, 103, 50]` (102 decoder loop steps)
+
+#### Baseline Profiling Findings (`GOMLX_OP_PROFILE=1` + `GOMLX_CUDA_GRAPH_DEBUG=1`)
+
+After fixing multi-output dead-projection slot corruption in `layout_opt.go` and `conv_affine_opt.go` (PR #12), baseline `"cuda"` ran `1.15×–1.56×` slower than ORT 1.32.0 CUDA (`batch=1`: `6.000 ms` vs `3.849 ms`; `batch=2`: `11.108 ms` vs `7.397 ms`; `batch=16`: `65.056 ms` vs `56.394 ms`). Profiling revealed the CNN trunk was already blazingly fast (`0.66 ms` at `batch=1`, `3.22 ms` at `batch=16`), while **`While` consumed `85.7%` (`batch=1`) to `93.8%` (`batch=16`) of total runtime** at a virtually batch-independent **`585–602 µs/step`** (~275 eager ops/step):
+
+1. **Unoptimized `While` State & Loop-Invariant Ops (`32` states, `3` invariant ops repeated `9×/17×/102×`)**: `paddle2onnx` passes 18 unchanged weights/features as pass-through loop states, plus dead write-only states (`undefined_var_*`, `set_value_2`, `fill_constant_21` self-cycle, unused `iter` when unreferenced), and recomputes loop-invariant `MatMul.0 [B,256,96]×[96,256]` and `Transpose`s inside every iteration.
+2. **Mid-Body `OpTypeIf` Host Sync**: a trivial 4-op scalar `If` (`if (pred) { const } else { x + 1 }`) inside the loop body forced a `MemcpyDtoHAsync + cuStreamSynchronize` on every iteration and blocked CUDA Graph capture of `bodyCF`.
+3. **Mid-Body Dynamic Shape Sync Stalls (`[1]Int64` & `Float64` `runtimeRange`)**: `Slice` zero-copy alias dropped `hostIntVec`, size-1 `[1]Int64`/`[1]Bool` shape ops were not host-propagated (and got fused into `FusedElemVM`), `Gather`/`ReduceProduct` on `hostIntVec` were not host-propagated, and ONNX `Range`'s `Float64` `Ceil(Div(limit-start, delta)) → Int64 → DynamicIota` fused into `FusedElemVM` and forced GPU→CPU `StreamSynchronize` inside `DynamicIota` on every step.
+4. **Eager Per-Iteration Dispatch & `condCF` Overhead**: `While` executed `condCF` (`LogicalAnd(state[bool], LessThan(state[iter], limit))` = 2 GPU kernels + 2 pool allocs + D2H sync) and all ~200+ ops of `bodyCF` eagerly on every step instead of capturing `bodyCF` into a CUDA Graph.
+5. **Cross-Slot Donated Output Ping-Pong (caught during optimization)**: `bodyCF` returned `outSourceDonatedInput` with `paramIdx != outIdx` (`set_value_0` adopting `fill_constant_9`'s buffer while `fill_constant_9` adopted `set_value_0`'s old buffer), ping-ponging two `directInputs` pointers every iteration and triggering `cuGraphExecUpdate` on every step until `donatedOutParams` was restricted to same-slot in-place updates (`os.paramIdx == j`).
+
+#### What Was Implemented
+
+1. **Compile-Time Control-Flow Optimizations (`while_opt.go`, `builder.go`)**:
+   - **Pure small `If → Where` lowering (`lowerSimpleIfsInFunction`)**: inlines exclusive pure static-shape `OpTypeIf` closures (`<= 16` compute ops/branch, output `<= 256` elems) as branchless `Where` ops, eliminating mid-body `OpTypeIf` host syncs and unblocking `While` body CUDA Graph capture.
+   - **`While` pass-through state elimination, inter-iteration dead-state elimination & LICM (`optimizeWhileLoopsInFunction`)**: compacts `32 → 14 → 11` state slots on `slanet-plus` (eliminating 18 pass-through states + 3 dead states/cycles), hoists pure loop-invariant subgraphs (`MatMul.0`, `Transpose`s) into `parentFn` before `While`, and runs `hoistConstExprsLocked` + `analyzeCUDAGraphEligibility` across all compiled closures.
+   - Fixed `execWhileInContext` exit copy to use on-stream `copyBufferOnStreamInContextLocked` instead of `copyBufferInContextLocked`, and forwarded `profSteps` into `Call`/`If`/`While` closures for accurate `GOMLX_OP_PROFILE` inner-op visibility.
+2. **Complete Host-Cached Size-1 / 1D Int & Scalar Float Propagation (`buffer.go`, `shared_const.go`, `exec_dynamic.go`, `executable.go`, `exec_shape.go`, `builder.go`, `internal/passes/{elem_vm_ops,fuse_elem_vm}.go`)**:
+   - Propagated `hasHostScalarInt`/`hasHostScalarBool`/`hasHostScalarFloat`/`hostIntVec` across size-1 `[1]` & 1D `<= 16` `BinaryOp`, `UnaryOp` (`LogicalNot`, `Ceil`/`Floor`/`Round`/`Neg`/`Abs`), `Where`, `ConvertDType` (`Int ↔ Float32/Float64`), `Reshape`, `BroadcastInDim`, `Slice` (including zero-copy alias fast path), `Gather` (1D `hostIntVec`), `Reduce*`, `DynamicReshape`, `DynamicBroadcastInDim`, and `DynamicIota`, and excluded size-1 non-float ops + dynamic-dim-spec-feeding scalar float chains (`feedsDynDimSpec`) from `FuseElementwiseSubgraphs`.
+   - Guarded `Gather` and `DynamicUpdateSlice` host-scalar byte-offset shortcuts with `!isCapturing` so CUDA Graph capture never bakes a changing loop index into a static pointer offset.
+3. **Fast `While` Condition Evaluation, Deferred-Warmup Closure CUDA Graph Capture & In-Arena Steady-State Loop (`exec_while_graph.go`, `exec_controlflow.go`, `exec_cudagraph.go`)**:
+   - Added `detectFastWhileCond` supporting direct bool state (`state[bool]`), pure counted loops (`state[iter] <cmp> limit`), and `LogicalAnd(state[bool], state[iter] <cmp> limit)` without launching `condCF` GPU kernels.
+   - Added `analyzeClosureHostEval` + `evalClosureHostMeta` to verify all concrete dynamic dim specs (`dynDimSpecKey`) on host in `< 1 µs` before `GraphLaunch` (guaranteeing soundness even for growing-shape loops like `DynamicIota(i+1)` or boundary transitions) and propagate host-computable loop-counter outputs across `GraphLaunch` iterations.
+   - Added `execClosureWithCUDAGraphInContext` (deferred capture on first key observation so iter 0 warms cuBLAS/PTX, adaptive staging of changing captures copied once per `While` invocation via `copyStagedCapsOnce`, same-slot `k == j` reuse preference in `replayCUDAGraphInContext`, and `os.paramIdx == j` check preventing cross-slot pointer ping-pong) plus `tryRunInArenaWhileLoop` keeping all-staged `While` state resident in the CUDA Graph arena across iterations 0..N (`arena[out] → arena[in]` directly, 0 per-step buffer allocs/adoptions, 0 syncs on pure counted loops).
+4. **Verification (`controlflow_test.go`)**:
+   - Added `TestWhileOptimizationsAndCUDAGraph` covering `If → Where`, pass-through/dead-state elimination, LICM, multi-run in-arena CUDA Graph replay, and growing-shape `DynamicIota(i+1)` safety.
+   - Verified `CGO_ENABLED=0 go test -p 1 -count=1 ./...` and `go test -race -p 1 -count=1 ./...` pass, `slanet-plus` (`cuda:notf32`: `cos=1.0000000`, `max_abs=8.08e-06`) and `paddleocr-textline-cls` (`static`+`dynamic`, `max_abs=2.68e-07`) pass in `onnx-gomlx/modeltests`.
+
+#### Step-by-Step Results (`slanet-plus.onnx`, RTX 5090, warmed-up median latency)
+
+| Case | Steps | Baseline (`cuda`) | + `If→Where`, Pass-Through & LICM | + Size-1/1D Host Shape Prop | + Closure CUDA Graph & Dead-State Elim | **+ `fastWhileCond` & In-Arena Loop (`cuda`)** | `cuda:notf32` | Total Speedup | ORT 1.32.0 CUDA | **`cuda` vs ORT CUDA** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | :---: |
+| `batch1_488` | 9 | `6.000 ms` | `5.584 ms` | `5.122 ms` | `2.767 ms` | **`2.654 ms`** *(min `2.628 ms`)* | `2.735 ms` | **`2.26×`** | `3.849 ms` | **`1.45×` faster** |
+| `batch2_488` | 17 | `11.108 ms` | `10.427 ms` | `9.600 ms` | `5.116 ms` | **`4.765 ms`** *(min `4.638 ms`)* | `4.713 ms` | **`2.33×`** | `7.397 ms` | **`1.55×` faster** |
+| `batch16_488` | 102 | `65.056 ms` | `61.688 ms` | `57.561 ms` | `31.197 ms` | **`28.784 ms`** *(min `28.257 ms`)* | `28.733 ms` | **`2.26×`** | `56.394 ms` | **`1.96×` faster** |
+
+
 
 
 

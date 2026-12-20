@@ -511,6 +511,47 @@ func (*FuseElementwiseSubgraphs) Apply(g *Graph, state *State) bool {
 		}
 	}
 
+	// 2b. Mark size-1 nodes feeding dynamic dimension spec arguments (e.g. runtimeRange
+	//     Float64 Ceil(Div(limit-start, delta)) -> Int64 -> DynamicIota) so they stay
+	//     host-evaluatable and hostOnly instead of fusing into GPU FusedElemVM clusters.
+	feedsDynDimSpec := make([]bool, nNodes)
+	var dynSpecQueue []int
+	markDynSpec := func(id int) {
+		if id < 0 || id >= nNodes || feedsDynDimSpec[id] {
+			return
+		}
+		nd := g.Nodes[id]
+		if nd.Shape.IsDynamic() || nd.Shape.Size() != 1 || nd.Shape.Rank() > 1 {
+			return
+		}
+		feedsDynDimSpec[id] = true
+		dynSpecQueue = append(dynSpecQueue, id)
+	}
+	for step, node := range g.Nodes {
+		if !state.Live[step] {
+			continue
+		}
+		minSpecArg := len(node.Inputs)
+		switch node.OpType {
+		case compute.OpTypeDynamicReshape, compute.OpTypeDynamicBroadcastInDim, compute.OpTypeRNGBitGenerator:
+			minSpecArg = 1
+		case compute.OpTypeDynamicIota:
+			minSpecArg = 0
+		case compute.OpTypeDynamicPad:
+			minSpecArg = 2
+		}
+		for argIdx := minSpecArg; argIdx < len(node.Inputs); argIdx++ {
+			markDynSpec(node.Inputs[argIdx].ID)
+		}
+	}
+	for len(dynSpecQueue) > 0 {
+		id := dynSpecQueue[len(dynSpecQueue)-1]
+		dynSpecQueue = dynSpecQueue[:len(dynSpecQueue)-1]
+		for _, in := range g.Nodes[id].Inputs {
+			markDynSpec(in.ID)
+		}
+	}
+
 	// 3. Collect eligible nodes as initial singleton clusters.
 	type vmCluster struct {
 		id       int
@@ -527,7 +568,7 @@ func (*FuseElementwiseSubgraphs) Apply(g *Graph, state *State) bool {
 		if !state.Live[step] || node.ParentNode != nil || node.IsCaptured || node.IsMultiOutput {
 			continue
 		}
-		if isConstExpr[step] {
+		if isConstExpr[step] || feedsDynDimSpec[step] {
 			continue
 		}
 		if _, ok := state.FusedActMul[step]; ok {

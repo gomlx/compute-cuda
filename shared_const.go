@@ -26,6 +26,8 @@ type sharedConstData struct {
 	scalarIntVal   int64
 	hasScalarBool  bool
 	scalarBoolVal  bool
+	hasScalarFloat bool
+	scalarFloatVal float64
 	hostIntVec     []int64
 	finalized      bool
 }
@@ -88,6 +90,10 @@ func (sc *sharedConstData) aliasBufferLocked(deviceNum compute.DeviceNum) (*Buff
 			cb.hasHostScalarBool = true
 			cb.hostScalarBool = sc.scalarBoolVal
 		}
+		if sc.hasScalarFloat {
+			cb.hasHostScalarFloat = true
+			cb.hostScalarFloat = sc.scalarFloatVal
+		}
 		if len(sc.hostIntVec) > 0 {
 			cb.hostIntVec = sc.hostIntVec
 			if len(sc.hostIntVec) == 1 {
@@ -109,6 +115,10 @@ func (sc *sharedConstData) aliasBufferLocked(deviceNum compute.DeviceNum) (*Buff
 	if sc.hasScalarBool {
 		alias.hasHostScalarBool = true
 		alias.hostScalarBool = sc.scalarBoolVal
+	}
+	if sc.hasScalarFloat {
+		alias.hasHostScalarFloat = true
+		alias.hostScalarFloat = sc.scalarFloatVal
 	}
 	if len(sc.hostIntVec) > 0 {
 		alias.hostIntVec = sc.hostIntVec

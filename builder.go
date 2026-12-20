@@ -87,6 +87,11 @@ type compiledFunc struct {
 	usesCuBLAS       bool
 	usesCuDNN        bool
 	neededPTXModules []string
+
+	// Compile-time host-side shape & scalar-output evaluator plan for closure CUDA Graph capture.
+	hasDynDimSpecOps bool
+	hostEvalSteps    []int
+	hostEvalOutputs  []bool
 }
 
 // Builder implements compute.Builder for the CUDA backend.
@@ -455,13 +460,13 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 	// Such nodes skip VRAM allocation and GPU kernel launches completely and avoid mid-graph
 	// host-sync stalls so dynamic-shape graphs stay CUDA-Graph capturable.
 	isHostScalarConst := func(n *irNode) bool {
-		if n.opType != compute.OpTypeConstant || !n.shape.IsScalar() || !n.shape.DType.IsInt() {
+		if n.opType != compute.OpTypeConstant || n.shape.IsDynamic() || n.shape.Size() != 1 || n.shape.Rank() > 1 || !n.shape.DType.IsInt() {
 			return false
 		}
 		if len(n.constBytes) >= n.shape.DType.Size() {
 			return true
 		}
-		if n.sharedConst != nil && len(n.sharedConst.hostScalarBytes()) >= n.shape.DType.Size() {
+		if n.sharedConst != nil && (len(n.sharedConst.hostScalarBytes()) >= n.shape.DType.Size() || len(n.sharedConst.hostIntVec) == 1) {
 			return true
 		}
 		return n.constBuf != nil && n.constBuf.hasHostScalarInt
@@ -480,7 +485,7 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		return n.constBuf != nil && len(n.constBuf.hostIntVec) == n.shape.Size()
 	}
 	isHostBoolConst := func(n *irNode) bool {
-		if n.opType != compute.OpTypeConstant || !n.shape.IsScalar() || n.shape.DType != dtypes.Bool {
+		if n.opType != compute.OpTypeConstant || n.shape.IsDynamic() || n.shape.Size() != 1 || n.shape.Rank() > 1 || n.shape.DType != dtypes.Bool {
 			return false
 		}
 		if len(n.constBytes) >= 1 {
@@ -490,6 +495,19 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 			return true
 		}
 		return n.constBuf != nil && n.constBuf.hasHostScalarBool
+	}
+	isHostFloatConst := func(n *irNode) bool {
+		if n.opType != compute.OpTypeConstant || n.shape.IsDynamic() || n.shape.Size() != 1 || n.shape.Rank() > 1 ||
+			(n.shape.DType != dtypes.Float32 && n.shape.DType != dtypes.Float64) {
+			return false
+		}
+		if len(n.constBytes) >= n.shape.DType.Size() {
+			return true
+		}
+		if n.sharedConst != nil && n.sharedConst.hasScalarFloat {
+			return true
+		}
+		return n.constBuf != nil && n.constBuf.hasHostScalarFloat
 	}
 	hostOnly := make([]bool, len(fn.nodes))
 	for id, node := range fn.nodes {
@@ -508,6 +526,24 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		if node.opType == compute.OpTypeSlice && len(node.inputs) == 1 &&
 			node.shape.Rank() == 1 && !node.shape.IsDynamic() && node.shape.Size() <= maxHostIntVecLen &&
 			node.shape.DType.IsInt() && hostOnly[node.inputs[0].id] {
+			hostOnly[id] = true
+			continue
+		}
+		if node.opType == compute.OpTypeGather && len(node.inputs) == 2 &&
+			!node.shape.IsDynamic() && node.shape.Rank() <= 1 && node.shape.Size() > 0 && node.shape.Size() <= maxHostIntVecLen &&
+			node.shape.DType.IsInt() && hostOnly[node.inputs[0].id] && node.inputs[0].shape.Rank() == 1 &&
+			(hostOnly[node.inputs[1].id] || isHostScalarConst(node.inputs[1]) || isHostIntVecConst(node.inputs[1])) {
+			if gp, okGP := node.data.(gatherParams); okGP && !gp.fused2D &&
+				len(gp.startIndexMap) == 1 && gp.startIndexMap[0] == 0 && len(gp.sliceSizes) == 1 && gp.sliceSizes[0] == 1 {
+				hostOnly[id] = true
+				continue
+			}
+		}
+		if (node.opType == compute.OpTypeReduceProduct || node.opType == compute.OpTypeReduceSum ||
+			node.opType == compute.OpTypeReduceMin || node.opType == compute.OpTypeReduceMax) &&
+			len(node.inputs) == 1 && !node.shape.IsDynamic() && node.shape.Size() == 1 && node.shape.Rank() <= 1 &&
+			(node.shape.DType == dtypes.Int32 || node.shape.DType == dtypes.Int64) &&
+			hostOnly[node.inputs[0].id] && node.inputs[0].shape.Rank() == 1 {
 			hostOnly[id] = true
 			continue
 		}
@@ -537,7 +573,8 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 			hostOnly[id] = true
 			continue
 		}
-		if node.shape.IsScalar() && (node.shape.DType == dtypes.Int32 || node.shape.DType == dtypes.Int64) {
+		isSize1 := !node.shape.IsDynamic() && node.shape.Size() == 1 && node.shape.Rank() <= 1
+		if isSize1 && (node.shape.DType == dtypes.Int32 || node.shape.DType == dtypes.Int64) {
 			switch node.opType {
 			case compute.OpTypeAdd, compute.OpTypeSub, compute.OpTypeMul,
 				compute.OpTypeDiv, compute.OpTypeRem, compute.OpTypeMax, compute.OpTypeMin:
@@ -560,7 +597,21 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 					hostOnly[id] = true
 				}
 			}
-		} else if node.shape.IsScalar() && node.shape.DType == dtypes.Bool {
+		} else if isSize1 && (node.shape.DType == dtypes.Float32 || node.shape.DType == dtypes.Float64) {
+			switch node.opType {
+			case compute.OpTypeAdd, compute.OpTypeSub, compute.OpTypeMul, compute.OpTypeDiv, compute.OpTypeMax, compute.OpTypeMin:
+				if len(node.inputs) == 2 &&
+					(hostOnly[node.inputs[0].id] || isHostFloatConst(node.inputs[0])) &&
+					(hostOnly[node.inputs[1].id] || isHostFloatConst(node.inputs[1])) &&
+					(hostOnly[node.inputs[0].id] || hostOnly[node.inputs[1].id]) {
+					hostOnly[id] = true
+				}
+			case compute.OpTypeCeil, compute.OpTypeFloor, compute.OpTypeRound, compute.OpTypeNeg, compute.OpTypeAbs, compute.OpTypeConvertDType:
+				if len(node.inputs) == 1 && hostOnly[node.inputs[0].id] {
+					hostOnly[id] = true
+				}
+			}
+		} else if isSize1 && node.shape.DType == dtypes.Bool {
 			switch node.opType {
 			case compute.OpTypeEqual, compute.OpTypeEqualTotalOrder,
 				compute.OpTypeNotEqual, compute.OpTypeNotEqualTotalOrder,
@@ -676,6 +727,7 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 			continue
 		}
 		scalarIntVal, hasScalarInt := decodeScalarIntBytes(node.shape, node.constBytes)
+		scalarFloatVal, hasScalarFloat := decodeScalarFloatBytes(node.shape, node.constBytes)
 		hostIntVec, hasHostIntVec := decodeHostIntVecBytes(node.shape, node.constBytes)
 		hasScalarBool := node.shape.IsScalar() && node.shape.DType == dtypes.Bool && len(node.constBytes) >= 1
 		scalarBoolVal := hasScalarBool && node.constBytes[0] != 0
@@ -713,6 +765,10 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		if hasScalarInt {
 			cb.hasHostScalarInt = true
 			cb.hostScalarInt = scalarIntVal
+		}
+		if hasScalarFloat {
+			cb.hasHostScalarFloat = true
+			cb.hostScalarFloat = scalarFloatVal
 		}
 		if hasHostIntVec {
 			cb.hostIntVec = hostIntVec
@@ -793,6 +849,8 @@ func (b *Builder) Compile() (compute.Executable, error) {
 	}
 	b.compiled = true
 
+	optimizeControlFlow(b)
+
 	deviceNum := compute.DeviceNum(b.backend.cfg.deviceOrdinal)
 	compiledMap := make(map[*Function]*compiledFunc, len(b.functions))
 	var allCompiled []*compiledFunc
@@ -819,18 +877,26 @@ func (b *Builder) Compile() (compute.Executable, error) {
 
 	mainCF := compiledMap[b.mainFn]
 	exec := &Executable{
-		backend:     b.backend,
-		name:        b.name,
-		mainFn:      mainCF,
-		compiledMap: compiledMap,
-		allCompiled: allCompiled,
-		graphCaches: make([]*laneGraphCache, len(b.backend.allLanes)),
+		backend:            b.backend,
+		name:               b.name,
+		mainFn:             mainCF,
+		compiledMap:        compiledMap,
+		allCompiled:        allCompiled,
+		graphCaches:        make([]*laneGraphCache, len(b.backend.allLanes)),
+		closureGraphCaches: make([]map[*compiledFunc]*laneGraphCache, len(b.backend.allLanes)),
 	}
-	exec.hoistConstExprsLocked(mainCF, deviceNum)
+	for _, cf := range allCompiled {
+		exec.hoistConstExprsLocked(cf, deviceNum)
+	}
 	for _, cf := range allCompiled {
 		exec.preFoldScaledDenseLocked(cf, deviceNum)
 	}
-	analyzeCUDAGraphEligibility(mainCF)
+	for _, cf := range allCompiled {
+		analyzeCUDAGraphEligibility(cf)
+		if cf != mainCF && cf.graphCapturable {
+			analyzeClosureHostEval(cf)
+		}
+	}
 	for _, cf := range allCompiled {
 		mergeCompiledFuncFusionAnnotations(cf)
 	}
@@ -1150,17 +1216,20 @@ func (f *Function) Constant(flat any, dims ...int) (compute.Value, error) {
 	copied := make([]byte, len(srcBytes))
 	copy(copied, srcBytes)
 	scalarIntVal, hasScalarInt := decodeScalarIntBytes(shape, copied)
+	scalarFloatVal, hasScalarFloat := decodeScalarFloatBytes(shape, copied)
 	hostIntVec, _ := decodeHostIntVecBytes(shape, copied)
 	hasScalarBool := shape.IsScalar() && shape.DType == dtypes.Bool && len(copied) >= 1
 	scalarBoolVal := hasScalarBool && copied[0] != 0
 	sc := &sharedConstData{
-		backend:       f.builder.backend,
-		shape:         shape.Clone(),
-		bytes:         copied,
-		hasScalarInt:  hasScalarInt,
-		scalarIntVal:  scalarIntVal,
-		hasScalarBool: hasScalarBool,
-		scalarBoolVal: scalarBoolVal,
+		backend:        f.builder.backend,
+		shape:          shape.Clone(),
+		bytes:          copied,
+		hasScalarInt:   hasScalarInt,
+		scalarIntVal:   scalarIntVal,
+		hasScalarBool:  hasScalarBool,
+		scalarBoolVal:  scalarBoolVal,
+		hasScalarFloat: hasScalarFloat,
+		scalarFloatVal: scalarFloatVal,
 		hostIntVec:    hostIntVec,
 	}
 	if shape.Size() == 1 && len(copied) > 0 && len(copied) <= len(sc.scalarBytes) {

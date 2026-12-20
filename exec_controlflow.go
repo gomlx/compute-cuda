@@ -17,16 +17,16 @@ import (
 	"github.com/pkg/errors"
 )
 
-func (e *Executable) execCallInContext(node *irNode, argBufs []*Buffer, deviceNum compute.DeviceNum, stream driver.Stream) ([]*Buffer, error) {
+func (e *Executable) execCallInContext(node *irNode, argBufs []*Buffer, deviceNum compute.DeviceNum, stream driver.Stream, profSteps *[]profStep) ([]*Buffer, error) {
 	p := node.data.(callParams)
 	cf, ok := e.compiledMap[p.target]
 	if !ok {
 		return nil, errors.Errorf("backend %q: Call target %q not compiled", BackendName, p.target.name)
 	}
-	return e.execFuncInContext(cf, argBufs, nil, nil, deviceNum, stream)
+	return e.execFuncInContextWithProf(cf, argBufs, nil, nil, nil, deviceNum, stream, nil, profSteps)
 }
 
-func (e *Executable) execIfInContext(node *irNode, predBuf *Buffer, capBufs [][]*Buffer, deviceNum compute.DeviceNum, stream driver.Stream) ([]*Buffer, error) {
+func (e *Executable) execIfInContext(node *irNode, predBuf *Buffer, capBufs [][]*Buffer, deviceNum compute.DeviceNum, stream driver.Stream, profSteps *[]profStep) ([]*Buffer, error) {
 	pred, err := e.readScalarBoolInContext(predBuf, stream)
 	if err != nil {
 		return nil, err
@@ -42,10 +42,152 @@ func (e *Executable) execIfInContext(node *irNode, predBuf *Buffer, capBufs [][]
 	if !ok {
 		return nil, errors.Errorf("backend %q: If branch not compiled", BackendName)
 	}
-	return e.execFuncInContext(cf, nil, nil, caps, deviceNum, stream)
+	return e.execFuncInContextWithProf(cf, nil, nil, caps, nil, deviceNum, stream, nil, profSteps)
 }
 
-func (e *Executable) execWhileInContext(node *irNode, initBufs []*Buffer, initOwned []bool, capBufs [][]*Buffer, deviceNum compute.DeviceNum, stream driver.Stream) ([]*Buffer, error) {
+type fastWhileCond struct {
+	hasBoolParam bool
+	boolParamIdx int
+
+	hasIntCmp   bool
+	cmpOp       compute.OpType
+	intParamIdx int
+	limitIsCap  bool
+	limitCapIdx int
+	limitConst  int64
+}
+
+func flipWhileCmp(op compute.OpType) compute.OpType {
+	switch op {
+	case compute.OpTypeLessThan, compute.OpTypeLessThanTotalOrder:
+		return compute.OpTypeGreaterThan
+	case compute.OpTypeLessOrEqual, compute.OpTypeLessOrEqualTotalOrder:
+		return compute.OpTypeGreaterOrEqual
+	case compute.OpTypeGreaterThan, compute.OpTypeGreaterThanTotalOrder:
+		return compute.OpTypeLessThan
+	case compute.OpTypeGreaterOrEqual, compute.OpTypeGreaterOrEqualTotalOrder:
+		return compute.OpTypeLessOrEqual
+	default:
+		return op
+	}
+}
+
+func matchFastWhileIntCmp(condCF *compiledFunc, node *irNode) (cmpOp compute.OpType, paramIdx int, isCap bool, capIdx int, constVal int64, ok bool) {
+	if node == nil || len(node.inputs) != 2 {
+		return 0, 0, false, 0, 0, false
+	}
+	switch node.opType {
+	case compute.OpTypeLessThan, compute.OpTypeLessThanTotalOrder,
+		compute.OpTypeLessOrEqual, compute.OpTypeLessOrEqualTotalOrder,
+		compute.OpTypeGreaterThan, compute.OpTypeGreaterThanTotalOrder,
+		compute.OpTypeGreaterOrEqual, compute.OpTypeGreaterOrEqualTotalOrder,
+		compute.OpTypeEqual, compute.OpTypeEqualTotalOrder,
+		compute.OpTypeNotEqual, compute.OpTypeNotEqualTotalOrder:
+	default:
+		return 0, 0, false, 0, 0, false
+	}
+	lhs, rhs := node.inputs[0], node.inputs[1]
+	if !lhs.shape.IsScalar() || !rhs.shape.IsScalar() || !lhs.shape.DType.IsInt() || lhs.shape.DType != rhs.shape.DType {
+		return 0, 0, false, 0, 0, false
+	}
+	matchLimit := func(lim *irNode) (isC bool, cIdx int, cVal int64, limOK bool) {
+		if lim.isCaptured {
+			return true, lim.captureIdx, 0, true
+		}
+		if lim.opType == compute.OpTypeConstant {
+			if cb := condCF.constBufs[lim.id]; cb != nil && cb.hasHostScalarInt {
+				return false, 0, cb.hostScalarInt, true
+			}
+		}
+		return false, 0, 0, false
+	}
+	if lhs.opType == compute.OpTypeParameter {
+		if isC, cIdx, cVal, limOK := matchLimit(rhs); limOK {
+			return node.opType, lhs.paramIdx, isC, cIdx, cVal, true
+		}
+	}
+	if rhs.opType == compute.OpTypeParameter {
+		if isC, cIdx, cVal, limOK := matchLimit(lhs); limOK {
+			return flipWhileCmp(node.opType), rhs.paramIdx, isC, cIdx, cVal, true
+		}
+	}
+	return 0, 0, false, 0, 0, false
+}
+
+func detectFastWhileCond(condCF *compiledFunc) *fastWhileCond {
+	if condCF == nil || len(condCF.outputIDs) != 1 {
+		return nil
+	}
+	out := condCF.nodes[condCF.outputIDs[0]]
+	if out.opType == compute.OpTypeParameter {
+		return &fastWhileCond{hasBoolParam: true, boolParamIdx: out.paramIdx}
+	}
+	if cmpOp, pIdx, isCap, cIdx, cVal, ok := matchFastWhileIntCmp(condCF, out); ok {
+		return &fastWhileCond{
+			hasIntCmp:   true,
+			cmpOp:       cmpOp,
+			intParamIdx: pIdx,
+			limitIsCap:  isCap,
+			limitCapIdx: cIdx,
+			limitConst:  cVal,
+		}
+	}
+	if out.opType == compute.OpTypeLogicalAnd && len(out.inputs) == 2 {
+		a, b := out.inputs[0], out.inputs[1]
+		if a.opType == compute.OpTypeParameter && a.shape.IsScalar() && a.shape.DType == dtypes.Bool {
+			if cmpOp, pIdx, isCap, cIdx, cVal, ok := matchFastWhileIntCmp(condCF, b); ok {
+				return &fastWhileCond{
+					hasBoolParam: true,
+					boolParamIdx: a.paramIdx,
+					hasIntCmp:    true,
+					cmpOp:        cmpOp,
+					intParamIdx:  pIdx,
+					limitIsCap:   isCap,
+					limitCapIdx:  cIdx,
+					limitConst:   cVal,
+				}
+			}
+		}
+		if b.opType == compute.OpTypeParameter && b.shape.IsScalar() && b.shape.DType == dtypes.Bool {
+			if cmpOp, pIdx, isCap, cIdx, cVal, ok := matchFastWhileIntCmp(condCF, a); ok {
+				return &fastWhileCond{
+					hasBoolParam: true,
+					boolParamIdx: b.paramIdx,
+					hasIntCmp:    true,
+					cmpOp:        cmpOp,
+					intParamIdx:  pIdx,
+					limitIsCap:   isCap,
+					limitCapIdx:  cIdx,
+					limitConst:   cVal,
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// evalIntGuard checks fc's integer bound comparison purely on the host if available.
+// Returns (keepGoing, resolved).
+func (fc *fastWhileCond) evalIntGuard(state []*Buffer, condCaps []*Buffer) (bool, bool) {
+	if fc == nil || !fc.hasIntCmp {
+		return true, true
+	}
+	sb := state[fc.intParamIdx]
+	if sb == nil || !sb.hasHostScalarInt {
+		return false, false
+	}
+	lim := fc.limitConst
+	if fc.limitIsCap {
+		cb := condCaps[fc.limitCapIdx]
+		if cb == nil || !cb.hasHostScalarInt {
+			return false, false
+		}
+		lim = cb.hostScalarInt
+	}
+	return evalHostScalarIntCompare(fc.cmpOp, sb.hostScalarInt, lim)
+}
+
+func (e *Executable) execWhileInContext(node *irNode, initBufs []*Buffer, initOwned []bool, capBufs [][]*Buffer, deviceNum compute.DeviceNum, stream driver.Stream, profSteps *[]profStep) ([]*Buffer, error) {
 	p := node.data.(whileParams)
 	condCF, ok := e.compiledMap[p.cond]
 	if !ok {
@@ -77,24 +219,57 @@ func (e *Executable) execWhileInContext(node *irNode, initBufs []*Buffer, initOw
 
 	donate := make([]bool, len(state))
 	consumedDonate := make([]bool, len(state))
+	lane := e.backend.laneForStream(stream)
+	canGraphBody := lane != nil && profSteps == nil && e.backend.cfg.useCUDAGraph && bodyCF.graphCapturable
+	var loopCapsCopied map[*capturedGraphEntry]bool
+
+	// Detect fast-path counted / boolean-flag cond closures (e.g., `state[bool]` or
+	// `LogicalAnd(state[bool], LessThan(state[iter], limit))`) to skip condCF GPU launches.
+	var fastCond *fastWhileCond
+	if profSteps == nil {
+		fastCond = detectFastWhileCond(condCF)
+	}
 
 	for {
-		condOuts, err := e.execFuncInContext(condCF, state, nil, condCaps, deviceNum, stream)
-		if err != nil {
-			freeOwnedState(nil)
-			return nil, err
+		var keepGoing bool
+		var err error
+		condEvaluated := false
+		if fastCond != nil {
+			if intOK, resolved := fastCond.evalIntGuard(state, condCaps); resolved {
+				if !intOK {
+					keepGoing = false
+					condEvaluated = true
+				} else if !fastCond.hasBoolParam {
+					keepGoing = true
+					condEvaluated = true
+				} else {
+					keepGoing, err = e.readScalarBoolInContext(state[fastCond.boolParamIdx], stream)
+					if err != nil {
+						freeOwnedState(nil)
+						return nil, err
+					}
+					condEvaluated = true
+				}
+			}
 		}
-		keepGoing, err := e.readScalarBoolInContext(condOuts[0], stream)
-		_ = condOuts[0].finalizeOnStreamInContextLocked(stream)
-		if err != nil {
-			freeOwnedState(nil)
-			return nil, err
+		if !condEvaluated {
+			condOuts, cErr := e.execFuncInContextWithProf(condCF, state, nil, condCaps, nil, deviceNum, stream, nil, profSteps)
+			if cErr != nil {
+				freeOwnedState(nil)
+				return nil, cErr
+			}
+			keepGoing, err = e.readScalarBoolInContext(condOuts[0], stream)
+			_ = condOuts[0].finalizeOnStreamInContextLocked(stream)
+			if err != nil {
+				freeOwnedState(nil)
+				return nil, err
+			}
 		}
 		if !keepGoing {
 			// Return owned copies for any state entries that are still borrowed.
 			for i, b := range state {
 				if !stateOwned[i] {
-					cp, err := e.backend.copyBufferInContextLocked(b, deviceNum)
+					cp, err := e.backend.copyBufferOnStreamInContextLocked(b, deviceNum, stream)
 					if err != nil {
 						freeOwnedState(nil)
 						return nil, err
@@ -130,7 +305,32 @@ func (e *Executable) execWhileInContext(node *irNode, initBufs []*Buffer, initOw
 			donate[i] = canDonate
 		}
 
-		nextState, err := e.execFuncInContext(bodyCF, state, donate, bodyCaps, deviceNum, stream, consumedDonate)
+		if canGraphBody && fastCond != nil {
+			fastState, done, fErr := e.tryRunInArenaWhileLoop(bodyCF, lane, fastCond, condCaps, state, stateOwned, donate, bodyCaps, deviceNum, &loopCapsCopied)
+			if fErr != nil {
+				freeOwnedState(nil)
+				return nil, fErr
+			}
+			if done {
+				return fastState, nil
+			}
+			if fastState != nil && len(fastState) == len(state) && &fastState[0] != &state[0] {
+				state = fastState
+				for i := range stateOwned {
+					stateOwned[i] = true
+				}
+				continue
+			}
+		}
+
+		var nextState []*Buffer
+		var handled bool
+		if canGraphBody {
+			nextState, handled, err = e.execClosureWithCUDAGraphInContext(bodyCF, lane, state, donate, bodyCaps, deviceNum, consumedDonate, &loopCapsCopied)
+		}
+		if !handled && err == nil {
+			nextState, err = e.execFuncInContextWithProf(bodyCF, state, donate, bodyCaps, nil, deviceNum, stream, consumedDonate, profSteps)
+		}
 		freeOwnedState(consumedDonate)
 		if err != nil {
 			return nil, err
