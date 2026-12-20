@@ -220,7 +220,7 @@ func (e *Executable) execWhileInContext(node *irNode, initBufs []*Buffer, initOw
 	donate := make([]bool, len(state))
 	consumedDonate := make([]bool, len(state))
 	lane := e.backend.laneForStream(stream)
-	canGraphBody := lane != nil && profSteps == nil && e.backend.cfg.useCUDAGraph && bodyCF.graphCapturable
+	canGraphBody := !p.hasVaryingShape && lane != nil && profSteps == nil && e.backend.cfg.useCUDAGraph && e.backend.api.HasGraphAPI() && bodyCF.graphCapturable
 	var loopCapsCopied map[*capturedGraphEntry]bool
 
 	// Detect fast-path counted / boolean-flag cond closures (e.g., `state[bool]` or

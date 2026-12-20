@@ -4,7 +4,7 @@ go 1.27
 
 require (
 	github.com/ebitengine/purego v0.11.3
-	github.com/gomlx/compute v0.1.46-0.20261218204525-7a7dda663228
+	github.com/gomlx/compute v0.1.46-0.20261220182814-1c3300929bd2
 	github.com/pkg/errors v0.9.1
 )
 

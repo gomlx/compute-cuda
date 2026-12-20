@@ -487,4 +487,208 @@ func TestWhileOptimizationsAndCUDAGraph(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("VaryingShapePassThroughGuardAndGraphSkip", func(t *testing.T) {
+		// Verify that:
+		//  1. A varying-shape pass-through slot (static init [2] -> dynamic param [dyn_pt],
+		//     body.Output == body.Param) is NOT stripped by eliminateWhilePassThroughState.
+		//  2. An exact-shape pass-through slot (static [2] -> static [2]) IS still eliminated.
+		//  3. hasVaryingShape is set to true and CUDA Graph body capture is skipped.
+		builder := b.Builder("test_while_varying_passthrough")
+		fn := builder.Main()
+		must := func(v compute.Value, err error) compute.Value {
+			t.Helper()
+			if err != nil {
+				t.Fatalf("builder op failed: %+v", err)
+			}
+			return v
+		}
+
+		steps := must(fn.Parameter("steps", shapes.Make(dtypes.Int64), nil))
+		initIter := must(fn.Constant([]int64{0}))
+		initHist := must(fn.Constant([]int64{10}, 1))
+		initVaryingPT := must(fn.Constant([]float32{3, 4}, 2))
+		initStaticPT := must(fn.Constant([]float32{1, 2}, 2))
+
+		histParamShape := shapes.MakeDynamic(dtypes.Int64, []int{shapes.DynamicDim}, []string{"hist_len"})
+		dynPTShape := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim}, []string{"dyn_pt"})
+		staticPTShape := shapes.Make(dtypes.Float32, 2)
+
+		condFn, _ := fn.Closure()
+		cIter := must(condFn.Parameter("i", shapes.Make(dtypes.Int64), nil))
+		_ = must(condFn.Parameter("hist", histParamShape, nil))
+		_ = must(condFn.Parameter("vpt", dynPTShape, nil))
+		_ = must(condFn.Parameter("spt", staticPTShape, nil))
+		cKeep := must(condFn.LessThan(cIter, steps))
+		_ = condFn.Return([]compute.Value{cKeep}, nil)
+
+		bodyFn, _ := fn.Closure()
+		bIter := must(bodyFn.Parameter("i", shapes.Make(dtypes.Int64), nil))
+		bHist := must(bodyFn.Parameter("hist", histParamShape, nil))
+		bVPT := must(bodyFn.Parameter("vpt", dynPTShape, nil))
+		bSPT := must(bodyFn.Parameter("spt", staticPTShape, nil))
+		one := must(bodyFn.Constant([]int64{1}))
+		nextIter := must(bodyFn.Add(bIter, one))
+		elem := must(bodyFn.Reshape(nextIter, 1))
+		nextHist := must(bodyFn.Concatenate(0, bHist, elem))
+		_ = bodyFn.Return([]compute.Value{nextIter, nextHist, bVPT, bSPT}, nil)
+
+		outs, err := fn.While(condFn, bodyFn, initIter, initHist, initVaryingPT, initStaticPT)
+		if err != nil {
+			t.Fatalf("While: %+v", err)
+		}
+		_ = fn.Return([]compute.Value{outs[1], outs[2], outs[3]}, nil)
+
+		execIface, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		defer execIface.Finalize()
+		exec := execIface.(*Executable)
+
+		var whileNode *irNode
+		for _, nd := range exec.mainFn.nodes {
+			if nd.opType == compute.OpTypeWhile && nd.parentNode == nil {
+				whileNode = nd
+				break
+			}
+		}
+		if whileNode == nil {
+			t.Fatalf("expected While node in mainFn")
+		}
+		wp := whileNode.data.(whileParams)
+		if !wp.hasVaryingShape {
+			t.Fatalf("expected hasVaryingShape=true on While node")
+		}
+		// 4 initial states minus 1 exact-shape pass-through (spt) = 3 remaining states (iter, hist, vpt).
+		if len(whileNode.inputs) != 3 {
+			t.Fatalf("expected 3 While states (varying pass-through preserved, static pass-through eliminated), got %d", len(whileNode.inputs))
+		}
+
+		for _, tc := range []struct {
+			steps    int64
+			wantHist []int64
+		}{
+			{0, []int64{10}},
+			{1, []int64{10, 1}},
+			{4, []int64{10, 1, 2, 3, 4}},
+		} {
+			bSteps, err := testutil.ToBuffer(b, tc.steps)
+			if err != nil {
+				t.Fatalf("ToBuffer(steps): %+v", err)
+			}
+			res, err := exec.Execute([]compute.Buffer{bSteps}, nil, 0)
+			_ = bSteps.Finalize()
+			if err != nil {
+				t.Fatalf("Execute(steps=%d): %+v", tc.steps, err)
+			}
+			gotHist, _ := testutil.FromBuffer(b, res[0])
+			gotVPT, _ := testutil.FromBuffer(b, res[1])
+			gotSPT, _ := testutil.FromBuffer(b, res[2])
+			for _, rb := range res {
+				_ = rb.Finalize()
+			}
+			if ok, diff := testutil.IsEqual(tc.wantHist, gotHist); !ok {
+				t.Fatalf("steps=%d hist mismatch:\n%s", tc.steps, diff)
+			}
+			if ok, diff := testutil.IsEqual([]float32{3, 4}, gotVPT); !ok {
+				t.Fatalf("steps=%d vpt mismatch:\n%s", tc.steps, diff)
+			}
+			if ok, diff := testutil.IsEqual([]float32{1, 2}, gotSPT); !ok {
+				t.Fatalf("steps=%d spt mismatch:\n%s", tc.steps, diff)
+			}
+		}
+
+		// Verify bodyCF never populated any closure CUDA Graph entries.
+		bodyCF := exec.compiledMap[wp.body]
+		for laneIdx, cmap := range exec.closureGraphCaches {
+			if cmap != nil && cmap[bodyCF] != nil && len(cmap[bodyCF].entries) > 0 {
+				t.Fatalf("lane %d unexpectedly captured %d CUDA Graph entries for varying-shape While body",
+					laneIdx, len(cmap[bodyCF].entries))
+			}
+		}
+	})
+
+	t.Run("DynamicSameByteSizeShapeSwapSafety", func(t *testing.T) {
+		// Verify that when a dynamic state [d0, d1] swaps dimensions [2, 3] <-> [3, 2]
+		// via Transpose + DynamicReshape (preserving the symbolic shape [d0, d1] so
+		// hasVaryingShape=false, with identical byteSize), tryRunInArenaWhileLoop checks
+		// exact concrete shape equality and never replays a mismatched-shape graph in-arena.
+		builder := b.Builder("test_while_same_bytes_swap")
+		fn := builder.Main()
+		must := func(v compute.Value, err error) compute.Value {
+			t.Helper()
+			if err != nil {
+				t.Fatalf("builder op failed: %+v", err)
+			}
+			return v
+		}
+
+		dyn2D := shapes.MakeDynamic(dtypes.Float32, []int{shapes.DynamicDim, shapes.DynamicDim}, []string{"d0", "d1"})
+		steps := must(fn.Parameter("steps", shapes.Make(dtypes.Int64), nil))
+		initX := must(fn.Parameter("x", dyn2D, nil))
+		initIter := must(fn.Constant([]int64{0}))
+
+		condFn, _ := fn.Closure()
+		ci := must(condFn.Parameter("i", shapes.Make(dtypes.Int64), nil))
+		_ = must(condFn.Parameter("x", dyn2D, nil))
+		keep := must(condFn.LessThan(ci, steps))
+		_ = condFn.Return([]compute.Value{keep}, nil)
+
+		bodyFn, _ := fn.Closure()
+		bi := must(bodyFn.Parameter("i", shapes.Make(dtypes.Int64), nil))
+		bx := must(bodyFn.Parameter("x", dyn2D, nil))
+		oneI64 := must(bodyFn.Constant([]int64{1}))
+		nextI := must(bodyFn.Add(bi, oneI64))
+		dim0 := must(bodyFn.DynamicDimensionSize(bx, 0))
+		dim1 := must(bodyFn.DynamicDimensionSize(bx, 1))
+		transposed := must(bodyFn.Transpose(bx, 1, 0))
+		nextX := must(bodyFn.DynamicReshape(transposed,
+			compute.DynamicDimensionSpec{Name: "d0", Value: dim1},
+			compute.DynamicDimensionSpec{Name: "d1", Value: dim0},
+		))
+		_ = bodyFn.Return([]compute.Value{nextI, nextX}, nil)
+
+		outs, err := fn.While(condFn, bodyFn, initIter, initX)
+		if err != nil {
+			t.Fatalf("While: %+v", err)
+		}
+		_ = fn.Return([]compute.Value{outs[1]}, nil)
+
+		exec, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		defer exec.Finalize()
+
+		inData := []float32{1, 2, 3, 4, 5, 6}
+		inBuf, err := b.BufferFromFlatData(0, inData, shapes.Make(dtypes.Float32, 2, 3))
+		if err != nil {
+			t.Fatalf("BufferFromFlatData: %+v", err)
+		}
+		defer inBuf.Finalize()
+
+		wantEven := [][]float32{{1, 2, 3}, {4, 5, 6}}
+		wantOdd := [][]float32{{1, 4}, {2, 5}, {3, 6}}
+		for _, stepsVal := range []int64{5, 6, 7, 8} {
+			bSteps, err := testutil.ToBuffer(b, stepsVal)
+			if err != nil {
+				t.Fatalf("ToBuffer(steps): %+v", err)
+			}
+			res, err := exec.Execute([]compute.Buffer{bSteps, inBuf}, nil, 0)
+			_ = bSteps.Finalize()
+			if err != nil {
+				t.Fatalf("Execute(steps=%d): %+v", stepsVal, err)
+			}
+			got, _ := testutil.FromBuffer(b, res[0])
+			_ = res[0].Finalize()
+			want := wantEven
+			if stepsVal%2 == 1 {
+				want = wantOdd
+			}
+			if ok, diff := testutil.IsEqual(want, got); !ok {
+				t.Fatalf("steps=%d mismatch:\n%s", stepsVal, diff)
+			}
+		}
+	})
 }
