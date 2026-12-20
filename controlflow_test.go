@@ -271,3 +271,220 @@ func TestMultiOutputDeadProjectionsSurviveLayoutAndConvAffinePasses(t *testing.T
 		runCase(t, 4, true)
 	})
 }
+
+// TestWhileOptimizationsAndCUDAGraph verifies:
+//  1. Pure small If -> Where lowering inside a While body (eliminating OpTypeIf).
+//  2. While pass-through state elimination, inter-iteration dead state elimination, and LICM.
+//  3. In-arena CUDA Graph capture & replay for While bodies (including dynamic dim-spec
+//     constant-size ops like runtimeRange), and safety for growing-shape dynamic loops.
+func TestWhileOptimizationsAndCUDAGraph(t *testing.T) {
+	b, err := New("notf32")
+	if err != nil {
+		t.Skipf("CUDA backend unavailable: %v", err)
+	}
+	defer b.Finalize()
+
+	t.Run("PassThroughDeadStateLICMAndIfToWhere", func(t *testing.T) {
+		builder := b.Builder("test_while_opt_licm_if")
+		fn := builder.Main()
+		must := func(v compute.Value, err error) compute.Value {
+			t.Helper()
+			if err != nil {
+				t.Fatalf("builder op failed: %+v", err)
+			}
+			return v
+		}
+
+		x := must(fn.Parameter("x", shapes.Make(dtypes.Float32, 2, 4), nil))
+		w := must(fn.Parameter("w", shapes.Make(dtypes.Float32, 3, 4), nil)) // transposed inside loop (invariant!)
+		iter0 := must(fn.Constant([]int64{0}))
+		keep0 := must(fn.Constant([]bool{true}))
+		acc0 := must(fn.Constant(make([]float32, 6), 2, 3))
+		deadCycle0 := must(fn.Constant([]float32{1, 2, 3, 4}, 4))
+		limit := must(fn.Constant([]int64{8}))
+		stopAt := must(fn.Constant([]int64{5}))
+		oneI64 := must(fn.Constant([]int64{1}))
+		zeroI64 := must(fn.Constant([]int64{0}))
+		oneF32 := must(fn.Constant([]float32{1}))
+
+		// States: [0: iter, 1: keep, 2: acc, 3: passThroughX, 4: passThroughW, 5: deadCycle]
+		condFn, _ := fn.Closure()
+		cIter := must(condFn.Parameter("i", shapes.Make(dtypes.Int64), nil))
+		cKeep := must(condFn.Parameter("k", shapes.Make(dtypes.Bool), nil))
+		_ = must(condFn.Parameter("acc", shapes.Make(dtypes.Float32, 2, 3), nil))
+		_ = must(condFn.Parameter("px", shapes.Make(dtypes.Float32, 2, 4), nil))
+		_ = must(condFn.Parameter("pw", shapes.Make(dtypes.Float32, 3, 4), nil))
+		_ = must(condFn.Parameter("dc", shapes.Make(dtypes.Float32, 4), nil))
+		cLt := must(condFn.LessThan(cIter, limit))
+		cOut := must(condFn.LogicalAnd(cKeep, cLt))
+		_ = condFn.Return([]compute.Value{cOut}, nil)
+
+		bodyFn, _ := fn.Closure()
+		bIter := must(bodyFn.Parameter("i", shapes.Make(dtypes.Int64), nil))
+		_ = must(bodyFn.Parameter("k", shapes.Make(dtypes.Bool), nil))
+		bAcc := must(bodyFn.Parameter("acc", shapes.Make(dtypes.Float32, 2, 3), nil))
+		bPX := must(bodyFn.Parameter("px", shapes.Make(dtypes.Float32, 2, 4), nil))
+		bPW := must(bodyFn.Parameter("pw", shapes.Make(dtypes.Float32, 3, 4), nil))
+		bDC := must(bodyFn.Parameter("dc", shapes.Make(dtypes.Float32, 4), nil))
+
+		// Loop-invariant Transpose + DotGeneral over pass-through states: should be hoisted!
+		wT := must(bodyFn.Transpose(bPW, 1, 0))
+		invProj := must(bodyFn.DotGeneral(bPX, []int{1}, nil, wT, []int{0}, nil, compute.DotGeneralConfig{}))
+		nextAcc := must(bodyFn.Add(bAcc, invProj))
+
+		// Dead self-cycle state: should be eliminated completely!
+		nextDC := must(bodyFn.Add(bDC, oneF32))
+
+		// Pure small If inside loop body: if (i < 5) { i + 1 } else { 0 } -> lowered to Where!
+		pred := must(bodyFn.LessThan(bIter, stopAt))
+		tFn, _ := bodyFn.Closure()
+		tVal := must(tFn.Add(bIter, oneI64))
+		_ = tFn.Return([]compute.Value{tVal}, nil)
+		fFn, _ := bodyFn.Closure()
+		_ = fFn.Return([]compute.Value{zeroI64}, nil)
+		ifOuts, err := bodyFn.If(pred, tFn, fFn)
+		if err != nil {
+			t.Fatalf("body If: %v", err)
+		}
+		nextKeep := must(bodyFn.LessThan(ifOuts[0], stopAt))
+		nextIter := must(bodyFn.Add(bIter, oneI64))
+		_ = bodyFn.Return([]compute.Value{nextIter, nextKeep, nextAcc, bPX, bPW, nextDC}, nil)
+
+		outs, err := fn.While(condFn, bodyFn, iter0, keep0, acc0, x, w, deadCycle0)
+		if err != nil {
+			t.Fatalf("While: %v", err)
+		}
+		// Only return acc (slot 2) and pass-through x (slot 3); deadCycle (slot 5) is unused.
+		_ = fn.Return([]compute.Value{outs[2], outs[3]}, nil)
+
+		execIface, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		defer execIface.Finalize()
+		exec := execIface.(*Executable)
+
+		// Verify compile-time optimizations fired:
+		// 1. Pass-through states (3, 4) and deadCycle (5) eliminated -> 3 live While states (iter, keep, acc).
+		var whileNode *irNode
+		for _, nd := range exec.mainFn.nodes {
+			if nd.opType == compute.OpTypeWhile && nd.parentNode == nil {
+				whileNode = nd
+				break
+			}
+		}
+		if whileNode == nil {
+			t.Fatalf("expected While node in mainFn")
+		}
+		if len(whileNode.inputs) != 3 {
+			t.Fatalf("expected 3 compacted While states (iter, keep, acc), got %d", len(whileNode.inputs))
+		}
+		// 2. Simple If inside body lowered to Where -> bodyCF is CUDA-Graph capturable with no OpTypeIf.
+		bodyCF := exec.compiledMap[whileNode.data.(whileParams).body]
+		if !bodyCF.graphCapturable {
+			t.Fatalf("expected While bodyCF to be graphCapturable after If->Where lowering")
+		}
+		for _, nd := range bodyCF.nodes {
+			if bodyCF.live[nd.id] && nd.opType == compute.OpTypeIf {
+				t.Fatalf("expected OpTypeIf inside While body to be lowered to Where")
+			}
+			if bodyCF.live[nd.id] && nd.opType == compute.OpTypeDotGeneral {
+				t.Fatalf("expected loop-invariant DotGeneral to be hoisted out of While body")
+			}
+		}
+
+		// Execute multiple times (warming up + exercising in-arena CUDA Graph replay) and verify exact values.
+		xData := []float32{1, 2, 3, 4, 5, 6, 7, 8}
+		wData := []float32{
+			1, 0, 0, 0,
+			0, 1, 0, 0,
+			0, 0, 1, 1,
+		}
+		bX, _ := b.BufferFromFlatData(0, xData, shapes.Make(dtypes.Float32, 2, 4))
+		bW, _ := b.BufferFromFlatData(0, wData, shapes.Make(dtypes.Float32, 3, 4))
+		defer bX.Finalize()
+		defer bW.Finalize()
+
+		// Loop runs for i=0,1,2,3,4 (5 iterations; when i=4, ifOuts[0]=5 -> nextKeep=false).
+		// Each step adds x @ w^T = [[1, 2, 7], [5, 6, 15]], so 5*proj = [[5, 10, 35], [25, 30, 75]].
+		wantAcc := [][]float32{{5, 10, 35}, {25, 30, 75}}
+		for run := range 4 {
+			res, err := exec.Execute([]compute.Buffer{bX, bW}, nil, 0)
+			if err != nil {
+				t.Fatalf("Execute run %d: %+v", run, err)
+			}
+			gotAcc, _ := testutil.FromBuffer(b, res[0])
+			gotX, _ := testutil.FromBuffer(b, res[1])
+			res[0].Finalize()
+			res[1].Finalize()
+			if ok, diff := testutil.IsEqual(wantAcc, gotAcc); !ok {
+				t.Fatalf("run %d acc mismatch:\n%s", run, diff)
+			}
+			wantX := [][]float32{{1, 2, 3, 4}, {5, 6, 7, 8}}
+			if ok, diff := testutil.IsEqual(wantX, gotX); !ok {
+				t.Fatalf("run %d pass-through x mismatch:\n%s", run, diff)
+			}
+		}
+	})
+
+	t.Run("WhileWithGrowingDynamicIotaSafety", func(t *testing.T) {
+		// Verify that when a While body contains DynamicIota whose concrete length CHANGES
+		// each iteration (length = i + 1), evalClosureHostMeta detects the changing dimSpecKey
+		// and NEVER replays a stale-shape CUDA Graph.
+		builder := b.Builder("test_while_growing_dyn_iota")
+		fn := builder.Main()
+		must := func(v compute.Value, err error) compute.Value {
+			t.Helper()
+			if err != nil {
+				t.Fatalf("builder op failed: %+v", err)
+			}
+			return v
+		}
+
+		iter0 := must(fn.Constant([]int64{0}))
+		sum0 := must(fn.Constant([]int64{0}))
+		limit := must(fn.Constant([]int64{6}))
+		one := must(fn.Constant([]int64{1}))
+
+		condFn, _ := fn.Closure()
+		ci := must(condFn.Parameter("i", shapes.Make(dtypes.Int64), nil))
+		_ = must(condFn.Parameter("s", shapes.Make(dtypes.Int64), nil))
+		lt := must(condFn.LessThan(ci, limit))
+		_ = condFn.Return([]compute.Value{lt}, nil)
+
+		bodyFn, _ := fn.Closure()
+		bi := must(bodyFn.Parameter("i", shapes.Make(dtypes.Int64), nil))
+		bs := must(bodyFn.Parameter("s", shapes.Make(dtypes.Int64), nil))
+		nextI := must(bodyFn.Add(bi, one))
+		// DynamicIota of length (i + 1): values [0..i], sum = i*(i+1)/2.
+		iotaVec := must(bodyFn.DynamicIota(dtypes.Int64, 0, compute.DynamicDimensionSpec{Name: "#grow", Value: nextI}))
+		stepSum := must(bodyFn.ReduceSum(iotaVec, 0))
+		nextS := must(bodyFn.Add(bs, stepSum))
+		_ = bodyFn.Return([]compute.Value{nextI, nextS}, nil)
+
+		outs, err := fn.While(condFn, bodyFn, iter0, sum0)
+		if err != nil {
+			t.Fatalf("While: %v", err)
+		}
+		_ = fn.Return([]compute.Value{outs[1]}, nil)
+
+		exec, err := builder.Compile()
+		if err != nil {
+			t.Fatalf("Compile: %+v", err)
+		}
+		defer exec.Finalize()
+
+		// sum_{i=0..5} i*(i+1)/2 = 0 + 1 + 3 + 6 + 10 + 15 = 35.
+		for run := range 3 {
+			res, err := exec.Execute(nil, nil, 0)
+			if err != nil {
+				t.Fatalf("Execute run %d: %+v", run, err)
+			}
+			got, _ := testutil.FromBuffer(b, res[0])
+			res[0].Finalize()
+			if got != int64(35) {
+				t.Fatalf("run %d got %v, want 35", run, got)
+			}
+		}
+	})
+}

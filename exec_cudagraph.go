@@ -75,6 +75,7 @@ const (
 	outSourceConst
 	outSourceDonatedInput
 	outSourceAliasInput
+	outSourceAliasCap
 	outSourceArena
 )
 
@@ -84,24 +85,27 @@ type graphOutSource struct {
 	byteSize   uintptr
 	byteOffset uintptr
 	offset     uintptr // arena byte offset for outSourceArena
-	paramIdx   int     // parameter index for outSourceDonatedInput / outSourceAliasInput
+	paramIdx   int     // parameter index for outSourceDonatedInput / outSourceAliasInput, or capture index for outSourceAliasCap
 	constBuf   *Buffer // constant buffer for outSourceConst
 }
 
 type capturedGraphEntry struct {
-	graphExec        driver.GraphExec
-	arenaGen         uint64
-	neededArenaBytes uintptr
-	stagedPrefix     uintptr
-	stagedParams     map[int]bool // parameter indices promoted to fixed arena staging slots
+	graphExec         driver.GraphExec
+	arenaGen          uint64
+	neededArenaBytes  uintptr
+	stagedPrefix      uintptr
+	stagedParams      map[int]bool // parameter indices promoted to fixed arena staging slots
 	stagedInputs      []stagedInputSlot
 	directInputs      []directInputSlot
+	stagedCapSet      map[int]bool // captured buffer indices promoted to fixed arena staging slots
+	stagedCaps        []stagedInputSlot
+	directCaps        []directInputSlot
 	cachedWeightSlots []cachedWeightSlot
 	outputSources     []graphOutSource
-	captureFailures  int
-	seenCount        int
-	disabled         bool
-	lastUsed         uint64
+	captureFailures   int
+	seenCount         int
+	disabled          bool
+	lastUsed          uint64
 }
 
 func isPreStagedInput(buf *Buffer, byteSize uintptr) bool {
@@ -378,6 +382,20 @@ func (e *Executable) destroyGraphsInContextLocked() {
 		}
 		e.graphCaches[i] = nil
 	}
+	for i, cmap := range e.closureGraphCaches {
+		for _, c := range cmap {
+			if c == nil {
+				continue
+			}
+			for _, entry := range c.entries {
+				if entry != nil && entry.graphExec != 0 {
+					toDestroy = append(toDestroy, entry.graphExec)
+					entry.graphExec = 0
+				}
+			}
+		}
+		e.closureGraphCaches[i] = nil
+	}
 	if len(toDestroy) == 0 {
 		return
 	}
@@ -420,7 +438,7 @@ func (e *Executable) execWithCUDAGraphInContext(
 	// Fast path: cache hit with valid arena generation and matching direct input pointers!
 	if entry != nil && entry.graphExec != 0 && entry.arenaGen == lane.graphArenaGen && entry.directPtrsMatch(paramBufs, cachedWeights) {
 		entry.lastUsed = cache.nextSeq()
-		outs, rErr := e.replayCUDAGraphInContext(lane, entry, paramBufs, donate, deviceNum, consumedDonate)
+		outs, rErr := e.replayCUDAGraphInContext(lane, entry, paramBufs, nil, donate, deviceNum, consumedDonate)
 		return outs, true, rErr
 	}
 
@@ -837,7 +855,7 @@ func (e *Executable) execWithCUDAGraphInContext(
 			e.name, lane.index, len(stagedInputs), len(directInputs), finalHighWater>>20)
 	}
 	// 5. Launch the newly captured/updated graph now!
-	outs, rErr := e.replayCUDAGraphInContext(lane, entry, paramBufs, donate, deviceNum, consumedDonate)
+	outs, rErr := e.replayCUDAGraphInContext(lane, entry, paramBufs, nil, donate, deviceNum, consumedDonate)
 	return outs, true, rErr
 }
 
@@ -857,6 +875,7 @@ func (e *Executable) replayCUDAGraphInContext(
 	lane *execLane,
 	entry *capturedGraphEntry,
 	paramBufs []*Buffer,
+	capBufs []*Buffer,
 	donate []bool,
 	deviceNum compute.DeviceNum,
 	consumedDonate []bool,
@@ -964,19 +983,39 @@ func (e *Executable) replayCUDAGraphInContext(
 				return nil, err
 			}
 			outs[j] = alias
+		case outSourceAliasCap:
+			alias, err := capBufs[src.paramIdx].aliasWithShapeOffsetLocked(src.shape, src.byteOffset, false)
+			if err != nil {
+				cleanupOuts(len(outs))
+				return nil, err
+			}
+			outs[j] = alias
 		case outSourceArena:
-			// Reuse a matching unconsumed donated small input buffer if available (zero alloc,
-			// e.g. Qwen3.5 DeltaNet recurrent/conv states), otherwise allocate a fresh buffer.
+			// Reuse a matching unconsumed donated input buffer if available (preferring slot j==k
+			// so While loop state buffers keep stable VRAM pointers across iterations), otherwise
+			// allocate a fresh buffer.
 			var dstBuf *Buffer
-			for k := range paramBufs {
-				if k < len(donate) && donate[k] && !consumedDonate[k] && !aliasedInput[k] &&
-					paramBufs[k].isUniquelyOwnedLocked() && paramBufs[k].shape.Equal(src.shape) {
-					adopted, err := paramBufs[k].adoptStorageLocked()
-					if err == nil {
-						consumedDonate[k] = true
-						adopted.hasHostScalarInt = false
-						adopted.hasHostScalarBool = false
-						dstBuf = adopted
+			tryAdoptParam := func(k int) bool {
+				if k < 0 || k >= len(paramBufs) || k >= len(donate) || !donate[k] || consumedDonate[k] || aliasedInput[k] {
+					return false
+				}
+				if !paramBufs[k].isUniquelyOwnedLocked() || !paramBufs[k].shape.Equal(src.shape) {
+					return false
+				}
+				adopted, err := paramBufs[k].adoptStorageLocked()
+				if err != nil {
+					return false
+				}
+				consumedDonate[k] = true
+				adopted.hasHostScalarInt = false
+				adopted.hasHostScalarBool = false
+				adopted.hostIntVec = nil
+				dstBuf = adopted
+				return true
+			}
+			if !tryAdoptParam(j) {
+				for k := range paramBufs {
+					if k != j && tryAdoptParam(k) {
 						break
 					}
 				}

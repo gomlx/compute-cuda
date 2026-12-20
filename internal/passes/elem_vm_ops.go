@@ -147,7 +147,7 @@ func elemVMNodeOp(node *Node) (op uint8, domain uint8, ok bool) {
 	if !ok {
 		return 0, 0, false
 	}
-	if node.Shape.IsScalar() && !isElemVMFloatDomain(domain) {
+	if !node.Shape.IsDynamic() && node.Shape.Size() == 1 && !isElemVMFloatDomain(domain) {
 		return 0, 0, false
 	}
 	return op, domain, true

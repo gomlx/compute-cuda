@@ -252,11 +252,13 @@ type Buffer struct {
 	// for shape-query intermediates, constants, arithmetic/comparisons, and While loop counters
 	// so dynamic shape ops, While conditions, and contiguous axis-0 Gather/DynamicUpdateSlice
 	// avoid GPU-CPU sync stalls and stay CUDA-Graph capturable.
-	hasHostScalarInt  bool
-	hostScalarInt     int64
-	hasHostScalarBool bool
-	hostScalarBool    bool
-	hostIntVec        []int64
+	hasHostScalarInt   bool
+	hostScalarInt      int64
+	hasHostScalarBool  bool
+	hostScalarBool     bool
+	hasHostScalarFloat bool
+	hostScalarFloat    float64
+	hostIntVec         []int64
 
 	finMu     sync.Mutex
 	finalized bool
