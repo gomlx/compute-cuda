@@ -1858,55 +1858,70 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 	qBuf, kBuf, vBuf := inBufs[0], inBufs[1], inBufs[2]
 	next := 3
 	var maskBuf, qLenBuf, kvLenBuf, biasBuf *Buffer
-	if p.hasMask {
+	if p.HasMask {
 		maskBuf = inBufs[next]
 		next++
 	}
-	if p.hasSeqLens {
+	if p.HasSeqLens {
 		qLenBuf = inBufs[next]
 		kvLenBuf = inBufs[next+1]
 		next += 2
 	}
-	if p.hasBias {
+	if p.HasBias {
 		biasBuf = inBufs[next]
 	}
 
 	qDims := qBuf.shape.Dimensions
 	kDims := kBuf.shape.Dimensions
-	batchSize := uint64(qDims[0])
-	headDim := uint64(qDims[3])
-	if headDim > ptx.SDPAMaxHeadDim {
-		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedScaledDotProductAttention headDim %d exceeds max %d", BackendName, headDim, ptx.SDPAMaxHeadDim)
-	}
-
-	var seqLen, kvLen, numHeads, numKVHeads uint64
+	var batchSize, headDim, seqLen, kvLen, numHeads, numKVHeads uint64
 	var qBatchStride, qHeadStride, qSeqStride uint64
 	var kvBatchStride, kvHeadStride, kvSeqStride uint64
-	if p.axesLayout == compute.AttentionAxesLayoutBSHD {
+	if qBuf.shape.Rank() == 3 {
+		// 3D BHSD view: [B*H, S, D] x [B*KVH, KV, D] -> treated as [1, B*H, S, D].
+		batchSize = 1
+		numHeads = uint64(qDims[0])
 		seqLen = uint64(qDims[1])
-		numHeads = uint64(qDims[2])
+		headDim = uint64(qDims[2])
+		numKVHeads = uint64(kDims[0])
 		kvLen = uint64(kDims[1])
-		numKVHeads = uint64(kDims[2])
-		qHeadStride = headDim
-		qSeqStride = numHeads * headDim
-		qBatchStride = seqLen * qSeqStride
-		kvHeadStride = headDim
-		kvSeqStride = numKVHeads * headDim
-		kvBatchStride = kvLen * kvSeqStride
-	} else {
-		numHeads = uint64(qDims[1])
-		seqLen = uint64(qDims[2])
-		numKVHeads = uint64(kDims[1])
-		kvLen = uint64(kDims[2])
 		qSeqStride = headDim
 		qHeadStride = seqLen * headDim
 		qBatchStride = numHeads * qHeadStride
 		kvSeqStride = headDim
 		kvHeadStride = kvLen * headDim
 		kvBatchStride = numKVHeads * kvHeadStride
+	} else {
+		batchSize = uint64(qDims[0])
+		headDim = uint64(qDims[3])
+		if p.AxesLayout == compute.AttentionAxesLayoutBSHD {
+			seqLen = uint64(qDims[1])
+			numHeads = uint64(qDims[2])
+			kvLen = uint64(kDims[1])
+			numKVHeads = uint64(kDims[2])
+			qHeadStride = headDim
+			qSeqStride = numHeads * headDim
+			qBatchStride = seqLen * qSeqStride
+			kvHeadStride = headDim
+			kvSeqStride = numKVHeads * headDim
+			kvBatchStride = kvLen * kvSeqStride
+		} else {
+			numHeads = uint64(qDims[1])
+			seqLen = uint64(qDims[2])
+			numKVHeads = uint64(kDims[1])
+			kvLen = uint64(kDims[2])
+			qSeqStride = headDim
+			qHeadStride = seqLen * headDim
+			qBatchStride = numHeads * qHeadStride
+			kvSeqStride = headDim
+			kvHeadStride = kvLen * headDim
+			kvBatchStride = numKVHeads * kvHeadStride
+		}
+	}
+	if headDim > ptx.SDPAMaxHeadDim {
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedScaledDotProductAttention headDim %d exceeds max %d", BackendName, headDim, ptx.SDPAMaxHeadDim)
 	}
 
-	scale := p.scale
+	scale := p.Scale
 	if scale == 0 {
 		scale = 1.0 / math.Sqrt(float64(headDim))
 	}
@@ -1926,7 +1941,7 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 		KVSeqStride:   kvSeqStride,
 		Scale:         scale,
 	}
-	if p.causal {
+	if p.Causal {
 		spec.Causal = 1
 	}
 
@@ -1942,7 +1957,7 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 		} else {
 			spec.MaskMode = 2
 		}
-		spec.MaskBatchStride, spec.MaskHeadStride, spec.MaskSeqStride, spec.MaskKVStride = computeSDPAExtraStrides(maskBuf.shape, p.axesLayout)
+		spec.MaskBatchStride, spec.MaskHeadStride, spec.MaskSeqStride, spec.MaskKVStride = computeSDPAExtraStrides(maskBuf.shape, p.AxesLayout)
 	}
 	if biasBuf != nil {
 		biasPtr, err = biasBuf.devicePtrLocked()
@@ -1950,7 +1965,7 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 			return err
 		}
 		spec.HasBias = 1
-		spec.BiasBatchStride, spec.BiasHeadStride, spec.BiasSeqStride, spec.BiasKVStride = computeSDPAExtraStrides(biasBuf.shape, p.axesLayout)
+		spec.BiasBatchStride, spec.BiasHeadStride, spec.BiasSeqStride, spec.BiasKVStride = computeSDPAExtraStrides(biasBuf.shape, p.AxesLayout)
 	}
 	if qLenBuf != nil {
 		qLenPtr, err = qLenBuf.devicePtrLocked()
@@ -1994,7 +2009,7 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 		(outDT == dtypes.Float32 || outDT == dtypes.Float16 || (outDT == dtypes.BFloat16 && nativeBF16))
 	if canBatchedGemm {
 		return e.execFusedSDPABatchedGemmInContext(
-			p.axesLayout, qBuf, kBuf, vBuf, out,
+			p.AxesLayout, qBuf, kBuf, vBuf, out,
 			maskPtr, biasPtr, qLenPtr, kvLenPtr, spec,
 			deviceNum, stream,
 		)
@@ -2007,10 +2022,13 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 
 	totalRows := batchSize * numHeads * seqLen
 
-	// Fast Split-KV FlashDecoding path for low-row autoregressive decode (seqLen <= 4, headDim <= 256):
-	// splits kvLen across up to 32 CTAs per head/GQA-group to saturate SMs, skips masked-out KV chunks early,
-	// and keeps Q and O register/shared-memory resident with zero inner-loop barriers.
-	if seqLen <= 4 && totalRows <= 64 && kvLen >= 64 && headDim > 0 && headDim <= 256 &&
+	// Fast vectorized FlashDecoding path for low-row autoregressive decode (seqLen <= 4, headDim <= 256):
+	// - Uses 128-bit float4/uint4 loads with register-resident Q & O and zero inner-loop barriers.
+	// - For short KV (< 256) or high-batch decode (totalRows > 64), launches a single-pass
+	//   direct-out kernel (fused_sdpa_decode_gqa_vec*) with zero scratch and zero stage-2 reduce.
+	// - For long KV (>= 256) and low-row decode (totalRows <= 64), splits kvLen across up to 32
+	//   CTAs per head/GQA-group to saturate SMs.
+	if seqLen <= 4 && kvLen > 0 && headDim > 0 && headDim <= 256 &&
 		(outDT == dtypes.Float32 || outDT == dtypes.Float16 || outDT == dtypes.BFloat16) {
 		numSMs := uint64(max(1, e.backend.devCtx.Info().MultiprocessorCount))
 		vecElems := uint64(8)
@@ -2026,10 +2044,50 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 			groupSize := numHeads / numKVHeads
 			gTiles := (groupSize + 3) / 4
 			totalGroups := batchSize * numKVHeads * gTiles * seqLen
-			// Each GQA vec CTA runs 256 threads (8 warps); target up to 32 splits so long-KV
-			// splits saturate DRAM bandwidth, while the kernel clamps chunk >= NUM_SUB so short
-			// kv_limit steps dynamically use fewer active splits with zero wasted stage-2 reads.
-			numSplits := (numSMs*2 + totalGroups - 1) / totalGroups
+			subTag := "vec32_"
+			if headDim/vecElems <= 16 {
+				subTag = "vec16_"
+			}
+			if totalRows <= 64 && kvLen >= 256 {
+				numSplits := (numSMs*2 + totalGroups - 1) / totalGroups
+				maxByKV := kvLen / 32
+				if numSplits > maxByKV {
+					numSplits = maxByKV
+				}
+				if numSplits > 32 {
+					numSplits = 32
+				}
+				if numSplits >= 2 {
+					return e.execFusedSDPASplitKVGQAVecInContext(
+						"fused_sdpa_splitkv_gqa_"+subTag+suffix, suffix,
+						qPtr, kPtr, vPtr, maskPtr, qLenPtr, kvLenPtr, outPtr,
+						totalRows, totalGroups, numSplits, headDim, spec, deviceNum, stream,
+					)
+				}
+			}
+			if totalGroups <= 65535 {
+				fnDecode, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_sdpa_decode_gqa_"+subTag+suffix)
+				if err != nil {
+					return err
+				}
+				ka := arena.GetKernelArgs()
+				defer arena.PutKernelArgs(ka)
+				ka.PushUint64(uint64(qPtr))
+				ka.PushUint64(uint64(kPtr))
+				ka.PushUint64(uint64(vPtr))
+				ka.PushUint64(uint64(maskPtr))
+				ka.PushUint64(uint64(qLenPtr))
+				ka.PushUint64(uint64(kvLenPtr))
+				ka.PushUint64(uint64(outPtr))
+				arena.PushValue(ka, spec)
+				err = e.backend.api.LaunchKernel(fnDecode, 1, uint32(totalGroups), 1, 256, 1, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				return err
+			}
+		}
+
+		if totalRows <= 64 && kvLen >= 64 {
+			numSplits := (numSMs*2 + totalRows - 1) / totalRows
 			maxByKV := kvLen / 32
 			if numSplits > maxByKV {
 				numSplits = maxByKV
@@ -2038,31 +2096,11 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 				numSplits = 32
 			}
 			if numSplits >= 2 {
-				subTag := "vec32_"
-				if headDim/vecElems <= 16 {
-					subTag = "vec16_"
-				}
-				return e.execFusedSDPASplitKVGQAVecInContext(
-					"fused_sdpa_splitkv_gqa_"+subTag+suffix, suffix,
-					qPtr, kPtr, vPtr, maskPtr, qLenPtr, kvLenPtr, outPtr,
-					totalRows, totalGroups, numSplits, headDim, spec, deviceNum, stream,
+				return e.execFusedSDPASplitKVInContext(
+					suffix, qPtr, kPtr, vPtr, maskPtr, biasPtr, qLenPtr, kvLenPtr, outPtr,
+					totalRows, numSplits, headDim, spec, deviceNum, stream,
 				)
 			}
-		}
-
-		numSplits := (numSMs*2 + totalRows - 1) / totalRows
-		maxByKV := kvLen / 32
-		if numSplits > maxByKV {
-			numSplits = maxByKV
-		}
-		if numSplits > 32 {
-			numSplits = 32
-		}
-		if numSplits >= 2 {
-			return e.execFusedSDPASplitKVInContext(
-				suffix, qPtr, kPtr, vPtr, maskPtr, biasPtr, qLenPtr, kvLenPtr, outPtr,
-				totalRows, numSplits, headDim, spec, deviceNum, stream,
-			)
 		}
 	}
 

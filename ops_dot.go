@@ -20,6 +20,11 @@ type dotGeneralParams struct {
 	config             compute.DotGeneralConfig
 }
 
+// DotGeneralAxes implements passes.DotGeneralAxesInfo.
+func (p dotGeneralParams) DotGeneralAxes() (lhsContract, lhsBatch, rhsContract, rhsBatch []int, accDT, outDT dtypes.DType) {
+	return p.lhsContractingAxes, p.lhsBatchAxes, p.rhsContractingAxes, p.rhsBatchAxes, p.config.AccumulatorDType, p.config.OutputDType
+}
+
 // DenseEquivalentLayout reports whether this DotGeneral contraction is equivalent to
 // FusedDense(lhs, rhs, nil, DenseConfig{WeightLayout: layout}).
 func (p dotGeneralParams) DenseEquivalentLayout(lhsRank, rhsRank int, lhsDT, rhsDT, outDT dtypes.DType) (compute.DenseLayout, bool) {

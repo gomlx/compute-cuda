@@ -18,6 +18,7 @@ type (
 	fusedActivationVJPParams = passes.FusedActivationVJPParams
 	fusedDenseParams         = passes.FusedDenseParams
 	fusedLayerNormParams     = passes.FusedLayerNormParams
+	fusedSDPAParams          = passes.FusedSDPAParams
 
 	fusedGatedDenseSpec   = passes.FusedGatedDenseSpec
 	fusedMultiDenseSpec   = passes.FusedMultiDenseSpec

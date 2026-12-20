@@ -4,6 +4,7 @@ package cudabackend
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"strconv"
@@ -175,6 +176,13 @@ func analyzeClosureHostEval(cf *compiledFunc) {
 			mark(outID)
 		}
 	}
+	for _, hID := range cf.prefixHostOutIDs {
+		if hID < 0 || hID >= n || !canHostVal[hID] {
+			cf.prefixHostEvalFailed = true
+			return
+		}
+		mark(hID)
+	}
 
 	// Backward closure over all marked nodes.
 	for len(queue) > 0 {
@@ -184,12 +192,22 @@ func analyzeClosureHostEval(cf *compiledFunc) {
 		if node.isCaptured || node.opType == compute.OpTypeParameter || node.opType == compute.OpTypeConstant {
 			continue
 		}
+		if node.parentNode != nil {
+			mark(node.parentNode.id)
+			continue
+		}
 		if leadID, ok := cf.elemVMSkipped[id]; ok {
 			mark(leadID)
+			for _, in := range cf.nodes[leadID].inputs {
+				mark(in.id)
+			}
 			continue
 		}
 		if leadID, ok := cf.multiDenseSkipped[id]; ok {
 			mark(leadID)
+			for _, in := range cf.nodes[leadID].inputs {
+				mark(in.id)
+			}
 			continue
 		}
 		if leadID, ok := cf.multiSliceSkipped[id]; ok {
@@ -197,10 +215,6 @@ func analyzeClosureHostEval(cf *compiledFunc) {
 			continue
 		}
 		if leadID, ok := cf.qkvPrepSkipped[id]; ok {
-			mark(leadID)
-			continue
-		}
-		if leadID, ok := cf.layerNormSumSkipped[id]; ok {
 			mark(leadID)
 			continue
 		}
@@ -318,6 +332,49 @@ func evalClosureHostMeta(cf *compiledFunc, paramBufs, capBufs []*Buffer) (dimSpe
 			m.scalarFloat = cb.hostScalarFloat
 			m.intVec = cb.hostIntVec
 
+		case node.parentNode != nil:
+			// Already populated by its multi-output parent step.
+
+		case node.opType == compute.OpTypeFusedAttentionQKVProjection:
+			xShape := meta[node.inputs[0].id].shape
+			if !xShape.Ok() || xShape.IsDynamic() || xShape.Rank() < 1 {
+				return "", nil, false
+			}
+			prefix := xShape.Dimensions[:xShape.Rank()-1]
+			for _, proj := range node.multiOutputs {
+				lastDim := proj.shape.Dimensions[proj.shape.Rank()-1]
+				outDims := make([]int, len(prefix)+1)
+				copy(outDims, prefix)
+				outDims[len(prefix)] = lastDim
+				meta[proj.id].shape = shapes.Make(proj.shape.DType, outDims...)
+			}
+
+		case cf.fusedMultiDense != nil && len(cf.fusedMultiDense[step].MemberIDs) > 0:
+			mdSpec := cf.fusedMultiDense[step]
+			xShape := meta[node.inputs[0].id].shape
+			if !xShape.Ok() || xShape.IsDynamic() {
+				return "", nil, false
+			}
+			for i, outID := range mdSpec.MemberIDs {
+				meta[outID].shape = makeDenseOutShape(xShape, mdSpec.MemberDims[i])
+			}
+
+		case cf.fusedGatedDense != nil && cf.fusedGatedDense[step].HalfDim > 0:
+			gdSpec := cf.fusedGatedDense[step]
+			xShape := meta[node.inputs[0].id].shape
+			if !xShape.Ok() || xShape.IsDynamic() {
+				return "", nil, false
+			}
+			m.shape = makeDenseOutShape(xShape, gdSpec.HalfDim)
+
+		case cf.multiDenseSkipped != nil && cf.multiDenseSkipped[step] > 0:
+			leadID := cf.multiDenseSkipped[step]
+			xShape := meta[cf.nodes[leadID].inputs[0].id].shape
+			if !xShape.Ok() || xShape.IsDynamic() {
+				return "", nil, false
+			}
+			m.shape = makeDenseOutShape(xShape, node.shape.Dimensions[node.shape.Rank()-1])
+
 		case cf.fusedElemVM != nil && cf.fusedElemVM[step].Prog.NumInsts > 0:
 			spec := cf.fusedElemVM[step]
 			var dynDims []int
@@ -333,10 +390,23 @@ func evalClosureHostMeta(cf *compiledFunc, paramBufs, capBufs []*Buffer) (dimSpe
 			}
 
 		case cf.elemVMSkipped != nil && cf.elemVMSkipped[step] > 0:
-			// Already populated by the FusedElemVM leader step.
+			leadID := cf.elemVMSkipped[step]
+			spec := cf.fusedElemVM[leadID]
+			if spec.Shape.IsDynamic() {
+				srcShape := meta[cf.nodes[leadID].inputs[spec.FullShapeInputSlot].id].shape
+				if !srcShape.Ok() || srcShape.IsDynamic() {
+					return "", nil, false
+				}
+				m.shape = shapes.Make(node.shape.DType, srcShape.Dimensions...)
+			} else {
+				m.shape = shapes.Make(node.shape.DType, spec.Shape.Dimensions...)
+			}
 
 		case node.opType == compute.OpTypeDynamicShape:
 			inShape := meta[node.inputs[0].id].shape
+			if !inShape.Ok() || inShape.IsDynamic() {
+				return "", nil, false
+			}
 			rank := inShape.Rank()
 			m.shape = shapes.Make(dtypes.Int64, rank)
 			if rank > 0 && rank <= maxHostIntVecLen {
@@ -350,6 +420,9 @@ func evalClosureHostMeta(cf *compiledFunc, paramBufs, capBufs []*Buffer) (dimSpe
 		case node.opType == compute.OpTypeDynamicDimensionSize:
 			axis := node.data.(dynamicDimSizeParams).axis
 			inShape := meta[node.inputs[0].id].shape
+			if !inShape.Ok() || inShape.IsDynamic() || axis < 0 || axis >= inShape.Rank() {
+				return "", nil, false
+			}
 			m.shape = shapes.Make(dtypes.Int64)
 			setScalarInt(m, int64(inShape.Dimensions[axis]))
 
@@ -542,6 +615,9 @@ func evalClosureHostMeta(cf *compiledFunc, paramBufs, capBufs []*Buffer) (dimSpe
 			} else {
 				m.shape = node.shape
 			}
+			if !m.shape.Ok() || m.shape.IsDynamic() {
+				return "", nil, false
+			}
 			switch {
 			case node.opType == compute.OpTypeLogicalNot && m.shape.Size() == 1 && m.shape.DType == dtypes.Bool && inBufs[0].hasHostScalarBool:
 				m.hasScalarBool = true
@@ -733,12 +809,16 @@ func evalClosureHostMeta(cf *compiledFunc, paramBufs, capBufs []*Buffer) (dimSpe
 		}
 		dimSpecKey = sb.String()
 	}
-	if len(cf.hostEvalOutputs) > 0 {
-		outMeta = make([]hostMetaVal, len(cf.outputIDs))
+	if len(cf.hostEvalOutputs) > 0 || len(cf.prefixHostOutIDs) > 0 {
+		outMeta = make([]hostMetaVal, len(cf.outputIDs)+len(cf.prefixHostOutIDs))
 		for j, outID := range cf.outputIDs {
-			if cf.hostEvalOutputs[j] {
+			if j < len(cf.hostEvalOutputs) && cf.hostEvalOutputs[j] {
 				outMeta[j] = meta[outID]
 			}
+		}
+		base := len(cf.outputIDs)
+		for j, hID := range cf.prefixHostOutIDs {
+			outMeta[base+j] = meta[hID]
 		}
 	}
 	return dimSpecKey, outMeta, true
@@ -754,32 +834,148 @@ func (e *capturedGraphEntry) directCapsMatch(capBufs []*Buffer) bool {
 	return true
 }
 
-func buildClosureGraphCacheKey(paramBufs []*Buffer, donate []bool, capBufs []*Buffer, dimSpecKey string) string {
+type cachedHostMeta struct {
+	dimSpecKey string
+	outMeta    []hostMetaVal
+	ok         bool
+}
+
+const maxHostMetaCacheEntries = 512
+
+func appendBufHostMetaKey(sb *strings.Builder, idx int, buf *Buffer) {
+	if buf == nil {
+		return
+	}
+	if buf.hasHostScalarInt {
+		sb.WriteByte(';')
+		sb.WriteString(strconv.Itoa(idx))
+		sb.WriteString("=i")
+		sb.WriteString(strconv.FormatInt(buf.hostScalarInt, 10))
+	} else if len(buf.hostIntVec) > 0 {
+		sb.WriteByte(';')
+		sb.WriteString(strconv.Itoa(idx))
+		sb.WriteString("=v")
+		for k, v := range buf.hostIntVec {
+			if k > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(strconv.FormatInt(v, 10))
+		}
+	}
+	if buf.hasHostScalarBool {
+		sb.WriteByte(';')
+		sb.WriteString(strconv.Itoa(idx))
+		if buf.hostScalarBool {
+			sb.WriteString("=b1")
+		} else {
+			sb.WriteString("=b0")
+		}
+	}
+	if buf.hasHostScalarFloat {
+		sb.WriteByte(';')
+		sb.WriteString(strconv.Itoa(idx))
+		sb.WriteString("=f")
+		sb.WriteString(strconv.FormatUint(math.Float64bits(buf.hostScalarFloat), 16))
+	}
+}
+
+func evalClosureHostMetaCached(cache *laneGraphCache, cf *compiledFunc, paramBufs, capBufs []*Buffer, loopCapState *whileLoopCapState) (dimSpecKey string, outMeta []hostMetaVal, ok bool) {
+	if len(cf.hostEvalSteps) == 0 {
+		return "", nil, !cf.hasDynDimSpecOps
+	}
+	if cache == nil {
+		return evalClosureHostMeta(cf, paramBufs, capBufs)
+	}
 	var sb strings.Builder
-	sb.Grow((len(paramBufs)+len(capBufs))*16 + len(dimSpecKey) + 4)
+	sb.Grow(len(paramBufs)*20 + 64)
 	for i, buf := range paramBufs {
 		if i > 0 {
 			sb.WriteByte(';')
 		}
 		sb.WriteString(buf.shape.String())
-		if i < len(donate) && donate[i] && buf.isUniquelyOwnedLocked() {
-			sb.WriteString(":d")
-		}
+		appendBufHostMetaKey(&sb, i, buf)
 	}
-	if len(capBufs) > 0 {
+	if loopCapState != nil {
+		sb.WriteString("|c:")
+		sb.WriteString(loopCapState.capShapeKey)
+		sb.WriteString("|m:")
+		sb.WriteString(loopCapState.capHostMetaKey)
+	} else if len(capBufs) > 0 {
 		sb.WriteString("|c:")
 		for i, buf := range capBufs {
 			if i > 0 {
 				sb.WriteByte(';')
 			}
 			sb.WriteString(buf.shape.String())
+			appendBufHostMetaKey(&sb, i, buf)
 		}
+	}
+	mKey := sb.String()
+	if cache.hostMetaCache != nil {
+		if hit, found := cache.hostMetaCache[mKey]; found {
+			return hit.dimSpecKey, hit.outMeta, hit.ok
+		}
+	}
+	dimSpecKey, outMeta, ok = evalClosureHostMeta(cf, paramBufs, capBufs)
+	if cache.hostMetaCache == nil {
+		cache.hostMetaCache = make(map[string]*cachedHostMeta, 64)
+	} else if len(cache.hostMetaCache) >= maxHostMetaCacheEntries {
+		clear(cache.hostMetaCache)
+	}
+	cache.hostMetaCache[mKey] = &cachedHostMeta{
+		dimSpecKey: dimSpecKey,
+		outMeta:    outMeta,
+		ok:         ok,
+	}
+	return dimSpecKey, outMeta, ok
+}
+
+func (e *capturedGraphEntry) directCapsMatchPtrs(capPtrs []driver.DevicePtr) bool {
+	for _, dc := range e.directCaps {
+		if dc.paramIdx >= len(capPtrs) || capPtrs[dc.paramIdx] != dc.ptr {
+			return false
+		}
+	}
+	return true
+}
+
+func buildClosureGraphCacheKeyWithCapKey(paramBufs []*Buffer, donate []bool, capShapeKey string, dimSpecKey string) string {
+	var sb strings.Builder
+	sb.Grow(len(paramBufs)*16 + len(capShapeKey) + len(dimSpecKey) + 8)
+	for i, buf := range paramBufs {
+		if i > 0 {
+			sb.WriteByte(';')
+		}
+		sb.WriteString(buf.shape.String())
+		if i < len(donate) && donate[i] && (buf.storage == nil || buf.isUniquelyOwnedLocked()) {
+			sb.WriteString(":d")
+		}
+	}
+	if capShapeKey != "" {
+		sb.WriteString("|c:")
+		sb.WriteString(capShapeKey)
 	}
 	if dimSpecKey != "" {
 		sb.WriteString("|d:")
 		sb.WriteString(dimSpecKey)
 	}
 	return sb.String()
+}
+
+func buildClosureGraphCacheKey(paramBufs []*Buffer, donate []bool, capBufs []*Buffer, dimSpecKey string) string {
+	var capShapeKey string
+	if len(capBufs) > 0 {
+		var csb strings.Builder
+		csb.Grow(len(capBufs) * 16)
+		for i, buf := range capBufs {
+			if i > 0 {
+				csb.WriteByte(';')
+			}
+			csb.WriteString(buf.shape.String())
+		}
+		capShapeKey = csb.String()
+	}
+	return buildClosureGraphCacheKeyWithCapKey(paramBufs, donate, capShapeKey, dimSpecKey)
 }
 
 func applyHostOutMeta(outs []*Buffer, outMeta []hostMetaVal) {
@@ -803,11 +999,62 @@ func applyHostOutMeta(outs []*Buffer, outMeta []hostMetaVal) {
 	}
 }
 
-func copyStagedCapsOnce(api *driver.API, lane *execLane, entry *capturedGraphEntry, capBufs []*Buffer, loopCapsCopied *map[*capturedGraphEntry]bool) error {
+// whileLoopCapState tracks staged capture uploads and precomputed capture metadata
+// across iterations of a single While invocation. Because captures never change during
+// a While loop, precomputing capShapeKey, capHostMetaKey, and capPtrs once eliminates
+// redundant per-step shape serialization and device pointer lookups.
+type whileLoopCapState struct {
+	arenaGen       uint64
+	copiedCaps     []stagedInputSlot
+	capShapeKey    string
+	capHostMetaKey string
+	capPtrs        []driver.DevicePtr
+}
+
+func initWhileLoopCapState(capBufs []*Buffer) *whileLoopCapState {
+	st := &whileLoopCapState{
+		capPtrs: make([]driver.DevicePtr, len(capBufs)),
+	}
+	if len(capBufs) == 0 {
+		return st
+	}
+	var sbShape strings.Builder
+	sbShape.Grow(len(capBufs) * 16)
+	var sbMeta strings.Builder
+	for i, buf := range capBufs {
+		if i > 0 {
+			sbShape.WriteByte(';')
+		}
+		sbShape.WriteString(buf.shape.String())
+		if buf.shape.ByteSize() > 0 {
+			if ptr, err := buf.devicePtrLocked(); err == nil {
+				st.capPtrs[i] = ptr
+			}
+		}
+		appendBufHostMetaKey(&sbMeta, i, buf)
+	}
+	st.capShapeKey = sbShape.String()
+	st.capHostMetaKey = sbMeta.String()
+	return st
+}
+
+func (s *whileLoopCapState) matches(arenaGen uint64, caps []stagedInputSlot) bool {
+	if s == nil || s.arenaGen != arenaGen || len(s.copiedCaps) != len(caps) {
+		return false
+	}
+	for i := range caps {
+		if s.copiedCaps[i] != caps[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func copyStagedCapsOnce(api *driver.API, lane *execLane, entry *capturedGraphEntry, capBufs []*Buffer, loopCapState *whileLoopCapState) error {
 	if len(entry.stagedCaps) == 0 {
 		return nil
 	}
-	if *loopCapsCopied != nil && (*loopCapsCopied)[entry] {
+	if loopCapState.matches(lane.graphArenaGen, entry.stagedCaps) {
 		return nil
 	}
 	arenaPtr := lane.graphArenaPtr
@@ -821,10 +1068,8 @@ func copyStagedCapsOnce(api *driver.API, lane *execLane, entry *capturedGraphEnt
 			return err
 		}
 	}
-	if *loopCapsCopied == nil {
-		*loopCapsCopied = make(map[*capturedGraphEntry]bool, 2)
-	}
-	(*loopCapsCopied)[entry] = true
+	loopCapState.arenaGen = lane.graphArenaGen
+	loopCapState.copiedCaps = entry.stagedCaps
 	return nil
 }
 
@@ -837,19 +1082,15 @@ func (e *Executable) execClosureWithCUDAGraphInContext(
 	paramBufs []*Buffer,
 	donate []bool,
 	capBufs []*Buffer,
+	capIsConst []bool,
+	hasVaryingShape bool,
 	deviceNum compute.DeviceNum,
 	consumedDonate []bool,
-	loopCapsCopied *map[*capturedGraphEntry]bool,
+	loopCapState *whileLoopCapState,
 ) (outBufs []*Buffer, handled bool, err error) {
 	b := e.backend
 	api := b.api
 	stream := lane.stream
-
-	// 1. Evaluate dynamic dim specs & host-computable outputs on host before touching the cache.
-	dimSpecKey, outHostMeta, hostOk := evalClosureHostMeta(cf, paramBufs, capBufs)
-	if !hostOk {
-		return nil, false, nil
-	}
 
 	cmap := e.closureGraphCaches[lane.index]
 	if cmap == nil {
@@ -862,17 +1103,36 @@ func (e *Executable) execClosureWithCUDAGraphInContext(
 		cmap[cf] = cache
 	}
 
-	key := buildClosureGraphCacheKey(paramBufs, donate, capBufs, dimSpecKey)
+	// 1. Evaluate dynamic dim specs & host-computable outputs on host (memoized per lane).
+	dimSpecKey, outHostMeta, hostOk := evalClosureHostMetaCached(cache, cf, paramBufs, capBufs, loopCapState)
+	if !hostOk {
+		return nil, false, nil
+	}
+
+	var key string
+	if loopCapState != nil {
+		key = buildClosureGraphCacheKeyWithCapKey(paramBufs, donate, loopCapState.capShapeKey, dimSpecKey)
+	} else {
+		key = buildClosureGraphCacheKey(paramBufs, donate, capBufs, dimSpecKey)
+	}
 	entry := cache.entries[key]
 	if entry != nil && entry.disabled {
 		return nil, false, nil
 	}
 
 	// Fast path: cache hit with matching arena generation, direct param ptrs, and direct cap ptrs!
+	capsMatch := false
 	if entry != nil && entry.graphExec != 0 && entry.arenaGen == lane.graphArenaGen &&
-		entry.directPtrsMatch(paramBufs, nil) && entry.directCapsMatch(capBufs) {
+		entry.directPtrsMatch(paramBufs, nil) {
+		if loopCapState != nil {
+			capsMatch = entry.directCapsMatchPtrs(loopCapState.capPtrs)
+		} else {
+			capsMatch = entry.directCapsMatch(capBufs)
+		}
+	}
+	if capsMatch {
 		entry.lastUsed = cache.nextSeq()
-		if err := copyStagedCapsOnce(api, lane, entry, capBufs, loopCapsCopied); err != nil {
+		if err := copyStagedCapsOnce(api, lane, entry, capBufs, loopCapState); err != nil {
 			return nil, true, err
 		}
 		outs, rErr := e.replayCUDAGraphInContext(lane, entry, paramBufs, capBufs, donate, deviceNum, consumedDonate)
@@ -977,11 +1237,76 @@ func (e *Executable) execClosureWithCUDAGraphInContext(
 		}
 	}
 
+	// For varying-shape While loops (e.g. autoregressive KV-cache decoders), state params and
+	// non-constant captured activations (e.g. encoder K/V projections) always receive fresh
+	// pointers on every Execute() call. Pre-stage them on capture #1 so call #3+ hits 100%
+	// zero-update GraphLaunch without an extra re-capture pass.
+	if hasVaryingShape {
+		for i, buf := range capBufs {
+			if i < len(capIsConst) && capIsConst[i] {
+				continue
+			}
+			if stagedCapSet != nil && stagedCapSet[i] {
+				continue
+			}
+			byteSize := uintptr(buf.shape.ByteSize())
+			aligned := alignUp256(byteSize)
+			if byteSize > 0 && byteSize <= maxGraphStageInputBytes && currentStagedBytes+aligned <= maxGraphTotalStagedBytes {
+				if stagedCapSet == nil {
+					stagedCapSet = make(map[int]bool, 4)
+				}
+				stagedCapSet[i] = true
+				currentStagedBytes += aligned
+			}
+		}
+		for i, buf := range paramBufs {
+			if stagedParams != nil && stagedParams[i] {
+				continue
+			}
+			byteSize := uintptr(buf.shape.ByteSize())
+			aligned := alignUp256(byteSize)
+			if byteSize > 0 && byteSize <= maxGraphStageInputBytes && currentStagedBytes+aligned <= maxGraphTotalStagedBytes {
+				if stagedParams == nil {
+					stagedParams = make(map[int]bool, 4)
+				}
+				stagedParams[i] = true
+				currentStagedBytes += aligned
+			}
+		}
+	}
+
 	var stagedInputs []stagedInputSlot
 	var directInputs []directInputSlot
 	var stagedCaps []stagedInputSlot
 	var directCaps []directInputSlot
 	var stagedPrefix uintptr
+	// Place stagedCaps FIRST at [0..capPrefix) so varying-shape step graphs share identical
+	// capture offsets and upload non-constant captures only once per While invocation.
+	for i, buf := range capBufs {
+		byteSize := uintptr(buf.shape.ByteSize())
+		if byteSize == 0 {
+			continue
+		}
+		if stagedCapSet != nil && stagedCapSet[i] {
+			off := stagedPrefix
+			stagedPrefix += alignUp256(byteSize)
+			stagedCaps = append(stagedCaps, stagedInputSlot{
+				paramIdx: i,
+				offset:   off,
+				byteSize: byteSize,
+			})
+		} else {
+			ptr, pErr := buf.devicePtrLocked()
+			if pErr != nil {
+				return nil, false, pErr
+			}
+			directCaps = append(directCaps, directInputSlot{
+				paramIdx: i,
+				ptr:      ptr,
+			})
+		}
+	}
+	capPrefix := stagedPrefix
 	paramShapes := make([]shapes.Shape, len(paramBufs))
 	for i, buf := range paramBufs {
 		paramShapes[i] = buf.shape
@@ -1013,30 +1338,6 @@ func (e *Executable) execClosureWithCUDAGraphInContext(
 			})
 		}
 	}
-	for i, buf := range capBufs {
-		byteSize := uintptr(buf.shape.ByteSize())
-		if byteSize == 0 {
-			continue
-		}
-		if stagedCapSet != nil && stagedCapSet[i] {
-			off := stagedPrefix
-			stagedPrefix += alignUp256(byteSize)
-			stagedCaps = append(stagedCaps, stagedInputSlot{
-				paramIdx: i,
-				offset:   off,
-				byteSize: byteSize,
-			})
-		} else {
-			ptr, pErr := buf.devicePtrLocked()
-			if pErr != nil {
-				return nil, false, pErr
-			}
-			directCaps = append(directCaps, directInputSlot{
-				paramIdx: i,
-				ptr:      ptr,
-			})
-		}
-	}
 
 	// Preload PTX modules and warm up cuBLAS/cuDNN outside capture.
 	if err := b.ptxReg.PreloadModulesInContext(cf.neededPTXModules); err != nil {
@@ -1051,15 +1352,47 @@ func (e *Executable) execClosureWithCUDAGraphInContext(
 		_, _, _, _ = lane.initCuDNNInContext()
 	}
 
-	neededBytes := estimateGraphArenaBytes(cf, paramShapes, stagedPrefix)
+	// When hasVaryingShape is true and all non-zero state params are staged, reserve space
+	// at [capPrefix .. capPrefix+nextStagedInBytes) so the captured CUDA Graph can pack its
+	// outputs directly into the next step's staged input layout at the end of capture.
+	trySelfPack := hasVaryingShape && len(directInputs) == 0
+	arenaStart := stagedPrefix
+	if trySelfPack {
+		if entry.nextStagedInBytes > 0 {
+			if capPrefix+entry.nextStagedInBytes > arenaStart {
+				arenaStart = capPrefix + entry.nextStagedInBytes
+			}
+		} else {
+			inBytes := stagedPrefix - capPrefix
+			estNext := inBytes + (256 << 10)
+			if inBytes > (256 << 10) {
+				estNext = inBytes + inBytes/4 + (64 << 10)
+			}
+			if capPrefix+alignUp256(estNext) > arenaStart {
+				arenaStart = capPrefix + alignUp256(estNext)
+			}
+		}
+	}
+
+	neededBytes := estimateGraphArenaBytes(cf, paramShapes, arenaStart)
 	if entry.neededArenaBytes > neededBytes {
 		neededBytes = entry.neededArenaBytes
+	}
+	// Give varying-shape loops extra initial arena headroom so growing steps (past = 0..N)
+	// fit without mid-loop arena resizes that would invalidate earlier step graphs.
+	if hasVaryingShape && neededBytes > lane.graphArenaCap {
+		headroom := min(max(neededBytes*2, neededBytes+(8<<20)), 64<<20)
+		if headroom > neededBytes {
+			neededBytes = alignUp256(headroom)
+		}
 	}
 
 	var capturedGraph driver.Graph
 	var outSources []graphOutSource
 	var arenaGen uint64
 	var finalHighWater uintptr
+	var finalSelfPacked bool
+	var finalNextStagedBytes uintptr
 
 	for attempt := range 2 {
 		arenaPtr, gen, aErr := lane.ensureGraphArenaInContext(neededBytes)
@@ -1169,7 +1502,7 @@ func (e *Executable) execClosureWithCUDAGraphInContext(
 			}
 		}
 
-		capArena := newGraphCaptureArena(arenaPtr, lane.graphArenaCap, stagedPrefix)
+		capArena := newGraphCaptureArena(arenaPtr, lane.graphArenaCap, arenaStart)
 		capConsumed := make([]bool, len(paramBufs))
 
 		if bErr := api.StreamBeginCapture(stream, driver.StreamCaptureModeThreadLocal); bErr != nil {
@@ -1179,6 +1512,74 @@ func (e *Executable) execClosureWithCUDAGraphInContext(
 		lane.activeArena = capArena
 		capOuts, capErr := e.execFuncInContextWithProf(cf, captureParams, captureDonate, captureCaps, nil, deviceNum, stream, capConsumed, nil)
 		lane.activeArena = nil
+
+		// For varying-shape all-staged closures, pack outputs directly into [capPrefix .. capPrefix+nextStagedBytes)
+		// inside the captured CUDA Graph before ending capture so consecutive step graphs execute back-to-back
+		// inside the arena with zero host D2D copies or per-step allocations.
+		didSelfPack := false
+		needRetryForPack := false
+		var packedOffs []uintptr
+		var nextStagedBytes uintptr
+		if capErr == nil && trySelfPack && !capArena.overflowed && len(capOuts) == len(paramBufs) {
+			packedOffs = make([]uintptr, len(capOuts))
+			for j, ob := range capOuts {
+				bs := uintptr(ob.shape.ByteSize())
+				if bs == 0 {
+					continue
+				}
+				packedOffs[j] = capPrefix + nextStagedBytes
+				nextStagedBytes += alignUp256(bs)
+			}
+			if capPrefix+nextStagedBytes > arenaStart {
+				if attempt == 0 {
+					needRetryForPack = true
+				}
+			} else if capPrefix+nextStagedBytes <= lane.graphArenaCap {
+				packStart := arenaPtr + driver.DevicePtr(capPrefix)
+				packEnd := arenaPtr + driver.DevicePtr(capPrefix+nextStagedBytes)
+				packOK := true
+				srcPtrs := make([]driver.DevicePtr, len(capOuts))
+				for j, ob := range capOuts {
+					bs := uintptr(ob.shape.ByteSize())
+					if bs == 0 {
+						continue
+					}
+					obPtr, pErr := ob.devicePtrLocked()
+					if pErr != nil {
+						packOK = false
+						break
+					}
+					srcPtrs[j] = obPtr
+					dstPtr := arenaPtr + driver.DevicePtr(packedOffs[j])
+					if obPtr == dstPtr {
+						continue
+					}
+					// Source must not overlap [packStart, packEnd) when copying into a different slot.
+					if obPtr < packEnd && obPtr+driver.DevicePtr(bs) > packStart {
+						packOK = false
+						break
+					}
+				}
+				if packOK {
+					for j, ob := range capOuts {
+						bs := uintptr(ob.shape.ByteSize())
+						if bs == 0 {
+							continue
+						}
+						dstPtr := arenaPtr + driver.DevicePtr(packedOffs[j])
+						if srcPtrs[j] != dstPtr {
+							if cErr := api.MemcpyDtoDAsync(dstPtr, srcPtrs[j], bs, stream); cErr != nil {
+								capErr = cErr
+								break
+							}
+						}
+					}
+					if capErr == nil {
+						didSelfPack = true
+					}
+				}
+			}
+		}
 
 		g, endErr := api.StreamEndCapture(stream)
 		if capErr != nil || endErr != nil || g == 0 {
@@ -1195,72 +1596,94 @@ func (e *Executable) execClosureWithCUDAGraphInContext(
 			return nil, false, nil
 		}
 
-		if capArena.overflowed && attempt == 0 {
+		if (capArena.overflowed || needRetryForPack) && attempt == 0 {
 			_ = api.GraphDestroy(g)
 			for _, ob := range capOuts {
 				_ = ob.finalizeOnStreamInContextLocked(stream)
 			}
-			peak := max(capArena.peakHighWater, capArena.highWater)
-			neededBytes = alignUp256(peak + peak/4 + (64 << 10))
+			extra := uintptr(0)
+			if needRetryForPack && capPrefix+nextStagedBytes > arenaStart {
+				extra = (capPrefix + nextStagedBytes) - arenaStart
+				arenaStart = capPrefix + nextStagedBytes
+			}
+			peak := max(capArena.peakHighWater, capArena.highWater) + extra
+			neededBytes = max(neededBytes, alignUp256(peak+peak/4+(64<<10)))
 			continue
 		}
 
 		sources := make([]graphOutSource, len(capOuts))
 		allClassified := true
 		arenaEnd := arenaPtr + driver.DevicePtr(lane.graphArenaCap)
-		for j, ob := range capOuts {
-			outShape := ob.shape.Clone()
-			byteSize := uintptr(outShape.ByteSize())
-			if byteSize == 0 {
-				sources[j] = graphOutSource{kind: outSourceZero, shape: outShape}
-				continue
-			}
-			if pIdx, isProxy := proxyParamStorages[ob.storage]; isProxy {
-				kind := outSourceAliasInput
-				if capConsumed[pIdx] {
-					kind = outSourceDonatedInput
+		if didSelfPack {
+			for j, ob := range capOuts {
+				outShape := ob.shape.Clone()
+				byteSize := uintptr(outShape.ByteSize())
+				if byteSize == 0 {
+					sources[j] = graphOutSource{kind: outSourceZero, shape: outShape}
+					continue
 				}
-				sources[j] = graphOutSource{
-					kind:       kind,
-					shape:      outShape,
-					byteSize:   byteSize,
-					byteOffset: ob.byteOffset,
-					paramIdx:   pIdx,
-				}
-				continue
-			}
-			if cIdx, isCapProxy := proxyCapStorages[ob.storage]; isCapProxy {
-				sources[j] = graphOutSource{
-					kind:       outSourceAliasCap,
-					shape:      outShape,
-					byteSize:   byteSize,
-					byteOffset: ob.byteOffset,
-					paramIdx:   cIdx,
-				}
-				continue
-			}
-			if cb, isConst := constStorageMap[ob.storage]; isConst {
-				sources[j] = graphOutSource{
-					kind:       outSourceConst,
-					shape:      outShape,
-					byteSize:   byteSize,
-					byteOffset: ob.byteOffset,
-					constBuf:   cb,
-				}
-				continue
-			}
-			obPtr, pErr := ob.devicePtrLocked()
-			if pErr == nil && obPtr >= arenaPtr && obPtr+driver.DevicePtr(byteSize) <= arenaEnd {
 				sources[j] = graphOutSource{
 					kind:     outSourceArena,
 					shape:    outShape,
 					byteSize: byteSize,
-					offset:   uintptr(obPtr - arenaPtr),
+					offset:   packedOffs[j],
 				}
-				continue
 			}
-			allClassified = false
-			break
+		} else {
+			for j, ob := range capOuts {
+				outShape := ob.shape.Clone()
+				byteSize := uintptr(outShape.ByteSize())
+				if byteSize == 0 {
+					sources[j] = graphOutSource{kind: outSourceZero, shape: outShape}
+					continue
+				}
+				if pIdx, isProxy := proxyParamStorages[ob.storage]; isProxy {
+					kind := outSourceAliasInput
+					if capConsumed[pIdx] {
+						kind = outSourceDonatedInput
+					}
+					sources[j] = graphOutSource{
+						kind:       kind,
+						shape:      outShape,
+						byteSize:   byteSize,
+						byteOffset: ob.byteOffset,
+						paramIdx:   pIdx,
+					}
+					continue
+				}
+				if cIdx, isCapProxy := proxyCapStorages[ob.storage]; isCapProxy {
+					sources[j] = graphOutSource{
+						kind:       outSourceAliasCap,
+						shape:      outShape,
+						byteSize:   byteSize,
+						byteOffset: ob.byteOffset,
+						paramIdx:   cIdx,
+					}
+					continue
+				}
+				if cb, isConst := constStorageMap[ob.storage]; isConst {
+					sources[j] = graphOutSource{
+						kind:       outSourceConst,
+						shape:      outShape,
+						byteSize:   byteSize,
+						byteOffset: ob.byteOffset,
+						constBuf:   cb,
+					}
+					continue
+				}
+				obPtr, pErr := ob.devicePtrLocked()
+				if pErr == nil && obPtr >= arenaPtr && obPtr+driver.DevicePtr(byteSize) <= arenaEnd {
+					sources[j] = graphOutSource{
+						kind:     outSourceArena,
+						shape:    outShape,
+						byteSize: byteSize,
+						offset:   uintptr(obPtr - arenaPtr),
+					}
+					continue
+				}
+				allClassified = false
+				break
+			}
 		}
 		for _, ob := range capOuts {
 			_ = ob.finalizeOnStreamInContextLocked(stream)
@@ -1277,6 +1700,8 @@ func (e *Executable) execClosureWithCUDAGraphInContext(
 		capturedGraph = g
 		outSources = sources
 		finalHighWater = max(capArena.peakHighWater, capArena.highWater)
+		finalSelfPacked = didSelfPack
+		finalNextStagedBytes = nextStagedBytes
 		break
 	}
 
@@ -1310,6 +1735,9 @@ func (e *Executable) execClosureWithCUDAGraphInContext(
 		entry.neededArenaBytes = finalHighWater
 	}
 	entry.stagedPrefix = stagedPrefix
+	entry.capPrefix = capPrefix
+	entry.nextStagedInBytes = finalNextStagedBytes
+	entry.inArenaNextReady = finalSelfPacked
 	entry.stagedParams = stagedParams
 	entry.stagedInputs = stagedInputs
 	entry.directInputs = directInputs
@@ -1320,15 +1748,12 @@ func (e *Executable) execClosureWithCUDAGraphInContext(
 	entry.captureFailures = 0
 
 	if debugCUDAGraph {
-		fmt.Fprintf(os.Stderr, "[cudagraph] closure %q lane=%d captured/updated: staged=%d direct=%d stagedCaps=%d directCaps=%d highWater=%d KiB\n",
-			cf.name, lane.index, len(stagedInputs), len(directInputs), len(stagedCaps), len(directCaps), finalHighWater>>10)
+		fmt.Fprintf(os.Stderr, "[cudagraph] closure %q lane=%d captured/updated: staged=%d direct=%d stagedCaps=%d directCaps=%d selfPack=%v highWater=%d KiB\n",
+			cf.name, lane.index, len(stagedInputs), len(directInputs), len(stagedCaps), len(directCaps), finalSelfPacked, finalHighWater>>10)
 	}
 
-	// Force stagedCaps upload on this freshly captured/updated entry.
-	if *loopCapsCopied != nil {
-		delete(*loopCapsCopied, entry)
-	}
-	if err := copyStagedCapsOnce(api, lane, entry, capBufs, loopCapsCopied); err != nil {
+	// Force stagedCaps upload if arena generation changed or offsets differ.
+	if err := copyStagedCapsOnce(api, lane, entry, capBufs, loopCapState); err != nil {
 		return nil, true, err
 	}
 	outs, rErr := e.replayCUDAGraphInContext(lane, entry, paramBufs, capBufs, donate, deviceNum, consumedDonate)
@@ -1358,7 +1783,7 @@ func (e *Executable) tryRunInArenaWhileLoop(
 	donate []bool,
 	capBufs []*Buffer,
 	deviceNum compute.DeviceNum,
-	loopCapsCopied *map[*capturedGraphEntry]bool,
+	loopCapState *whileLoopCapState,
 ) (newState []*Buffer, done bool, err error) {
 	if fastCond == nil {
 		return state, false, nil
@@ -1372,11 +1797,16 @@ func (e *Executable) tryRunInArenaWhileLoop(
 		return state, false, nil
 	}
 
-	dimSpecKey, outHostMeta, hostOk := evalClosureHostMeta(bodyCF, state, capBufs)
+	dimSpecKey, outHostMeta, hostOk := evalClosureHostMetaCached(cache, bodyCF, state, capBufs, loopCapState)
 	if !hostOk {
 		return state, false, nil
 	}
-	key := buildClosureGraphCacheKey(state, donate, capBufs, dimSpecKey)
+	var key string
+	if loopCapState != nil {
+		key = buildClosureGraphCacheKeyWithCapKey(state, donate, loopCapState.capShapeKey, dimSpecKey)
+	} else {
+		key = buildClosureGraphCacheKey(state, donate, capBufs, dimSpecKey)
+	}
 	entry := cache.entries[key]
 	if entry == nil || entry.disabled || entry.graphExec == 0 || len(entry.directInputs) != 0 {
 		// An all-staged, all-arena-output GraphExec never mutates paramBufs directly
@@ -1386,35 +1816,28 @@ func (e *Executable) tryRunInArenaWhileLoop(
 		for i := range allDonate {
 			allDonate[i] = true
 		}
-		var sb strings.Builder
-		for i, buf := range state {
-			if i > 0 {
-				sb.WriteByte(';')
-			}
-			sb.WriteString(buf.shape.String())
-			sb.WriteString(":d")
+		var altKey string
+		if loopCapState != nil {
+			altKey = buildClosureGraphCacheKeyWithCapKey(state, allDonate, loopCapState.capShapeKey, dimSpecKey)
+		} else {
+			altKey = buildClosureGraphCacheKey(state, allDonate, capBufs, dimSpecKey)
 		}
-		if len(capBufs) > 0 {
-			sb.WriteString("|c:")
-			for i, buf := range capBufs {
-				if i > 0 {
-					sb.WriteByte(';')
-				}
-				sb.WriteString(buf.shape.String())
-			}
-		}
-		if dimSpecKey != "" {
-			sb.WriteString("|d:")
-			sb.WriteString(dimSpecKey)
-		}
-		if alt := cache.entries[sb.String()]; alt != nil && !alt.disabled && alt.graphExec != 0 && len(alt.directInputs) == 0 {
+		if alt := cache.entries[altKey]; alt != nil && !alt.disabled && alt.graphExec != 0 && len(alt.directInputs) == 0 {
 			entry = alt
 		}
 	}
 	if entry == nil || entry.disabled || entry.graphExec == 0 || entry.arenaGen != lane.graphArenaGen {
 		return state, false, nil
 	}
-	if len(entry.directInputs) != 0 || !entry.directCapsMatch(capBufs) {
+	capsMatch := false
+	if len(entry.directInputs) == 0 {
+		if loopCapState != nil {
+			capsMatch = entry.directCapsMatchPtrs(loopCapState.capPtrs)
+		} else {
+			capsMatch = entry.directCapsMatch(capBufs)
+		}
+	}
+	if !capsMatch {
 		return state, false, nil
 	}
 	if len(entry.outputSources) != len(state) {
@@ -1454,7 +1877,7 @@ func (e *Executable) tryRunInArenaWhileLoop(
 	stream := lane.stream
 	arenaPtr := lane.graphArenaPtr
 
-	if err := copyStagedCapsOnce(api, lane, entry, capBufs, loopCapsCopied); err != nil {
+	if err := copyStagedCapsOnce(api, lane, entry, capBufs, loopCapState); err != nil {
 		return state, false, err
 	}
 	// Upload current state once into the arena's staged input slots.
@@ -1490,7 +1913,7 @@ func (e *Executable) tryRunInArenaWhileLoop(
 
 	for {
 		if ranAny {
-			nextDimKey, nextMeta, nextOk := evalClosureHostMeta(bodyCF, hostShadow, capBufs)
+			nextDimKey, nextMeta, nextOk := evalClosureHostMetaCached(cache, bodyCF, hostShadow, capBufs, loopCapState)
 			if !nextOk || nextDimKey != dimSpecKey {
 				break
 			}
@@ -1629,6 +2052,261 @@ func (e *Executable) tryRunInArenaWhileLoop(
 	}
 	if debugCUDAGraph {
 		fmt.Fprintf(os.Stderr, "[cudagraph] in-arena while ran %d iters (done=%v)\n", itersRun, !condVal)
+	}
+	return outState, !condVal, nil
+}
+
+// tryRunInArenaVaryingWhileLoop executes steady-state iterations of a varying-shape While loop
+// (e.g., autoregressive decoders with growing KV caches) back-to-back inside lane's CUDA Graph
+// arena. Each step graph entry[t] self-packs its outputs directly into [capPrefix .. capPrefix+nextStagedInBytes)
+// before ending capture, which matches entry[t+1]'s exact stagedInputs layout byte-for-byte.
+// This eliminates all per-step host D2D copies, per-step cuMemAllocAsync/cuMemFreeAsync calls,
+// and redundant capture/host-meta recomputation. On any cache miss (e.g., reaching a longer
+// sequence length not yet captured), current in-arena state is cleanly materialized back into
+// normal Buffers so the outer loop seamlessly captures/runs the remaining steps.
+func (e *Executable) tryRunInArenaVaryingWhileLoop(
+	bodyCF *compiledFunc,
+	lane *execLane,
+	fastCond *fastWhileCond,
+	condCaps []*Buffer,
+	state []*Buffer,
+	stateOwned []bool,
+	donate []bool,
+	capBufs []*Buffer,
+	deviceNum compute.DeviceNum,
+	loopCapState *whileLoopCapState,
+) (newState []*Buffer, done bool, err error) {
+	if fastCond == nil || loopCapState == nil {
+		return state, false, nil
+	}
+	cmap := e.closureGraphCaches[lane.index]
+	if cmap == nil {
+		return state, false, nil
+	}
+	cache := cmap[bodyCF]
+	if cache == nil {
+		return state, false, nil
+	}
+
+	allDonate := make([]bool, len(state))
+	for i := range allDonate {
+		allDonate[i] = true
+	}
+
+	lookupReadyEntry := func(bufs []*Buffer, don []bool) (*capturedGraphEntry, []hostMetaVal, bool) {
+		dimSpecKey, outMeta, hostOk := evalClosureHostMetaCached(cache, bodyCF, bufs, capBufs, loopCapState)
+		if !hostOk {
+			return nil, nil, false
+		}
+		key := buildClosureGraphCacheKeyWithCapKey(bufs, don, loopCapState.capShapeKey, dimSpecKey)
+		ent := cache.entries[key]
+		if ent == nil || ent.disabled || ent.graphExec == 0 || !ent.inArenaNextReady {
+			altKey := buildClosureGraphCacheKeyWithCapKey(bufs, allDonate, loopCapState.capShapeKey, dimSpecKey)
+			if altKey != key {
+				if alt := cache.entries[altKey]; alt != nil && !alt.disabled && alt.graphExec != 0 && alt.inArenaNextReady {
+					ent = alt
+				}
+			}
+		}
+		if ent == nil || ent.disabled || ent.graphExec == 0 || !ent.inArenaNextReady ||
+			ent.arenaGen != lane.graphArenaGen || len(ent.directInputs) != 0 ||
+			len(ent.outputSources) != len(state) || !ent.directCapsMatchPtrs(loopCapState.capPtrs) {
+			return nil, nil, false
+		}
+		if fastCond.hasBoolParam {
+			if fastCond.boolParamIdx < 0 || fastCond.boolParamIdx >= len(ent.outputSources) {
+				return nil, nil, false
+			}
+			cs := ent.outputSources[fastCond.boolParamIdx]
+			if cs.kind != outSourceArena || cs.byteSize != 1 {
+				return nil, nil, false
+			}
+		}
+		return ent, outMeta, true
+	}
+
+	entry, outHostMeta, ok := lookupReadyEntry(state, donate)
+	if !ok {
+		return state, false, nil
+	}
+
+	b := e.backend
+	api := b.api
+	stream := lane.stream
+	arenaPtr := lane.graphArenaPtr
+	curCapPrefix := entry.capPrefix
+
+	if err := copyStagedCapsOnce(api, lane, entry, capBufs, loopCapState); err != nil {
+		return state, false, err
+	}
+	// Upload initial state once into entry[0]'s staged input slots at [capPrefix .. stagedPrefix).
+	for _, si := range entry.stagedInputs {
+		srcPtr, pErr := state[si.paramIdx].devicePtrLocked()
+		if pErr != nil {
+			return state, false, pErr
+		}
+		if cErr := api.MemcpyDtoDAsync(arenaPtr+driver.DevicePtr(si.offset), srcPtr, si.byteSize, stream); cErr != nil {
+			return state, false, cErr
+		}
+	}
+
+	hostShadow := make([]*Buffer, len(state))
+	for i, sb := range state {
+		hostShadow[i] = &Buffer{
+			shape:              sb.shape,
+			hasHostScalarInt:   sb.hasHostScalarInt,
+			hostScalarInt:      sb.hostScalarInt,
+			hasHostScalarBool:  sb.hasHostScalarBool,
+			hostScalarBool:     sb.hostScalarBool,
+			hasHostScalarFloat: sb.hasHostScalarFloat,
+			hostScalarFloat:    sb.hostScalarFloat,
+			hostIntVec:         sb.hostIntVec,
+		}
+	}
+
+	var keepByte byte
+	var condVal bool
+	ranAny := false
+	itersRun := 0
+
+	for {
+		if ranAny {
+			nextEntry, nextMeta, nextOk := lookupReadyEntry(hostShadow, allDonate)
+			if !nextOk || nextEntry.capPrefix != curCapPrefix ||
+				nextEntry.stagedPrefix != curCapPrefix+entry.nextStagedInBytes {
+				break
+			}
+			// Verify exact byte-for-byte handoff from entry's self-packed outputs to nextEntry's staged inputs.
+			handoffOK := true
+			for _, si := range nextEntry.stagedInputs {
+				prevOut := entry.outputSources[si.paramIdx]
+				if prevOut.kind != outSourceArena || prevOut.offset != si.offset || prevOut.byteSize != si.byteSize {
+					handoffOK = false
+					break
+				}
+			}
+			if !handoffOK {
+				break
+			}
+			entry = nextEntry
+			outHostMeta = nextMeta
+		}
+
+		entry.lastUsed = cache.nextSeq()
+		if lErr := api.GraphLaunch(entry.graphExec, stream); lErr != nil {
+			return state, false, lErr
+		}
+		ranAny = true
+		itersRun++
+
+		// Update shadow shapes and host metadata from this step's outputs.
+		for j, src := range entry.outputSources {
+			hostShadow[j].shape = src.shape
+			hostShadow[j].hasHostScalarInt = false
+			hostShadow[j].hasHostScalarBool = false
+			hostShadow[j].hasHostScalarFloat = false
+			hostShadow[j].hostIntVec = nil
+		}
+		applyHostOutMeta(hostShadow, outHostMeta)
+
+		intKeep, intResolved := fastCond.evalIntGuard(hostShadow, condCaps)
+		if !intResolved {
+			condVal = true
+			break
+		}
+		if !intKeep {
+			condVal = false
+			break
+		}
+		if !fastCond.hasBoolParam {
+			condVal = true
+			continue
+		}
+
+		condSrc := entry.outputSources[fastCond.boolParamIdx]
+		if mErr := api.MemcpyDtoHAsync(
+			unsafe.Pointer(&keepByte),
+			arenaPtr+driver.DevicePtr(condSrc.offset),
+			1,
+			stream,
+		); mErr != nil {
+			return state, false, mErr
+		}
+		if sErr := api.StreamSynchronize(stream); sErr != nil {
+			return state, false, sErr
+		}
+		condVal = keepByte != 0
+		hostShadow[fastCond.boolParamIdx].hasHostScalarBool = true
+		hostShadow[fastCond.boolParamIdx].hostScalarBool = condVal
+
+		if !condVal {
+			break
+		}
+	}
+
+	// Materialize the latest self-packed arena outputs into owned state buffers once.
+	outState := make([]*Buffer, len(state))
+	for j, src := range entry.outputSources {
+		var dst *Buffer
+		if stateOwned[j] && state[j] != nil && state[j].isUniquelyOwnedLocked() && state[j].shape.Equal(src.shape) {
+			dst = state[j]
+			state[j] = nil
+			stateOwned[j] = false
+			dst.hasHostScalarInt = false
+			dst.hasHostScalarBool = false
+			dst.hasHostScalarFloat = false
+			dst.hostIntVec = nil
+		} else {
+			var aErr error
+			dst, aErr = b.allocBufferOnStreamInContextLocked(deviceNum, src.shape, stream, false)
+			if aErr != nil {
+				for k := range j {
+					if outState[k] != nil {
+						_ = outState[k].finalizeOnStreamInContextLocked(stream)
+					}
+				}
+				return state, false, aErr
+			}
+		}
+		if src.kind == outSourceArena {
+			dstPtr, pErr := dst.devicePtrLocked()
+			if pErr != nil {
+				_ = dst.finalizeOnStreamInContextLocked(stream)
+				for k := range j {
+					if outState[k] != nil {
+						_ = outState[k].finalizeOnStreamInContextLocked(stream)
+					}
+				}
+				return state, false, pErr
+			}
+			if cErr := api.MemcpyDtoDAsync(dstPtr, arenaPtr+driver.DevicePtr(src.offset), src.byteSize, stream); cErr != nil {
+				_ = dst.finalizeOnStreamInContextLocked(stream)
+				for k := range j {
+					if outState[k] != nil {
+						_ = outState[k].finalizeOnStreamInContextLocked(stream)
+					}
+				}
+				return state, false, cErr
+			}
+		}
+		dst.hasHostScalarInt = hostShadow[j].hasHostScalarInt
+		dst.hostScalarInt = hostShadow[j].hostScalarInt
+		dst.hasHostScalarBool = hostShadow[j].hasHostScalarBool
+		dst.hostScalarBool = hostShadow[j].hostScalarBool
+		dst.hasHostScalarFloat = hostShadow[j].hasHostScalarFloat
+		dst.hostScalarFloat = hostShadow[j].hostScalarFloat
+		dst.hostIntVec = hostShadow[j].hostIntVec
+		outState[j] = dst
+	}
+	for i, sb := range state {
+		if sb != nil && stateOwned[i] {
+			_ = sb.finalizeOnStreamInContextLocked(stream)
+		}
+		state[i] = nil
+		stateOwned[i] = false
+	}
+	if debugCUDAGraph {
+		fmt.Fprintf(os.Stderr, "[cudagraph] in-arena varying while ran %d iters (done=%v)\n", itersRun, !condVal)
 	}
 	return outState, !condVal, nil
 }

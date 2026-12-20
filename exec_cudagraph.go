@@ -43,8 +43,9 @@ const (
 )
 
 type laneGraphCache struct {
-	entries   map[string]*capturedGraphEntry
-	accessSeq uint64
+	entries       map[string]*capturedGraphEntry
+	hostMetaCache map[string]*cachedHostMeta
+	accessSeq     uint64
 }
 
 func (c *laneGraphCache) nextSeq() uint64 {
@@ -94,6 +95,9 @@ type capturedGraphEntry struct {
 	arenaGen          uint64
 	neededArenaBytes  uintptr
 	stagedPrefix      uintptr
+	capPrefix         uintptr // byte offset right after stagedCaps (start of stagedInputs)
+	nextStagedInBytes uintptr // total aligned byte size of packed outputs at [capPrefix .. capPrefix+nextStagedInBytes)
+	inArenaNextReady  bool    // true if GraphExec packs all outputs directly at [capPrefix .. capPrefix+nextStagedInBytes)
 	stagedParams      map[int]bool // parameter indices promoted to fixed arena staging slots
 	stagedInputs      []stagedInputSlot
 	directInputs      []directInputSlot
@@ -194,6 +198,12 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			// Host-synchronizing or dynamic control-flow ops cannot be captured in a CUDA Graph.
 			if debugCUDAGraph {
 				fmt.Fprintf(os.Stderr, "[cudagraph] %q not capturable: op %s (step %d)\n", cf.name, node.opType, step)
+			}
+			// If this is the top-level main function and a substantial capturable prefix
+			// precedes the first control-flow op (e.g. an encoder before a decoder While loop),
+			// build a lightweight prefix compiledFunc so steps 0..step-1 capture as a CUDA Graph.
+			if cf.fn != nil && cf.fn.parent == nil && liveGPUOps >= 16 {
+				buildPrefixCompiledFunc(cf, step, cf.usesCuBLAS, cf.usesCuDNN, modSet)
 			}
 			return
 		}
@@ -348,6 +358,132 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 	cf.graphCapturable = true
 }
 
+// buildPrefixCompiledFunc constructs cf.prefixCF for steps 0..splitStep-1 of a top-level
+// function whose full-graph capture was blocked by a trailing control-flow op (e.g., While).
+func buildPrefixCompiledFunc(cf *compiledFunc, splitStep int, usesCuBLAS, usesCuDNN bool, modSet map[string]struct{}) {
+	if splitStep <= 0 || splitStep >= len(cf.nodes) {
+		return
+	}
+	// Ensure no fusion cluster spans across splitStep.
+	checkSkippedMap := func(m map[int]int) bool {
+		for skippedID, leaderID := range m {
+			if (skippedID < splitStep) != (leaderID < splitStep) {
+				return false
+			}
+		}
+		return true
+	}
+	if !checkSkippedMap(cf.multiDenseSkipped) ||
+		!checkSkippedMap(cf.elemVMSkipped) ||
+		!checkSkippedMap(cf.multiSliceSkipped) ||
+		!checkSkippedMap(cf.qkvPrepSkipped) ||
+		!checkSkippedMap(cf.layerNormSumSkipped) {
+		return
+	}
+	// Ensure no multi-output op before splitStep has projections at or after splitStep.
+	for id := range splitStep {
+		for _, proj := range cf.nodes[id].multiOutputs {
+			if proj.id >= splitStep {
+				return
+			}
+		}
+	}
+
+	cachedWeightSet := make(map[int]bool, len(cf.cachedWeightNodes))
+	for _, cwID := range cf.cachedWeightNodes {
+		cachedWeightSet[cwID] = true
+	}
+
+	var frontierIDs []int
+	var hostOutIDs []int
+	for id := range splitStep {
+		if !cf.live[id] {
+			continue
+		}
+		if cf.lastUse[id] < splitStep && !cf.isOutput[id] {
+			continue
+		}
+		node := cf.nodes[id]
+		if node.opType == compute.OpTypeParameter || node.opType == compute.OpTypeConstant ||
+			(len(cf.constHoisted) > id && cf.constHoisted[id]) || cachedWeightSet[id] {
+			continue
+		}
+		if len(cf.hostOnly) > id && cf.hostOnly[id] {
+			hostOutIDs = append(hostOutIDs, id)
+			continue
+		}
+		frontierIDs = append(frontierIDs, id)
+	}
+	if len(frontierIDs) == 0 {
+		return
+	}
+
+	prefixIsOutput := make([]bool, splitStep)
+	for _, id := range frontierIDs {
+		prefixIsOutput[id] = true
+	}
+	var prefixHostOnly []bool
+	if len(cf.hostOnly) >= splitStep {
+		prefixHostOnly = cf.hostOnly[:splitStep]
+	}
+	var prefixConstHoisted []bool
+	if len(cf.constHoisted) >= splitStep {
+		prefixConstHoisted = cf.constHoisted[:splitStep]
+	}
+	mods := make([]string, 0, len(modSet))
+	for m := range modSet {
+		mods = append(mods, m)
+	}
+
+	prefixCF := &compiledFunc{
+		name:                cf.name + ":prefix",
+		nodes:               cf.nodes[:splitStep],
+		constBufs:           cf.constBufs,
+		inputNames:          cf.inputNames,
+		inputShapes:         cf.inputShapes,
+		outputIDs:           frontierIDs,
+		lastUse:             cf.lastUse[:splitStep],
+		isOutput:            prefixIsOutput,
+		nodeHasDynamic:      cf.nodeHasDynamic[:splitStep],
+		live:                cf.live[:splitStep],
+		hostOnly:            prefixHostOnly,
+		fusedActMul:         cf.fusedActMul,
+		fusedGatedDense:     cf.fusedGatedDense,
+		fusedMultiDense:     cf.fusedMultiDense,
+		multiDenseSkipped:   cf.multiDenseSkipped,
+		fusedElemVM:         cf.fusedElemVM,
+		fusedMultiElemVM:    cf.fusedMultiElemVM,
+		fusedElemVMReduce:   cf.fusedElemVMReduce,
+		elemVMSkipped:       cf.elemVMSkipped,
+		fusedMultiSlice:     cf.fusedMultiSlice,
+		multiSliceSkipped:   cf.multiSliceSkipped,
+		fusedQKVPrep:        cf.fusedQKVPrep,
+		qkvPrepSkipped:      cf.qkvPrepSkipped,
+		layerNormSumSkipped: cf.layerNormSumSkipped,
+		mergedWeights:       cf.mergedWeights,
+		scaledDenseWeights:  cf.scaledDenseWeights,
+		scaledDenseBias:     cf.scaledDenseBias,
+		quantColScaleSafe:   cf.quantColScaleSafe,
+		constHoisted:        prefixConstHoisted,
+		graphCapturable:     true,
+		hasDynamicShapes:    cf.hasDynamicShapes,
+		usesCuBLAS:          usesCuBLAS,
+		usesCuDNN:           usesCuDNN,
+		neededPTXModules:    mods,
+		prefixHostOutIDs:    hostOutIDs,
+	}
+	analyzeClosureHostEval(prefixCF)
+	if prefixCF.prefixHostEvalFailed {
+		return
+	}
+	cf.prefixSplitStep = splitStep
+	cf.prefixCF = prefixCF
+	if debugCUDAGraph {
+		fmt.Fprintf(os.Stderr, "[cudagraph] %q enabled prefix capture: steps=0..%d frontier=%d hostFrontier=%d\n",
+			cf.name, splitStep-1, len(frontierIDs), len(hostOutIDs))
+	}
+}
+
 func buildGraphCacheKey(paramBufs []*Buffer, donate []bool) string {
 	var sb strings.Builder
 	sb.Grow(len(paramBufs) * 20)
@@ -419,34 +555,112 @@ func (e *Executable) execWithCUDAGraphInContext(
 	deviceNum compute.DeviceNum,
 	consumedDonate []bool,
 ) (outBufs []*Buffer, handled bool, err error) {
-	b := e.backend
-	api := b.api
-	stream := lane.stream
-
 	cache := e.graphCaches[lane.index]
 	if cache == nil {
 		cache = &laneGraphCache{entries: make(map[string]*capturedGraphEntry)}
 		e.graphCaches[lane.index] = cache
 	}
+	outs, _, handled, err := e.execCompiledFuncWithCUDAGraphInContext(e.mainFn, cache, lane, paramBufs, donate, cachedWeights, deviceNum, consumedDonate)
+	return outs, handled, err
+}
+
+// execPrefixWithCUDAGraphInContext executes cf.prefixCF (the capturable pre-control-flow
+// prefix of a top-level function, e.g. an encoder before a While loop) via a captured CUDA Graph.
+func (e *Executable) execPrefixWithCUDAGraphInContext(
+	prefixCF *compiledFunc,
+	lane *execLane,
+	paramBufs []*Buffer,
+	donate []bool,
+	cachedWeights map[int]*Buffer,
+	deviceNum compute.DeviceNum,
+	consumedDonate []bool,
+) (outBufs []*Buffer, hostBufs []*Buffer, handled bool, err error) {
+	cmap := e.closureGraphCaches[lane.index]
+	if cmap == nil {
+		cmap = make(map[*compiledFunc]*laneGraphCache, 2)
+		e.closureGraphCaches[lane.index] = cmap
+	}
+	cache := cmap[prefixCF]
+	if cache == nil {
+		cache = &laneGraphCache{entries: make(map[string]*capturedGraphEntry)}
+		cmap[prefixCF] = cache
+	}
+	return e.execCompiledFuncWithCUDAGraphInContext(prefixCF, cache, lane, paramBufs, donate, cachedWeights, deviceNum, consumedDonate)
+}
+
+func (e *Executable) execCompiledFuncWithCUDAGraphInContext(
+	cf *compiledFunc,
+	cache *laneGraphCache,
+	lane *execLane,
+	paramBufs []*Buffer,
+	donate []bool,
+	cachedWeights map[int]*Buffer,
+	deviceNum compute.DeviceNum,
+	consumedDonate []bool,
+) (outBufs []*Buffer, hostBufs []*Buffer, handled bool, err error) {
+	b := e.backend
+	api := b.api
+	stream := lane.stream
+
+	var dimSpecKey string
+	var outHostMeta []hostMetaVal
+	if len(cf.hostEvalSteps) > 0 || cf.hasDynDimSpecOps {
+		var hostOk bool
+		dimSpecKey, outHostMeta, hostOk = evalClosureHostMetaCached(cache, cf, paramBufs, nil, nil)
+		if !hostOk {
+			return nil, nil, false, nil
+		}
+	}
+
+	buildHostOutBufs := func() []*Buffer {
+		if len(cf.prefixHostOutIDs) == 0 {
+			return nil
+		}
+		base := len(cf.outputIDs)
+		hBufs := make([]*Buffer, len(cf.prefixHostOutIDs))
+		for j := range cf.prefixHostOutIDs {
+			hm := outHostMeta[base+j]
+			hb := &Buffer{
+				backend:            b,
+				shape:              hm.shape,
+				deviceNum:          deviceNum,
+				hasHostScalarInt:   hm.hasScalarInt,
+				hostScalarInt:      hm.scalarInt,
+				hasHostScalarBool:  hm.hasScalarBool,
+				hostScalarBool:     hm.scalarBool,
+				hasHostScalarFloat: hm.hasScalarFloat,
+				hostScalarFloat:    hm.scalarFloat,
+				hostIntVec:         hm.intVec,
+			}
+			hBufs[j] = hb
+		}
+		return hBufs
+	}
 
 	key := buildGraphCacheKey(paramBufs, donate)
+	if dimSpecKey != "" {
+		key += "|d:" + dimSpecKey
+	}
 	entry := cache.entries[key]
 	if entry != nil && entry.disabled {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 
 	// Fast path: cache hit with valid arena generation and matching direct input pointers!
 	if entry != nil && entry.graphExec != 0 && entry.arenaGen == lane.graphArenaGen && entry.directPtrsMatch(paramBufs, cachedWeights) {
 		entry.lastUsed = cache.nextSeq()
 		outs, rErr := e.replayCUDAGraphInContext(lane, entry, paramBufs, nil, donate, deviceNum, consumedDonate)
-		return outs, true, rErr
+		if rErr == nil && len(outHostMeta) > 0 {
+			applyHostOutMeta(outs, outHostMeta[:len(cf.outputIDs)])
+		}
+		return outs, buildHostOutBufs(), true, rErr
 	}
 
 	// For dynamic-shape executables, defer CUDA Graph capture until a concrete shape key has
 	// been observed at least once before. One-off variable-length inputs (e.g. unpadded TTS
 	// sentences or varying sequence lengths) execute eagerly with zero capture overhead, while
 	// repeated shapes (warmed-up inference, bucketed batches) capture on call #2 and replay on #3+.
-	if e.mainFn.hasDynamicShapes && (entry == nil || entry.seenCount == 0) {
+	if cf.hasDynamicShapes && (entry == nil || entry.seenCount == 0) {
 		if entry == nil {
 			if len(cache.entries) >= maxCachedGraphsPerLane {
 				var lruKey string
@@ -470,7 +684,7 @@ func (e *Executable) execWithCUDAGraphInContext(
 		}
 		entry.seenCount++
 		entry.lastUsed = cache.nextSeq()
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 
 	// Capture or update path:
@@ -551,7 +765,7 @@ func (e *Executable) execWithCUDAGraphInContext(
 		} else {
 			ptr, pErr := buf.devicePtrLocked()
 			if pErr != nil {
-				return nil, false, pErr
+				return nil, nil, false, pErr
 			}
 			directInputs = append(directInputs, directInputSlot{
 				paramIdx: i,
@@ -562,28 +776,28 @@ func (e *Executable) execWithCUDAGraphInContext(
 
 	// 2. Preload PTX modules and warm up cuBLAS/cuBLASLt BEFORE stream capture so no lazy
 	//    driver module load or cuBLAS context init happens inside cuStreamBeginCapture.
-	if err := b.ptxReg.PreloadModulesInContext(e.mainFn.neededPTXModules); err != nil {
-		return nil, false, nil
+	if err := b.ptxReg.PreloadModulesInContext(cf.neededPTXModules); err != nil {
+		return nil, nil, false, nil
 	}
-	if e.mainFn.usesCuBLAS {
+	if cf.usesCuBLAS {
 		if err := lane.warmupCuBLASForCaptureInContext(); err != nil {
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
 	}
-	if e.mainFn.usesCuDNN && b.cfg.useCuDNN {
+	if cf.usesCuDNN && b.cfg.useCuDNN {
 		_, _, _, _ = lane.initCuDNNInContext()
 	}
 	// Pre-create auxiliary fork streams/events outside capture so multi-stream DAG capture
 	// can fork independent pure-PTX tail chains (e.g. AdamW + EMA updates), ConvGeneral
 	// dKernel ops, and double-buffered quantized weight dequantization across SMs.
-	if len(e.mainFn.nodes) >= minForkEligibleNodes || hasQuantDequantPrefetchCandidate(e.mainFn) {
-		if err := lane.initGraphForkStreamsInContext(); err == nil && e.mainFn.usesCuDNN {
+	if len(cf.nodes) >= minForkEligibleNodes || hasQuantDequantPrefetchCandidate(cf) {
+		if err := lane.initGraphForkStreamsInContext(); err == nil && cf.usesCuDNN {
 			lane.initBwdHandlesForCaptureInContext(b.cfg.useCuDNN)
 		}
 	}
 
 	// 3. Ensure lane's shared VRAM arena is large enough using upfront shape/liveness estimation.
-	neededBytes := estimateGraphArenaBytes(e.mainFn, paramShapes, stagedPrefix)
+	neededBytes := estimateGraphArenaBytes(cf, paramShapes, stagedPrefix)
 	if entry != nil && entry.neededArenaBytes > neededBytes {
 		neededBytes = entry.neededArenaBytes
 	}
@@ -599,7 +813,7 @@ func (e *Executable) execWithCUDAGraphInContext(
 	for attempt := range 2 {
 		arenaPtr, gen, aErr := lane.ensureGraphArenaInContext(neededBytes)
 		if aErr != nil {
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
 		arenaGen = gen
 
@@ -613,46 +827,53 @@ func (e *Executable) execWithCUDAGraphInContext(
 		stagedIdx := 0
 		for i, buf := range paramBufs {
 			byteSize := uintptr(buf.shape.ByteSize())
+			var st *bufferStorage
 			if byteSize == 0 {
-				st := &bufferStorage{backend: b, deviceNum: deviceNum, arenaOwned: true}
-				st.refs.Store(1)
-				captureParams[i] = &Buffer{backend: b, shape: buf.shape.Clone(), deviceNum: deviceNum, storage: st}
-				continue
-			}
-			if stagedIdx < len(stagedInputs) && stagedInputs[stagedIdx].paramIdx == i {
+				st = &bufferStorage{backend: b, deviceNum: deviceNum, arenaOwned: true}
+			} else if stagedIdx < len(stagedInputs) && stagedInputs[stagedIdx].paramIdx == i {
 				si := stagedInputs[stagedIdx]
 				stagedIdx++
-				st := &bufferStorage{
+				st = &bufferStorage{
 					backend:    b,
 					deviceNum:  deviceNum,
 					byteSize:   si.byteSize,
 					ptr:        arenaPtr + driver.DevicePtr(si.offset),
 					arenaOwned: true, // arena == nil so never returned to dynamic free-list
 				}
-				st.refs.Store(1)
-				captureParams[i] = &Buffer{backend: b, shape: buf.shape.Clone(), deviceNum: deviceNum, storage: st}
 				captureDonate[i] = false
-				continue
-			}
-			ptr, _ := buf.devicePtrLocked()
-			st := &bufferStorage{
-				backend:    b,
-				deviceNum:  deviceNum,
-				byteSize:   byteSize,
-				ptr:        ptr,
-				arenaOwned: true, // NEVER calls cuMemFree on user's buffer
+			} else {
+				ptr, _ := buf.devicePtrLocked()
+				st = &bufferStorage{
+					backend:    b,
+					deviceNum:  deviceNum,
+					byteSize:   byteSize,
+					ptr:        ptr,
+					arenaOwned: true, // NEVER calls cuMemFree on user's buffer
+				}
+				proxyStorages[st] = i
+				if i < len(donate) && donate[i] && buf.isUniquelyOwnedLocked() {
+					captureDonate[i] = true
+				}
 			}
 			st.refs.Store(1)
-			proxyStorages[st] = i
-			captureParams[i] = &Buffer{backend: b, shape: buf.shape.Clone(), deviceNum: deviceNum, storage: st}
-			if i < len(donate) && donate[i] && buf.isUniquelyOwnedLocked() {
-				captureDonate[i] = true
+			captureParams[i] = &Buffer{
+				backend:            b,
+				shape:              buf.shape.Clone(),
+				deviceNum:          deviceNum,
+				storage:            st,
+				hasHostScalarInt:   buf.hasHostScalarInt,
+				hostScalarInt:      buf.hostScalarInt,
+				hasHostScalarBool:  buf.hasHostScalarBool,
+				hostScalarBool:     buf.hostScalarBool,
+				hasHostScalarFloat: buf.hasHostScalarFloat,
+				hostScalarFloat:    buf.hostScalarFloat,
+				hostIntVec:         buf.hostIntVec,
 			}
 		}
 
 		// Record which constant storages belong to cf.constBufs for zero-copy const outputs.
-		constStorageMap := make(map[*bufferStorage]*Buffer, len(e.mainFn.constBufs))
-		for _, cb := range e.mainFn.constBufs {
+		constStorageMap := make(map[*bufferStorage]*Buffer, len(cf.constBufs))
+		for _, cb := range cf.constBufs {
 			if cb != nil && cb.storage != nil {
 				constStorageMap[cb.storage] = cb
 			}
@@ -686,16 +907,16 @@ func (e *Executable) execWithCUDAGraphInContext(
 
 		if bErr := api.StreamBeginCapture(stream, driver.StreamCaptureModeThreadLocal); bErr != nil {
 			e.recordCaptureFailure(cache, key)
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
 		lane.activeArena = capArena
-		capOuts, capErr := e.execFuncInContextWithProf(e.mainFn, captureParams, captureDonate, nil, captureCachedWeights, deviceNum, stream, capConsumed, nil)
+		capOuts, capErr := e.execFuncInContextWithProf(cf, captureParams, captureDonate, nil, captureCachedWeights, deviceNum, stream, capConsumed, nil)
 		lane.activeArena = nil
 
 		g, endErr := api.StreamEndCapture(stream)
 		if capErr != nil || endErr != nil || g == 0 {
 			if debugCUDAGraph {
-				fmt.Fprintf(os.Stderr, "[cudagraph] %q capture failed (attempt %d): capErr=%v endErr=%v g=%v\n", e.name, attempt, capErr, endErr, g)
+				fmt.Fprintf(os.Stderr, "[cudagraph] %q capture failed (attempt %d): capErr=%v endErr=%v g=%v\n", cf.name, attempt, capErr, endErr, g)
 			}
 			if g != 0 {
 				_ = api.GraphDestroy(g)
@@ -704,7 +925,7 @@ func (e *Executable) execWithCUDAGraphInContext(
 				_ = ob.finalizeOnStreamInContextLocked(stream)
 			}
 			e.recordCaptureFailure(cache, key)
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
 
 		// If the upfront arena estimate overflowed, grow the arena to exact highWater + headroom
@@ -774,11 +995,11 @@ func (e *Executable) execWithCUDAGraphInContext(
 
 		if !allClassified {
 			if debugCUDAGraph {
-				fmt.Fprintf(os.Stderr, "[cudagraph] %q capture failed: unclassified output\n", e.name)
+				fmt.Fprintf(os.Stderr, "[cudagraph] %q capture failed: unclassified output\n", cf.name)
 			}
 			_ = api.GraphDestroy(g)
 			e.recordCaptureFailure(cache, key)
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
 
 		capturedGraph = g
@@ -790,7 +1011,7 @@ func (e *Executable) execWithCUDAGraphInContext(
 
 	if capturedGraph == 0 {
 		e.recordCaptureFailure(cache, key)
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 
 	// 4. Update existing GraphExec in-place (fast ~0.2ms path when only direct pointers changed)
@@ -831,7 +1052,7 @@ func (e *Executable) execWithCUDAGraphInContext(
 		_ = api.GraphDestroy(capturedGraph)
 		if iErr != nil {
 			e.recordCaptureFailure(cache, key)
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
 		entry.graphExec = ge
 	} else {
@@ -852,11 +1073,14 @@ func (e *Executable) execWithCUDAGraphInContext(
 
 	if debugCUDAGraph {
 		fmt.Fprintf(os.Stderr, "[cudagraph] %q lane=%d captured/updated: staged=%d direct=%d highWater=%d MiB\n",
-			e.name, lane.index, len(stagedInputs), len(directInputs), finalHighWater>>20)
+			cf.name, lane.index, len(stagedInputs), len(directInputs), finalHighWater>>20)
 	}
 	// 5. Launch the newly captured/updated graph now!
 	outs, rErr := e.replayCUDAGraphInContext(lane, entry, paramBufs, nil, donate, deviceNum, consumedDonate)
-	return outs, true, rErr
+	if rErr == nil && len(outHostMeta) > 0 {
+		applyHostOutMeta(outs, outHostMeta[:len(cf.outputIDs)])
+	}
+	return outs, buildHostOutBufs(), true, rErr
 }
 
 func (e *Executable) recordCaptureFailure(cache *laneGraphCache, key string) {

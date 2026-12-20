@@ -88,7 +88,14 @@ type compiledFunc struct {
 	usesCuDNN        bool
 	neededPTXModules []string
 
-	// Compile-time host-side shape & scalar-output evaluator plan for closure CUDA Graph capture.
+	// Compile-time pre-control-flow prefix CUDA Graph capture metadata (used when
+	// graphCapturable is false due to a trailing While/If/etc., e.g. encoder-decoder models).
+	prefixSplitStep      int
+	prefixCF             *compiledFunc
+	prefixHostOutIDs     []int
+	prefixHostEvalFailed bool
+
+	// Compile-time host-side shape & scalar-output evaluator plan for closure/prefix CUDA Graph capture.
 	hasDynDimSpecOps bool
 	hostEvalSteps    []int
 	hostEvalOutputs  []bool

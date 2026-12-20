@@ -18,6 +18,9 @@ type fusedSoftmaxParams struct {
 	axis int
 }
 
+// GetSoftmaxAxis implements passes.SoftmaxAxisInfo.
+func (p fusedSoftmaxParams) GetSoftmaxAxis() int { return p.axis }
+
 type fusedLayerNormVJPParams struct {
 	axes         []int
 	epsilon      float64
@@ -32,17 +35,6 @@ type fusedLayerNormVJPParams struct {
 type fusedDenseVJPParams struct {
 	options compute.DenseConfig
 	hasBias bool
-}
-
-type fusedSDPAParams struct {
-	numHeads   int
-	numKVHeads int
-	axesLayout compute.AttentionAxesLayout
-	scale      float64
-	causal     bool
-	hasMask    bool
-	hasSeqLens bool
-	hasBias    bool
 }
 
 type fusedQKVParams struct {
@@ -704,14 +696,14 @@ func (f *Function) FusedScaledDotProductAttention(
 		shape:  qn.shape.Clone(),
 		inputs: inputs,
 		data: fusedSDPAParams{
-			numHeads:   numHeads,
-			numKVHeads: numKVHeads,
-			axesLayout: axesLayout,
-			scale:      scale,
-			causal:     causal,
-			hasMask:    hasMask,
-			hasSeqLens: hasSeqLens,
-			hasBias:    hasBias,
+			NumHeads:   numHeads,
+			NumKVHeads: numKVHeads,
+			AxesLayout: axesLayout,
+			Scale:      scale,
+			Causal:     causal,
+			HasMask:    hasMask,
+			HasSeqLens: hasSeqLens,
+			HasBias:    hasBias,
 		},
 	})
 	return out, nil, nil
