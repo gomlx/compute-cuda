@@ -1428,6 +1428,9 @@ func (e *Executable) tryRunInArenaWhileLoop(
 		hasInSlot[si.paramIdx] = true
 	}
 	for j, src := range entry.outputSources {
+		if !state[j].shape.Equal(src.shape) {
+			return state, false, nil
+		}
 		if src.kind == outSourceZero {
 			continue
 		}

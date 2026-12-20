@@ -702,29 +702,8 @@ func eliminateDeadWhileStates(b *Builder, parentFn *Function, whileNode *irNode,
 			liveCount++
 		}
 	}
-	if liveCount == stateCount {
+	if liveCount == stateCount || liveCount == 0 {
 		return false
-	}
-	if liveCount == 0 {
-		liveState[0] = true
-		markBody(bodyFn.outputs[0])
-		for len(queue) > 0 {
-			id := queue[len(queue)-1]
-			queue = queue[:len(queue)-1]
-			node := bodyFn.nodes[id]
-			if node.parentNode != nil {
-				markBody(node.parentNode)
-			}
-			for _, in := range node.inputs {
-				markBody(in)
-			}
-			for _, capList := range node.closureCaptures {
-				for _, cn := range capList {
-					markBody(cn)
-				}
-			}
-		}
-		liveCount = 1
 	}
 
 	// Prune unreachable nodes in condFn and bodyFn before removing dead params so no
