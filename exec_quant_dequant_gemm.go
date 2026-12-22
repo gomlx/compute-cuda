@@ -97,7 +97,7 @@ func hasQuantDequantPrefetchCandidate(cf *compiledFunc) bool {
 			continue
 		}
 		p, ok := node.data.(fusedQuantizedDenseParams)
-		if !ok || (p.wScheme != compute.QuantLinear && p.wScheme != compute.QuantNF4) {
+		if !ok || (p.wScheme != compute.QuantLinear && p.wScheme != compute.QuantNF4 && p.wScheme != compute.QuantFP4) {
 			continue
 		}
 		return true
@@ -131,7 +131,7 @@ func newQuantDequantPrefetcher(
 			continue
 		}
 		p, ok := node.data.(fusedQuantizedDenseParams)
-		if !ok || (p.wScheme != compute.QuantLinear && p.wScheme != compute.QuantNF4) {
+		if !ok || (p.wScheme != compute.QuantLinear && p.wScheme != compute.QuantNF4 && p.wScheme != compute.QuantFP4) {
 			continue
 		}
 		if p.info.K <= 0 || p.info.N <= 0 {
@@ -391,7 +391,7 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 	if p.wPackedDType != dtypes.InvalidDType {
 		logicalWDType = p.wPackedDType
 	}
-	is4Bit := p.wScheme == compute.QuantNF4 || logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4
+	is4Bit := p.wScheme == compute.QuantNF4 || p.wScheme == compute.QuantFP4 || logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4
 	is8Bit := p.wScheme == compute.QuantLinear && (logicalWDType == dtypes.Int8 || logicalWDType == dtypes.Uint8)
 
 	if vecEligible && ((is4Bit && uint64(wPtr)%4 == 0) || (is8Bit && uint64(wPtr)%8 == 0)) {

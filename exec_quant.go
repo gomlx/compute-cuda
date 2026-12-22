@@ -478,8 +478,17 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 		return err
 	}
 
-	// Path 3: QuantLinear & QuantNF4 with floating-point X
+	// Path 3: QuantLinear, QuantNF4 & QuantFP4 with floating-point X
 	hasScaleOrRes := p.colScaleIdx >= 0 || p.residualIdx >= 0
+	if !hasScaleOrRes && p.wScheme == compute.QuantFP4 && !p.outHasQuant && M == 1 &&
+		K >= 16 && K%16 == 0 && spec.WeightLayout == 1 &&
+		spec.WSRowBlk == 1 && spec.WSColBlk == 16 &&
+		(logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4) &&
+		p.activation.Type != compute.ActivationSwiGLU {
+		if handled, err := e.tryExecFP4M1G16InContext(xBuf, inBufs, p, spec, xPtr, wPtr, wScalePtr, biasPtr, outPtr, out, K, N, stream); handled || err != nil {
+			return err
+		}
+	}
 	if !hasScaleOrRes && p.wScheme == compute.QuantLinear && !p.outHasQuant && M == 1 &&
 		K >= 32 && K%32 == 0 && spec.WeightLayout == 1 &&
 		(logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4) &&
@@ -560,6 +569,78 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err
+}
+
+func (e *Executable) tryExecFP4M1G16InContext(
+	xBuf *Buffer,
+	inBufs []*Buffer,
+	p fusedQuantizedDenseParams,
+	spec ptx.QuantDenseSpec,
+	xPtr, wPtr, wScalePtr, biasPtr, outPtr driver.DevicePtr,
+	out *Buffer,
+	K, N uint64,
+	stream driver.Stream,
+) (bool, error) {
+	if uint64(wPtr)%4 != 0 || uint64(xPtr)%16 != 0 {
+		return false, nil
+	}
+	var suffix string
+	switch xBuf.shape.DType {
+	case dtypes.Float16:
+		suffix = "f16"
+	case dtypes.BFloat16:
+		suffix = "bf16"
+	case dtypes.Float32:
+		suffix = "f32"
+	default:
+		return false, nil
+	}
+	switch out.shape.DType {
+	case dtypes.Float16, dtypes.BFloat16, dtypes.Float32:
+	default:
+		return false, nil
+	}
+	if p.wScaleIdx < 0 {
+		return false, nil
+	}
+	switch inBufs[p.wScaleIdx].shape.DType {
+	case dtypes.Float16, dtypes.BFloat16, dtypes.Float32:
+	default:
+		return false, nil
+	}
+
+	m1Spec := ptx.QuantLinear4BitM1Spec{
+		K:            K,
+		N:            N,
+		WSNumColBlks: spec.WSNumColBlks,
+		WSDT:         spec.WSDT,
+		OutDT:        spec.OutDT,
+		BiasDT:       spec.BiasDT,
+		HasBias:      spec.HasBias,
+		ActType:      spec.ActType,
+	}
+
+	kname := "quant_fp4_m1_g16_" + suffix
+	grid := warpGridForOutputs(N)
+	if N <= 4096 && K >= 1024 {
+		kname = "quant_fp4_m1_row4_g16_" + suffix
+		grid = cappedGrid(N)
+	}
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, kname)
+	if err != nil {
+		return false, err
+	}
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(xPtr))
+	ka.PushUint64(uint64(wPtr))
+	ka.PushUint64(uint64(wScalePtr))
+	ka.PushUint64(uint64(biasPtr))
+	ka.PushUint64(uint64(outPtr))
+	arena.PushValue(ka, m1Spec)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return true, err
 }
 
 func (e *Executable) tryExecLinear4BitM1InContext(
