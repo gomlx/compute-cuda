@@ -2159,12 +2159,68 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 		return err
 	}
 
+	outDT := out.shape.DType
+	// Fast Ampere+ (sm_80+) Tensor-Core FlashAttention-2 prefill kernel:
+	// Direct BSHD/BHSD/3D-BHSD loads & stores (zero layout transposes), zero score VRAM traffic,
+	// exact causal upper-triangle skip, and cooperative Bool-mask tile skip (sliding window / padded KV).
+	if seqLen >= 16 && kvLen > 0 && headDim > 0 && numKVHeads > 0 && numHeads%numKVHeads == 0 &&
+		numHeads <= 65535 && batchSize <= 65535 &&
+		e.backend.devCtx.Info().SupportsInt8TensorCore() {
+		var fa2KName string
+		switch outDT {
+		case dtypes.Float32:
+			if e.backend.cfg.tf32 {
+				if headDim <= 64 {
+					fa2KName = "sdpa_fa2_d64_f32"
+				} else if headDim <= 128 {
+					fa2KName = "sdpa_fa2_d128_f32"
+				}
+			}
+		case dtypes.Float16:
+			if headDim <= 64 {
+				fa2KName = "sdpa_fa2_d64_f16"
+			} else if headDim <= 128 {
+				fa2KName = "sdpa_fa2_d128_f16"
+			} else if headDim <= 256 {
+				fa2KName = "sdpa_fa2_d256_f16"
+			}
+		case dtypes.BFloat16:
+			if headDim <= 64 {
+				fa2KName = "sdpa_fa2_d64_bf16"
+			} else if headDim <= 128 {
+				fa2KName = "sdpa_fa2_d128_bf16"
+			} else if headDim <= 256 {
+				fa2KName = "sdpa_fa2_d256_bf16"
+			}
+		}
+		if fa2KName != "" {
+			fnFA2, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleSDPAFA2, fa2KName)
+			if err != nil {
+				return err
+			}
+			ka := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka)
+			ka.PushUint64(uint64(qPtr))
+			ka.PushUint64(uint64(kPtr))
+			ka.PushUint64(uint64(vPtr))
+			ka.PushUint64(uint64(maskPtr))
+			ka.PushUint64(uint64(biasPtr))
+			ka.PushUint64(uint64(qLenPtr))
+			ka.PushUint64(uint64(kvLenPtr))
+			ka.PushUint64(uint64(outPtr))
+			arena.PushValue(ka, spec)
+			gridX := uint32((seqLen + 63) / 64)
+			err = e.backend.api.LaunchKernel(fnFA2, gridX, uint32(numHeads), uint32(batchSize), 128, 1, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return err
+		}
+	}
+
 	// Fast hybrid path for multi-token MHA and GQA/MQA (seqLen > 1):
 	// Batched cuBLAS Tensor Core GEMM (Q @ K^T) -> single-pass warp-shuffle mask+softmax -> cuBLAS (P @ V).
 	// For causal prefill with padded KV caches (kvLen > seqLen), k >= seqLen is always masked out so
 	// effKV = min(kvLen, seqLen). When full scores exceed 64 MiB in BSHD layout, execFusedSDPABatchedGemmInContext
 	// tiles over query chunks (chunkS) keeping peak scratch <= 32 MiB and exploiting the causal triangle.
-	outDT := out.shape.DType
 	nativeBF16 := e.backend.devCtx.Info().SupportsNativeBF16()
 	effKV := kvLen
 	if spec.Causal == 1 && seqLen < effKV {

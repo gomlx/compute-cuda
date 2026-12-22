@@ -2048,3 +2048,48 @@ Profiling (`GOMLX_OP_PROFILE=1`, `GOMLX_CUDA_GRAPH_DEBUG=1`, and cold-DRAM micro
 | `dolly` | Ollama (`llama.cpp`) | `12,724 / 4,409` | `3,782.22 tok/s` (`3.4s`) | `92.17 tok/s` (`47.8s`) | `51.4s` | ref | — |
 
 *(Verified with new CUDA unit tests in `decode_prefill_opt_test.go` covering wide 6656 & sandwich `FusedLayerNorm`, producer→`Q8_1` fusion across `LayerNorm`/`SandwichNorm`/`FusedActMul`, `Q8_K` MMQ for `Q4_K` & `Q5_K`, `ScalarCSE`, interleaved-RoPE & NoPE `FuseAttentionQKVPrep`, causal-bounded & query-tiled BSHD SDPA, and `Q4_K` M=1 1-row/2-row SoA + tight `estimateGraphArenaBytes` under `CGO_ENABLED=0`, `-race`, and `GOWORK=off`.)*
+
+---
+
+### Follow-Up 31: Tensor-Core FlashAttention-2 Prefill (`compute_80` `ModuleSDPAFA2`, 2026-12-22, RTX 5090 @ 400W)
+
+#### 1. Motivation & Design (`kernels/gomlx/sdpa_fa2.cu`, `internal/ptx/{registry.go,gen_sdpa_fa2.ptx}`, `scripts/build_kernels.sh`, `exec_fused.go`, `sdpa_fa2_test.go`)
+
+Profiling warm 1024-token prefill on `Muse-Glimmer-1.5-30B-GGUF` (`Q4_K`, RTX 5090 capped at 400W) showed `FusedScaledDotProductAttention` taking **`18.39 ms` (6.9% of 1024-tok prefill, `354 µs/layer`)** because Batched-GEMM SDPA transposed `Q`/`K`/`V`/`O` between `BSHD` and `BHSD`, computed the full `S × KV` score matrix in TF32 cuBLAS (including masked upper-triangle and out-of-window positions on the 39 sliding-window Bool-mask layers), and wrote/read `128–256 MB/layer` of scores through DRAM.
+
+Implemented a dedicated lazy-loaded `compute_80` PTX module (`ptx.ModuleSDPAFA2`, `gen_sdpa_fa2.ptx`, preserving full Turing `sm_75` compatibility):
+- **Direct BSHD / BHSD / 3D-BHSD loads & stores** via `cp.async.cg.shared.global` (16 B) — zero layout transposes and zero score-matrix VRAM scratch.
+- **Native Tensor Cores with 0-spill register-resident online softmax & O accumulation:**
+  - `Float32` (`tf32=true`, `headDim <= 128`): exact TF32 `mma.sync.m16n8k8.tf32` (`sdpa_fa2_d{64,128}_f32`) with register-shuffled `P @ V` (zero `P` SMEM; `cuda:notf32` keeps exact FP32 cuBLAS).
+  - `Float16` / `BFloat16` (`headDim <= 256`): native `mma.sync.m16n8k16.{f16,bf16}` (`sdpa_fa2_d{64,128,256}_{f16,bf16}`), packing `P` directly into `A` operand registers with zero shuffles and zero `P` SMEM.
+  - Bank-conflict-free XOR-swizzled static SMEM (`<= 48 KiB`, 0 bytes padding, 0 bytes stack frame / 0 spills across all 8 kernels).
+- **Exact causal skip + 128-bit vectorized Bool-mask tile classification (`fa2_bool_mask_tile_classify`):**
+  - For `MaskMode == 1` (sliding window / padded KV cache), 128 threads scan each `BR × BC` Bool mask block via `uint4` (1 `LDG.128`/thread for `64×32`): all-`false` tiles skip K/V loads + both MMAs + softmax (`0` work), and all-`true` interior tiles skip per-element mask loads in softmax (`F32_Win512` dropped **`265.7 → 189.9 µs/layer`**, `BF16_Win512` dropped **`205.3 → 125.4 µs/layer`**).
+- Supports MHA/GQA/MQA, `Causal`, Bool & additive masks, attention bias, `QuerySeqLen`/`KeyValueSeqLen`, odd/non-multiple `S`/`KV`/`D`, and NaN-free all-masked rows.
+
+#### 2. Results (RTX 5090 @ 400W)
+
+**Microbenchmark (`BenchmarkSDPAFA2Prefill`, GQA 32:2, `D=128`, BSHD):**
+
+| Case | Latency / Layer | 52-Layer Total |
+|---|---:|---:|
+| `F32_Batched_notf32_S1024_KV2048_Win512` | `1,430 µs` | `74.35 ms` |
+| `F32_Batched_tf32_S1024_KV2048` (end-to-end profile before) | `354 µs` | `18.39 ms` |
+| **`F32_FA2_S1024_KV2048_Win512`** | **`189.9 µs`** | **`9.88 ms`** |
+| **`F32_FA2_S1024_KV2048_Causal`** | **`192.6 µs`** | **`10.01 ms`** |
+| **`BF16_FA2_S1024_KV2048_Causal`** | **`113.2 µs`** | **`5.88 ms`** |
+| **`BF16_FA2_S1024_KV2048_Win512`** | **`125.4 µs`** | **`6.52 ms`** |
+| **`F16_FA2_S1024_KV2048_Causal`** | **`113.6 µs`** | **`5.91 ms`** |
+| **`F32_FA2_S2048_KV2048_Causal`** | **`595.5 µs`** | **`30.96 ms`** |
+| **`BF16_FA2_S2048_KV2048_Causal`** | **`344.5 µs`** | **`17.91 ms`** |
+
+**End-to-End `Muse-Glimmer-1.5-30B-GGUF` (`Q4_K`, `-n=11`, 10 warm examples, RTX 5090 @ 400W):**
+
+| Dataset (`-n=11`, 400W) | Before (Batched-GEMM) | **After (FlashAttention-2)** | Gain | Ollama (400W ref) | GoMLX vs Ollama |
+|---|---:|---:|---:|---:|---:|
+| `dolly` Prefill | `3,376.25 tok/s` (`860.7ms`) | **`3,448.59 tok/s` (`842.7ms`)** | **`+2.1%`** | `3,100.41 tok/s` (`937.3ms`) | **`+11.2%` faster** |
+| `dolly` Decode | `91.40 tok/s` | **`91.78 tok/s`** | `+0.4%` | `88.22 tok/s` | **`+4.0%` faster** |
+| `swebench` Prefill (`-prompt_tokens=1024`) | `3,671.38 tok/s` | **`3,785.51 tok/s`** | **`+3.1%`** | `3,775.59 tok/s`* | **`+0.3%` faster** |
+| `swebench` Decode | `90.52 tok/s` | **`90.58 tok/s`** | — | `85.02 tok/s` | **`+6.5%` faster** |
+
+*(1024-token `FusedScaledDotProductAttention` GPU time across 52 layers dropped from `18.39 ms → ~9.0 ms` warm and `69.89 ms → ~9.0 ms` cold. Verified with `TestSDPAFA2PrefillComprehensive` + full Pure-Go / `-race` / `GOWORK=off` suites.)*

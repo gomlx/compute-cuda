@@ -28,6 +28,7 @@ const (
 	ModuleConvPoolBN = "conv_pool_bn"
 	ModuleConv1DTC   = "conv1d_tc"
 	ModuleFused        = "fused"
+	ModuleSDPAFA2      = "sdpa_fa2"
 	ModuleLinearAttn   = "linear_attn"
 	ModuleQuant        = "quant"
 	ModuleQuantMMQ     = "quant_mmq"
@@ -65,6 +66,9 @@ var conv1DTCPTX []byte
 //go:embed gen_fused.ptx
 var fusedPTX []byte
 
+//go:embed gen_sdpa_fa2.ptx
+var sdpaFA2PTX []byte
+
 //go:embed gen_linear_attn.ptx
 var linearAttnPTX []byte
 
@@ -91,6 +95,7 @@ var embeddedModules = map[string][]byte{
 	ModuleConvPoolBN:   convPoolBNPTX,
 	ModuleConv1DTC:     conv1DTCPTX,
 	ModuleFused:        fusedPTX,
+	ModuleSDPAFA2:      sdpaFA2PTX,
 	ModuleLinearAttn:   linearAttnPTX,
 	ModuleQuant:        quantPTX,
 	ModuleQuantMMQ:     quantMMQPTX,
