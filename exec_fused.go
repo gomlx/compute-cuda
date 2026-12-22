@@ -2275,13 +2275,23 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 				subTag = "vec16_"
 			}
 			if totalRows <= 64 && kvLen >= 256 {
-				numSplits := (numSMs*2 + totalGroups - 1) / totalGroups
-				maxByKV := kvLen / 32
+				// Target up to 4 CTAs/SM (64-reg vec*_f32 fits 4 CTAs/SM in 1 wave) and up to 128
+				// splits, rounding chunk up to a multiple of 16 for 128-bit uint4 Bool-mask scans
+				// and shrinking numSplits to eliminate empty tail splits.
+				numSplits := (numSMs*4 + totalGroups - 1) / totalGroups
+				maxByKV := kvLen / 16
 				if numSplits > maxByKV {
 					numSplits = maxByKV
 				}
-				if numSplits > 32 {
-					numSplits = 32
+				if numSplits > 128 {
+					numSplits = 128
+				}
+				if numSplits >= 2 {
+					chunk := (kvLen + numSplits - 1) / numSplits
+					if chunk >= 16 {
+						chunk = (chunk + 15) &^ 15
+						numSplits = (kvLen + chunk - 1) / chunk
+					}
 				}
 				if numSplits >= 2 {
 					return e.execFusedSDPASplitKVGQAVecInContext(

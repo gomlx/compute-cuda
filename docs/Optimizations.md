@@ -2282,3 +2282,62 @@ Steady-state decode profiling (`GOMLX_OP_PROFILE=1`) showed that repacked `M=1` 
 | `swebench` Prefill (`-prompt_tokens=1024`) | `5,181.15 tok/s` | `5,146.56 tok/s` | `-0.7%` (noise) | `3,775.59 tok/s`* | **`+36.3%` faster** |
 
 *(Dolly teacher-forced match: `99.40%` (`823/828`). Verified across Pure-Go `CGO_ENABLED=0`, `-race`, and `GOWORK=off` suites.)*
+
+---
+
+### Follow-Up 36: Faster GQA Decode SDPA — 128-Bit Bool-Mask Skipping, 1-Barrier Parallel Epilogue, 64-Reg 4-CTA/SM Residency & 128-Split `float4` Reduction (2026-12-22, RTX 5090 @ 400W)
+
+#### 1. Motivation, Discarded Experiments & Final Design (`kernels/gomlx/fused.cu`, `internal/ptx/gen_fused.ptx`, `exec_fused.go`, `sdpa_decode_test.go`)
+
+Steady-state decode profiling (`GOMLX_OP_PROFILE=1`) showed 52 layers of `FusedScaledDotProductAttention` (`B=1, H=32, KVH=2, D=128, F32`, static `kvLen=1152` Bool mask) taking `10.78–12.60 µs/layer` (`560–655 µs/tok`), limited by: (1) 4 sequential `__syncthreads()` barriers in the `SubLanes == 32` (`F32, D=128`) epilogue (`WOUT_HEADS = 1`), (2) byte-by-byte Bool-mask scanning + per-token mask checks inside the inner KV loop, (3) `numSplits` capped at `32` (leaving `58%` of RTX 5090's 170 SMs idle on `Act320` where only 9/32 splits are non-empty), (4) `69` registers limiting SM residency to 3 CTAs/SM instead of 4, and (5) scalar Stage-2 reduction scanning all splits linearly.
+
+**Discarded Experiments (Documented):**
+1. *Q-head-parallel CTA (`16` warps = `16` Q-heads sharing 16-token KV SMEM tiles, `1` warp along `kv_len`) & Single-kernel deterministic arrival-counter reduction (`__threadfence()` + `atomicAdd`):*
+   - Moving warps from KV-token parallelism (`8` warps along `kv_len`) to Q-head parallelism cut KV-token parallelism 8× and increased serial token latency (`10.78 → 13.59 µs/layer` at 32 splits; `71.3 µs/layer` single-pass).
+   - Single-kernel `__threadfence()` + L2 `atomicAdd` was slower than 2-stage CUDA Graph launch (`14.08 vs 13.59 µs/layer` on `Act320`, `16.06 vs 15.20 µs/layer` on `Act1024`).
+2. *Register-heavy `GTile = 8` (`8` Q-heads/CTA along `kv_len`, `95–128` registers):* Halved CTA count and reduced occupancy to 2 CTAs/SM, trailing `GTile = 4` across all 8 benchmarks (`9.94 vs 9.26 µs/layer` on `Act320`, `19.86 vs 16.68 µs/layer` on `KV4096`).
+
+**Winning Design:**
+- **Zero-Stack-Frame 1-Barrier Parallel Multi-Head Epilogue (`kernels/gomlx/fused.cu`):** Raised `WOUT_HEADS` to `4` for `MAX_D <= 128` (`16 KiB` SMEM) and `2` for `MAX_D == 256` with `#pragma unroll` over compile-time `GTile` (0-byte stack frame, 0 spills), reducing all 4 Q-heads in parallel after **1 single `__syncthreads()`** instead of 4 sequential barriers.
+- **64-Register 4-CTA/SM Residency:** Compiled `fused_sdpa_{splitkv,decode}_gqa_vec{16,32}_f32` with `__launch_bounds__(256, 4)` (`64` registers, 0 spills), increasing SM residency from 3 → **4 CTAs/SM** (`680` CTAs in a single wave on RTX 5090), while keeping `(256, 2)` (0 spills) for `F16`/`BF16`.
+- **128-Bit `uint4` Bool-Mask Pre-Scan (`any_valid` + `all_valid`):** Scans 16 mask bytes per `LDG.128`, exiting empty splits immediately AND bypassing per-token `mask_raw` loads in the inner KV loop for all-true interior splits (`split_all_valid == true`), with 16-aligned `chunk` rounding and dead-tail-split trimming in `exec_fused.go` (targeting `4 * numSMs` CTAs, up to `128` splits).
+- **128-Split 4-Warp `float4` Compacted Stage-2 Reduction (`sdpa_splitkv_reduce_impl`):** Extended `fused_sdpa_splitkv_reduce_{f32,f16,bf16}` to up to `128` splits (`4` splits/lane in warp 0, `51` regs, 0 spills), compacting active non-zero splits via `__ballot_sync` + `__popc` and reducing them across all 4 warps with 128-bit `float4` loads.
+- Added `TestSDPADecodeGQAComprehensive` (11 subtests covering `F32`/`F16`/`BF16`, `BSHD`/`BHSD`, GQA `1:1`/`3:1`/`4:1`/`8:1`/`16:1`, odd `D`/`kvLen`, Bool prefix/window/all-false masks, causal, `KeyValueSeqLen`, and CUDA Graph capture/replay) and `BenchmarkSDPADecodeGQA`.
+
+#### 2. Results (RTX 5090 @ 400W)
+
+**Decode SDPA Microbenchmark (`BenchmarkSDPADecodeGQA`, Multi-Layer CUDA Graph):**
+
+| Benchmark Case | Baseline | **New (Follow-Up 36)** | Speedup |
+|---|---:|---:|---:|
+| `Muse_F32_BSHD_GQA16_D128_KV1152_Act320` (52L) | `10.78 µs` (`560.5µs`) | **`7.985 µs` (`415.2µs`)** | **`-26.0%`** (`-145µs/tok`) |
+| `Muse_F32_BSHD_GQA16_D128_KV1152_Act1024` (52L) | `12.60 µs` (`655.0µs`) | **`10.27 µs` (`534.2µs`)** | **`-18.5%`** (`-121µs/tok`) |
+| `Muse_F32_BSHD_GQA16_D128_KV2048_Act512` (32L) | `13.37 µs` | **`9.045 µs`** | **`-32.4%`** |
+| `Muse_F32_BSHD_GQA16_D128_KV4096_Act2048` (16L) | `21.09 µs` | **`13.42 µs`** | **`-36.4%`** |
+| `GQA16_BF16_BSHD_D128_KV1152_Act320` (52L) | `10.26 µs` | **`9.499 µs`** | **`-7.4%`** |
+| `GQA8_BF16_BSHD_D128_KV2048_Act1024` (32L) | `12.19 µs` | **`10.97 µs`** | **`-10.0%`** |
+| `GQA8_F16_BHSD_D128_KV2048_Act1024` (32L) | `12.19 µs` | **`10.97 µs`** | **`-10.0%`** |
+| `GQA4_F32_BSHD_D128_KV2048_Act1024` (16L) | `16.50 µs` | **`12.41 µs`** | **`-24.8%`** |
+
+**End-to-End `Muse-Glimmer-1.5-30B-GGUF` (`Q4_K`, `-n=11`, RTX 5090 @ 400W):**
+
+| Stage (`-n=11`, 400W) | `dolly` Prefill | `dolly` Decode | `dolly` Wall | `swebench` Decode |
+|---|---:|---:|---:|---:|
+| Follow-Up 34 (Prefill Steps 1–4) | `4,466.24 tok/s` | `91.93 tok/s` | `9.3s` | `90.87 tok/s` |
+| + Decode Step 1 (16-Warp Repacked MMVQ) | `4,468.70 tok/s` | `92.99 tok/s` (`+1.15%`) | `9.2s` | `91.80 tok/s` (`+1.02%`) |
+| **+ Decode Step 2 (GQA Decode SDPA)** | **`4,473.46 tok/s`** | **`93.47 tok/s` (`+0.52%`, `+1.68%` total)** | **`9.1s`** | **`92.46 tok/s` (`+0.72%`, `+1.75%` total)** |
+| Ollama (`llama.cpp`, 400W ref) | `3,100.41 tok/s` | `88.22 tok/s` | `10.1s` | `85.02 tok/s` |
+
+*(Dolly `-n=11` teacher-forced match: **`99.52%`**, `824/828`, `8/11` exact matches.)*
+
+**Final Authoritative `-n=50` Verification (49 warm examples, RTX 5090 @ 400W):**
+
+| Dataset (`-n=50`, 400W) | Metric | Follow-Up 34 | **Final (Follow-Up 36)** | Ollama (`llama.cpp`, no draft) | GoMLX vs Ollama |
+|---|---|---:|---:|---:|---:|
+| **`dolly`** (`-prompt_tokens=1024`, `-gen_tokens=128`) | **Prefill** | `4,238.62 tok/s` | **`4,230.29 tok/s` (`3.0s`)** | `3,216.43 tok/s` (`4.0s`) | **`+31.5%` faster** |
+| **`dolly`** (`4,409` gen tok) | **Decode** | `92.02 tok/s` (`47.4s`) | **`93.58 tok/s` (`46.6s`, `+1.70%`)** | `87.97 tok/s` (`50.1s`) | **`+6.4%` faster** |
+| **`dolly`** (`98.49%` match, `24/50` exact) | **Total Wall** | `50.4s` | **`49.6s`** | `54.3s` | **`9.5%` faster** |
+| **`swebench`** (`-prompt_tokens=1024`, `-gen_tokens=128`) | **Prefill** | `4,930.52 tok/s` | **`4,902.73 tok/s` (`7.1s`)** | `3,961.85 tok/s` (`13.1s`) | **`+23.7%` faster** |
+| **`swebench`** (`6,212` gen tok, `93.75%` match) | **Decode** | `91.08 tok/s` (`1m7s`) | **`92.48 tok/s` (`1m6s`, `+1.54%`)** | `85.86 tok/s` (`1m12s`) | **`+7.7%` faster** |
+
+*(Verified with `TestSDPADecodeGQAComprehensive` + full `CGO_ENABLED=0`, `-race`, and `GOWORK=off` suites.)*
