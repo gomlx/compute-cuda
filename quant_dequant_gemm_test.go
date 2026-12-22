@@ -69,6 +69,27 @@ func TestLinearNF4LargeMDequantGemm(t *testing.T) {
 			blockAxis: 0, blockSize: 32, withZP: false, withBias: false, act: compute.ActivationNone,
 			M: 16, K: 64, N: 32,
 		},
+		{
+			name: "fp4_packed_f32_nk_block16_bias_silu",
+			scheme: compute.QuantFP4, wDType: dtypes.Uint4, packed4: true,
+			dt: dtypes.Float32, layout: compute.DenseLayoutOutputsInput,
+			blockAxis: 1, blockSize: 16, withZP: false, withBias: true, act: compute.ActivationSilu,
+			M: 20, K: 64, N: 44,
+		},
+		{
+			name: "fp4_packed_bf16_nk_block16_bias_gelu",
+			scheme: compute.QuantFP4, wDType: dtypes.Uint4, packed4: true,
+			dt: dtypes.BFloat16, layout: compute.DenseLayoutOutputsInput,
+			blockAxis: 1, blockSize: 16, withZP: false, withBias: true, act: compute.ActivationGelu,
+			M: 16, K: 64, N: 48,
+		},
+		{
+			name: "fp4_packed_f16_kn_block32",
+			scheme: compute.QuantFP4, wDType: dtypes.Uint4, packed4: true,
+			dt: dtypes.Float16, layout: compute.DenseLayoutInputOutputs,
+			blockAxis: 0, blockSize: 32, withZP: false, withBias: false, act: compute.ActivationNone,
+			M: 16, K: 64, N: 32,
+		},
 	}
 
 	for _, tc := range cases {

@@ -525,6 +525,8 @@ func TestFuseQuantizedDenseColScaleAndResidual(t *testing.T) {
 		{"q4_f32_m1_const", compute.QuantLinear, dtypes.Uint4, dtypes.Float32, 1, 64, 48, compute.DenseLayoutOutputsInput, true},
 		{"nf4_f32_oi_const", compute.QuantNF4, dtypes.Uint4, dtypes.Float32, 32, 64, 48, compute.DenseLayoutOutputsInput, true},
 		{"nf4_f16_oi_const", compute.QuantNF4, dtypes.Uint4, dtypes.Float16, 24, 64, 64, compute.DenseLayoutOutputsInput, true},
+		{"fp4_f32_oi_const", compute.QuantFP4, dtypes.Uint4, dtypes.Float32, 32, 64, 48, compute.DenseLayoutOutputsInput, true},
+		{"fp4_bf16_oi_param", compute.QuantFP4, dtypes.Uint4, dtypes.BFloat16, 24, 64, 64, compute.DenseLayoutOutputsInput, false},
 		{"i8_f32_io_const", compute.QuantLinear, dtypes.Int8, dtypes.Float32, 16, 32, 48, compute.DenseLayoutInputOutputs, true},
 	}
 

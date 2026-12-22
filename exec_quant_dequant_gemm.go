@@ -16,8 +16,8 @@ import (
 
 const maxQuantPrefetchSlotBytes = 32 << 20
 
-// quantDequantPrefetcher pipelines static-weight QuantLinear / QuantNF4 weight dequantization
-// onto an auxiliary CUDA stream (lane.forkStreams[0]) during CUDA Graph capture using a
+// quantDequantPrefetcher pipelines static-weight QuantLinear / QuantNF4 / QuantFP4 weight
+// dequantization onto an auxiliary CUDA stream (lane.forkStreams[0]) during CUDA Graph capture using a
 // double-buffered 2-slot arena ring (slots[0..1]). Because quantized weights, scales,
 // zero-points, and column scales are graph-entry constants/parameters independent of
 // activations, dequantizing W_{k+1} overlaps with cuBLASLt GEMM_k / DWConv / LayerNorm on
@@ -282,9 +282,9 @@ func quantBlockColShift(rowBlk, colBlk, cols uint64) uint32 {
 }
 
 // execLinearNF4DequantGemmInContext accelerates large-M (M >= 8) QuantLinear (both float X and
-// pre-quantized Int8/Uint8 X) and QuantNF4 FusedQuantizedDense calls by dequantizing W (and X when
-// pre-quantized) into temporary stream-ordered float buffers and multiplying via cuBLASLt/cuBLAS
-// Tensor Core GEMM with fused bias/colScale/residual/activation epilogues.
+// pre-quantized Int8/Uint8 X), QuantNF4, and QuantFP4 FusedQuantizedDense calls by dequantizing W
+// (and X when pre-quantized) into temporary stream-ordered float buffers and multiplying via
+// cuBLASLt/cuBLAS Tensor Core GEMM with fused bias/colScale/residual/activation epilogues.
 func (e *Executable) execLinearNF4DequantGemmInContext(
 	p fusedQuantizedDenseParams,
 	xBuf *Buffer,
@@ -391,7 +391,15 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 	if p.wPackedDType != dtypes.InvalidDType {
 		logicalWDType = p.wPackedDType
 	}
+<<<<<<< muse-glimmer-1.5
 	is4Bit := p.wScheme == compute.QuantNF4 || p.wScheme == compute.QuantFP4 || logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4
+=======
+<<<<<<< main
+	is4Bit := p.wScheme == compute.QuantNF4 || logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4
+=======
+	is4Bit := logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4
+>>>>>>> local
+>>>>>>> local
 	is8Bit := p.wScheme == compute.QuantLinear && (logicalWDType == dtypes.Int8 || logicalWDType == dtypes.Uint8)
 
 	if vecEligible && ((is4Bit && uint64(wPtr)%4 == 0) || (is8Bit && uint64(wPtr)%8 == 0)) {
