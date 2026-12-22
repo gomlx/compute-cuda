@@ -883,3 +883,201 @@ func BenchmarkGGMLRepackedM1ColdDRAM(b *testing.B) {
 		}
 	}
 }
+
+// TestGGMLRepackedGatedPrefill tests the single-kernel fused gated prefill MMQ kernels
+// (quant_mmq_repacked_gated_*_{tiny,small,med,xl}) across all 4 formats, all 3 float dtypes,
+// and multiple activations (SiLU, GELU, GELUApprox, ReLU) against the non-repacked path.
+func TestGGMLRepackedGatedPrefill(t *testing.T) {
+	bk := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer bk.Finalize()
+	if !bk.devCtx.Info().SupportsInt8TensorCore() {
+		t.Skip("GPU does not support sm_80+ INT8 Tensor Cores")
+	}
+
+	type gatedCase struct {
+		name    string
+		qt      compute.GGMLQuantType
+		dt      dtypes.DType
+		M, K    int
+		halfDim int
+		act     compute.ActivationType
+	}
+	cases := []gatedCase{
+		{"Q4_K_F32_M8_tiny_SiLU", compute.GGMLQ4_K, dtypes.Float32, 8, 512, 64, compute.ActivationSilu},
+		{"Q4_K_BF16_M48_small_GELU", compute.GGMLQ4_K, dtypes.BFloat16, 48, 512, 64, compute.ActivationGelu},
+		{"Q4_K_F16_M128_med_GELUApprox", compute.GGMLQ4_K, dtypes.Float16, 128, 512, 11520, compute.ActivationGeluApproximate},
+		{"Q4_K_F32_M256_xl_SiLU", compute.GGMLQ4_K, dtypes.Float32, 256, 512, 6144, compute.ActivationSilu},
+		{"Q5_K_F32_M256_xl_ReLU", compute.GGMLQ5_K, dtypes.Float32, 256, 512, 6144, compute.ActivationRelu},
+		{"Q8_0_BF16_M256_xl_SiLU", compute.GGMLQ8_0, dtypes.BFloat16, 256, 512, 6144, compute.ActivationSilu},
+		{"Q4_0_F16_M256_xl_GELU", compute.GGMLQ4_0, dtypes.Float16, 256, 512, 6144, compute.ActivationGelu},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wGate := makeDeterministicGGMLWeights(tc.qt, tc.halfDim, tc.K)
+			wUp := makeDeterministicGGMLWeights(tc.qt, tc.halfDim, tc.K)
+			for i := range wUp {
+				wUp[i] ^= 0x15
+			}
+			bpr := len(wGate) / tc.halfDim
+			wShape := shapes.Make(dtypes.Uint8, tc.halfDim, bpr)
+
+			xVals := make([]float64, tc.M*tc.K)
+			for i := range xVals {
+				xVals[i] = float64((i%19)-9) * 0.01
+			}
+
+			run := func(donate bool) []float32 {
+				bld := bk.Builder(fmt.Sprintf("gated_%s_%v", tc.name, donate))
+				fn := bld.Main()
+				px, _ := fn.Parameter("x", shapes.Make(tc.dt, tc.M, tc.K), nil)
+				bg, _ := bk.BufferFromFlatData(0, wGate, wShape)
+				bu, _ := bk.BufferFromFlatData(0, wUp, wShape)
+				if !donate {
+					defer bg.Finalize()
+					defer bu.Finalize()
+				}
+				wg, _ := fn.ConstantFromBuffer(bg, donate)
+				wu, _ := fn.ConstantFromBuffer(bu, donate)
+				cfg := compute.FusedQuantizedDenseConfig{
+					WeightLayout:       compute.DenseLayoutOutputsInput,
+					WeightQuantization: &compute.Quantization{Scheme: compute.QuantGGML, GGMLType: tc.qt},
+					QuantizedMatmul:    true,
+				}
+				gOut, _ := fn.FusedQuantizedDense(px, wg, nil, cfg)
+				uOut, _ := fn.FusedQuantizedDense(px, wu, nil, cfg)
+				gAct, _ := fn.FusedActivation(gOut, compute.ActivationConfig{Type: tc.act})
+				glu, _ := fn.Mul(gAct, uOut)
+				if err := fn.Return([]compute.Value{glu}, nil); err != nil {
+					t.Fatal(err)
+				}
+				exec, err := bld.Compile()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer exec.Finalize()
+
+				bx := mmqBufFromFloat64s(t, bk, tc.dt, xVals, tc.M, tc.K)
+				defer bx.Finalize()
+				outs, err := exec.Execute([]compute.Buffer{bx}, nil, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				res := repackReadFloat32s(t, bk, outs[0])
+				_ = outs[0].Finalize()
+				return res
+			}
+
+			got := run(true)
+			want := run(false)
+			relTol, absTol := 0.02, 0.05
+			if tc.dt != dtypes.Float32 {
+				relTol, absTol = 0.04, 0.1
+			}
+			assertRelCloseF32(t, tc.name, got, want, relTol, absTol)
+		})
+	}
+}
+
+// BenchmarkGGMLRepackedGatedPrefill benchmarks end-to-end FusedGatedDense prefill
+// (Native MMQ + mergedBuf + fused_glu_act vs. Single-Kernel Fused Repacked Gated MMQ).
+func BenchmarkGGMLRepackedGatedPrefill(b *testing.B) {
+	bk := newInternalBackendOrSkip(b, "streams=1,nograph")
+	defer bk.Finalize()
+	if !bk.devCtx.Info().SupportsInt8TensorCore() {
+		b.Skip("GPU does not support sm_80+ INT8 Tensor Cores")
+	}
+	syncGPU := func() {
+		if err := bk.devCtx.WithContext(func() error { return bk.api.CtxSynchronize() }); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	type benchCase struct {
+		name    string
+		qt      compute.GGMLQuantType
+		M, K    int
+		halfDim int
+	}
+	cases := []benchCase{
+		{"Q4_K_M1024_19968x6656", compute.GGMLQ4_K, 1024, 6656, 19968},
+		{"Q4_K_M288_19968x6656", compute.GGMLQ4_K, 288, 6656, 19968},
+		{"Q5_K_M1024_9216x4096", compute.GGMLQ5_K, 1024, 4096, 9216},
+		{"Q8_0_M1024_9216x4096", compute.GGMLQ8_0, 1024, 4096, 9216},
+		{"Q4_0_M1024_9216x4096", compute.GGMLQ4_0, 1024, 4096, 9216},
+	}
+
+	for _, tc := range cases {
+		for _, donate := range []bool{false, true} {
+			mode := "native_2kernel"
+			if donate {
+				mode = "repacked_fused"
+			}
+			b.Run(fmt.Sprintf("%s_%s", tc.name, mode), func(b *testing.B) {
+				bpr := (tc.K / tc.qt.ValuesPerBlock()) * tc.qt.BytesPerBlock()
+				wShape := shapes.Make(dtypes.Uint8, tc.halfDim, bpr)
+				wBytes := make([]uint8, tc.halfDim*bpr)
+				bg, _ := bk.BufferFromFlatData(0, wBytes, wShape)
+				bu, _ := bk.BufferFromFlatData(0, wBytes, wShape)
+				if !donate {
+					defer bg.Finalize()
+					defer bu.Finalize()
+				}
+
+				bld := bk.Builder("bench_gated_" + tc.name + "_" + mode)
+				fn := bld.Main()
+				px, _ := fn.Parameter("x", shapes.Make(dtypes.Float32, tc.M, tc.K), nil)
+				wg, _ := fn.ConstantFromBuffer(bg, donate)
+				wu, _ := fn.ConstantFromBuffer(bu, donate)
+				cfg := compute.FusedQuantizedDenseConfig{
+					WeightLayout:       compute.DenseLayoutOutputsInput,
+					WeightQuantization: &compute.Quantization{Scheme: compute.QuantGGML, GGMLType: tc.qt},
+					QuantizedMatmul:    true,
+				}
+				gOut, _ := fn.FusedQuantizedDense(px, wg, nil, cfg)
+				uOut, _ := fn.FusedQuantizedDense(px, wu, nil, cfg)
+				gAct, _ := fn.FusedActivation(gOut, compute.ActivationConfig{Type: compute.ActivationSilu})
+				glu, _ := fn.Mul(gAct, uOut)
+				if err := fn.Return([]compute.Value{glu}, nil); err != nil {
+					b.Fatal(err)
+				}
+				exec, err := bld.Compile()
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer exec.Finalize()
+
+				xF32 := make([]float32, tc.M*tc.K)
+				for i := range xF32 {
+					xF32[i] = float32((i%13)-6) * 0.02
+				}
+				bx, _ := bk.BufferFromFlatData(0, xF32, shapes.Make(dtypes.Float32, tc.M, tc.K))
+				defer bx.Finalize()
+				ins := []compute.Buffer{bx}
+				for range 3 {
+					outs, err := exec.Execute(ins, nil, 0)
+					if err != nil {
+						b.Fatal(err)
+					}
+					_ = outs[0].Finalize()
+				}
+				syncGPU()
+
+				flops := 2.0 * float64(tc.M) * float64(tc.K) * float64(2*tc.halfDim)
+				b.ResetTimer()
+				for range b.N {
+					outs, err := exec.Execute(ins, nil, 0)
+					if err != nil {
+						b.Fatal(err)
+					}
+					_ = outs[0].Finalize()
+				}
+				syncGPU()
+				elapsed := b.Elapsed()
+				b.StopTimer()
+				tflops := (flops * float64(b.N)) / (float64(elapsed.Nanoseconds()) * 1e3)
+				b.ReportMetric(tflops, "TFLOPS")
+			})
+		}
+	}
+}

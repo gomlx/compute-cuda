@@ -411,6 +411,126 @@ func (e *Executable) execGGMLRepackedMMQInContext(
 	return nil
 }
 
+// execGGMLRepackedGatedMMQInContext computes Y[M, halfDim] = act(X @ W_gate^T) * (X @ W_up^T)
+// in a single fused Tensor-Core MMQ pass over repacked [2*halfDim, K] weights: both gate and up
+// warps share smem_A (cutting X loads in half), compute act(gate)*up in full FP32 precision via
+// SMEM staging, and write directly to outBuf (zero mergedBuf allocation, zero fused_glu_act launch).
+func (e *Executable) execGGMLRepackedGatedMMQInContext(
+	ggmlType compute.GGMLQuantType,
+	rfmt ggmlRepackFormat,
+	xBuf, mergedW, outBuf *Buffer,
+	M, K, halfDim, wBytesPerRow uint64,
+	actType uint32,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
+	fmtSuffix, ok := repackFormatSuffix(rfmt)
+	if !ok {
+		return errors.Errorf("backend %q: unexpected repacked gated format %d", BackendName, rfmt)
+	}
+	xDT, err := mustQuantDTypeCode("FusedGatedDense(x)", xBuf.shape.DType)
+	if err != nil {
+		return err
+	}
+	outDT, err := mustQuantDTypeCode("FusedGatedDense(out)", outBuf.shape.DType)
+	if err != nil {
+		return err
+	}
+	wPtr, err := mergedW.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	outPtr, err := outBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+
+	sms := uint32(max(e.backend.devCtx.Info().MultiprocessorCount, 32))
+	var tileSuffix string
+	var bm, bnOut, blockThreads uint32
+	switch {
+	case M <= 16:
+		tileSuffix, bm, bnOut, blockThreads = "tiny", 16, 32, 128
+	case M <= 64 || halfDim <= 32:
+		tileSuffix, bm, bnOut, blockThreads = "small", 64, 32, 128
+	default:
+		xlCTAs := uint32((M+127)/128) * uint32((halfDim+63)/64)
+		medCTAs := uint32((M+63)/64) * uint32((halfDim+63)/64)
+		xlPadWasteOK := M >= 512 || M%128 == 0 || M%128 > 64
+		switch {
+		case M >= 128 && halfDim >= 64 && xlCTAs >= sms && xlPadWasteOK:
+			tileSuffix, bm, bnOut, blockThreads = "xl", 128, 64, 512
+		case medCTAs >= sms*2:
+			tileSuffix, bm, bnOut, blockThreads = "med", 64, 64, 256
+		default:
+			tileSuffix, bm, bnOut, blockThreads = "small", 64, 32, 128
+		}
+	}
+
+	gridM := uint32((M + uint64(bm) - 1) / uint64(bm))
+	gridN := uint32((halfDim + uint64(bnOut) - 1) / uint64(bnOut))
+
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuantRepack, "quant_mmq_repacked_gated_"+fmtSuffix+"_"+tileSuffix)
+	if err != nil {
+		return err
+	}
+
+	mmqSpec := ptx.QuantMMQSpec{
+		M:            M,
+		K:            K,
+		N:            halfDim,
+		WBytesPerRow: wBytesPerRow,
+		OutDT:        outDT,
+		ActType:      actType,
+		GridM:        gridM,
+		GridN:        gridN,
+		GGMLType:     uint32(ggmlType),
+	}
+
+	if rfmt == repackQ4K || rfmt == repackQ5K {
+		qBuf, qOwned, xQsPtr, xDPtr, xBsumsPtr, err := e.getOrQuantizeXQ8KInContext(
+			xBuf, xDT, M, K, nil, false, nil, deviceNum, stream,
+		)
+		if err != nil {
+			return err
+		}
+		if qOwned {
+			defer func() { _ = qBuf.finalizeOnStreamInContextLocked(stream) }()
+		}
+		ka := arena.GetKernelArgs()
+		ka.PushUint64(uint64(xQsPtr))
+		ka.PushUint64(uint64(xDPtr))
+		ka.PushUint64(uint64(xBsumsPtr))
+		ka.PushUint64(uint64(wPtr))
+		ka.PushUint64(uint64(outPtr))
+		arena.PushValue(ka, mmqSpec)
+		err = e.backend.api.LaunchKernel(fn, gridM*gridN, 1, 1, blockThreads, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		arena.PutKernelArgs(ka)
+		return err
+	}
+
+	qBuf, qOwned, xQsPtr, xMetaPtr, err := e.getOrQuantizeXQ8InContext(
+		xBuf, xDT, false, M, K, nil, false, nil, deviceNum, stream,
+	)
+	if err != nil {
+		return err
+	}
+	if qOwned {
+		defer func() { _ = qBuf.finalizeOnStreamInContextLocked(stream) }()
+	}
+	ka := arena.GetKernelArgs()
+	ka.PushUint64(uint64(xQsPtr))
+	ka.PushUint64(uint64(xMetaPtr))
+	ka.PushUint64(uint64(wPtr))
+	ka.PushUint64(uint64(outPtr))
+	arena.PushValue(ka, mmqSpec)
+	err = e.backend.api.LaunchKernel(fn, gridM*gridN, 1, 1, blockThreads, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	arena.PutKernelArgs(ka)
+	return err
+}
+
 // execGGMLRepackedMMVQM1InContext executes M=1 decode MMVQ directly on 16x256 repacked GGML weights,
 // reusing fused LayerNorm/ActMul -> SoA Q8_1 activations when available.
 func (e *Executable) execGGMLRepackedMMVQM1InContext(

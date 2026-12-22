@@ -768,7 +768,7 @@ __device__ __forceinline__ void r_load_x_qs_async(
     }
 }
 
-template <uint64_t TILE_BYTES, int BN_TILES, int NTHREADS>
+template <uint64_t TILE_BYTES, int BN_TILES, int NTHREADS, bool IsGated = false>
 __device__ __forceinline__ void r_load_w_q4_chunk_async(
     const uint8_t* __restrict__ w_repacked,
     uint64_t num_nt, uint64_t num_sb_total,
@@ -777,15 +777,18 @@ __device__ __forceinline__ void r_load_w_q4_chunk_async(
     uint4* smem_B_q4
 ) {
     constexpr int TOTAL_VEC = BN_TILES * 32; // 512 bytes/macro-tile = 32 uint4/macro-tile
+    constexpr uint32_t HALF_TILES = static_cast<uint32_t>(BN_TILES / 2);
     #pragma unroll
     for (int i = 0; i < TOTAL_VEC; i += NTHREADS) {
         int idx = i + static_cast<int>(tid);
         if (idx < TOTAL_VEC) {
             uint32_t nt_local = static_cast<uint32_t>(idx) >> 5;
             uint32_t lane_local = static_cast<uint32_t>(idx) & 31U;
-            uint64_t nt_g = block_nt + nt_local;
+            uint64_t nt_rel = IsGated ? ((nt_local < HALF_TILES) ? nt_local : (nt_local - HALF_TILES)) : nt_local;
+            uint64_t nt_off = (IsGated && nt_local >= HALF_TILES) ? num_nt : 0ULL;
+            uint64_t nt_g = block_nt + nt_rel;
             if (nt_g < num_nt) {
-                const uint8_t* tb = w_repacked + (nt_g * num_sb_total + sb) * TILE_BYTES;
+                const uint8_t* tb = w_repacked + ((nt_off + nt_g) * num_sb_total + sb) * TILE_BYTES;
                 r_cp_async_16(&smem_B_q4[idx], tb + 256ULL + static_cast<uint64_t>(chunk * 32U + lane_local) * 16ULL);
             } else {
                 smem_B_q4[idx] = make_uint4(0U, 0U, 0U, 0U);
@@ -794,7 +797,7 @@ __device__ __forceinline__ void r_load_w_q4_chunk_async(
     }
 }
 
-template <int BN_TILES, int NTHREADS>
+template <int BN_TILES, int NTHREADS, bool IsGated = false>
 __device__ __forceinline__ void r_load_w_q5h_chunk_async(
     const uint8_t* __restrict__ w_repacked,
     uint64_t num_nt, uint64_t num_sb_total,
@@ -803,15 +806,18 @@ __device__ __forceinline__ void r_load_w_q5h_chunk_async(
     uint4* smem_B_qh
 ) {
     constexpr int TOTAL_VEC = BN_TILES * 8; // 128 bytes/macro-tile = 8 uint4/macro-tile
+    constexpr uint32_t HALF_TILES = static_cast<uint32_t>(BN_TILES / 2);
     #pragma unroll
     for (int i = 0; i < TOTAL_VEC; i += NTHREADS) {
         int idx = i + static_cast<int>(tid);
         if (idx < TOTAL_VEC) {
             uint32_t nt_local = static_cast<uint32_t>(idx) >> 3;
             uint32_t v_local = static_cast<uint32_t>(idx) & 7U;
-            uint64_t nt_g = block_nt + nt_local;
+            uint64_t nt_rel = IsGated ? ((nt_local < HALF_TILES) ? nt_local : (nt_local - HALF_TILES)) : nt_local;
+            uint64_t nt_off = (IsGated && nt_local >= HALF_TILES) ? num_nt : 0ULL;
+            uint64_t nt_g = block_nt + nt_rel;
             if (nt_g < num_nt) {
-                const uint8_t* tb = w_repacked + (nt_g * num_sb_total + sb) * REPACK_TILE_Q5K_BYTES;
+                const uint8_t* tb = w_repacked + ((nt_off + nt_g) * num_sb_total + sb) * REPACK_TILE_Q5K_BYTES;
                 r_cp_async_16(&smem_B_qh[idx], tb + 2304ULL + static_cast<uint64_t>(chunk * 8U + v_local) * 16ULL);
             } else {
                 smem_B_qh[idx] = make_uint4(0U, 0U, 0U, 0U);
@@ -820,7 +826,7 @@ __device__ __forceinline__ void r_load_w_q5h_chunk_async(
     }
 }
 
-template <int BN_TILES, int NTHREADS>
+template <int BN_TILES, int NTHREADS, bool IsGated = false>
 __device__ __forceinline__ void r_load_w_q8_chunk_async(
     const uint8_t* __restrict__ w_repacked,
     uint64_t num_nt, uint64_t num_sb_total,
@@ -829,15 +835,18 @@ __device__ __forceinline__ void r_load_w_q8_chunk_async(
     uint4* smem_B_q8
 ) {
     constexpr int TOTAL_VEC = BN_TILES * 64; // 1024 bytes/macro-tile (2 k=32 steps) = 64 uint4/macro-tile
+    constexpr uint32_t HALF_TILES = static_cast<uint32_t>(BN_TILES / 2);
     #pragma unroll
     for (int i = 0; i < TOTAL_VEC; i += NTHREADS) {
         int idx = i + static_cast<int>(tid);
         if (idx < TOTAL_VEC) {
             uint32_t nt_local = static_cast<uint32_t>(idx) >> 6;
             uint32_t v_local = static_cast<uint32_t>(idx) & 63U;
-            uint64_t nt_g = block_nt + nt_local;
+            uint64_t nt_rel = IsGated ? ((nt_local < HALF_TILES) ? nt_local : (nt_local - HALF_TILES)) : nt_local;
+            uint64_t nt_off = (IsGated && nt_local >= HALF_TILES) ? num_nt : 0ULL;
+            uint64_t nt_g = block_nt + nt_rel;
             if (nt_g < num_nt) {
-                const uint8_t* tb = w_repacked + (nt_g * num_sb_total + sb) * REPACK_TILE_Q80_BYTES;
+                const uint8_t* tb = w_repacked + ((nt_off + nt_g) * num_sb_total + sb) * REPACK_TILE_Q80_BYTES;
                 r_cp_async_16(&smem_B_q8[idx], tb + 256ULL + static_cast<uint64_t>(chunk * 64U + v_local) * 16ULL);
             } else {
                 smem_B_q8[idx] = make_uint4(0U, 0U, 0U, 0U);
@@ -846,7 +855,7 @@ __device__ __forceinline__ void r_load_w_q8_chunk_async(
     }
 }
 
-template <uint64_t TILE_BYTES, int BN_TILES, int NTHREADS>
+template <uint64_t TILE_BYTES, int BN_TILES, int NTHREADS, bool IsGated = false>
 __device__ __forceinline__ void r_load_w_hdr_async(
     const uint8_t* __restrict__ w_repacked,
     uint64_t num_nt, uint64_t num_sb_total,
@@ -856,15 +865,18 @@ __device__ __forceinline__ void r_load_w_hdr_async(
 ) {
     // All 4 repacked formats place their 256-byte metadata header (16 uint4s) at offset 0 of every tile.
     constexpr int TOTAL_VEC = BN_TILES * 16;
+    constexpr uint32_t HALF_TILES = static_cast<uint32_t>(BN_TILES / 2);
     #pragma unroll
     for (int i = 0; i < TOTAL_VEC; i += NTHREADS) {
         int idx = i + static_cast<int>(tid);
         if (idx < TOTAL_VEC) {
             uint32_t nt_local = static_cast<uint32_t>(idx) >> 4;
             uint32_t v_local = static_cast<uint32_t>(idx) & 15U;
-            uint64_t nt_g = block_nt + nt_local;
+            uint64_t nt_rel = IsGated ? ((nt_local < HALF_TILES) ? nt_local : (nt_local - HALF_TILES)) : nt_local;
+            uint64_t nt_off = (IsGated && nt_local >= HALF_TILES) ? num_nt : 0ULL;
+            uint64_t nt_g = block_nt + nt_rel;
             if (nt_g < num_nt) {
-                const uint8_t* tb = w_repacked + (nt_g * num_sb_total + sb) * TILE_BYTES;
+                const uint8_t* tb = w_repacked + ((nt_off + nt_g) * num_sb_total + sb) * TILE_BYTES;
                 r_cp_async_16(&smem_B_hdr[idx], tb + static_cast<uint64_t>(v_local) * 16ULL);
             } else {
                 smem_B_hdr[idx] = make_uint4(0U, 0U, 0U, 0U);
@@ -954,6 +966,70 @@ __device__ __forceinline__ void r_store_epilogue(
                     v = r_apply_act(v, act_type);
                 }
                 r_store_f32(out, m_g * N + n_g, out_dt, v);
+            }
+        }
+    }
+}
+
+// Fused gated epilogue: first half of N-warps hold gate[BM, BN/2], second half hold up[BM, BN/2].
+// Stages 16 columns at a time (BM*16 gate + BM*16 up = BM*32 floats = exact size of smem_A),
+// computes act(gate) * up in full FP32 precision, and writes directly to out[M, halfDim]
+// with zero mergedBuf allocation and zero fused_glu_act kernel launch.
+template <int BM, int BN, int WARPS_M, int WARPS_N, int WM, int WN>
+__device__ __forceinline__ void r_store_gated_epilogue(
+    float (&acc)[WM][WN][4],
+    float* smem_ep, // aliases smem_A: BM * 32 floats
+    uint8_t* __restrict__ out,
+    uint64_t M, uint64_t half_dim,
+    uint64_t block_m, uint64_t block_n_out,
+    uint32_t warp_m_base, uint32_t warp_n_base,
+    uint32_t gid, uint32_t tid_g,
+    uint32_t tid,
+    uint32_t out_dt, uint32_t act_type
+) {
+    constexpr int NTHREADS = WARPS_M * WARPS_N * 32;
+    constexpr uint32_t BN_OUT = static_cast<uint32_t>(BN / 2);
+    constexpr int NUM_STRIPS = (BN / 2) / 16;
+    constexpr int STRIP_ELEMS = BM * 16;
+    float* smem_gate = smem_ep;
+    float* smem_up = smem_ep + STRIP_ELEMS;
+
+    const bool is_up = (warp_n_base >= BN_OUT);
+    const uint32_t warp_n_out = is_up ? (warp_n_base - BN_OUT) : warp_n_base;
+    float* my_smem = is_up ? smem_up : smem_gate;
+
+    #pragma unroll
+    for (int strip = 0; strip < NUM_STRIPS; ++strip) {
+        const uint32_t strip_c0 = static_cast<uint32_t>(strip * 16);
+        __syncthreads();
+        if (warp_n_out <= strip_c0 && warp_n_out + static_cast<uint32_t>(WN * 8) > strip_c0) {
+            #pragma unroll
+            for (int mi = 0; mi < WM; ++mi) {
+                uint32_t sm_r0 = warp_m_base + static_cast<uint32_t>(mi * 16U + gid);
+                uint32_t sm_r1 = sm_r0 + 8U;
+                #pragma unroll
+                for (int ni = 0; ni < WN; ++ni) {
+                    uint32_t col = warp_n_out + static_cast<uint32_t>(ni * 8U + tid_g * 2U);
+                    if (col >= strip_c0 && col < strip_c0 + 16U) {
+                        uint32_t lc = col - strip_c0;
+                        my_smem[sm_r0 * 16U + lc]      = acc[mi][ni][0];
+                        my_smem[sm_r0 * 16U + lc + 1U] = acc[mi][ni][1];
+                        my_smem[sm_r1 * 16U + lc]      = acc[mi][ni][2];
+                        my_smem[sm_r1 * 16U + lc + 1U] = acc[mi][ni][3];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        for (int idx = static_cast<int>(tid); idx < STRIP_ELEMS; idx += NTHREADS) {
+            uint32_t r = static_cast<uint32_t>(idx) >> 4;
+            uint32_t c = static_cast<uint32_t>(idx) & 15U;
+            uint64_t m_g = block_m + r;
+            uint64_t n_g = block_n_out + strip_c0 + c;
+            if (m_g < M && n_g < half_dim) {
+                float g = smem_gate[idx];
+                float u = smem_up[idx];
+                r_store_f32(out, m_g * half_dim + n_g, out_dt, r_apply_act(g, act_type) * u);
             }
         }
     }
@@ -1051,7 +1127,7 @@ __device__ __forceinline__ void r_mma_q4k_q5k_chunk(
     }
 }
 
-template <bool IsQ5K, int BM, int BN, int WARPS_M, int WARPS_N>
+template <bool IsQ5K, int BM, int BN, int WARPS_M, int WARPS_N, bool IsGated = false>
 __device__ void mmq_repacked_q4k_q5k_impl(
     const int8_t* __restrict__ x_qs,
     const float* __restrict__ x_d,
@@ -1065,13 +1141,14 @@ __device__ void mmq_repacked_q4k_q5k_impl(
     constexpr int WM = (BM / WARPS_M) / 16;
     constexpr int WN = (BN / WARPS_N) / 8;
     constexpr int BN_TILES = BN / 16;
+    constexpr int BN_OUT = IsGated ? (BN / 2) : BN;
     constexpr int NT_PER_WARP = WN / 2;
     constexpr uint64_t TILE_BYTES = IsQ5K ? REPACK_TILE_Q5K_BYTES : REPACK_TILE_Q4K_BYTES;
 
     uint32_t tile_m, tile_n;
     r_swizzle_cta(blockIdx.x, spec.grid_m, spec.grid_n, tile_m, tile_n);
     const uint64_t block_m = static_cast<uint64_t>(tile_m) * BM;
-    const uint64_t block_n = static_cast<uint64_t>(tile_n) * BN;
+    const uint64_t block_n = static_cast<uint64_t>(tile_n) * BN_OUT;
     const uint64_t block_nt = block_n >> 4;
 
     const uint32_t tid = threadIdx.x;
@@ -1117,11 +1194,11 @@ __device__ void mmq_repacked_q4k_q5k_impl(
         int stage = 0;
         int sb_stage = 0;
         r_load_x_qs_async<BM, NTHREADS>(x_qs, spec.M, spec.K, block_m, sb_start << 8, tid, smem_A[0]);
-        r_load_w_q4_chunk_async<TILE_BYTES, BN_TILES, NTHREADS>(w_repacked, num_nt, num_sb_total, block_nt, sb_start, 0U, tid, smem_B_q4[0]);
+        r_load_w_q4_chunk_async<TILE_BYTES, BN_TILES, NTHREADS, IsGated>(w_repacked, num_nt, num_sb_total, block_nt, sb_start, 0U, tid, smem_B_q4[0]);
         if constexpr (IsQ5K) {
-            r_load_w_q5h_chunk_async<BN_TILES, NTHREADS>(w_repacked, num_nt, num_sb_total, block_nt, sb_start, 0U, tid, smem_B_qh[0]);
+            r_load_w_q5h_chunk_async<BN_TILES, NTHREADS, IsGated>(w_repacked, num_nt, num_sb_total, block_nt, sb_start, 0U, tid, smem_B_qh[0]);
         }
-        r_load_w_hdr_async<TILE_BYTES, BN_TILES, NTHREADS>(w_repacked, num_nt, num_sb_total, block_nt, sb_start, tid, smem_B_hdr[0]);
+        r_load_w_hdr_async<TILE_BYTES, BN_TILES, NTHREADS, IsGated>(w_repacked, num_nt, num_sb_total, block_nt, sb_start, tid, smem_B_hdr[0]);
         r_load_x_sb_meta_async<BM, NTHREADS>(x_d, x_bsums, spec.M, num_sb_total, block_m, sb_start, tid, smem_A_d[0], smem_A_bsums[0]);
         r_cp_async_commit();
         r_cp_async_wait_all();
@@ -1145,9 +1222,9 @@ __device__ void mmq_repacked_q4k_q5k_impl(
             for (uint32_t chunk = 0U; chunk < 3U; ++chunk) {
                 const int next_stage = stage ^ 1;
                 r_load_x_qs_async<BM, NTHREADS>(x_qs, spec.M, spec.K, block_m, (sb << 8) + static_cast<uint64_t>(chunk + 1U) * 64ULL, tid, smem_A[next_stage]);
-                r_load_w_q4_chunk_async<TILE_BYTES, BN_TILES, NTHREADS>(w_repacked, num_nt, num_sb_total, block_nt, sb, chunk + 1U, tid, smem_B_q4[next_stage]);
+                r_load_w_q4_chunk_async<TILE_BYTES, BN_TILES, NTHREADS, IsGated>(w_repacked, num_nt, num_sb_total, block_nt, sb, chunk + 1U, tid, smem_B_q4[next_stage]);
                 if constexpr (IsQ5K) {
-                    r_load_w_q5h_chunk_async<BN_TILES, NTHREADS>(w_repacked, num_nt, num_sb_total, block_nt, sb, chunk + 1U, tid, smem_B_qh[next_stage]);
+                    r_load_w_q5h_chunk_async<BN_TILES, NTHREADS, IsGated>(w_repacked, num_nt, num_sb_total, block_nt, sb, chunk + 1U, tid, smem_B_qh[next_stage]);
                 }
                 r_cp_async_commit();
                 r_mma_q4k_q5k_chunk<IsQ5K, WM, WN, NT_PER_WARP>(
@@ -1164,11 +1241,11 @@ __device__ void mmq_repacked_q4k_q5k_impl(
             const uint64_t next_sb = sb + 1ULL;
             if (next_sb < sb_end) {
                 r_load_x_qs_async<BM, NTHREADS>(x_qs, spec.M, spec.K, block_m, next_sb << 8, tid, smem_A[next_stage]);
-                r_load_w_q4_chunk_async<TILE_BYTES, BN_TILES, NTHREADS>(w_repacked, num_nt, num_sb_total, block_nt, next_sb, 0U, tid, smem_B_q4[next_stage]);
+                r_load_w_q4_chunk_async<TILE_BYTES, BN_TILES, NTHREADS, IsGated>(w_repacked, num_nt, num_sb_total, block_nt, next_sb, 0U, tid, smem_B_q4[next_stage]);
                 if constexpr (IsQ5K) {
-                    r_load_w_q5h_chunk_async<BN_TILES, NTHREADS>(w_repacked, num_nt, num_sb_total, block_nt, next_sb, 0U, tid, smem_B_qh[next_stage]);
+                    r_load_w_q5h_chunk_async<BN_TILES, NTHREADS, IsGated>(w_repacked, num_nt, num_sb_total, block_nt, next_sb, 0U, tid, smem_B_qh[next_stage]);
                 }
-                r_load_w_hdr_async<TILE_BYTES, BN_TILES, NTHREADS>(w_repacked, num_nt, num_sb_total, block_nt, next_sb, tid, smem_B_hdr[next_sb_stage]);
+                r_load_w_hdr_async<TILE_BYTES, BN_TILES, NTHREADS, IsGated>(w_repacked, num_nt, num_sb_total, block_nt, next_sb, tid, smem_B_hdr[next_sb_stage]);
                 r_load_x_sb_meta_async<BM, NTHREADS>(x_d, x_bsums, spec.M, num_sb_total, block_m, next_sb, tid, smem_A_d[next_sb_stage], smem_A_bsums[next_sb_stage]);
                 r_cp_async_commit();
             }
@@ -1227,23 +1304,31 @@ __device__ void mmq_repacked_q4k_q5k_impl(
         }
     }
 
-    const bool is_splitk = (gridDim.y > 1U);
-    uint8_t* ep_out = is_splitk ? (out + static_cast<uint64_t>(blockIdx.y) * spec.M * spec.N * sizeof(float)) : out;
-    r_store_epilogue<BM, BN, WARPS_M, WARPS_N, WM, WN>(
-        acc, reinterpret_cast<float*>(&smem_A[0][0]),
-        is_splitk ? nullptr : bias, ep_out, spec.M, spec.N, block_m, block_n,
-        warp_m_base, warp_n_base, gid, tid_g, tid,
-        is_splitk ? RQDT_FLOAT32 : spec.out_dt,
-        is_splitk ? RQDT_FLOAT32 : spec.bias_dt,
-        is_splitk ? 0U : spec.has_bias,
-        is_splitk ? RACT_NONE : spec.act_type);
+    if constexpr (IsGated) {
+        r_store_gated_epilogue<BM, BN, WARPS_M, WARPS_N, WM, WN>(
+            acc, reinterpret_cast<float*>(&smem_A[0][0]),
+            out, spec.M, spec.N, block_m, block_n,
+            warp_m_base, warp_n_base, gid, tid_g, tid,
+            spec.out_dt, spec.act_type);
+    } else {
+        const bool is_splitk = (gridDim.y > 1U);
+        uint8_t* ep_out = is_splitk ? (out + static_cast<uint64_t>(blockIdx.y) * spec.M * spec.N * sizeof(float)) : out;
+        r_store_epilogue<BM, BN, WARPS_M, WARPS_N, WM, WN>(
+            acc, reinterpret_cast<float*>(&smem_A[0][0]),
+            is_splitk ? nullptr : bias, ep_out, spec.M, spec.N, block_m, block_n,
+            warp_m_base, warp_n_base, gid, tid_g, tid,
+            is_splitk ? RQDT_FLOAT32 : spec.out_dt,
+            is_splitk ? RQDT_FLOAT32 : spec.bias_dt,
+            is_splitk ? 0U : spec.has_bias,
+            is_splitk ? RACT_NONE : spec.act_type);
+    }
 }
 
 // ============================================================================
 // 4. cp.async-Pipelined Repacked Q8_0 / Q4_0 Tensor-Core MMQ (SoA Q8_1 Activations)
 // ============================================================================
 
-template <bool IsQ80, int BM, int BN, int WARPS_M, int WARPS_N>
+template <bool IsQ80, int BM, int BN, int WARPS_M, int WARPS_N, bool IsGated = false>
 __device__ void mmq_repacked_q80_q40_impl(
     const int8_t* __restrict__ x_qs,
     const RepackXQ8Meta* __restrict__ x_meta,
@@ -1256,13 +1341,14 @@ __device__ void mmq_repacked_q80_q40_impl(
     constexpr int WM = (BM / WARPS_M) / 16;
     constexpr int WN = (BN / WARPS_N) / 8;
     constexpr int BN_TILES = BN / 16;
+    constexpr int BN_OUT = IsGated ? (BN / 2) : BN;
     constexpr int NT_PER_WARP = WN / 2;
     constexpr uint64_t TILE_BYTES = IsQ80 ? REPACK_TILE_Q80_BYTES : REPACK_TILE_Q40_BYTES;
 
     uint32_t tile_m, tile_n;
     r_swizzle_cta(blockIdx.x, spec.grid_m, spec.grid_n, tile_m, tile_n);
     const uint64_t block_m = static_cast<uint64_t>(tile_m) * BM;
-    const uint64_t block_n = static_cast<uint64_t>(tile_n) * BN;
+    const uint64_t block_n = static_cast<uint64_t>(tile_n) * BN_OUT;
     const uint64_t block_nt = block_n >> 4;
 
     const uint32_t tid = threadIdx.x;
@@ -1321,11 +1407,11 @@ __device__ void mmq_repacked_q80_q40_impl(
         int sb_stage = 0;
         r_load_x_qs_async<BM, NTHREADS>(x_qs, spec.M, spec.K, block_m, sb_start << 8, tid, smem_A[0]);
         if constexpr (IsQ80) {
-            r_load_w_q8_chunk_async<BN_TILES, NTHREADS>(w_repacked, num_nt, num_sb_total, block_nt, sb_start, 0U, tid, smem_B_qs[0]);
+            r_load_w_q8_chunk_async<BN_TILES, NTHREADS, IsGated>(w_repacked, num_nt, num_sb_total, block_nt, sb_start, 0U, tid, smem_B_qs[0]);
         } else {
-            r_load_w_q4_chunk_async<TILE_BYTES, BN_TILES, NTHREADS>(w_repacked, num_nt, num_sb_total, block_nt, sb_start, 0U, tid, smem_B_qs[0]);
+            r_load_w_q4_chunk_async<TILE_BYTES, BN_TILES, NTHREADS, IsGated>(w_repacked, num_nt, num_sb_total, block_nt, sb_start, 0U, tid, smem_B_qs[0]);
         }
-        r_load_w_hdr_async<TILE_BYTES, BN_TILES, NTHREADS>(w_repacked, num_nt, num_sb_total, block_nt, sb_start, tid, smem_B_hdr[0]);
+        r_load_w_hdr_async<TILE_BYTES, BN_TILES, NTHREADS, IsGated>(w_repacked, num_nt, num_sb_total, block_nt, sb_start, tid, smem_B_hdr[0]);
         r_cp_async_commit();
         load_chunk_x_d(sb_start << 3, 0);
         r_cp_async_wait_all();
@@ -1341,20 +1427,20 @@ __device__ void mmq_repacked_q80_q40_impl(
                 if (has_next_chunk) {
                     r_load_x_qs_async<BM, NTHREADS>(x_qs, spec.M, spec.K, block_m, (sb << 8) + static_cast<uint64_t>(chunk + 1U) * 64ULL, tid, smem_A[next_stage]);
                     if constexpr (IsQ80) {
-                        r_load_w_q8_chunk_async<BN_TILES, NTHREADS>(w_repacked, num_nt, num_sb_total, block_nt, sb, chunk + 1U, tid, smem_B_qs[next_stage]);
+                        r_load_w_q8_chunk_async<BN_TILES, NTHREADS, IsGated>(w_repacked, num_nt, num_sb_total, block_nt, sb, chunk + 1U, tid, smem_B_qs[next_stage]);
                     } else {
-                        r_load_w_q4_chunk_async<TILE_BYTES, BN_TILES, NTHREADS>(w_repacked, num_nt, num_sb_total, block_nt, sb, chunk + 1U, tid, smem_B_qs[next_stage]);
+                        r_load_w_q4_chunk_async<TILE_BYTES, BN_TILES, NTHREADS, IsGated>(w_repacked, num_nt, num_sb_total, block_nt, sb, chunk + 1U, tid, smem_B_qs[next_stage]);
                     }
                     r_cp_async_commit();
                     load_chunk_x_d((sb << 3) + (chunk + 1U) * 2U, next_stage);
                 } else if (has_next_sb) {
                     r_load_x_qs_async<BM, NTHREADS>(x_qs, spec.M, spec.K, block_m, (sb + 1ULL) << 8, tid, smem_A[next_stage]);
                     if constexpr (IsQ80) {
-                        r_load_w_q8_chunk_async<BN_TILES, NTHREADS>(w_repacked, num_nt, num_sb_total, block_nt, sb + 1ULL, 0U, tid, smem_B_qs[next_stage]);
+                        r_load_w_q8_chunk_async<BN_TILES, NTHREADS, IsGated>(w_repacked, num_nt, num_sb_total, block_nt, sb + 1ULL, 0U, tid, smem_B_qs[next_stage]);
                     } else {
-                        r_load_w_q4_chunk_async<TILE_BYTES, BN_TILES, NTHREADS>(w_repacked, num_nt, num_sb_total, block_nt, sb + 1ULL, 0U, tid, smem_B_qs[next_stage]);
+                        r_load_w_q4_chunk_async<TILE_BYTES, BN_TILES, NTHREADS, IsGated>(w_repacked, num_nt, num_sb_total, block_nt, sb + 1ULL, 0U, tid, smem_B_qs[next_stage]);
                     }
-                    r_load_w_hdr_async<TILE_BYTES, BN_TILES, NTHREADS>(w_repacked, num_nt, num_sb_total, block_nt, sb + 1ULL, tid, smem_B_hdr[next_sb_stage]);
+                    r_load_w_hdr_async<TILE_BYTES, BN_TILES, NTHREADS, IsGated>(w_repacked, num_nt, num_sb_total, block_nt, sb + 1ULL, tid, smem_B_hdr[next_sb_stage]);
                     r_cp_async_commit();
                     load_chunk_x_d((sb + 1ULL) << 3, next_stage);
                 }
@@ -1440,43 +1526,71 @@ __device__ void mmq_repacked_q80_q40_impl(
         }
     }
 
-    const bool is_splitk = (gridDim.y > 1U);
-    uint8_t* ep_out = is_splitk ? (out + static_cast<uint64_t>(blockIdx.y) * spec.M * spec.N * sizeof(float)) : out;
-    r_store_epilogue<BM, BN, WARPS_M, WARPS_N, WM, WN>(
-        acc, reinterpret_cast<float*>(&smem_A[0][0]),
-        is_splitk ? nullptr : bias, ep_out, spec.M, spec.N, block_m, block_n,
-        warp_m_base, warp_n_base, gid, tid_g, tid,
-        is_splitk ? RQDT_FLOAT32 : spec.out_dt,
-        is_splitk ? RQDT_FLOAT32 : spec.bias_dt,
-        is_splitk ? 0U : spec.has_bias,
-        is_splitk ? RACT_NONE : spec.act_type);
+    if constexpr (IsGated) {
+        r_store_gated_epilogue<BM, BN, WARPS_M, WARPS_N, WM, WN>(
+            acc, reinterpret_cast<float*>(&smem_A[0][0]),
+            out, spec.M, spec.N, block_m, block_n,
+            warp_m_base, warp_n_base, gid, tid_g, tid,
+            spec.out_dt, spec.act_type);
+    } else {
+        const bool is_splitk = (gridDim.y > 1U);
+        uint8_t* ep_out = is_splitk ? (out + static_cast<uint64_t>(blockIdx.y) * spec.M * spec.N * sizeof(float)) : out;
+        r_store_epilogue<BM, BN, WARPS_M, WARPS_N, WM, WN>(
+            acc, reinterpret_cast<float*>(&smem_A[0][0]),
+            is_splitk ? nullptr : bias, ep_out, spec.M, spec.N, block_m, block_n,
+            warp_m_base, warp_n_base, gid, tid_g, tid,
+            is_splitk ? RQDT_FLOAT32 : spec.out_dt,
+            is_splitk ? RQDT_FLOAT32 : spec.bias_dt,
+            is_splitk ? 0U : spec.has_bias,
+            is_splitk ? RACT_NONE : spec.act_type);
+    }
 }
 
 #define DEFINE_REPACKED_Q4K_Q5K_KERNELS(NAME, IS_Q5K) \
 extern "C" __global__ __launch_bounds__(512, 1) void quant_mmq_repacked_##NAME##_xl( \
     const int8_t* __restrict__ x_qs, const float* __restrict__ x_d, const uint4* __restrict__ x_bsums, \
     const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
-    mmq_repacked_q4k_q5k_impl<IS_Q5K, 128, 128, 4, 4>(x_qs, x_d, x_bsums, w, bias, out, spec); \
+    mmq_repacked_q4k_q5k_impl<IS_Q5K, 128, 128, 4, 4, false>(x_qs, x_d, x_bsums, w, bias, out, spec); \
 } \
 extern "C" __global__ __launch_bounds__(256, 2) void quant_mmq_repacked_##NAME##_large( \
     const int8_t* __restrict__ x_qs, const float* __restrict__ x_d, const uint4* __restrict__ x_bsums, \
     const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
-    mmq_repacked_q4k_q5k_impl<IS_Q5K, 128, 64, 4, 2>(x_qs, x_d, x_bsums, w, bias, out, spec); \
+    mmq_repacked_q4k_q5k_impl<IS_Q5K, 128, 64, 4, 2, false>(x_qs, x_d, x_bsums, w, bias, out, spec); \
 } \
 extern "C" __global__ __launch_bounds__(256, 2) void quant_mmq_repacked_##NAME##_med( \
     const int8_t* __restrict__ x_qs, const float* __restrict__ x_d, const uint4* __restrict__ x_bsums, \
     const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
-    mmq_repacked_q4k_q5k_impl<IS_Q5K, 64, 128, 2, 4>(x_qs, x_d, x_bsums, w, bias, out, spec); \
+    mmq_repacked_q4k_q5k_impl<IS_Q5K, 64, 128, 2, 4, false>(x_qs, x_d, x_bsums, w, bias, out, spec); \
 } \
 extern "C" __global__ __launch_bounds__(128, 4) void quant_mmq_repacked_##NAME##_small( \
     const int8_t* __restrict__ x_qs, const float* __restrict__ x_d, const uint4* __restrict__ x_bsums, \
     const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
-    mmq_repacked_q4k_q5k_impl<IS_Q5K, 64, 64, 2, 2>(x_qs, x_d, x_bsums, w, bias, out, spec); \
+    mmq_repacked_q4k_q5k_impl<IS_Q5K, 64, 64, 2, 2, false>(x_qs, x_d, x_bsums, w, bias, out, spec); \
 } \
 extern "C" __global__ __launch_bounds__(128, 4) void quant_mmq_repacked_##NAME##_tiny( \
     const int8_t* __restrict__ x_qs, const float* __restrict__ x_d, const uint4* __restrict__ x_bsums, \
     const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
-    mmq_repacked_q4k_q5k_impl<IS_Q5K, 16, 64, 1, 4>(x_qs, x_d, x_bsums, w, bias, out, spec); \
+    mmq_repacked_q4k_q5k_impl<IS_Q5K, 16, 64, 1, 4, false>(x_qs, x_d, x_bsums, w, bias, out, spec); \
+} \
+extern "C" __global__ __launch_bounds__(512, 1) void quant_mmq_repacked_gated_##NAME##_xl( \
+    const int8_t* __restrict__ x_qs, const float* __restrict__ x_d, const uint4* __restrict__ x_bsums, \
+    const uint8_t* __restrict__ w, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
+    mmq_repacked_q4k_q5k_impl<IS_Q5K, 128, 128, 4, 4, true>(x_qs, x_d, x_bsums, w, nullptr, out, spec); \
+} \
+extern "C" __global__ __launch_bounds__(256, 2) void quant_mmq_repacked_gated_##NAME##_med( \
+    const int8_t* __restrict__ x_qs, const float* __restrict__ x_d, const uint4* __restrict__ x_bsums, \
+    const uint8_t* __restrict__ w, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
+    mmq_repacked_q4k_q5k_impl<IS_Q5K, 64, 128, 2, 4, true>(x_qs, x_d, x_bsums, w, nullptr, out, spec); \
+} \
+extern "C" __global__ __launch_bounds__(128, 4) void quant_mmq_repacked_gated_##NAME##_small( \
+    const int8_t* __restrict__ x_qs, const float* __restrict__ x_d, const uint4* __restrict__ x_bsums, \
+    const uint8_t* __restrict__ w, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
+    mmq_repacked_q4k_q5k_impl<IS_Q5K, 64, 64, 2, 2, true>(x_qs, x_d, x_bsums, w, nullptr, out, spec); \
+} \
+extern "C" __global__ __launch_bounds__(128, 4) void quant_mmq_repacked_gated_##NAME##_tiny( \
+    const int8_t* __restrict__ x_qs, const float* __restrict__ x_d, const uint4* __restrict__ x_bsums, \
+    const uint8_t* __restrict__ w, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
+    mmq_repacked_q4k_q5k_impl<IS_Q5K, 16, 64, 1, 4, true>(x_qs, x_d, x_bsums, w, nullptr, out, spec); \
 }
 
 DEFINE_REPACKED_Q4K_Q5K_KERNELS(q4_k, false)
@@ -1486,27 +1600,47 @@ DEFINE_REPACKED_Q4K_Q5K_KERNELS(q5_k, true)
 extern "C" __global__ __launch_bounds__(512, 1) void quant_mmq_repacked_##NAME##_xl( \
     const int8_t* __restrict__ x_qs, const RepackXQ8Meta* __restrict__ x_meta, \
     const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
-    mmq_repacked_q80_q40_impl<IS_Q80, 128, 128, 4, 4>(x_qs, x_meta, w, bias, out, spec); \
+    mmq_repacked_q80_q40_impl<IS_Q80, 128, 128, 4, 4, false>(x_qs, x_meta, w, bias, out, spec); \
 } \
 extern "C" __global__ __launch_bounds__(256, 2) void quant_mmq_repacked_##NAME##_large( \
     const int8_t* __restrict__ x_qs, const RepackXQ8Meta* __restrict__ x_meta, \
     const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
-    mmq_repacked_q80_q40_impl<IS_Q80, 128, 64, 4, 2>(x_qs, x_meta, w, bias, out, spec); \
+    mmq_repacked_q80_q40_impl<IS_Q80, 128, 64, 4, 2, false>(x_qs, x_meta, w, bias, out, spec); \
 } \
 extern "C" __global__ __launch_bounds__(256, 2) void quant_mmq_repacked_##NAME##_med( \
     const int8_t* __restrict__ x_qs, const RepackXQ8Meta* __restrict__ x_meta, \
     const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
-    mmq_repacked_q80_q40_impl<IS_Q80, 64, 128, 2, 4>(x_qs, x_meta, w, bias, out, spec); \
+    mmq_repacked_q80_q40_impl<IS_Q80, 64, 128, 2, 4, false>(x_qs, x_meta, w, bias, out, spec); \
 } \
 extern "C" __global__ __launch_bounds__(128, 4) void quant_mmq_repacked_##NAME##_small( \
     const int8_t* __restrict__ x_qs, const RepackXQ8Meta* __restrict__ x_meta, \
     const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
-    mmq_repacked_q80_q40_impl<IS_Q80, 64, 64, 2, 2>(x_qs, x_meta, w, bias, out, spec); \
+    mmq_repacked_q80_q40_impl<IS_Q80, 64, 64, 2, 2, false>(x_qs, x_meta, w, bias, out, spec); \
 } \
 extern "C" __global__ __launch_bounds__(128, 4) void quant_mmq_repacked_##NAME##_tiny( \
     const int8_t* __restrict__ x_qs, const RepackXQ8Meta* __restrict__ x_meta, \
     const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
-    mmq_repacked_q80_q40_impl<IS_Q80, 16, 64, 1, 4>(x_qs, x_meta, w, bias, out, spec); \
+    mmq_repacked_q80_q40_impl<IS_Q80, 16, 64, 1, 4, false>(x_qs, x_meta, w, bias, out, spec); \
+} \
+extern "C" __global__ __launch_bounds__(512, 1) void quant_mmq_repacked_gated_##NAME##_xl( \
+    const int8_t* __restrict__ x_qs, const RepackXQ8Meta* __restrict__ x_meta, \
+    const uint8_t* __restrict__ w, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
+    mmq_repacked_q80_q40_impl<IS_Q80, 128, 128, 4, 4, true>(x_qs, x_meta, w, nullptr, out, spec); \
+} \
+extern "C" __global__ __launch_bounds__(256, 2) void quant_mmq_repacked_gated_##NAME##_med( \
+    const int8_t* __restrict__ x_qs, const RepackXQ8Meta* __restrict__ x_meta, \
+    const uint8_t* __restrict__ w, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
+    mmq_repacked_q80_q40_impl<IS_Q80, 64, 128, 2, 4, true>(x_qs, x_meta, w, nullptr, out, spec); \
+} \
+extern "C" __global__ __launch_bounds__(128, 4) void quant_mmq_repacked_gated_##NAME##_small( \
+    const int8_t* __restrict__ x_qs, const RepackXQ8Meta* __restrict__ x_meta, \
+    const uint8_t* __restrict__ w, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
+    mmq_repacked_q80_q40_impl<IS_Q80, 64, 64, 2, 2, true>(x_qs, x_meta, w, nullptr, out, spec); \
+} \
+extern "C" __global__ __launch_bounds__(128, 4) void quant_mmq_repacked_gated_##NAME##_tiny( \
+    const int8_t* __restrict__ x_qs, const RepackXQ8Meta* __restrict__ x_meta, \
+    const uint8_t* __restrict__ w, uint8_t* __restrict__ out, RepackMMQSpec spec) { \
+    mmq_repacked_q80_q40_impl<IS_Q80, 16, 64, 1, 4, true>(x_qs, x_meta, w, nullptr, out, spec); \
 }
 
 DEFINE_REPACKED_Q80_Q40_KERNELS(q8_0, true)

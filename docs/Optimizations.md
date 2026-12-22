@@ -2187,3 +2187,53 @@ Profiling `Muse-Glimmer-1.5-30B-GGUF` dynamic prefill (`GOMLX_OP_PROFILE=1`) con
 | `swebench` Decode | `90.86 tok/s` | `90.79 tok/s` | `-0.1%` | `85.02 tok/s` | **`+6.8%` faster** |
 
 *(Dolly teacher-forced match: `99.28%` (822/828). Verified with `TestFuseAttentionQKVPrepDynamicShapes` + full Pure-Go / `-race` / `GOWORK=off` suites.)*
+
+---
+
+### Follow-Up 34: Single-Kernel Fused Prefill `FusedGatedDense` (`Q4_K`, `Q5_K`, `Q8_0`, `Q4_0`, 2026-12-22, RTX 5090 @ 400W)
+
+#### 1. Motivation & Design (`kernels/gomlx/quant_repack.cu`, `internal/ptx/gen_quant_repack.ptx`, `exec_quant_repack.go`, `exec_multidense.go`, `quant_repack_test.go`)
+
+During prefill (`M >= 2`), `FusedGatedDense` (`act(X @ W_gate^T) * (X @ W_up^T)`) previously allocated an `[M, 2*halfDim]` intermediate `mergedBuf` (`80 MB/layer` BF16 at `M=1024, halfDim=19968`), ran `X @ [W_gate; W_up]^T` reading `X` twice (once for gate tiles, once for up tiles) and writing `80 MB`, then launched `fused_glu_act_*` reading `80 MB` and writing `outBuf` (`~160 MB/layer` extra DRAM traffic + BF16 truncation of intermediate logits + 52 extra kernel launches).
+
+Extended `quant_repack.cu` with templated `<IsGated=true>` single-kernel gated prefill Tensor-Core MMQ kernels (`quant_mmq_repacked_gated_{q4_k,q5_k,q8_0,q4_0}_{xl,med,small,tiny}`) covering all 4 repacked GGML formats, all 3 float dtypes (`Float32`, `Float16`, `BFloat16`), and all pointwise activations (`SiLU`, `GELU`, `GELUApproximate`, `ReLU`, etc.):
+- **Zero Extra Registers, Zero Extra SMEM, 2× Less `X` Traffic:** Each CTA computes `BN_OUT = BN / 2` output columns (`64` cols for `xl`/`med`, `32` cols for `small`/`tiny`): the first `WARPS_N/2` warps compute `gate` (`w_gate` tiles `0..HALF_TILES-1`) and the second `WARPS_N/2` warps compute `up` (`w_up` tiles `HALF_TILES..BN_TILES-1`) for the exact same output columns while sharing the same `smem_A` (`X`) tile.
+- **Full-FP32 SMEM-Staged GLU Epilogue (`r_store_gated_epilogue`):** Aliases `smem_A` (`BM * 32` floats = `BM * 16` gate + `BM * 16` up) in 16-column strips, computes `act(gate) * up` in full FP32 precision straight from the MMQ accumulators (eliminating BF16 `mergedBuf` quantization error!), and writes directly to `out[M, halfDim]` (zero `mergedBuf` allocation, zero `fused_glu_act` launch).
+- Dispatched automatically from `execFusedGatedDenseInContext` (`exec_multidense.go`) when `mergedW.storage.repackFmt != repackNone && M >= 2 && halfDim%16 == 0`; non-repacked (`donate=false` / `Parameter`) weights keep using the existing 2-kernel path cleanly.
+
+#### 2. Results (RTX 5090 @ 400W)
+
+**Gated Prefill Microbenchmark (`BenchmarkGGMLRepackedGatedPrefill`, Native 2-Kernel vs. Repacked Single-Kernel Fused):**
+
+| Shape & Format | Native 2-Kernel (`MMQ + glu_act`) | **Repacked Single-Kernel Fused** | Gain |
+|---|---:|---:|---:|
+| `Q4_K` `M1024` (`19968×6656`) | `235.6 TFLOPS` (`2.31 ms`) | **`340.0 TFLOPS` (`1.60 ms`)** | **`+44.3%`** (`+11.9%` vs Step 2 repacked 2-kernel) |
+| `Q4_K` `M288` (`19968×6656`) | `203.5 TFLOPS` (`0.75 ms`) | **`278.2 TFLOPS` (`0.55 ms`)** | **`+36.7%`** |
+| `Q5_K` `M1024` (`9216×4096`) | `193.7 TFLOPS` (`0.80 ms`) | **`280.4 TFLOPS` (`0.55 ms`)** | **`+44.8%`** |
+| `Q8_0` `M1024` (`9216×4096`) | `182.5 TFLOPS` (`0.85 ms`) | **`267.3 TFLOPS` (`0.58 ms`)** | **`+46.5%`** |
+| `Q4_0` `M1024` (`9216×4096`) | `199.0 TFLOPS` (`0.78 ms`) | **`256.9 TFLOPS` (`0.60 ms`)** | **`+29.1%`** |
+
+**End-to-End 4-Step Progression on `Muse-Glimmer-1.5-30B-GGUF` (`Q4_K`, `-n=11`, RTX 5090 @ 400W):**
+
+| Stage (`-n=11`, 400W) | `dolly` Prefill | `dolly` Decode | `swebench` Prefill (`-prompt_tokens=1024`) | `swebench` Decode |
+|---|---:|---:|---:|---:|
+| Follow-Up 30 baseline (400W) | `3,376.25 tok/s` (`860.7ms`) | `91.40 tok/s` | `3,671.38 tok/s` | `90.52 tok/s` |
+| + Step 1 (FA2 Prefill) | `3,448.59 tok/s` (`+2.1%`) | `91.78 tok/s` | `3,785.51 tok/s` (`+3.1%`) | `90.58 tok/s` |
+| + Step 2 (Donated-Weight Repacking) | `4,277.43 tok/s` (`+24.0%`) | `91.83 tok/s` | `4,922.10 tok/s` (`+30.0%`) | `90.86 tok/s` |
+| + Step 3 (Dynamic `FuseAttentionQKVPrep`) | `4,300.69 tok/s` (`+0.5%`) | `91.76 tok/s` | `4,938.68 tok/s` (`+0.3%`) | `90.79 tok/s` |
+| **+ Step 4 (Fused Gated Prefill MMQ)** | **`4,466.24 tok/s` (`+3.85%`, `+32.3%` total)** | **`91.93 tok/s`** | **`5,181.15 tok/s` (`+4.91%`, `+41.1%` total)** | **`90.87 tok/s`** |
+| Ollama (`llama.cpp`, 400W ref) | `3,100.41 tok/s` (`937.3ms`) | `88.22 tok/s` | `3,775.59 tok/s`* | `85.02 tok/s` |
+
+*(Dolly `-n=11` teacher-forced match jumped to **`99.52%`** (`824/828`, `8/11` exact matches) due to full-FP32 `SiLU(gate)*up`.)*
+
+**Final Authoritative `-n=50` Verification (49 warm examples, RTX 5090 @ 400W):**
+
+| Dataset (`-n=50`, 400W) | Metric | **GoMLX (`cuda`)** | Ollama (`llama.cpp`, no draft) | GoMLX vs Ollama |
+|---|---|---:|---:|---:|
+| **`dolly`** (`-prompt_tokens=1024`, `-gen_tokens=128`) | **Prefill** | **`4,238.62 tok/s` (`3.0s`)** | `3,216.43 tok/s` (`4.0s`) | **`+31.8%` faster** |
+| **`dolly`** (`4,409` gen tok) | **Decode** | **`92.02 tok/s` (`47.4s`)** | `87.97 tok/s` (`50.1s`) | **`+4.6%` faster** |
+| **`dolly`** (`98.76%` match, `27/50` exact) | **Total Wall** | **`50.4s`** | `54.3s` | **`7.7%` faster** |
+| **`swebench`** (`-prompt_tokens=1024`, `-gen_tokens=128`) | **Prefill** | **`4,930.52 tok/s` (`7.0s`, avg 707 tok)** | `3,961.85 tok/s` (`13.1s`, avg 1,058 tok) | **`+24.5%` faster** |
+| **`swebench`** (`6,212` gen tok, `93.77%` match) | **Decode** | **`91.08 tok/s` (`1m7s`)** | `85.86 tok/s` (`1m12s`) | **`+6.1%` faster** |
+
+*(JIT compile: `64–67 ms`, MaxRSS: `1.7 GiB`, 0 extra net VRAM. Verified with `TestGGMLRepackedGatedPrefill` across `Q4_K`/`Q5_K`/`Q8_0`/`Q4_0`, `F32`/`F16`/`BF16`, `tiny`/`small`/`med`/`xl`, `SiLU`/`GELU`/`GELUApprox`/`ReLU`, and full Pure-Go / `-race` / `GOWORK=off` suites.)*

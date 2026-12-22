@@ -446,6 +446,22 @@ func (e *Executable) execFusedGatedDenseInContext(
 		}
 	}
 
+	// Single-kernel M >= 2 fused Gated Repacked GGML Tensor-Core MMQ fast path:
+	// shares smem_A between gate and up warps, computes act(gate)*up in full FP32 precision
+	// via SMEM staging, and writes directly to outBuf (zero mergedBuf allocation, zero fused_glu_act launch).
+	if spec.IsGGML && spec.QuantizedMatmul && M >= 2 &&
+		mergedW.storage.repackFmt != repackNone && halfDim%16 == 0 &&
+		spec.ActType != compute.ActivationSwiGLU &&
+		(dt == dtypes.Float32 || dt == dtypes.Float16 || dt == dtypes.BFloat16) &&
+		(xBuf.shape.DType == dtypes.Float32 || xBuf.shape.DType == dtypes.Float16 || xBuf.shape.DType == dtypes.BFloat16) {
+		return e.execGGMLRepackedGatedMMQInContext(
+			spec.GGMLType, mergedW.storage.repackFmt,
+			xBuf, mergedW, outBuf,
+			uint64(M), uint64(K), uint64(halfDim), uint64(spec.WBytesPerRow),
+			uint32(spec.ActType), deviceNum, stream,
+		)
+	}
+
 	useBF16Merged := spec.IsGGML && dt == dtypes.Float32 && xBuf.shape.DType == dtypes.Float32 &&
 		M >= 32 && halfDim%8 == 0 && uint64(outPtr)%16 == 0 &&
 		e.backend.cfg.tf32 && e.backend.devCtx.Info().SupportsNativeBF16()
