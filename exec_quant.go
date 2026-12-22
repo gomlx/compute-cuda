@@ -480,6 +480,7 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 
 	// Path 3: QuantLinear, QuantNF4 & QuantFP4 with floating-point X
 	hasScaleOrRes := p.colScaleIdx >= 0 || p.residualIdx >= 0
+<<<<<<< muse-glimmer-1.5
 	if !hasScaleOrRes && p.wScheme == compute.QuantFP4 && !p.outHasQuant && M == 1 &&
 		K >= 16 && K%16 == 0 && spec.WeightLayout == 1 &&
 		spec.WSRowBlk == 1 && spec.WSColBlk == 16 &&
@@ -489,6 +490,19 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 			return err
 		}
 	}
+=======
+<<<<<<< main
+=======
+	if !hasScaleOrRes && p.wScheme == compute.QuantFP4 && !p.outHasQuant && M == 1 &&
+		K >= 16 && K%16 == 0 && spec.WeightLayout == 1 &&
+		(logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4) &&
+		p.activation.Type != compute.ActivationSwiGLU {
+		if handled, err := e.tryExecFP4M1InContext(xBuf, inBufs, p, spec, xPtr, wPtr, wScalePtr, biasPtr, outPtr, out, K, N, stream); handled || err != nil {
+			return err
+		}
+	}
+>>>>>>> local
+>>>>>>> local
 	if !hasScaleOrRes && p.wScheme == compute.QuantLinear && !p.outHasQuant && M == 1 &&
 		K >= 32 && K%32 == 0 && spec.WeightLayout == 1 &&
 		(logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4) &&
@@ -539,7 +553,7 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 	}
 
 	// Large-M dequant + cuBLASLt Tensor Core GEMM fast path for QuantLinear (when MMQ does not apply,
-	// e.g. QuantizedMatmul=false or non-multiple-of-32 K) and QuantNF4 (bnb4).
+	// e.g. QuantizedMatmul=false or non-multiple-of-32 K), QuantNF4 (bnb4), and QuantFP4 (NVFP4/MXFP4).
 	{
 		xDTVal := xBuf.shape.DType
 		outDTVal := out.shape.DType
@@ -571,7 +585,13 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 	return err
 }
 
+<<<<<<< muse-glimmer-1.5
 func (e *Executable) tryExecFP4M1G16InContext(
+=======
+<<<<<<< main
+=======
+func (e *Executable) tryExecFP4M1InContext(
+>>>>>>> local
 	xBuf *Buffer,
 	inBufs []*Buffer,
 	p fusedQuantizedDenseParams,
@@ -609,10 +629,33 @@ func (e *Executable) tryExecFP4M1G16InContext(
 		return false, nil
 	}
 
+<<<<<<< muse-glimmer-1.5
+=======
+	var wsMode, wsBlkShift uint32
+	switch {
+	case spec.WSRowBlk >= N && spec.WSColBlk >= K:
+		wsMode = 0
+		wsBlkShift = 63
+	case spec.WSRowBlk == 1 && spec.WSColBlk >= K:
+		wsMode = 1
+		wsBlkShift = 63
+	case spec.WSRowBlk == 1 && spec.WSColBlk >= 16 && (spec.WSColBlk&(spec.WSColBlk-1)) == 0:
+		wsMode = 2
+		wsBlkShift = uint32(bits.TrailingZeros64(spec.WSColBlk >> 4))
+	default:
+		return false, nil
+	}
+
+>>>>>>> local
 	m1Spec := ptx.QuantLinear4BitM1Spec{
 		K:            K,
 		N:            N,
 		WSNumColBlks: spec.WSNumColBlks,
+<<<<<<< muse-glimmer-1.5
+=======
+		WSBlkShift:   wsBlkShift,
+		WSMode:       wsMode,
+>>>>>>> local
 		WSDT:         spec.WSDT,
 		OutDT:        spec.OutDT,
 		BiasDT:       spec.BiasDT,
@@ -620,10 +663,17 @@ func (e *Executable) tryExecFP4M1G16InContext(
 		ActType:      spec.ActType,
 	}
 
+<<<<<<< muse-glimmer-1.5
 	kname := "quant_fp4_m1_g16_" + suffix
 	grid := warpGridForOutputs(N)
 	if N <= 4096 && K >= 1024 {
 		kname = "quant_fp4_m1_row4_g16_" + suffix
+=======
+	kname := "quant_fp4_m1_" + suffix
+	grid := warpGridForOutputs(N)
+	if N <= 4096 && K >= 1024 {
+		kname = "quant_fp4_m1_row4_" + suffix
+>>>>>>> local
 		grid = cappedGrid(N)
 	}
 	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, kname)
@@ -643,6 +693,10 @@ func (e *Executable) tryExecFP4M1G16InContext(
 	return true, err
 }
 
+<<<<<<< muse-glimmer-1.5
+=======
+>>>>>>> local
+>>>>>>> local
 func (e *Executable) tryExecLinear4BitM1InContext(
 	xBuf, wBuf *Buffer,
 	inBufs []*Buffer,

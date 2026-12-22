@@ -1,7 +1,7 @@
 // Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
 //
 // Quantized gather, quantized dense forward, and quantized dense VJP CUDA kernels
-// supporting QuantNone, QuantLinear, QuantNF4, and all 12 QuantGGML block formats
+// supporting QuantNone, QuantLinear, QuantNF4, QuantFP4, and all 12 QuantGGML block formats
 // (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K) plus
 // Q8_1 dynamic activation quantization for __dp4a MMVQ.
 //
@@ -399,7 +399,7 @@ __device__ __forceinline__ float ggml_dequant_elem(uint32_t ggml_type, const uin
 }
 
 // ============================================================================
-// 1. QuantizedGather Kernels (GGML, QuantNone, QuantLinear, QuantNF4)
+// 1. QuantizedGather Kernels (GGML, QuantNone, QuantLinear, QuantNF4, QuantFP4)
 // ============================================================================
 
 extern "C" __global__ void quant_gather_ggml(
@@ -423,7 +423,7 @@ extern "C" __global__ void quant_gather_ggml(
     out[idx] = ggml_dequant_elem(ggml_type, blk_ptr, elem_in_blk);
 }
 
-// Descriptor for QuantizedGather (QuantNone / QuantLinear / QuantNF4), passed by value.
+// Descriptor for QuantizedGather (QuantNone / QuantLinear / QuantNF4 / QuantFP4), passed by value.
 struct QuantGatherSpec {
     uint64_t num_rows_out;
     uint64_t vocab_size;
@@ -574,7 +574,7 @@ __device__ __forceinline__ void store_qd_output(
 }
 
 // ============================================================================
-// 3. FusedQuantizedDense — QuantLinear & QuantNF4 (Float X)
+// 3. FusedQuantizedDense — QuantLinear, QuantNF4 & QuantFP4 (Float X)
 //    1 warp (32 threads) per (m, n), 4 warps = 128 threads per block.
 // ============================================================================
 
@@ -740,10 +740,10 @@ extern "C" __global__ void quant_dense_linear_prequant(
 }
 
 // ============================================================================
-// 4b. Dequantization Kernels for Large-M QuantLinear & QuantNF4 cuBLAS GEMM
+// 4b. Dequantization Kernels for Large-M QuantLinear, QuantNF4 & QuantFP4 cuBLAS GEMM
 // ============================================================================
 
-// Element-wise dequantizer for QuantLinear / QuantNF4 weights into float32/f16/bf16,
+// Element-wise dequantizer for QuantLinear / QuantNF4 / QuantFP4 weights into float32/f16/bf16,
 // preserving WeightLayout ([K, N] when weight_layout==0, [N, K] when weight_layout==1),
 // with optional per-output-channel col_scale[N] folding.
 extern "C" __global__ void quant_dequant_linear_nf4_to_float(
@@ -825,7 +825,7 @@ __device__ __forceinline__ uint64_t quant_block_idx_fast(
     return static_cast<uint64_t>(d0 / row_blk) * num_cb + (d1 / col_blk);
 }
 
-// Vectorized 8-elements/thread dequantizer for packed 4-bit (Uint4/Int4) QuantLinear & QuantNF4
+// Vectorized 8-elements/thread dequantizer for packed 4-bit (Uint4/Int4) QuantLinear, QuantNF4 & QuantFP4
 // weights into float32/f16/bf16 with optional per-output-channel col_scale[N] folding.
 // Uses precomputed MagicDivU32 for cols8 and bit-shift addressing for power-of-two block sizes
 // (zero hardware integer divisions in the common case).
@@ -2504,6 +2504,7 @@ extern "C" __global__ void quant_dense_ggml_q8(
 }
 
 // ============================================================================
+<<<<<<< muse-glimmer-1.5
 // ============================================================================
 // 5c. Fast M=1 Vectorized FP4 E2M1 (NVFP4, group_size=16) GEMV Kernels
 //     2 lanes per 16-element block: each lane loads 4 packed bytes (8 FP4 nibbles)
@@ -2512,11 +2513,29 @@ extern "C" __global__ void quant_dense_ggml_q8(
 
 template <uint32_t XDT>
 __device__ __forceinline__ float fp4_dot_row_g16(
+=======
+<<<<<<< main
+=======
+// 5c. Fast M=1 Vectorized FP4 E2M1 (NVFP4 / MXFP4 / power-of-2 / per-row / per-tensor) GEMV Kernels
+//     2 lanes per 16-element sub-block: each lane loads 4 packed bytes (8 FP4 nibbles)
+//     and 8 x values (L1-cached), multiplies by the block's FP32/FP16/BF16 scale.
+//     Supports group_size=16 (ws_blk_shift=0), group_size=32 (ws_blk_shift=1),
+//     arbitrary power-of-two group sizes >= 16, per-row (ws_mode=1, shift=63),
+//     and per-tensor (ws_mode=0, shift=63) with zero inner-loop branches.
+// ============================================================================
+
+template <uint32_t XDT>
+__device__ __forceinline__ float fp4_dot_row(
+>>>>>>> local
     const uint8_t* __restrict__ x,
     const uint8_t* __restrict__ w_row,
     const uint8_t* __restrict__ w_scale,
     uint64_t ws_row_off,
     uint64_t num_blk16,
+<<<<<<< muse-glimmer-1.5
+=======
+    uint32_t ws_blk_shift,
+>>>>>>> local
     uint32_t ws_dt,
     uint32_t lane,
     uint32_t wid = 0U,
@@ -2532,7 +2551,11 @@ __device__ __forceinline__ float fp4_dot_row_g16(
         uint32_t q4 = *reinterpret_cast<const uint32_t*>(w_row + (blk << 3) + (half << 2));
         float xv[8];
         load_x8_f32<XDT>(x, (blk << 4) + (half << 3), xv);
+<<<<<<< muse-glimmer-1.5
         float ws = load_float_scale_fast(w_scale, ws_row_off + blk, ws_dt) * 0.5f;
+=======
+        float ws = load_float_scale_fast(w_scale, ws_row_off + (blk >> ws_blk_shift), ws_dt) * 0.5f;
+>>>>>>> local
 
         float dot =
             fp4_e2m1_to_f32_2x( q4        & 0x0FU) * xv[0] +
@@ -2548,8 +2571,13 @@ __device__ __forceinline__ float fp4_dot_row_g16(
     return warp_sum_f32(acc);
 }
 
+<<<<<<< muse-glimmer-1.5
 #define DEFINE_QUANT_FP4_M1_G16(SUFFIX, XDT_CONST)                                                          \
 extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_g16_##SUFFIX(                             \
+=======
+#define DEFINE_QUANT_FP4_M1(SUFFIX, XDT_CONST)                                                              \
+extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_##SUFFIX(                                 \
+>>>>>>> local
     const uint8_t* __restrict__ x,                                                                          \
     const uint8_t* __restrict__ w,                                                                          \
     const uint8_t* __restrict__ w_scale,                                                                    \
@@ -2562,9 +2590,16 @@ extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_g16_##SUFFIX( 
     const uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;                        \
     const uint64_t num_blk16 = spec.K >> 4;                                                                 \
     const uint64_t w_row_bytes = spec.K >> 1;                                                               \
+<<<<<<< muse-glimmer-1.5
     for (uint64_t n = warp_id; n < spec.N; n += num_warps) {                                                \
         float acc = fp4_dot_row_g16<XDT_CONST>(                                                             \
             x, w + n * w_row_bytes, w_scale, n * spec.ws_num_col_blks, num_blk16, spec.ws_dt, lane);        \
+=======
+    const uint64_t ws_row_stride = (spec.ws_mode == 0U) ? 0ULL : spec.ws_num_col_blks;                      \
+    for (uint64_t n = warp_id; n < spec.N; n += num_warps) {                                                \
+        float acc = fp4_dot_row<XDT_CONST>(                                                                 \
+            x, w + n * w_row_bytes, w_scale, n * ws_row_stride, num_blk16, spec.ws_blk_shift, spec.ws_dt, lane); \
+>>>>>>> local
         if (lane == 0U) {                                                                                   \
             if (spec.has_bias) acc += load_any_f32(bias, n, spec.bias_dt);                                  \
             if (spec.act_type != ACT_NONE) acc = q_apply_act(acc, spec.act_type);                           \
@@ -2572,7 +2607,11 @@ extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_g16_##SUFFIX( 
         }                                                                                                   \
     }                                                                                                       \
 }                                                                                                           \
+<<<<<<< muse-glimmer-1.5
 extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_row4_g16_##SUFFIX(                        \
+=======
+extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_row4_##SUFFIX(                            \
+>>>>>>> local
     const uint8_t* __restrict__ x,                                                                          \
     const uint8_t* __restrict__ w,                                                                          \
     const uint8_t* __restrict__ w_scale,                                                                    \
@@ -2585,9 +2624,16 @@ extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_row4_g16_##SUF
     const uint32_t lane = threadIdx.x & 31U;                                                                \
     const uint64_t num_blk16 = spec.K >> 4;                                                                 \
     const uint64_t w_row_bytes = spec.K >> 1;                                                               \
+<<<<<<< muse-glimmer-1.5
     for (uint64_t n = blockIdx.x; n < spec.N; n += gridDim.x) {                                             \
         float acc = fp4_dot_row_g16<XDT_CONST>(                                                             \
             x, w + n * w_row_bytes, w_scale, n * spec.ws_num_col_blks, num_blk16, spec.ws_dt, lane, wid, 4U); \
+=======
+    const uint64_t ws_row_stride = (spec.ws_mode == 0U) ? 0ULL : spec.ws_num_col_blks;                      \
+    for (uint64_t n = blockIdx.x; n < spec.N; n += gridDim.x) {                                             \
+        float acc = fp4_dot_row<XDT_CONST>(                                                                 \
+            x, w + n * w_row_bytes, w_scale, n * ws_row_stride, num_blk16, spec.ws_blk_shift, spec.ws_dt, lane, wid, 4U); \
+>>>>>>> local
         if (lane == 0U) s_warp[wid] = acc;                                                                  \
         __syncthreads();                                                                                    \
         if (threadIdx.x == 0U) {                                                                            \
@@ -2600,11 +2646,20 @@ extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_row4_g16_##SUF
     }                                                                                                       \
 }
 
+<<<<<<< muse-glimmer-1.5
 DEFINE_QUANT_FP4_M1_G16(f16,  QDT_FLOAT16)
 DEFINE_QUANT_FP4_M1_G16(bf16, QDT_BFLOAT16)
 DEFINE_QUANT_FP4_M1_G16(f32,  QDT_FLOAT32)
 
 // ============================================================================
+=======
+DEFINE_QUANT_FP4_M1(f16,  QDT_FLOAT16)
+DEFINE_QUANT_FP4_M1(bf16, QDT_BFLOAT16)
+DEFINE_QUANT_FP4_M1(f32,  QDT_FLOAT32)
+
+// ============================================================================
+>>>>>>> local
+>>>>>>> local
 // 6. FusedQuantizedDenseVJP — dx[M, K] = dZ[M, N] @ dequant(W)^T
 //    1 warp (32 threads) per (m, k), never materializing [K, N] FP32 weights!
 // ============================================================================

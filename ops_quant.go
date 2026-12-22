@@ -177,7 +177,7 @@ func (f *Function) unwrapQuantization(
 }
 
 // QuantizedGather performs quantized row gather (embedding lookup) with on-the-fly
-// unpacking or dequantization across QuantNone, QuantLinear, QuantNF4, and all 12 QuantGGML types.
+// unpacking or dequantization across QuantNone, QuantLinear, QuantNF4, QuantFP4, and all 12 QuantGGML types.
 func (f *Function) QuantizedGather(x, indices compute.Value, xQuantization *compute.Quantization) (compute.Value, error) {
 	if err := f.checkWritable("QuantizedGather"); err != nil {
 		return nil, err
@@ -222,7 +222,7 @@ func (f *Function) QuantizedGather(x, indices compute.Value, xQuantization *comp
 }
 
 // FusedQuantizedDense performs fused quantized matrix multiplication + optional bias +
-// optional activation + optional output re-quantization across QuantLinear, QuantNF4, and QuantGGML.
+// optional activation + optional output re-quantization across QuantLinear, QuantNF4, QuantFP4, and QuantGGML.
 func (f *Function) FusedQuantizedDense(x, weight, bias compute.Value, options compute.FusedQuantizedDenseConfig) (compute.Value, error) {
 	if err := f.checkWritable("FusedQuantizedDense"); err != nil {
 		return nil, err

@@ -1945,20 +1945,26 @@ Bonus impact on `slanet-plus.onnx` (RTX 5090, warmed-up median latency, via Pre-
 - `batch2_488`: `4.765 ms → 4.397 ms` (**`1.68×` faster** than ORT `7.397 ms`)
 - `batch16_488`: `28.784 ms → 26.967 ms` (**`2.09×` faster** than ORT `56.394 ms`)
 
+---
 
+### Follow-Up 29: `QuantFP4` (OCP MXFP4 / NVIDIA NVFP4 E2M1) Support & High-Bandwidth `M=1` GEMV Kernels (`muse-glimmer-1.5`, 2026-12-22)
 
+#### Motivation & Design
 
+Supporting `muse-glimmer-1.5` (NVFP4 `group_size=16` 4-bit floating-point E2M1 weights) and general OCP MXFP4 (`group_size=32`) models requires both full functional coverage across `QuantizedGather`, `FusedQuantizedDense`, and `FusedQuantizedDenseVJP`, and high-bandwidth decode/prefill kernels without constant-cache stalls.
 
+#### What Was Implemented
 
-
-
-
-
-
-
-
-
-
-
-
-
+1. **Branchless Zero-Memory Register FP4 E2M1 Decoder (`fp4_e2m1_to_f32_2x` in `kernels/gomlx/quant.cu`)**:
+   - Standard `__constant__ float kFP4E2M1LUT[16]` lookups serialize across a warp whenever the 32 lanes access different indices in constant memory.
+   - `fp4_e2m1_to_f32_2x(nib)` packs all 8 doubled magnitudes `2 * fp4(0..7) = {0, 1, 2, 3, 4, 6, 8, 12}` into a single 32-bit immediate (`0xC8643210U`), extracts the 4-bit magnitude via a single shift+mask, converts via `__uint2float_rn`, and ORs the sign bit `(nib & 8U) << 28` — zero memory loads and zero warp divergence. The factor of `0.5f` is folded once per block into the block scale (`ws * 0.5f`).
+2. **High-Bandwidth `M=1` FP4 GEMV Kernels (`quant_fp4_m1[_row4]_{f16,bf16,f32}` in `kernels/gomlx/quant.cu`, `exec_quant.go`)**:
+   - 2 lanes per 16-element sub-block: each lane loads 4 packed bytes (8 FP4 nibbles) and 8 L1-cached `x` elements (`uint4` / `2×float4`), decoding via `fp4_e2m1_to_f32_2x` and accumulating in FP32 with `fmaf(dot, ws * 0.5f, acc)`.
+   - Uses 1 warp/row (`quant_fp4_m1_*`) for wide outputs (`N > 4096`) and 4 warps/row (`quant_fp4_m1_row4_*`) for `N <= 4096 && K >= 1024` to maximize SM occupancy.
+   - Generalized beyond NVFP4 `group_size=16` with zero inner-loop branches (`ws_row_off + (blk >> ws_blk_shift)`) to cover **NVFP4 (`group_size=16`)**, **OCP MXFP4 (`group_size=32`)**, arbitrary power-of-2 block sizes `>= 16`, per-row (`WSRowBlk=1, WSColBlk>=K`), and per-tensor (`WSRowBlk>=N, WSColBlk>=K`) across `Float16`, `BFloat16`, and `Float32` inputs/outputs/scales, plus optional bias and all activations.
+3. **Large-`M` Vectorized Dequant + `cuBLASLt` Tensor Core GEMM & Multi-Stream Prefetch (`exec_quant_dequant_gemm.go`, `ops_quant.go`)**:
+   - Added `QSCHEME_FP4` to `quant_dequant_4bit_vec_to_float` (using `fp4_e2m1_to_f32_2x` + in-kernel `col_scale` folding), `quantDequantPrefetcher` (double-buffered multi-stream CUDA Graph weight dequantization on `forkStreams[0]` for `M >= 8`), and `FuseDenseBiasAct` (`colScale` / `residual` / `bias` / activation fusion).
+   - Fixed `is4Bit` detection in `execLinearNF4DequantGemmInContext` (`logicalWDType == Uint4 || Int4`) so unpacked `Uint8`/`Int8` `QuantFP4` and `QuantNF4` weights at `M >= 8` fall back accurately to `quant_dequant_linear_nf4_to_float` instead of reading packed nibbles.
+4. **Full Op Coverage (`kernels/gomlx/quant.cu`, `quant_fp4_test.go`, `quant_dequant_gemm_test.go`, `dense_bias_act_test.go`)**:
+   - Wired `QSCHEME_FP4` into `quant_gather_linear_nf4`, `quant_dense_linear_nf4_float`, `quant_dequant_linear_nf4_to_float`, and `quant_dense_vjp_linear_nf4`.
+   - Verified across `compute/support/backendtest` (`QuantizedGather`, `FusedQuantizedDense`, `FusedQuantizedDenseVJP`) and new CUDA-specific tests (`TestQuantFP4M1`, `TestQuantFP4UnpackedUint8LargeM`, `TestQuantFP4PrefetchMultiLayerCUDAGraph`, `TestLinearNF4LargeMDequantGemm`, `TestFuseQuantizedDenseColScaleAndResidual`).
