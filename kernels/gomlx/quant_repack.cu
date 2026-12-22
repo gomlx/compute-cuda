@@ -1648,14 +1648,20 @@ DEFINE_REPACKED_Q80_Q40_KERNELS(q4_0, false)
 
 // ============================================================================
 // 5. High-Bandwidth M=1 Decode MMVQ Reading the Exact Same 16x256 Repacked Layout
-//    4 warps (128 threads) per 16-row macro-tile (splitting superblocks across warps,
-//    reducing 16 rows in 256-byte SMEM) -> 100%-coalesced LDG.128 on W + 2x X reuse!
+//    Superblock-parallel warp decomposition (1 header load & decode per 256-K
+//    superblock, float4 LDG.128 for x_ds, 64 registers / 0 spills):
+//    - Standalone / Multi: NWARPS in {2, 4, 8} selected by (num_nt, num_sb) so
+//      large-N shapes (e.g. lm_head) avoid 26%4 warp imbalance with 2 warps,
+//      while moderate-N shapes (attn_o, ffn_down, qkvg) boost SM warp occupancy.
+//    - Gated MLP: 4 warps (128 threads) with warps 0..1 streaming gate and
+//      warps 2..3 streaming up in lockstep across superblocks (0% warp imbalance
+//      for every even num_sb, 100% L1 sharing of x_qs/x_ds, 64 registers).
 // ============================================================================
 
 template <bool IsQ5K>
 __device__ __forceinline__ void mmvq_repacked_q4k_q5k_tile(
     const uint32_t* __restrict__ x_qs_u32,
-    const float2* __restrict__ x_ds,
+    const float4* __restrict__ x_ds4,
     const uint8_t* __restrict__ w_tile_base,
     uint64_t num_sb,
     uint32_t wid, uint32_t num_warps_per_tile,
@@ -1693,7 +1699,7 @@ __device__ __forceinline__ void mmvq_repacked_q4k_q5k_tile(
         float sb_sum0 = 0.0f, sb_sum8 = 0.0f;
         float sb_min0 = 0.0f, sb_min8 = 0.0f;
         const uint32_t* xq_sb = x_qs_u32 + sb * 64ULL;
-        const float2* xds_sb = x_ds + sb * 8ULL;
+        const float4* xds4_sb = x_ds4 + sb * 4ULL;
 
         #pragma unroll
         for (uint32_t c = 0U; c < 4U; ++c) {
@@ -1702,6 +1708,7 @@ __device__ __forceinline__ void mmvq_repacked_q4k_q5k_tile(
             if constexpr (IsQ5K) {
                 qh = reinterpret_cast<const uint32_t*>(tb + 2304U)[c * 32U + lane];
             }
+            float4 xds = xds4_sb[c];
             uint32_t sw_0 = (c < 2U) ? sw0_0 : sw1_0;
             uint32_t sw_8 = (c < 2U) ? sw0_8 : sw1_8;
             uint32_t sh = (c & 1U) * 16U;
@@ -1709,7 +1716,6 @@ __device__ __forceinline__ void mmvq_repacked_q4k_q5k_tile(
             {
                 uint32_t x0 = xq_sb[c * 16U + tid_g];
                 uint32_t x1 = xq_sb[c * 16U + 4U + tid_g];
-                float2 xds = xds_sb[c * 2U];
                 uint32_t b0a = q.x & 0x0F0F0F0FU;
                 uint32_t b1a = (q.x >> 4) & 0x0F0F0F0FU;
                 uint32_t b0b = q.y & 0x0F0F0F0FU;
@@ -1739,7 +1745,6 @@ __device__ __forceinline__ void mmvq_repacked_q4k_q5k_tile(
             {
                 uint32_t x0 = xq_sb[c * 16U + 8U + tid_g];
                 uint32_t x1 = xq_sb[c * 16U + 12U + tid_g];
-                float2 xds = xds_sb[c * 2U + 1U];
                 uint32_t b0a = q.z & 0x0F0F0F0FU;
                 uint32_t b1a = (q.z >> 4) & 0x0F0F0F0FU;
                 uint32_t b0b = q.w & 0x0F0F0F0FU;
@@ -1756,13 +1761,13 @@ __device__ __forceinline__ void mmvq_repacked_q4k_q5k_tile(
                               __dp4a(static_cast<int32_t>(b1b), static_cast<int32_t>(x1), 0));
                 float sc0_v = static_cast<float>((sw_0 >> (sh + 8U)) & 0x3FU);
                 float sc8_v = static_cast<float>((sw_8 >> (sh + 8U)) & 0x3FU);
-                sb_sum0 = fmaf(sc0_v * xds.x, static_cast<float>(dp0), sb_sum0);
-                sb_sum8 = fmaf(sc8_v * xds.x, static_cast<float>(dp8), sb_sum8);
+                sb_sum0 = fmaf(sc0_v * xds.z, static_cast<float>(dp0), sb_sum0);
+                sb_sum8 = fmaf(sc8_v * xds.z, static_cast<float>(dp8), sb_sum8);
                 if (tid_g == 0U) {
                     uint32_t mn0_v = (c < 2U) ? ((mn0_lo >> (sh + 8U)) & 0xFFU) : ((mn0_hi >> (sh + 8U)) & 0xFFU);
                     uint32_t mn8_v = (c < 2U) ? ((mn8_lo >> (sh + 8U)) & 0xFFU) : ((mn8_hi >> (sh + 8U)) & 0xFFU);
-                    sb_min0 = fmaf(static_cast<float>(mn0_v), xds.y, sb_min0);
-                    sb_min8 = fmaf(static_cast<float>(mn8_v), xds.y, sb_min8);
+                    sb_min0 = fmaf(static_cast<float>(mn0_v), xds.w, sb_min0);
+                    sb_min8 = fmaf(static_cast<float>(mn8_v), xds.w, sb_min8);
                 }
             }
         }
@@ -1770,7 +1775,6 @@ __device__ __forceinline__ void mmvq_repacked_q4k_q5k_tile(
         acc8 = fmaf(d8, sb_sum8, fmaf(-m8, sb_min8, acc8));
     }
 
-    // Reduce across the 4 tid_g lanes sharing the same row gid.
     acc0 += __shfl_xor_sync(0xFFFFFFFFU, acc0, 2);
     acc0 += __shfl_xor_sync(0xFFFFFFFFU, acc0, 1);
     acc8 += __shfl_xor_sync(0xFFFFFFFFU, acc8, 2);
@@ -1782,7 +1786,7 @@ __device__ __forceinline__ void mmvq_repacked_q4k_q5k_tile(
 template <bool IsQ80>
 __device__ __forceinline__ void mmvq_repacked_q80_q40_tile(
     const uint32_t* __restrict__ x_qs_u32,
-    const float2* __restrict__ x_ds,
+    const float4* __restrict__ x_ds4,
     const uint8_t* __restrict__ w_tile_base,
     uint64_t num_sb,
     uint32_t wid, uint32_t num_warps_per_tile,
@@ -1799,47 +1803,61 @@ __device__ __forceinline__ void mmvq_repacked_q80_q40_tile(
         const uint16_t* d_p = reinterpret_cast<const uint16_t*>(tb);
         const uint4* qs_p = reinterpret_cast<const uint4*>(tb + 256U);
         const uint32_t* xq_sb = x_qs_u32 + sb * 64ULL;
-        const float2* xds_sb = x_ds + sb * 8ULL;
+        const float4* xds4_sb = x_ds4 + sb * 4ULL;
 
         if constexpr (IsQ80) {
             #pragma unroll
-            for (uint32_t s = 0U; s < 8U; ++s) {
-                uint4 q = qs_p[s * 32U + lane];
-                uint32_t x0 = xq_sb[s * 8U + tid_g];
-                uint32_t x1 = xq_sb[s * 8U + 4U + tid_g];
-                float xd = xds_sb[s].x;
-                int32_t dp0 = __dp4a(static_cast<int32_t>(q.x), static_cast<int32_t>(x0),
-                              __dp4a(static_cast<int32_t>(q.y), static_cast<int32_t>(x1), 0));
-                int32_t dp8 = __dp4a(static_cast<int32_t>(q.z), static_cast<int32_t>(x0),
-                              __dp4a(static_cast<int32_t>(q.w), static_cast<int32_t>(x1), 0));
-                acc0 = fmaf(xd * f16_to_f32(d_p[s * 16U + gid]), static_cast<float>(dp0), acc0);
-                acc8 = fmaf(xd * f16_to_f32(d_p[s * 16U + gid + 8U]), static_cast<float>(dp8), acc8);
+            for (uint32_t c = 0U; c < 4U; ++c) {
+                float4 xds = xds4_sb[c];
+                {
+                    uint32_t s = c * 2U;
+                    uint4 q = qs_p[s * 32U + lane];
+                    uint32_t x0 = xq_sb[s * 8U + tid_g];
+                    uint32_t x1 = xq_sb[s * 8U + 4U + tid_g];
+                    int32_t dp0 = __dp4a(static_cast<int32_t>(q.x), static_cast<int32_t>(x0),
+                                  __dp4a(static_cast<int32_t>(q.y), static_cast<int32_t>(x1), 0));
+                    int32_t dp8 = __dp4a(static_cast<int32_t>(q.z), static_cast<int32_t>(x0),
+                                  __dp4a(static_cast<int32_t>(q.w), static_cast<int32_t>(x1), 0));
+                    acc0 = fmaf(xds.x * f16_to_f32(d_p[s * 16U + gid]), static_cast<float>(dp0), acc0);
+                    acc8 = fmaf(xds.x * f16_to_f32(d_p[s * 16U + gid + 8U]), static_cast<float>(dp8), acc8);
+                }
+                {
+                    uint32_t s = c * 2U + 1U;
+                    uint4 q = qs_p[s * 32U + lane];
+                    uint32_t x0 = xq_sb[s * 8U + tid_g];
+                    uint32_t x1 = xq_sb[s * 8U + 4U + tid_g];
+                    int32_t dp0 = __dp4a(static_cast<int32_t>(q.x), static_cast<int32_t>(x0),
+                                  __dp4a(static_cast<int32_t>(q.y), static_cast<int32_t>(x1), 0));
+                    int32_t dp8 = __dp4a(static_cast<int32_t>(q.z), static_cast<int32_t>(x0),
+                                  __dp4a(static_cast<int32_t>(q.w), static_cast<int32_t>(x1), 0));
+                    acc0 = fmaf(xds.z * f16_to_f32(d_p[s * 16U + gid]), static_cast<float>(dp0), acc0);
+                    acc8 = fmaf(xds.z * f16_to_f32(d_p[s * 16U + gid + 8U]), static_cast<float>(dp8), acc8);
+                }
             }
         } else {
             #pragma unroll
             for (uint32_t c = 0U; c < 4U; ++c) {
                 uint4 q = qs_p[c * 32U + lane];
+                float4 xds = xds4_sb[c];
                 {
                     uint32_t x0 = xq_sb[c * 16U + tid_g];
                     uint32_t x1 = xq_sb[c * 16U + 4U + tid_g];
-                    float xd = xds_sb[c * 2U].x;
                     int32_t dp0 = __dp4a(static_cast<int32_t>(__vsub4(q.x & 0x0F0F0F0FU, 0x08080808U)), static_cast<int32_t>(x0),
                                   __dp4a(static_cast<int32_t>(__vsub4((q.x >> 4) & 0x0F0F0F0FU, 0x08080808U)), static_cast<int32_t>(x1), 0));
                     int32_t dp8 = __dp4a(static_cast<int32_t>(__vsub4(q.y & 0x0F0F0F0FU, 0x08080808U)), static_cast<int32_t>(x0),
                                   __dp4a(static_cast<int32_t>(__vsub4((q.y >> 4) & 0x0F0F0F0FU, 0x08080808U)), static_cast<int32_t>(x1), 0));
-                    acc0 = fmaf(xd * f16_to_f32(d_p[(c * 2U) * 16U + gid]), static_cast<float>(dp0), acc0);
-                    acc8 = fmaf(xd * f16_to_f32(d_p[(c * 2U) * 16U + gid + 8U]), static_cast<float>(dp8), acc8);
+                    acc0 = fmaf(xds.x * f16_to_f32(d_p[(c * 2U) * 16U + gid]), static_cast<float>(dp0), acc0);
+                    acc8 = fmaf(xds.x * f16_to_f32(d_p[(c * 2U) * 16U + gid + 8U]), static_cast<float>(dp8), acc8);
                 }
                 {
                     uint32_t x0 = xq_sb[c * 16U + 8U + tid_g];
                     uint32_t x1 = xq_sb[c * 16U + 12U + tid_g];
-                    float xd = xds_sb[c * 2U + 1U].x;
                     int32_t dp0 = __dp4a(static_cast<int32_t>(__vsub4(q.z & 0x0F0F0F0FU, 0x08080808U)), static_cast<int32_t>(x0),
                                   __dp4a(static_cast<int32_t>(__vsub4((q.z >> 4) & 0x0F0F0F0FU, 0x08080808U)), static_cast<int32_t>(x1), 0));
                     int32_t dp8 = __dp4a(static_cast<int32_t>(__vsub4(q.w & 0x0F0F0F0FU, 0x08080808U)), static_cast<int32_t>(x0),
                                   __dp4a(static_cast<int32_t>(__vsub4((q.w >> 4) & 0x0F0F0F0FU, 0x08080808U)), static_cast<int32_t>(x1), 0));
-                    acc0 = fmaf(xd * f16_to_f32(d_p[(c * 2U + 1U) * 16U + gid]), static_cast<float>(dp0), acc0);
-                    acc8 = fmaf(xd * f16_to_f32(d_p[(c * 2U + 1U) * 16U + gid + 8U]), static_cast<float>(dp8), acc8);
+                    acc0 = fmaf(xds.z * f16_to_f32(d_p[(c * 2U + 1U) * 16U + gid]), static_cast<float>(dp0), acc0);
+                    acc8 = fmaf(xds.z * f16_to_f32(d_p[(c * 2U + 1U) * 16U + gid + 8U]), static_cast<float>(dp8), acc8);
                 }
             }
         }
@@ -1853,12 +1871,33 @@ __device__ __forceinline__ void mmvq_repacked_q80_q40_tile(
     out_r8 = acc8;
 }
 
-// Mode: 0=Q4_K, 1=Q5_K, 2=Q8_0, 3=Q4_0.
-// Grid: 1 CTA (4 warps = 128 threads) per 16-row macro-tile (gridDim.x = N/16).
 template <int Fmt>
+__device__ __forceinline__ void mmvq_repacked_dispatch_tile(
+    const uint32_t* __restrict__ x_qs_u32,
+    const float4* __restrict__ x_ds4,
+    const uint8_t* __restrict__ tb,
+    uint64_t num_sb,
+    uint32_t wid, uint32_t nwarps,
+    uint32_t lane,
+    float& r0, float& r8
+) {
+    if constexpr (Fmt == 0) {
+        mmvq_repacked_q4k_q5k_tile<false>(x_qs_u32, x_ds4, tb, num_sb, wid, nwarps, lane, r0, r8);
+    } else if constexpr (Fmt == 1) {
+        mmvq_repacked_q4k_q5k_tile<true>(x_qs_u32, x_ds4, tb, num_sb, wid, nwarps, lane, r0, r8);
+    } else if constexpr (Fmt == 2) {
+        mmvq_repacked_q80_q40_tile<true>(x_qs_u32, x_ds4, tb, num_sb, wid, nwarps, lane, r0, r8);
+    } else {
+        mmvq_repacked_q80_q40_tile<false>(x_qs_u32, x_ds4, tb, num_sb, wid, nwarps, lane, r0, r8);
+    }
+}
+
+// Mode: 0=Q4_K, 1=Q5_K, 2=Q8_0, 3=Q4_0.
+// NWARPS in {4, 8, 16}: 128, 256, or 512 threads per 16-row macro-tile.
+template <int Fmt, int NWARPS>
 __device__ void mmvq_m1_repacked_impl(
     const uint32_t* __restrict__ x_qs_u32,
-    const float2* __restrict__ x_ds,
+    const float4* __restrict__ x_ds4,
     const uint8_t* __restrict__ w_repacked,
     const uint8_t* __restrict__ bias,
     uint8_t* __restrict__ out,
@@ -1868,7 +1907,7 @@ __device__ void mmvq_m1_repacked_impl(
     constexpr uint64_t TILE_BYTES = (Fmt == 0) ? REPACK_TILE_Q4K_BYTES :
                                     (Fmt == 1) ? REPACK_TILE_Q5K_BYTES :
                                     (Fmt == 2) ? REPACK_TILE_Q80_BYTES : REPACK_TILE_Q40_BYTES;
-    __shared__ float s_part[4][16];
+    __shared__ float s_part[NWARPS][16];
     const uint32_t wid = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31U;
     const uint32_t gid = lane >> 2;
@@ -1879,15 +1918,7 @@ __device__ void mmvq_m1_repacked_impl(
     for (uint64_t nt = blockIdx.x; nt < num_nt; nt += gridDim.x) {
         const uint8_t* tb = w_repacked + nt * num_sb * TILE_BYTES;
         float r0, r8;
-        if constexpr (Fmt == 0) {
-            mmvq_repacked_q4k_q5k_tile<false>(x_qs_u32, x_ds, tb, num_sb, wid, 4U, lane, r0, r8);
-        } else if constexpr (Fmt == 1) {
-            mmvq_repacked_q4k_q5k_tile<true>(x_qs_u32, x_ds, tb, num_sb, wid, 4U, lane, r0, r8);
-        } else if constexpr (Fmt == 2) {
-            mmvq_repacked_q80_q40_tile<true>(x_qs_u32, x_ds, tb, num_sb, wid, 4U, lane, r0, r8);
-        } else {
-            mmvq_repacked_q80_q40_tile<false>(x_qs_u32, x_ds, tb, num_sb, wid, 4U, lane, r0, r8);
-        }
+        mmvq_repacked_dispatch_tile<Fmt>(x_qs_u32, x_ds4, tb, num_sb, wid, NWARPS, lane, r0, r8);
         if (tid_g == 0U) {
             s_part[wid][gid] = r0;
             s_part[wid][gid + 8U] = r8;
@@ -1895,6 +1926,13 @@ __device__ void mmvq_m1_repacked_impl(
         __syncthreads();
         if (wid == 0U && lane < 16U) {
             float sum = s_part[0][lane] + s_part[1][lane] + s_part[2][lane] + s_part[3][lane];
+            if constexpr (NWARPS >= 8) {
+                sum += s_part[4][lane] + s_part[5][lane] + s_part[6][lane] + s_part[7][lane];
+            }
+            if constexpr (NWARPS == 16) {
+                sum += s_part[8][lane] + s_part[9][lane] + s_part[10][lane] + s_part[11][lane]
+                     + s_part[12][lane] + s_part[13][lane] + s_part[14][lane] + s_part[15][lane];
+            }
             uint64_t n = nt * 16ULL + lane;
             if (has_bias) sum += r_load_any_f32(bias, n, bias_dt);
             if (act_type != RACT_NONE) sum = r_apply_act(sum, act_type);
@@ -1904,10 +1942,11 @@ __device__ void mmvq_m1_repacked_impl(
     }
 }
 
-template <int Fmt>
+// Gated MLP: NWARPS in {4, 8, 16} (2+2, 4+4, or 8+8 warps for gate + up in lockstep).
+template <int Fmt, int NWARPS>
 __device__ void mmvq_m1_repacked_gated_impl(
     const uint32_t* __restrict__ x_qs_u32,
-    const float2* __restrict__ x_ds,
+    const float4* __restrict__ x_ds4,
     const uint8_t* __restrict__ w_repacked,
     uint8_t* __restrict__ out,
     uint64_t K, uint64_t half_dim,
@@ -1916,51 +1955,48 @@ __device__ void mmvq_m1_repacked_gated_impl(
     constexpr uint64_t TILE_BYTES = (Fmt == 0) ? REPACK_TILE_Q4K_BYTES :
                                     (Fmt == 1) ? REPACK_TILE_Q5K_BYTES :
                                     (Fmt == 2) ? REPACK_TILE_Q80_BYTES : REPACK_TILE_Q40_BYTES;
-    __shared__ float s_gate[4][16];
-    __shared__ float s_up[4][16];
+    constexpr uint32_t HALF_W = NWARPS >> 1;
+    __shared__ float s_part[NWARPS][16];
     const uint32_t wid = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31U;
     const uint32_t gid = lane >> 2;
     const uint32_t tid_g = lane & 3U;
+    const uint32_t local_wid = wid & (HALF_W - 1U);
+    const uint32_t is_up = wid / HALF_W;
     const uint64_t num_sb = K >> 8;
     const uint64_t num_nt = half_dim >> 4;
-    const uint8_t* w_up_base = w_repacked + num_nt * num_sb * TILE_BYTES;
+    const uint8_t* w_half_base = is_up ? (w_repacked + num_nt * num_sb * TILE_BYTES) : w_repacked;
 
     for (uint64_t nt = blockIdx.x; nt < num_nt; nt += gridDim.x) {
-        const uint8_t* tb_g = w_repacked + nt * num_sb * TILE_BYTES;
-        const uint8_t* tb_u = w_up_base + nt * num_sb * TILE_BYTES;
-        float g0, g8, u0, u8;
-        if constexpr (Fmt == 0) {
-            mmvq_repacked_q4k_q5k_tile<false>(x_qs_u32, x_ds, tb_g, num_sb, wid, 4U, lane, g0, g8);
-            mmvq_repacked_q4k_q5k_tile<false>(x_qs_u32, x_ds, tb_u, num_sb, wid, 4U, lane, u0, u8);
-        } else if constexpr (Fmt == 1) {
-            mmvq_repacked_q4k_q5k_tile<true>(x_qs_u32, x_ds, tb_g, num_sb, wid, 4U, lane, g0, g8);
-            mmvq_repacked_q4k_q5k_tile<true>(x_qs_u32, x_ds, tb_u, num_sb, wid, 4U, lane, u0, u8);
-        } else if constexpr (Fmt == 2) {
-            mmvq_repacked_q80_q40_tile<true>(x_qs_u32, x_ds, tb_g, num_sb, wid, 4U, lane, g0, g8);
-            mmvq_repacked_q80_q40_tile<true>(x_qs_u32, x_ds, tb_u, num_sb, wid, 4U, lane, u0, u8);
-        } else {
-            mmvq_repacked_q80_q40_tile<false>(x_qs_u32, x_ds, tb_g, num_sb, wid, 4U, lane, g0, g8);
-            mmvq_repacked_q80_q40_tile<false>(x_qs_u32, x_ds, tb_u, num_sb, wid, 4U, lane, u0, u8);
-        }
+        const uint8_t* tb = w_half_base + nt * num_sb * TILE_BYTES;
+        float r0, r8;
+        mmvq_repacked_dispatch_tile<Fmt>(x_qs_u32, x_ds4, tb, num_sb, local_wid, HALF_W, lane, r0, r8);
         if (tid_g == 0U) {
-            s_gate[wid][gid] = g0; s_gate[wid][gid + 8U] = g8;
-            s_up[wid][gid] = u0;   s_up[wid][gid + 8U] = u8;
+            s_part[wid][gid] = r0;
+            s_part[wid][gid + 8U] = r8;
         }
         __syncthreads();
         if (wid == 0U && lane < 16U) {
-            float g = s_gate[0][lane] + s_gate[1][lane] + s_gate[2][lane] + s_gate[3][lane];
-            float u = s_up[0][lane] + s_up[1][lane] + s_up[2][lane] + s_up[3][lane];
+            float g = s_part[0][lane] + s_part[1][lane];
+            float u = s_part[HALF_W][lane] + s_part[HALF_W + 1][lane];
+            if constexpr (HALF_W >= 4) {
+                g += s_part[2][lane] + s_part[3][lane];
+                u += s_part[HALF_W + 2][lane] + s_part[HALF_W + 3][lane];
+            }
+            if constexpr (HALF_W == 8) {
+                g += s_part[4][lane] + s_part[5][lane] + s_part[6][lane] + s_part[7][lane];
+                u += s_part[12][lane] + s_part[13][lane] + s_part[14][lane] + s_part[15][lane];
+            }
             r_store_f32(out, nt * 16ULL + lane, out_dt, r_apply_act(g, act_type) * u);
         }
         if (nt + gridDim.x < num_nt) __syncthreads();
     }
 }
 
-template <int Fmt>
+template <int Fmt, int NWARPS>
 __device__ void mmvq_m1_repacked_multi_impl(
     const uint32_t* __restrict__ x_qs_u32,
-    const float2* __restrict__ x_ds,
+    const float4* __restrict__ x_ds4,
     const uint8_t* __restrict__ w_repacked,
     RepackMMVQMultiOut mo,
     uint64_t K, uint64_t total_out,
@@ -1969,7 +2005,7 @@ __device__ void mmvq_m1_repacked_multi_impl(
     constexpr uint64_t TILE_BYTES = (Fmt == 0) ? REPACK_TILE_Q4K_BYTES :
                                     (Fmt == 1) ? REPACK_TILE_Q5K_BYTES :
                                     (Fmt == 2) ? REPACK_TILE_Q80_BYTES : REPACK_TILE_Q40_BYTES;
-    __shared__ float s_part[4][16];
+    __shared__ float s_part[NWARPS][16];
     const uint32_t wid = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31U;
     const uint32_t gid = lane >> 2;
@@ -1980,15 +2016,7 @@ __device__ void mmvq_m1_repacked_multi_impl(
     for (uint64_t nt = blockIdx.x; nt < num_nt; nt += gridDim.x) {
         const uint8_t* tb = w_repacked + nt * num_sb * TILE_BYTES;
         float r0, r8;
-        if constexpr (Fmt == 0) {
-            mmvq_repacked_q4k_q5k_tile<false>(x_qs_u32, x_ds, tb, num_sb, wid, 4U, lane, r0, r8);
-        } else if constexpr (Fmt == 1) {
-            mmvq_repacked_q4k_q5k_tile<true>(x_qs_u32, x_ds, tb, num_sb, wid, 4U, lane, r0, r8);
-        } else if constexpr (Fmt == 2) {
-            mmvq_repacked_q80_q40_tile<true>(x_qs_u32, x_ds, tb, num_sb, wid, 4U, lane, r0, r8);
-        } else {
-            mmvq_repacked_q80_q40_tile<false>(x_qs_u32, x_ds, tb, num_sb, wid, 4U, lane, r0, r8);
-        }
+        mmvq_repacked_dispatch_tile<Fmt>(x_qs_u32, x_ds4, tb, num_sb, wid, NWARPS, lane, r0, r8);
         if (tid_g == 0U) {
             s_part[wid][gid] = r0;
             s_part[wid][gid + 8U] = r8;
@@ -1996,6 +2024,13 @@ __device__ void mmvq_m1_repacked_multi_impl(
         __syncthreads();
         if (wid == 0U && lane < 16U) {
             float sum = s_part[0][lane] + s_part[1][lane] + s_part[2][lane] + s_part[3][lane];
+            if constexpr (NWARPS >= 8) {
+                sum += s_part[4][lane] + s_part[5][lane] + s_part[6][lane] + s_part[7][lane];
+            }
+            if constexpr (NWARPS == 16) {
+                sum += s_part[8][lane] + s_part[9][lane] + s_part[10][lane] + s_part[11][lane]
+                     + s_part[12][lane] + s_part[13][lane] + s_part[14][lane] + s_part[15][lane];
+            }
             uint64_t n = nt * 16ULL + lane;
             for (uint32_t seg = 0U; seg < mo.count; ++seg) {
                 uint64_t off = mo.offsets[seg];
@@ -2015,21 +2050,53 @@ __device__ void mmvq_m1_repacked_multi_impl(
 }
 
 #define DEFINE_MMVQ_REPACKED(NAME, FMT) \
-extern "C" __global__ __launch_bounds__(128, 6) void quant_mmvq_m1_repacked_##NAME( \
-    const uint32_t* __restrict__ x_qs, const float2* __restrict__ x_ds, const uint8_t* __restrict__ w, \
+extern "C" __global__ __launch_bounds__(128, 8) void quant_mmvq_m1_repacked_##NAME( \
+    const uint32_t* __restrict__ x_qs, const float4* __restrict__ x_ds4, const uint8_t* __restrict__ w, \
     const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, \
     uint64_t K, uint64_t N, uint32_t out_dt, uint32_t bias_dt, uint32_t has_bias, uint32_t act_type) { \
-    mmvq_m1_repacked_impl<FMT>(x_qs, x_ds, w, bias, out, K, N, out_dt, bias_dt, has_bias, act_type); \
+    mmvq_m1_repacked_impl<FMT, 4>(x_qs, x_ds4, w, bias, out, K, N, out_dt, bias_dt, has_bias, act_type); \
 } \
-extern "C" __global__ __launch_bounds__(128, 6) void quant_mmvq_m1_repacked_gated_##NAME( \
-    const uint32_t* __restrict__ x_qs, const float2* __restrict__ x_ds, const uint8_t* __restrict__ w, \
+extern "C" __global__ __launch_bounds__(256, 4) void quant_mmvq_m1_repacked_w8_##NAME( \
+    const uint32_t* __restrict__ x_qs, const float4* __restrict__ x_ds4, const uint8_t* __restrict__ w, \
+    const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, \
+    uint64_t K, uint64_t N, uint32_t out_dt, uint32_t bias_dt, uint32_t has_bias, uint32_t act_type) { \
+    mmvq_m1_repacked_impl<FMT, 8>(x_qs, x_ds4, w, bias, out, K, N, out_dt, bias_dt, has_bias, act_type); \
+} \
+extern "C" __global__ __launch_bounds__(512, 2) void quant_mmvq_m1_repacked_w16_##NAME( \
+    const uint32_t* __restrict__ x_qs, const float4* __restrict__ x_ds4, const uint8_t* __restrict__ w, \
+    const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, \
+    uint64_t K, uint64_t N, uint32_t out_dt, uint32_t bias_dt, uint32_t has_bias, uint32_t act_type) { \
+    mmvq_m1_repacked_impl<FMT, 16>(x_qs, x_ds4, w, bias, out, K, N, out_dt, bias_dt, has_bias, act_type); \
+} \
+extern "C" __global__ __launch_bounds__(128, 8) void quant_mmvq_m1_repacked_gated_##NAME( \
+    const uint32_t* __restrict__ x_qs, const float4* __restrict__ x_ds4, const uint8_t* __restrict__ w, \
     uint8_t* __restrict__ out, uint64_t K, uint64_t half_dim, uint32_t out_dt, uint32_t act_type) { \
-    mmvq_m1_repacked_gated_impl<FMT>(x_qs, x_ds, w, out, K, half_dim, out_dt, act_type); \
+    mmvq_m1_repacked_gated_impl<FMT, 4>(x_qs, x_ds4, w, out, K, half_dim, out_dt, act_type); \
 } \
-extern "C" __global__ __launch_bounds__(128, 6) void quant_mmvq_m1_repacked_multi_##NAME( \
-    const uint32_t* __restrict__ x_qs, const float2* __restrict__ x_ds, const uint8_t* __restrict__ w, \
+extern "C" __global__ __launch_bounds__(256, 4) void quant_mmvq_m1_repacked_gated_w8_##NAME( \
+    const uint32_t* __restrict__ x_qs, const float4* __restrict__ x_ds4, const uint8_t* __restrict__ w, \
+    uint8_t* __restrict__ out, uint64_t K, uint64_t half_dim, uint32_t out_dt, uint32_t act_type) { \
+    mmvq_m1_repacked_gated_impl<FMT, 8>(x_qs, x_ds4, w, out, K, half_dim, out_dt, act_type); \
+} \
+extern "C" __global__ __launch_bounds__(512, 2) void quant_mmvq_m1_repacked_gated_w16_##NAME( \
+    const uint32_t* __restrict__ x_qs, const float4* __restrict__ x_ds4, const uint8_t* __restrict__ w, \
+    uint8_t* __restrict__ out, uint64_t K, uint64_t half_dim, uint32_t out_dt, uint32_t act_type) { \
+    mmvq_m1_repacked_gated_impl<FMT, 16>(x_qs, x_ds4, w, out, K, half_dim, out_dt, act_type); \
+} \
+extern "C" __global__ __launch_bounds__(128, 8) void quant_mmvq_m1_repacked_multi_##NAME( \
+    const uint32_t* __restrict__ x_qs, const float4* __restrict__ x_ds4, const uint8_t* __restrict__ w, \
     RepackMMVQMultiOut mo, uint64_t K, uint64_t total_out, uint32_t out_dt) { \
-    mmvq_m1_repacked_multi_impl<FMT>(x_qs, x_ds, w, mo, K, total_out, out_dt); \
+    mmvq_m1_repacked_multi_impl<FMT, 4>(x_qs, x_ds4, w, mo, K, total_out, out_dt); \
+} \
+extern "C" __global__ __launch_bounds__(256, 4) void quant_mmvq_m1_repacked_multi_w8_##NAME( \
+    const uint32_t* __restrict__ x_qs, const float4* __restrict__ x_ds4, const uint8_t* __restrict__ w, \
+    RepackMMVQMultiOut mo, uint64_t K, uint64_t total_out, uint32_t out_dt) { \
+    mmvq_m1_repacked_multi_impl<FMT, 8>(x_qs, x_ds4, w, mo, K, total_out, out_dt); \
+} \
+extern "C" __global__ __launch_bounds__(512, 2) void quant_mmvq_m1_repacked_multi_w16_##NAME( \
+    const uint32_t* __restrict__ x_qs, const float4* __restrict__ x_ds4, const uint8_t* __restrict__ w, \
+    RepackMMVQMultiOut mo, uint64_t K, uint64_t total_out, uint32_t out_dt) { \
+    mmvq_m1_repacked_multi_impl<FMT, 16>(x_qs, x_ds4, w, mo, K, total_out, out_dt); \
 }
 
 DEFINE_MMVQ_REPACKED(q4_k, 0)

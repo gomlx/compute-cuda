@@ -531,6 +531,31 @@ func (e *Executable) execGGMLRepackedGatedMMQInContext(
 	return err
 }
 
+// selectRepackedMMVQWarps chooses 4, 8, or 16 warps per 16-row macro-tile for standalone
+// and multi-output M=1 MMVQ so each warp processes at least 1 superblock while maximizing
+// concurrent superblock LDG.128 streams per SM (2 CTAs/SM x 512 threads = 32 warps/SM).
+func (e *Executable) selectRepackedMMVQWarps(numSB uint64) (suffixTag string, blockThreads uint32) {
+	if numSB >= 16 {
+		return "_w16", 512
+	}
+	if numSB >= 8 {
+		return "_w8", 256
+	}
+	return "", 128
+}
+
+// selectRepackedMMVQGatedWarps chooses 2+2, 4+4, or 8+8 lockstep gate+up warps per 16-row
+// macro-tile so each half gets at least 1 superblock per warp.
+func (e *Executable) selectRepackedMMVQGatedWarps(numSB uint64) (suffixTag string, blockThreads uint32) {
+	if numSB >= 8 {
+		return "_w16", 512
+	}
+	if numSB >= 4 {
+		return "_w8", 256
+	}
+	return "", 128
+}
+
 // execGGMLRepackedMMVQM1InContext executes M=1 decode MMVQ directly on 16x256 repacked GGML weights,
 // reusing fused LayerNorm/ActMul -> SoA Q8_1 activations when available.
 func (e *Executable) execGGMLRepackedMMVQM1InContext(
@@ -555,11 +580,13 @@ func (e *Executable) execGGMLRepackedMMVQM1InContext(
 	if qOwned {
 		defer func() { _ = q8Buf.finalizeOnStreamInContextLocked(stream) }()
 	}
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuantRepack, "quant_mmvq_m1_repacked_"+suffix)
+	numNT := N >> 4
+	wTag, blockThreads := e.selectRepackedMMVQWarps(K >> 8)
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuantRepack, "quant_mmvq_m1_repacked"+wTag+"_"+suffix)
 	if err != nil {
 		return err
 	}
-	grid := cappedGrid(N >> 4)
+	grid := cappedGrid(numNT)
 	ka := arena.GetKernelArgs()
 	defer arena.PutKernelArgs(ka)
 	ka.PushUint64(uint64(qsPtr))
@@ -573,7 +600,7 @@ func (e *Executable) execGGMLRepackedMMVQM1InContext(
 	ka.PushUint32(biasDT)
 	ka.PushUint32(hasBias)
 	ka.PushUint32(actType)
-	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 128, 1, 1, 0, stream, ka.ParamsPtr())
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, blockThreads, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err
 }
@@ -598,7 +625,8 @@ func (e *Executable) execGGMLRepackedMMVQM1GatedInContext(
 	if qOwned {
 		defer func() { _ = q8Buf.finalizeOnStreamInContextLocked(stream) }()
 	}
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuantRepack, "quant_mmvq_m1_repacked_gated_"+suffix)
+	wTag, blockThreads := e.selectRepackedMMVQGatedWarps(K >> 8)
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuantRepack, "quant_mmvq_m1_repacked_gated"+wTag+"_"+suffix)
 	if err != nil {
 		return err
 	}
@@ -613,7 +641,7 @@ func (e *Executable) execGGMLRepackedMMVQM1GatedInContext(
 	ka.PushUint64(halfDim)
 	ka.PushUint32(outDT)
 	ka.PushUint32(actType)
-	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 128, 1, 1, 0, stream, ka.ParamsPtr())
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, blockThreads, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err
 }
@@ -639,11 +667,13 @@ func (e *Executable) execGGMLRepackedMMVQM1MultiInContext(
 	if qOwned {
 		defer func() { _ = q8Buf.finalizeOnStreamInContextLocked(stream) }()
 	}
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuantRepack, "quant_mmvq_m1_repacked_multi_"+suffix)
+	numNT := totalOut >> 4
+	wTag, blockThreads := e.selectRepackedMMVQWarps(K >> 8)
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuantRepack, "quant_mmvq_m1_repacked_multi"+wTag+"_"+suffix)
 	if err != nil {
 		return err
 	}
-	grid := cappedGrid(totalOut >> 4)
+	grid := cappedGrid(numNT)
 	ka := arena.GetKernelArgs()
 	defer arena.PutKernelArgs(ka)
 	ka.PushUint64(uint64(qsPtr))
@@ -653,7 +683,7 @@ func (e *Executable) execGGMLRepackedMMVQM1MultiInContext(
 	ka.PushUint64(K)
 	ka.PushUint64(totalOut)
 	ka.PushUint32(outDT)
-	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 128, 1, 1, 0, stream, ka.ParamsPtr())
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, blockThreads, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err
 }

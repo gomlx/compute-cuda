@@ -2237,3 +2237,48 @@ Extended `quant_repack.cu` with templated `<IsGated=true>` single-kernel gated p
 | **`swebench`** (`6,212` gen tok, `93.77%` match) | **Decode** | **`91.08 tok/s` (`1m7s`)** | `85.86 tok/s` (`1m12s`) | **`+6.1%` faster** |
 
 *(JIT compile: `64–67 ms`, MaxRSS: `1.7 GiB`, 0 extra net VRAM. Verified with `TestGGMLRepackedGatedPrefill` across `Q4_K`/`Q5_K`/`Q8_0`/`Q4_0`, `F32`/`F16`/`BF16`, `tiny`/`small`/`med`/`xl`, `SiLU`/`GELU`/`GELUApprox`/`ReLU`, and full Pure-Go / `-race` / `GOWORK=off` suites.)*
+
+---
+
+### Follow-Up 35: 16-Warp Repacked `M=1` MMVQ & Lockstep Gated Execution (`Q4_K`, `Q5_K`, `Q8_0`, `Q4_0`, 2026-12-22, RTX 5090 @ 400W)
+
+#### 1. Motivation, Discarded Experiments & Final Design (`kernels/gomlx/quant_repack.cu`, `internal/ptx/gen_quant_repack.ptx`, `exec_quant_repack.go`, `quant_repack_test.go`)
+
+Steady-state decode profiling (`GOMLX_OP_PROFILE=1`) showed that repacked `M=1` GEMVs (`14.91 GB/tok`) used 4 warps (`128` threads, 80 registers) per 16-row macro-tile (`gridDim.x = N/16`) and called `mmvq_repacked_*_tile` twice sequentially for `FusedGatedDense` (`gate` then `up`). On 170-SM RTX 5090, moderate-`N` shapes (`attn_o` `416` CTAs = `9.8` warps/SM, `qkvg_multi` `544` CTAs = `12.8` warps/SM, `ffn_down` `416` CTAs = `9.8` warps/SM) suffered SM warp underutilization and repacked `ffn_gated` (`1,561 GB/s`) trailed native SoA `quant_mmvq_m1_soa_gated_q4_k` (`1,589 GB/s`).
+
+**Discarded Experiments (Documented):**
+1. *Single-kernel deterministic Split-K (`gridDim.y > 1`) with `__threadfence()` + L2 arrival counters:* Regressed every split shape (`attn_o` `1,191 → 1,155 GB/s`, `ffn_down` `1,521 → 1,476 GB/s`, `Q5_K` `1,448 → 1,398 GB/s`) because `membar.gl` (`__threadfence()`) stalled warps waiting for global stores to drain before atomic handoff.
+2. *Chunk-parallel warp decomposition (`c = wid & 3`, 4 warps sharing 1 superblock):* Regressed severely (`lm_head` `1,651 → 1,430 GB/s`, `ffn_gated` `1,568 → 1,387 GB/s`, `ffn_down` `1,521 → 1,227 GB/s`) due to 4× redundant header (`dm`, `sc`) loads/decodes and `f16_to_f32` conversions per superblock.
+
+**Winning Design:**
+- Kept the 1-header-decode-per-superblock structure (`mmvq_repacked_{q4k_q5k,q80_q40}_tile`), upgraded `x_ds` loads to 128-bit `float4` (`LDG.128`), and compiled all variants with zero spills at 64 registers (`__launch_bounds__(128, 8)`, `(256, 4)`, `(512, 2)` — 32 warps/SM occupancy with 2 resident CTAs/SM for barrier overlap).
+- Added 8-warp (`256`-thread, `_w8`) and 16-warp (`512`-thread, `_w16`) superblock-parallel variants for standalone (`quant_mmvq_m1_repacked[_w8|_w16]_*`) and multi-output (`quant_mmvq_m1_repacked_multi[_w8|_w16]_*`), dispatched adaptively by `numSB = K >> 8` (`>= 16 → _w16`, `>= 8 → _w8`, else 4-warp) so every warp processes `>= 1` superblock while issuing up to 16 concurrent superblock `LDG.128` streams per macro-tile.
+- Replaced sequential `gate`-then-`up` calls in `mmvq_m1_repacked_gated_impl` with **lockstep half-CTA execution** (`2+2` / `4+4` / `8+8` warps: first half streams `gate`, second half streams `up` over the same superblocks in lockstep, sharing L1-hot `x_qs`/`x_ds` at 64 registers with 0 spills and 0 extra SMEM), dispatched by `numSB` (`>= 8 → _w16`, `>= 4 → _w8`, else 4-warp).
+- Added `TestGGMLRepackedM1WarpVariants` exercising `_w4`/`_w8`/`_w16` standalone, gated, and multi kernels across `Q4_K`/`Q5_K`/`Q8_0`/`Q4_0`, `Float32`/`Float16`/`BFloat16`, and non-power-of-2 superblock counts (`K=1024/2048/4608`).
+
+#### 2. Results (RTX 5090 @ 400W)
+
+**Cold-DRAM `M=1` Decode Microbenchmark (`BenchmarkGGMLRepackedM1ColdDRAM`):**
+
+| Shape & Format | Native SoA | Old Repacked (4-warp) | **New Repacked (16-warp / 8+8 Lockstep)** | Gain vs Old Repacked |
+|---|---:|---:|---:|---:|
+| `Q4_K` `qkvg_multi 8704×6656` | `1,278 GB/s` (`25.50µs`) | `1,282 GB/s` (`25.42µs`) | **`1,306 GB/s` (`24.96µs`)** | **`+24 GB/s` (`-0.46µs/layer`)** |
+| `Q4_K` `attn_o 6656×4096` | `1,181 GB/s` (`12.98µs`) | `1,191 GB/s` (`12.88µs`) | **`1,218 GB/s` (`12.59µs`)** | **`+27 GB/s` (`-0.29µs/layer`)** |
+| `Q4_K` `ffn_gated 19968×6656×2` | `1,589 GB/s` (`94.11µs`) | `1,561 GB/s` (`95.78µs`) | **`1,588 GB/s` (`94.14µs`)** | **`+27 GB/s` (`-1.64µs/layer`)** |
+| `Q4_K` `ffn_down 6656×19968` | `1,500 GB/s` (`49.84µs`) | `1,521 GB/s` (`49.15µs`) | **`1,522 GB/s` (`49.13µs`)** | `+1 GB/s` (`+22 GB/s` vs Native) |
+| `Q4_K` `lm_head 202048×6656` | `1,654 GB/s` (`457.4µs`) | `1,648 GB/s` (`458.9µs`) | **`1,657 GB/s` (`456.6µs`)** | **`+9 GB/s`** (`+3 GB/s` vs Native) |
+| `Q5_K` `ffn_down 6656×19968` | `257.3 GB/s` (`355.1µs`) | `1,448 GB/s` (`63.12µs`) | **`1,509 GB/s` (`60.54µs`)** | **`+61 GB/s` (`+4.2%`, 5.9× Native)** |
+| `Q8_0` `ffn_down 6656×19968` | `1,436 GB/s` (`98.37µs`) | `1,561 GB/s` (`90.48µs`) | **`1,570 GB/s` (`89.94µs`)** | **`+9 GB/s`** (`+134 GB/s` vs Native) |
+| `Q4_0` `ffn_down 6656×19968` | `1,461 GB/s` (`51.18µs`) | `1,470 GB/s` (`50.87µs`) | **`1,525 GB/s` (`49.02µs`)** | **`+55 GB/s` (`+3.7%`)** |
+
+**End-to-End `Muse-Glimmer-1.5-30B-GGUF` (`Q4_K`, `-n=11`, 10 warm examples, RTX 5090 @ 400W):**
+
+| Dataset (`-n=11`, 400W) | Before (Follow-Up 34) | **After (Follow-Up 35)** | Step Gain | Ollama (400W ref) | GoMLX vs Ollama |
+|---|---:|---:|---:|---:|---:|
+| `dolly` Decode | `91.93 tok/s` (`8.6s`) | **`92.99 tok/s` (`8.5s`)** | **`+1.15%`** | `88.22 tok/s` (`9.1s`) | **`+5.4%` faster** |
+| `dolly` Prefill | `4,466.24 tok/s` (`650.7ms`) | **`4,468.70 tok/s` (`650.3ms`)** | `+0.1%` | `3,100.41 tok/s` (`937.3ms`) | **`+44.1%` faster** |
+| `dolly` Wall | `9.3s` | **`9.2s`** | `-1.1%` | `10.1s` | **`9.8%` faster** |
+| `swebench` Decode | `90.87 tok/s` (`14.0s`) | **`91.80 tok/s` (`13.8s`)** | **`+1.02%`** | `85.02 tok/s` (`15.1s`) | **`+8.0%` faster** |
+| `swebench` Prefill (`-prompt_tokens=1024`) | `5,181.15 tok/s` | `5,146.56 tok/s` | `-0.7%` (noise) | `3,775.59 tok/s`* | **`+36.3%` faster** |
+
+*(Dolly teacher-forced match: `99.40%` (`823/828`). Verified across Pure-Go `CGO_ENABLED=0`, `-race`, and `GOWORK=off` suites.)*

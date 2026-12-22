@@ -1081,3 +1081,173 @@ func BenchmarkGGMLRepackedGatedPrefill(b *testing.B) {
 		}
 	}
 }
+
+// TestGGMLRepackedM1WarpVariants exercises the 4-, 8-, and 16-warp repacked M=1 MMVQ
+// kernels (standalone, lockstep gated, and multi-output) across all 4 formats (Q4_K, Q5_K,
+// Q8_0, Q4_0), all 3 float dtypes (F32, F16, BF16), and non-power-of-2 superblock counts
+// (K=1024/2048/4608) against the non-repacked native path.
+func TestGGMLRepackedM1WarpVariants(t *testing.T) {
+	bk := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer bk.Finalize()
+	if !bk.devCtx.Info().SupportsInt8TensorCore() {
+		t.Skip("GPU does not support sm_80+ INT8 Tensor Cores")
+	}
+
+	type testCase struct {
+		name string
+		qt   compute.GGMLQuantType
+		dt   dtypes.DType
+		K    int
+	}
+	cases := []testCase{
+		{"Q4_K_F32_K1024_w4_gated_w8", compute.GGMLQ4_K, dtypes.Float32, 1024},
+		{"Q4_K_F32_K2048_w8_gated_w16", compute.GGMLQ4_K, dtypes.Float32, 2048},
+		{"Q4_K_BF16_K4608_w16", compute.GGMLQ4_K, dtypes.BFloat16, 4608},
+		{"Q4_K_F16_K4608_w16", compute.GGMLQ4_K, dtypes.Float16, 4608},
+		{"Q5_K_F32_K4608_w16", compute.GGMLQ5_K, dtypes.Float32, 4608},
+		{"Q8_0_BF16_K4608_w16", compute.GGMLQ8_0, dtypes.BFloat16, 4608},
+		{"Q4_0_F16_K4608_w16", compute.GGMLQ4_0, dtypes.Float16, 4608},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const (
+				N       = 64
+				halfDim = 48
+			)
+			multiDims := []int{32, 16, 32}
+
+			wStd := makeDeterministicGGMLWeights(tc.qt, N, tc.K)
+			wGate := makeDeterministicGGMLWeights(tc.qt, halfDim, tc.K)
+			wUp := makeDeterministicGGMLWeights(tc.qt, halfDim, tc.K)
+			for i := range wUp {
+				wUp[i] ^= 0x3C
+			}
+			wMulti := make([][]uint8, len(multiDims))
+			for i, d := range multiDims {
+				w := makeDeterministicGGMLWeights(tc.qt, d, tc.K)
+				for j := range w {
+					w[j] ^= uint8((i + 1) * 13)
+				}
+				wMulti[i] = w
+			}
+			bpr := len(wStd) / N
+
+			xVals := make([]float64, tc.K)
+			for i := range xVals {
+				xVals[i] = float64((i%19)-9) * 0.015
+			}
+			biasVals := make([]float64, N)
+			for i := range biasVals {
+				biasVals[i] = float64((i%7)-3) * 0.05
+			}
+
+			run := func(donate bool) (stdOut, gatedOut, m0Out, m1Out, m2Out []float32) {
+				bld := bk.Builder("m1_warp_" + tc.name)
+				fn := bld.Main()
+				px, err := fn.Parameter("x", shapes.Make(tc.dt, 1, tc.K), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg := compute.FusedQuantizedDenseConfig{
+					WeightLayout:       compute.DenseLayoutOutputsInput,
+					WeightQuantization: &compute.Quantization{Scheme: compute.QuantGGML, GGMLType: tc.qt},
+					QuantizedMatmul:    true,
+				}
+				makeConst := func(data []uint8, rows int) compute.Value {
+					buf, err := bk.BufferFromFlatData(0, data, shapes.Make(dtypes.Uint8, rows, bpr))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !donate {
+						t.Cleanup(func() { _ = buf.Finalize() })
+					}
+					cv, err := fn.ConstantFromBuffer(buf, donate)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return cv
+				}
+				cwStd := makeConst(wStd, N)
+				cBias, err := fn.Constant(floatSliceForDType(tc.dt, biasVals), N)
+				if err != nil {
+					t.Fatal(err)
+				}
+				stdCfg := cfg
+				stdCfg.Activation = compute.ActivationConfig{Type: compute.ActivationSilu}
+				yStd, err := fn.FusedQuantizedDense(px, cwStd, cBias, stdCfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				cwG := makeConst(wGate, halfDim)
+				cwU := makeConst(wUp, halfDim)
+				gOut, err := fn.FusedQuantizedDense(px, cwG, nil, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				uOut, err := fn.FusedQuantizedDense(px, cwU, nil, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				gAct, err := fn.FusedActivation(gOut, compute.ActivationConfig{Type: compute.ActivationSilu})
+				if err != nil {
+					t.Fatal(err)
+				}
+				yGated, err := fn.Mul(gAct, uOut)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				px2, err := fn.Parameter("x2", shapes.Make(tc.dt, 1, tc.K), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mVals := make([]compute.Value, len(multiDims))
+				for i, d := range multiDims {
+					cwm := makeConst(wMulti[i], d)
+					mVals[i], err = fn.FusedQuantizedDense(px2, cwm, nil, cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := fn.Return([]compute.Value{yStd, yGated, mVals[0], mVals[1], mVals[2]}, nil); err != nil {
+					t.Fatal(err)
+				}
+				exec, err := bld.Compile()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer exec.Finalize()
+
+				bx := mmqBufFromFloat64s(t, bk, tc.dt, xVals, 1, tc.K)
+				defer bx.Finalize()
+				ins := []compute.Buffer{bx, bx}
+				var last [5][]float32
+				for range 2 {
+					outs, err := exec.Execute(ins, nil, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for i := range 5 {
+						last[i] = repackReadFloat32s(t, bk, outs[i])
+						_ = outs[i].Finalize()
+					}
+				}
+				return last[0], last[1], last[2], last[3], last[4]
+			}
+
+			rStd, rGated, rM0, rM1, rM2 := run(true)
+			nStd, nGated, nM0, nM1, nM2 := run(false)
+			relTol, absTol := 0.025, 0.05
+			if tc.dt != dtypes.Float32 {
+				relTol, absTol = 0.04, 0.1
+			}
+			assertRelCloseF32(t, "standalone", rStd, nStd, relTol, absTol)
+			assertRelCloseF32(t, "gated", rGated, nGated, relTol, absTol)
+			assertRelCloseF32(t, "multi_0", rM0, nM0, relTol, absTol)
+			assertRelCloseF32(t, "multi_1", rM1, nM1, relTol, absTol)
+			assertRelCloseF32(t, "multi_2", rM2, nM2, relTol, absTol)
+		})
+	}
+}
