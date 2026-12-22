@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- 2026-12-22:
+  - **`QuantFP4` (FP4 E2M1 / NVFP4) CUDA Support & Fast M=1 GEMV Kernels (`ops_quant.go`, `exec_quant.go`, `exec_quant_dequant_gemm.go`, `kernels/gomlx/quant.cu`, `internal/ptx/gen_quant.ptx`):**
+    - Added `QSCHEME_FP4` support across `QuantizedGather`, `FusedQuantizedDense` (dequant + cuBLASLt Tensor Core GEMM with stream-overlapped `quantDequantPrefetcher` for `M >= 8`, plus general fallback), and `FusedQuantizedDenseVJP`.
+    - Added branchless zero-memory register FP4 E2M1 decoder (`fp4_e2m1_to_f32_2x`) avoiding `__constant__` cache warp serialization, and specialized high-bandwidth M=1 group-size-16 kernels (`quant_fp4_m1_g16_{f16,bf16,f32}` and `quant_fp4_m1_row4_g16_{f16,bf16,f32}`).
+
 - 2026-12-20:
   - **In-Arena Varying-Shape `While` CUDA Graphs, Pre-`While` Encoder Prefix Graphs, `FuseDecomposedSDPA` & Single-Pass Vectorized Decode SDPA (`exec_while_graph.go`, `exec_controlflow.go`, `exec_cudagraph.go`, `executable.go`, `builder.go`, `while_opt.go`, `const_hoist.go`, `ops_{dot,fused}.go`, `exec_fused.go`, `internal/passes/{fuse_sdpa,passes}.go`, `kernels/gomlx/fused.cu`, `internal/ptx/gen_fused.ptx`, `controlflow_test.go`, `compile_opt_test.go`):**
     - Enabled per-step CUDA Graph capture for varying-shape `While` bodies (`hasVaryingShape == true`) with self-packed arena outputs (`inArenaNextReady`), `tryRunInArenaVaryingWhileLoop` (zero per-step host D2D copies and zero per-step `cuMemAllocAsync`/`cuMemFreeAsync` calls across growing KV-cache iterations), per-lane memoized `evalClosureHostMetaCached`, precomputed `whileLoopCapState` (`capShapeKey`/`capPtrs`), `capIsConst` recognition of `OpTypeParameter` & `parentCF.constHoisted`, and one-time read of loop-invariant captured `max_trip_count` bounds for `fastWhileCond`.

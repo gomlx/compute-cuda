@@ -67,7 +67,7 @@ func (p fusedQuantizedDenseParams) CanFuseQuantizedDenseColScale() bool {
 	return !p.outHasQuant && !p.quantizedMatmul && !p.biasIsI32 &&
 		p.colScaleIdx < 0 && p.residualIdx < 0 &&
 		p.activation.Type == compute.ActivationNone &&
-		(p.wScheme == compute.QuantLinear || p.wScheme == compute.QuantNF4)
+		(p.wScheme == compute.QuantLinear || p.wScheme == compute.QuantNF4 || p.wScheme == compute.QuantFP4)
 }
 
 func (p fusedQuantizedDenseParams) WithFusedQuantizedDenseColScale(colScaleIdx int) any {
@@ -79,7 +79,7 @@ func (p fusedQuantizedDenseParams) CanFuseQuantizedDenseResidual() bool {
 	return !p.outHasQuant && !p.quantizedMatmul && !p.biasIsI32 &&
 		p.residualIdx < 0 &&
 		p.activation.Type == compute.ActivationNone &&
-		(p.wScheme == compute.QuantLinear || p.wScheme == compute.QuantNF4)
+		(p.wScheme == compute.QuantLinear || p.wScheme == compute.QuantNF4 || p.wScheme == compute.QuantFP4)
 }
 
 func (p fusedQuantizedDenseParams) WithFusedQuantizedDenseResidual(residualIdx int) any {

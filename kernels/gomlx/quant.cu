@@ -33,6 +33,7 @@
 #define QSCHEME_LINEAR 1U
 #define QSCHEME_NF4    2U
 #define QSCHEME_GGML   3U
+#define QSCHEME_FP4    4U
 
 // GGMLQuantType codes matching compute.GGMLQuantType in github.com/gomlx/compute/ops_fused.go.
 #define GGML_Q4_0   0U
@@ -80,6 +81,20 @@ __device__ __constant__ float kNF4LUT[16] = {
     0.07958029955625534f, 0.16093020141124725f, 0.24611230194568634f, 0.33791524171829224f,
     0.44070982933044434f, 0.5626170039176941f, 0.7229568362236023f, 1.0f
 };
+
+__device__ __constant__ float kFP4E2M1LUT[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
+// Branchless, zero-memory FP4 E2M1 decode returning 2.0f * fp4_e2m1(nib).
+// Avoids __constant__ cache warp-divergence serialization when 32 lanes decode different nibbles.
+// Magnitudes 2*fp4(0..7) = {0, 1, 2, 3, 4, 6, 8, 12} packed 4 bits each in 0xC8643210U.
+__device__ __forceinline__ float fp4_e2m1_to_f32_2x(uint32_t nib) {
+    uint32_t mag = (0xC8643210U >> ((nib & 7U) << 2)) & 0x0FU;
+    uint32_t fbits = __float_as_uint(__uint2float_rn(mag)) | ((nib & 8U) << 28);
+    return __uint_as_float(fbits);
+}
 
 __device__ __constant__ int8_t kIQ4NLLUT[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
@@ -460,6 +475,8 @@ extern "C" __global__ void quant_gather_linear_nf4(
     float val;
     if (spec.scheme == QSCHEME_NF4) {
         val = kNF4LUT[q & 0x0F] * s;
+    } else if (spec.scheme == QSCHEME_FP4) {
+        val = kFP4E2M1LUT[q & 0x0F] * s;
     } else {
         float z = 0.0f;
         if (spec.has_zp) {
@@ -589,6 +606,8 @@ extern "C" __global__ void quant_dense_linear_nf4_float(
             float wv;
             if (spec.scheme == QSCHEME_NF4) {
                 wv = kNF4LUT[q & 0x0F] * ws;
+            } else if (spec.scheme == QSCHEME_FP4) {
+                wv = kFP4E2M1LUT[q & 0x0F] * ws;
             } else {
                 float wz = 0.0f;
                 if (spec.has_w_zp) {
@@ -746,6 +765,8 @@ extern "C" __global__ void quant_dequant_linear_nf4_to_float(
         float wv;
         if (spec.scheme == QSCHEME_NF4) {
             wv = kNF4LUT[q & 0x0F] * ws;
+        } else if (spec.scheme == QSCHEME_FP4) {
+            wv = kFP4E2M1LUT[q & 0x0F] * ws;
         } else {
             float wz = 0.0f;
             if (spec.has_w_zp) {
@@ -833,7 +854,7 @@ extern "C" __global__ void quant_dequant_4bit_vec_to_float(
             ws *= load_any_f32(col_scale, static_cast<uint64_t>(d0), col_scale_dt);
         }
         float wz = 0.0f;
-        if (spec.scheme != QSCHEME_NF4 && spec.has_w_zp) {
+        if (spec.scheme != QSCHEME_NF4 && spec.scheme != QSCHEME_FP4 && spec.has_w_zp) {
             uint64_t wz_idx = quant_block_idx_fast(d0, d1, wz_col_shift, wz_row_blk, wz_col_blk, wz_num_cb);
             wz = load_any_f32(w_zp, wz_idx, spec.wz_dt);
         }
@@ -844,6 +865,12 @@ extern "C" __global__ void quant_dequant_4bit_vec_to_float(
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 v[i] = kNF4LUT[(packed >> (i * 4)) & 0x0FU] * ws;
+            }
+        } else if (spec.scheme == QSCHEME_FP4) {
+            float half_ws = ws * 0.5f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                v[i] = fp4_e2m1_to_f32_2x((packed >> (i * 4)) & 0x0FU) * half_ws;
             }
         } else if (spec.w_dt == QDT_INT4) {
             float bias_off = -wz * ws;
@@ -2477,6 +2504,107 @@ extern "C" __global__ void quant_dense_ggml_q8(
 }
 
 // ============================================================================
+// ============================================================================
+// 5c. Fast M=1 Vectorized FP4 E2M1 (NVFP4, group_size=16) GEMV Kernels
+//     2 lanes per 16-element block: each lane loads 4 packed bytes (8 FP4 nibbles)
+//     and 8 x values (L1-cached), multiplies by the block's FP32/FP16/BF16 scale.
+// ============================================================================
+
+template <uint32_t XDT>
+__device__ __forceinline__ float fp4_dot_row_g16(
+    const uint8_t* __restrict__ x,
+    const uint8_t* __restrict__ w_row,
+    const uint8_t* __restrict__ w_scale,
+    uint64_t ws_row_off,
+    uint64_t num_blk16,
+    uint32_t ws_dt,
+    uint32_t lane,
+    uint32_t wid = 0U,
+    uint32_t row_warps = 1U
+) {
+    const uint32_t half = lane & 1U; // 0 = elems 0..7, 1 = elems 8..15
+    const uint32_t blk_off = wid * 16U + (lane >> 1);
+    const uint64_t blk_stride = static_cast<uint64_t>(row_warps) * 16ULL;
+
+    float acc = 0.0f;
+    #pragma unroll 2
+    for (uint64_t blk = blk_off; blk < num_blk16; blk += blk_stride) {
+        uint32_t q4 = *reinterpret_cast<const uint32_t*>(w_row + (blk << 3) + (half << 2));
+        float xv[8];
+        load_x8_f32<XDT>(x, (blk << 4) + (half << 3), xv);
+        float ws = load_float_scale_fast(w_scale, ws_row_off + blk, ws_dt) * 0.5f;
+
+        float dot =
+            fp4_e2m1_to_f32_2x( q4        & 0x0FU) * xv[0] +
+            fp4_e2m1_to_f32_2x((q4 >>  4) & 0x0FU) * xv[1] +
+            fp4_e2m1_to_f32_2x((q4 >>  8) & 0x0FU) * xv[2] +
+            fp4_e2m1_to_f32_2x((q4 >> 12) & 0x0FU) * xv[3] +
+            fp4_e2m1_to_f32_2x((q4 >> 16) & 0x0FU) * xv[4] +
+            fp4_e2m1_to_f32_2x((q4 >> 20) & 0x0FU) * xv[5] +
+            fp4_e2m1_to_f32_2x((q4 >> 24) & 0x0FU) * xv[6] +
+            fp4_e2m1_to_f32_2x((q4 >> 28) & 0x0FU) * xv[7];
+        acc = fmaf(dot, ws, acc);
+    }
+    return warp_sum_f32(acc);
+}
+
+#define DEFINE_QUANT_FP4_M1_G16(SUFFIX, XDT_CONST)                                                          \
+extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_g16_##SUFFIX(                             \
+    const uint8_t* __restrict__ x,                                                                          \
+    const uint8_t* __restrict__ w,                                                                          \
+    const uint8_t* __restrict__ w_scale,                                                                    \
+    const uint8_t* __restrict__ bias,                                                                       \
+    uint8_t* __restrict__ out,                                                                              \
+    QuantLinear4BitM1Spec spec                                                                              \
+) {                                                                                                         \
+    const uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;           \
+    const uint32_t lane = threadIdx.x & 31U;                                                                \
+    const uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;                        \
+    const uint64_t num_blk16 = spec.K >> 4;                                                                 \
+    const uint64_t w_row_bytes = spec.K >> 1;                                                               \
+    for (uint64_t n = warp_id; n < spec.N; n += num_warps) {                                                \
+        float acc = fp4_dot_row_g16<XDT_CONST>(                                                             \
+            x, w + n * w_row_bytes, w_scale, n * spec.ws_num_col_blks, num_blk16, spec.ws_dt, lane);        \
+        if (lane == 0U) {                                                                                   \
+            if (spec.has_bias) acc += load_any_f32(bias, n, spec.bias_dt);                                  \
+            if (spec.act_type != ACT_NONE) acc = q_apply_act(acc, spec.act_type);                           \
+            store_float_elem(out, n, spec.out_dt, acc);                                                     \
+        }                                                                                                   \
+    }                                                                                                       \
+}                                                                                                           \
+extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_row4_g16_##SUFFIX(                        \
+    const uint8_t* __restrict__ x,                                                                          \
+    const uint8_t* __restrict__ w,                                                                          \
+    const uint8_t* __restrict__ w_scale,                                                                    \
+    const uint8_t* __restrict__ bias,                                                                       \
+    uint8_t* __restrict__ out,                                                                              \
+    QuantLinear4BitM1Spec spec                                                                              \
+) {                                                                                                         \
+    __shared__ float s_warp[4];                                                                             \
+    const uint32_t wid = threadIdx.x >> 5;                                                                  \
+    const uint32_t lane = threadIdx.x & 31U;                                                                \
+    const uint64_t num_blk16 = spec.K >> 4;                                                                 \
+    const uint64_t w_row_bytes = spec.K >> 1;                                                               \
+    for (uint64_t n = blockIdx.x; n < spec.N; n += gridDim.x) {                                             \
+        float acc = fp4_dot_row_g16<XDT_CONST>(                                                             \
+            x, w + n * w_row_bytes, w_scale, n * spec.ws_num_col_blks, num_blk16, spec.ws_dt, lane, wid, 4U); \
+        if (lane == 0U) s_warp[wid] = acc;                                                                  \
+        __syncthreads();                                                                                    \
+        if (threadIdx.x == 0U) {                                                                            \
+            float total = (s_warp[0] + s_warp[1]) + (s_warp[2] + s_warp[3]);                                \
+            if (spec.has_bias) total += load_any_f32(bias, n, spec.bias_dt);                                \
+            if (spec.act_type != ACT_NONE) total = q_apply_act(total, spec.act_type);                       \
+            store_float_elem(out, n, spec.out_dt, total);                                                   \
+        }                                                                                                   \
+        if (n + gridDim.x < spec.N) __syncthreads();                                                        \
+    }                                                                                                       \
+}
+
+DEFINE_QUANT_FP4_M1_G16(f16,  QDT_FLOAT16)
+DEFINE_QUANT_FP4_M1_G16(bf16, QDT_BFLOAT16)
+DEFINE_QUANT_FP4_M1_G16(f32,  QDT_FLOAT32)
+
+// ============================================================================
 // 6. FusedQuantizedDenseVJP — dx[M, K] = dZ[M, N] @ dequant(W)^T
 //    1 warp (32 threads) per (m, k), never materializing [K, N] FP32 weights!
 // ============================================================================
@@ -2507,6 +2635,8 @@ extern "C" __global__ void quant_dense_vjp_linear_nf4(
             float wv;
             if (spec.scheme == QSCHEME_NF4) {
                 wv = kNF4LUT[q & 0x0F] * ws;
+            } else if (spec.scheme == QSCHEME_FP4) {
+                wv = kFP4E2M1LUT[q & 0x0F] * ws;
             } else {
                 float wz = 0.0f;
                 if (spec.has_w_zp) {
