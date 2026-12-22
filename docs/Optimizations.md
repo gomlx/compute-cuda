@@ -2157,3 +2157,33 @@ Implemented an optional, zero-extra-VRAM, dual-friendly **16×256 macro-tile Ten
 | `swebench` Decode | `90.58 tok/s` | **`90.86 tok/s`** | `+0.3%` | `85.02 tok/s` | **`+6.9%` faster** |
 
 *(JIT compile time stayed ~61–62 ms including GPU repacking of all 52 layers, MaxRSS 1.7 GiB, 0 extra VRAM, 98.55% dolly teacher-forced token match. Verified with `TestGGMLRepackUnpackRoundTrip` + `TestGGMLRepackedAndNonRepackedAllFormats` across all 4 formats, all 3 float dtypes, donated/non-donated/Parameter weights, cross-graph SharedConstant + QuantizedGather safety, and full Pure-Go / `-race` / `GOWORK=off` suites.)*
+
+---
+
+### Follow-Up 33: Dynamic-Shape `FuseAttentionQKVPrep` (2026-12-22, RTX 5090 @ 400W)
+
+#### 1. Motivation & Design (`internal/passes/fuse_qkv_prep.go`, `executable.go`, `exec_rope.go`, `decode_prefill_opt_test.go`)
+
+`FuseAttentionQKVPrep` previously skipped all dynamic-shape nodes (`node.Shape.IsDynamic()`), so dynamic-sequence-length prefill graphs (`[B, ?, H, D]`) launched separate Q/K `FusedLayerNorm`s (`104`), `FusedRoPE`s (`78`), and KV-cache `DynamicUpdateSlice`s (`104`) across 52 layers even though `execFusedQKVPrepInContext` and `fused_qkv_prep_{f32,f16,bf16}` already read concrete dimensions from runtime buffers.
+
+- Extended `FuseAttentionQKVPrep` (`internal/passes/fuse_qkv_prep.go`) across `dusValidPos`, `peelViews`, `ropeGroups`, and the NoPE second pass to support dynamic batch `B` and dynamic sequence length `S` (plus dynamic KV cache capacity) while keeping `H`, `D`, and `rotaryHalfDim` static, and added `OpTypeDynamicReshape` peeling alongside `OpTypeReshape` / `OpTypeTranspose`.
+- Updated `executable.go` (`fusedQKVPrep` dispatch) to resolve concrete runtime `qOutShape`, `kOutShape`, and `vOutShape` from `qInBuf`/`kInBuf` and `kCacheOrig`/`vCacheOrig`, and added a runtime `seqLen <= kvCap` guard in `exec_rope.go`.
+- Added `TestFuseAttentionQKVPrepDynamicShapes` covering `Float32`/`Float16`/`BFloat16`, split-half/interleaved RoPE & NoPE, `BSHD`/`BHSD`, and multi-length (`S=5`, `S=13`) execution on the same compiled dynamic executable.
+
+#### 2. Results (RTX 5090 @ 400W)
+
+Profiling `Muse-Glimmer-1.5-30B-GGUF` dynamic prefill (`GOMLX_OP_PROFILE=1`) confirmed all **52/52** attention layers fused into `FusedQKVPrep`:
+- `FusedLayerNorm`: `210 → 106` (`-104` launches)
+- `FusedRoPE`: `78 → 0` (`-78` launches)
+- `DynamicUpdateSlice`: `104 → 52` fused `FusedQKVPrep` ops (**`0.65 ms` total / `12.5 µs/layer`** vs `~5.8 ms` unfused — **`234` fewer launches per prefill**).
+
+**End-to-End `Muse-Glimmer-1.5-30B-GGUF` (`Q4_K`, `-n=11`, 10 warm examples, RTX 5090 @ 400W):**
+
+| Dataset (`-n=11`, 400W) | Step 2 (FA2 + Repacking) | **Step 3 (+ Dynamic QKVPrep)** | Step Gain | Ollama (400W ref) | GoMLX vs Ollama |
+|---|---:|---:|---:|---:|---:|
+| `dolly` Prefill | `4,277.43 tok/s` (`679.4ms`) | **`4,300.69 tok/s` (`675.7ms`)** | **`+0.54%`** | `3,100.41 tok/s` (`937.3ms`) | **`+38.7%` faster** |
+| `dolly` Decode | `91.83 tok/s` | `91.76 tok/s` | `-0.1%` | `88.22 tok/s` | **`+4.0%` faster** |
+| `swebench` Prefill (`-prompt_tokens=1024`) | `4,922.10 tok/s` | **`4,938.68 tok/s`** | **`+0.34%`** | `3,775.59 tok/s`* | **`+30.8%` faster** |
+| `swebench` Decode | `90.86 tok/s` | `90.79 tok/s` | `-0.1%` | `85.02 tok/s` | **`+6.8%` faster** |
+
+*(Dolly teacher-forced match: `99.28%` (822/828). Verified with `TestFuseAttentionQKVPrepDynamicShapes` + full Pure-Go / `-race` / `GOWORK=off` suites.)*

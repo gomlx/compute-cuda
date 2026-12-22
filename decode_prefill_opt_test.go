@@ -1000,3 +1000,286 @@ func TestQ4KM1SoA1RowAnd2RowAndArenaEstimate(t *testing.T) {
 		}
 	}
 }
+
+func TestFuseAttentionQKVPrepDynamicShapes(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer b.Finalize()
+
+	const (
+		B      = 1
+		Hq     = 4
+		Hkv    = 2
+		D      = 64
+		halfD  = 32
+		kvCap  = 32
+		eps    = 1e-6
+	)
+
+	type modeCase struct {
+		name        string
+		dt          dtypes.DType
+		interleaved bool
+		nope        bool
+		bhsd        bool
+	}
+	cases := []modeCase{
+		{"F32_SplitHalf_BSHD", dtypes.Float32, false, false, false},
+		{"BF16_Interleaved_BSHD", dtypes.BFloat16, true, false, false},
+		{"F16_SplitHalf_BHSD", dtypes.Float16, false, false, true},
+		{"F32_NoPE_BSHD", dtypes.Float32, false, true, false},
+		{"BF16_NoPE_BHSD", dtypes.BFloat16, false, true, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			seqAxis := 1
+			if tc.bhsd {
+				seqAxis = 2
+			}
+			// Build dynamic-S graph: Q [B, -1, Hq*D], K [B, -1, Hkv*D], V [B, -1, Hkv*D],
+			// DynamicReshape -> [B, -1, H, D] (+ optional Transpose for BHSD) -> RMSNorm -> RoPE -> K/V DUS.
+			bld := b.Builder("dyn_qkv_" + tc.name)
+			fn := bld.Main()
+			pqFlat, _ := fn.Parameter("q_in", shapes.MakeDynamic(tc.dt, []int{B, -1, Hq * D}, []string{"", "S", ""}), nil)
+			pkFlat, _ := fn.Parameter("k_in", shapes.MakeDynamic(tc.dt, []int{B, -1, Hkv * D}, []string{"", "S", ""}), nil)
+			pvFlat, _ := fn.Parameter("v_in", shapes.MakeDynamic(tc.dt, []int{B, -1, Hkv * D}, []string{"", "S", ""}), nil)
+			var cacheShape shapes.Shape
+			if tc.bhsd {
+				cacheShape = shapes.Make(tc.dt, B, Hkv, kvCap, D)
+			} else {
+				cacheShape = shapes.Make(tc.dt, B, kvCap, Hkv, D)
+			}
+			pkCache, _ := fn.Parameter("k_cache", cacheShape, nil)
+			pvCache, _ := fn.Parameter("v_cache", cacheShape, nil)
+			pPos, _ := fn.Parameter("pos", shapes.Make(dtypes.Int32), nil)
+			var pCos, pSin compute.Value
+			if !tc.nope {
+				pCos, _ = fn.Parameter("cos", shapes.MakeDynamic(tc.dt, []int{-1, halfD}, []string{"S", ""}), nil)
+				pSin, _ = fn.Parameter("sin", shapes.MakeDynamic(tc.dt, []int{-1, halfD}, []string{"S", ""}), nil)
+			}
+
+			sDim, err := fn.DynamicDimensionSize(pqFlat, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q4d, err := fn.DynamicReshape(pqFlat,
+				compute.DynamicDimensionSpec{Static: B},
+				compute.DynamicDimensionSpec{Name: "S", Value: sDim},
+				compute.DynamicDimensionSpec{Static: Hq},
+				compute.DynamicDimensionSpec{Static: D},
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			k4d, err := fn.DynamicReshape(pkFlat,
+				compute.DynamicDimensionSpec{Static: B},
+				compute.DynamicDimensionSpec{Name: "S", Value: sDim},
+				compute.DynamicDimensionSpec{Static: Hkv},
+				compute.DynamicDimensionSpec{Static: D},
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v4d, err := fn.DynamicReshape(pvFlat,
+				compute.DynamicDimensionSpec{Static: B},
+				compute.DynamicDimensionSpec{Name: "S", Value: sDim},
+				compute.DynamicDimensionSpec{Static: Hkv},
+				compute.DynamicDimensionSpec{Static: D},
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.bhsd {
+				q4d, _ = fn.Transpose(q4d, 0, 2, 1, 3)
+				k4d, _ = fn.Transpose(k4d, 0, 2, 1, 3)
+				v4d, _ = fn.Transpose(v4d, 0, 2, 1, 3)
+			}
+
+			qgVals := make([]float32, D)
+			kgVals := make([]float32, D)
+			qgF64 := make([]float64, D)
+			kgF64 := make([]float64, D)
+			for i := range D {
+				qgVals[i] = 0.8 + 0.01*float32(i)
+				kgVals[i] = 1.1 - 0.005*float32(i)
+				qgF64[i] = float64(qgVals[i])
+				kgF64[i] = float64(kgVals[i])
+			}
+			cQG, _ := fn.Constant(floatSliceForDType(tc.dt, qgF64), D)
+			cKG, _ := fn.Constant(floatSliceForDType(tc.dt, kgF64), D)
+
+			qNorm, err := fn.FusedLayerNorm(q4d, cQG, nil, compute.FusedLayerNormConfig{Axes: []int{3}, Epsilon: eps, RMSNorm: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			kNorm, err := fn.FusedLayerNorm(k4d, cKG, nil, compute.FusedLayerNormConfig{Axes: []int{3}, Epsilon: eps, RMSNorm: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			qReady, kReady := qNorm, kNorm
+			if !tc.nope {
+				rcfg := compute.FusedRoPEConfig{SeqAxis: seqAxis, Interleaved: tc.interleaved}
+				qReady, err = fn.FusedRoPE(qNorm, pCos, pSin, rcfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				kReady, err = fn.FusedRoPE(kNorm, pCos, pSin, rcfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			z0, _ := fn.Constant([]int32{0})
+			var starts []compute.Value
+			if tc.bhsd {
+				starts = []compute.Value{z0, z0, pPos, z0}
+			} else {
+				starts = []compute.Value{z0, pPos, z0, z0}
+			}
+			kOut, err := fn.DynamicUpdateSlice(pkCache, kReady, starts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			vOut, err := fn.DynamicUpdateSlice(pvCache, v4d, starts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := fn.Return([]compute.Value{qReady, kOut, vOut}, nil); err != nil {
+				t.Fatal(err)
+			}
+			execI, err := bld.Compile()
+			if err != nil {
+				t.Fatalf("Compile: %+v", err)
+			}
+			defer execI.Finalize()
+			exec := execI.(*Executable)
+			if len(exec.mainFn.fusedQKVPrep) != 1 {
+				t.Fatalf("expected 1 dynamic fusedQKVPrep, got %d", len(exec.mainFn.fusedQKVPrep))
+			}
+
+			// Execute at two distinct runtime sequence lengths (S=5, pos=2 and S=13, pos=7) and compare vs CPU reference!
+			for _, runCase := range [][2]int{{5, 2}, {13, 7}} {
+				S, pos := runCase[0], runCase[1]
+				qF32 := make([]float32, B*S*Hq*D)
+				kF32 := make([]float32, B*S*Hkv*D)
+				vF32 := make([]float32, B*S*Hkv*D)
+				for i := range qF32 {
+					qF32[i] = float32((i%23)-11) * 0.07
+				}
+				for i := range kF32 {
+					kF32[i] = float32((i%19)-9) * 0.08
+					vF32[i] = float32((i%17)-8) * 0.06
+				}
+				kcF32 := make([]float32, cacheShape.Size())
+				vcF32 := make([]float32, cacheShape.Size())
+
+				bq := makeTypedBuf(t, b, tc.dt, qF32, shapes.Make(tc.dt, B, S, Hq*D))
+				bkBuf := makeTypedBuf(t, b, tc.dt, kF32, shapes.Make(tc.dt, B, S, Hkv*D))
+				bvBuf := makeTypedBuf(t, b, tc.dt, vF32, shapes.Make(tc.dt, B, S, Hkv*D))
+				bkc := makeTypedBuf(t, b, tc.dt, kcF32, cacheShape)
+				bvc := makeTypedBuf(t, b, tc.dt, vcF32, cacheShape)
+				bPos, _ := b.BufferFromFlatData(0, []int32{int32(pos)}, shapes.Make(dtypes.Int32))
+				ins := []compute.Buffer{bq, bkBuf, bvBuf, bkc, bvc, bPos}
+				var cosF32, sinF32 []float32
+				var bCos, bSin compute.Buffer
+				if !tc.nope {
+					cosF32 = make([]float32, S*halfD)
+					sinF32 = make([]float32, S*halfD)
+					for s := range S {
+						for d := range halfD {
+							ang := float64(s+1) * float64(d+1) * 0.03
+							cosF32[s*halfD+d] = float32(math.Cos(ang))
+							sinF32[s*halfD+d] = float32(math.Sin(ang))
+						}
+					}
+					bCos = makeTypedBuf(t, b, tc.dt, cosF32, shapes.Make(tc.dt, S, halfD))
+					bSin = makeTypedBuf(t, b, tc.dt, sinF32, shapes.Make(tc.dt, S, halfD))
+					ins = append(ins, bCos, bSin)
+				}
+
+				outs, err := exec.Execute(ins, nil, 0)
+				if err != nil {
+					t.Fatalf("Execute(S=%d, pos=%d): %+v", S, pos, err)
+				}
+				gotQ := bufferToFloat64s(t, outs[0])
+				gotK := bufferToFloat64s(t, outs[1])
+				gotV := bufferToFloat64s(t, outs[2])
+
+				// Compute CPU reference for Q and K/V cache slices.
+				refHead := func(src []float32, H int, gamma []float32, h, s int) []float64 {
+					base := (s*H + h) * D
+					var sumSq float64
+					for d := range D {
+						v := float64(src[base+d])
+						sumSq += v * v
+					}
+					invRms := 1.0 / math.Sqrt(sumSq/float64(D)+eps)
+					res := make([]float64, D)
+					for d := range D {
+						res[d] = float64(src[base+d]) * invRms * float64(gamma[d])
+					}
+					if !tc.nope {
+						for d := range halfD {
+							i0, i1 := d, d+halfD
+							if tc.interleaved {
+								i0, i1 = 2*d, 2*d+1
+							}
+							c := float64(cosF32[s*halfD+d])
+							sn := float64(sinF32[s*halfD+d])
+							a, bv := res[i0], res[i1]
+							res[i0] = a*c - bv*sn
+							res[i1] = bv*c + a*sn
+						}
+					}
+					return res
+				}
+				tol := 1e-4
+				if tc.dt != dtypes.Float32 {
+					tol = 2.5e-2
+				}
+				for s := range S {
+					for h := range Hq {
+						want := refHead(qF32, Hq, qgVals, h, s)
+						var off int
+						if tc.bhsd {
+							off = (h*S + s) * D
+						} else {
+							off = (s*Hq + h) * D
+						}
+						for d := range D {
+							if diff := math.Abs(gotQ[off+d] - want[d]); diff > tol {
+								t.Fatalf("S=%d Q[s=%d,h=%d,d=%d]: got=%v want=%v diff=%v", S, s, h, d, gotQ[off+d], want[d], diff)
+							}
+						}
+					}
+					for h := range Hkv {
+						wantK := refHead(kF32, Hkv, kgVals, h, s)
+						var off int
+						if tc.bhsd {
+							off = (h*kvCap + (pos + s)) * D
+						} else {
+							off = ((pos+s)*Hkv + h) * D
+						}
+						vBase := (s*Hkv + h) * D
+						for d := range D {
+							if diff := math.Abs(gotK[off+d] - wantK[d]); diff > tol {
+								t.Fatalf("S=%d K[s=%d,h=%d,d=%d]: got=%v want=%v diff=%v", S, s, h, d, gotK[off+d], wantK[d], diff)
+							}
+							if diff := math.Abs(gotV[off+d] - float64(vF32[vBase+d])); diff > tol {
+								t.Fatalf("S=%d V[s=%d,h=%d,d=%d]: got=%v want=%v diff=%v", S, s, h, d, gotV[off+d], vF32[vBase+d], diff)
+							}
+						}
+					}
+				}
+
+				for _, o := range outs {
+					_ = o.Finalize()
+				}
+				for _, ib := range ins {
+					_ = ib.Finalize()
+				}
+			}
+		})
+	}
+}

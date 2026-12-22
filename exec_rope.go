@@ -269,6 +269,9 @@ func (e *Executable) execFusedQKVPrepInContext(
 	kvCap := uint64(0)
 	if spec.HasKCache {
 		kvCap = uint64(kOutBuf.shape.Dimensions[spec.SeqAxis])
+		if seqLen > kvCap {
+			return errors.Errorf("backend %q: FusedQKVPrep runtime seqLen %d exceeds KV cache capacity %d", BackendName, seqLen, kvCap)
+		}
 	}
 
 	var halfDim, cosBatchStride, cosSeqStride uint64

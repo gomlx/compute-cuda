@@ -161,12 +161,18 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 		if !opShape.Ok() || !updShape.Ok() || opShape.Rank() != 4 || updShape.Rank() != 4 || opShape.DType != updShape.DType {
 			return -1, false
 		}
-		if opShape.IsDynamic() || updShape.IsDynamic() || opShape.IsZeroSize() || updShape.IsZeroSize() {
+		if opShape.IsZeroSize() || updShape.IsZeroSize() {
+			return -1, false
+		}
+		headAxis := 3 - seqAxis
+		if opShape.Dimensions[headAxis] <= 0 || opShape.Dimensions[3] <= 0 ||
+			updShape.Dimensions[headAxis] <= 0 || updShape.Dimensions[3] <= 0 {
 			return -1, false
 		}
 		for ax := range 4 {
 			if ax == seqAxis {
-				if opShape.Dimensions[ax] < updShape.Dimensions[ax] {
+				if opShape.Dimensions[ax] > 0 && updShape.Dimensions[ax] > 0 &&
+					opShape.Dimensions[ax] < updShape.Dimensions[ax] {
 					return -1, false
 				}
 				p := dus.Inputs[2+ax]
@@ -203,24 +209,28 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 		}
 	}
 
-	// peelViews walks backwards through single-use Reshape/Transpose view chains matching
-	// logical 4D geometry (B, H, S, D), returning the upstream source node and whether its
+	// peelViews walks backwards through single-use Reshape/DynamicReshape/Transpose view chains
+	// matching logical 4D geometry (B, H, S, D), returning the upstream source node and whether its
 	// flat memory layout is BHSD ([B, H, S, D]) or BSHD ([B, S, H, D] / [B, S, H*D]).
 	peelViews := func(start *Node, isBHSD bool, B, H, S, D int) (src *Node, srcIsBHSD bool, absorbed []int) {
 		cur := start
 		curBHSD := isBHSD
+		isStaticGeom := B > 0 && S > 0
 		for {
 			if cur == nil || !state.Live[cur.ID] || useCount[cur.ID] != 1 || state.IsOutput[cur.ID] ||
-				cur.IsCaptured || cur.ParentNode != nil || isAlreadyFusedOrSkipped(cur.ID) || len(cur.Inputs) != 1 {
+				cur.IsCaptured || cur.ParentNode != nil || isAlreadyFusedOrSkipped(cur.ID) || len(cur.Inputs) < 1 {
 				break
 			}
 			in := cur.Inputs[0]
-			if in == nil || !in.Shape.Ok() || in.Shape.IsDynamic() || in.Shape.DType != cur.Shape.DType {
+			if in == nil || !in.Shape.Ok() || in.Shape.DType != cur.Shape.DType {
 				break
 			}
 			inDims := in.Shape.Dimensions
 			switch cur.OpType {
 			case compute.OpTypeTranspose:
+				if len(cur.Inputs) != 1 {
+					return cur, curBHSD, absorbed
+				}
 				tp, ok := cur.Data.(TransposePermInfo)
 				if !ok || len(inDims) != 4 {
 					return cur, curBHSD, absorbed
@@ -249,16 +259,29 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 				}
 				return cur, curBHSD, absorbed
 
-			case compute.OpTypeReshape:
-				// Reshape never reorders elements in flat memory, so it preserves the
+			case compute.OpTypeReshape, compute.OpTypeDynamicReshape:
+				// Reshape / DynamicReshape never reorder elements in flat memory, so they preserve the
 				// physical layout (BHSD vs BSHD) of the B*H*S contiguous D-element head vectors
 				// (e.g., [B, S, H*D], [B, S*H, D], [B*S*H, D], [B, S, H, D]).
-				if in.Shape.Size() == B*H*S*D {
-					absorbed = append(absorbed, cur.ID)
-					cur = in
-					continue
+				if cur.OpType == compute.OpTypeReshape && len(cur.Inputs) != 1 {
+					return cur, curBHSD, absorbed
 				}
-				return cur, curBHSD, absorbed
+				// When batch B is dynamic (< 0), preserve axis-0 == B so runtime shape resolution
+				// can recover B directly from qInBuf.shape.Dimensions[0].
+				if B < 0 && (in.Shape.Rank() < 1 || inDims[0] != B) {
+					return cur, curBHSD, absorbed
+				}
+				if isStaticGeom {
+					if !in.Shape.IsDynamic() && in.Shape.Size() == B*H*S*D {
+						absorbed = append(absorbed, cur.ID)
+						cur = in
+						continue
+					}
+					return cur, curBHSD, absorbed
+				}
+				absorbed = append(absorbed, cur.ID)
+				cur = in
+				continue
 
 			default:
 				return cur, curBHSD, absorbed
@@ -340,7 +363,7 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 		if dt != dtypes.Float32 && dt != dtypes.Float16 && dt != dtypes.BFloat16 {
 			continue
 		}
-		if !node.Shape.Ok() || node.Shape.IsDynamic() || node.Shape.IsZeroSize() || node.Shape.Rank() != 4 {
+		if !node.Shape.Ok() || node.Shape.IsZeroSize() || node.Shape.Rank() != 4 {
 			continue
 		}
 		rp, ok := node.Data.(RoPEParamsInfo)
@@ -351,12 +374,13 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 		if inverse || dimStart != 0 || (seqAxis != 1 && seqAxis != 2) {
 			continue
 		}
+		headAxis := 3 - seqAxis
 		headDim := node.Shape.Dimensions[3]
-		if headDim <= 0 || headDim > 256 || headDim%2 != 0 {
+		if node.Shape.Dimensions[headAxis] <= 0 || headDim <= 0 || headDim > 256 || headDim%2 != 0 {
 			continue
 		}
 		cosNode, sinNode := node.Inputs[1], node.Inputs[2]
-		if !cosNode.Shape.Ok() || !sinNode.Shape.Ok() || cosNode.Shape.IsDynamic() || !cosNode.Shape.Equal(sinNode.Shape) {
+		if !cosNode.Shape.Ok() || !sinNode.Shape.Ok() || !cosNode.Shape.Equal(sinNode.Shape) {
 			continue
 		}
 		cosRank := cosNode.Shape.Rank()
@@ -368,7 +392,6 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 			continue
 		}
 		// Require cos/sin to be head-broadcast when rank == 4.
-		headAxis := 3 - seqAxis
 		if cosRank == 4 && cosNode.Shape.Dimensions[headAxis] != 1 {
 			continue
 		}
@@ -764,7 +787,7 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 				if len(p.Axes) != 1 || p.Axes[0] != cand.Shape.Rank()-1 || cand.Shape.Dimensions[cand.Shape.Rank()-1] != headDim {
 					continue
 				}
-				if cand.Shape.DType != dt || cand.Shape.IsDynamic() || cand.Shape.Rank() < 2 || cand.Shape.Rank() > 4 {
+				if cand.Shape.DType != dt || cand.Shape.Rank() < 2 || cand.Shape.Rank() > 4 {
 					continue
 				}
 				// Skip if cand is already absorbed into kChain.
@@ -778,8 +801,8 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 				if inK {
 					continue
 				}
-				// Walk forward through up to 4 single-use Reshape/Transpose view ops to find the
-				// 4D Q output matching (B, S, D) on dk.seqAxis.
+				// Walk forward through up to 4 single-use Reshape/DynamicReshape/Transpose view ops
+				// to find the 4D Q output matching (B, S, D) on dk.seqAxis.
 				cur := cand
 				curBHSD := isBHSD
 				var abs []int
@@ -787,7 +810,8 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 				var normBHSD bool
 				for depth := 0; depth <= 4; depth++ {
 					if cur.Shape.Rank() == 4 && cur.Shape.Dimensions[0] == B &&
-						cur.Shape.Dimensions[dk.seqAxis] == S && cur.Shape.Dimensions[3] == headDim {
+						cur.Shape.Dimensions[dk.seqAxis] == S && cur.Shape.Dimensions[headAxis] > 0 &&
+						cur.Shape.Dimensions[3] == headDim {
 						leadCand := max(cur.ID, maxKV)
 						if minConsumer[cur.ID] > leadCand {
 							outN = cur
@@ -800,15 +824,20 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 					}
 					next := g.Nodes[soleConsumer[cur.ID]]
 					if next == nil || !state.Live[next.ID] || usedNode[next.ID] || isAlreadyFusedOrSkipped(next.ID) ||
-						next.ParentNode != nil || next.IsMultiOutput || len(next.Inputs) != 1 {
+						next.ParentNode != nil || next.IsMultiOutput || len(next.Inputs) < 1 || next.Inputs[0].ID != cur.ID {
 						break
 					}
-					if next.OpType == compute.OpTypeReshape && next.Shape.Size() == cur.Shape.Size() {
+					if next.OpType == compute.OpTypeReshape && len(next.Inputs) == 1 && !next.Shape.IsDynamic() && !cur.Shape.IsDynamic() && next.Shape.Size() == cur.Shape.Size() {
 						abs = append(abs, cur.ID)
 						cur = next
 						continue
 					}
-					if next.OpType == compute.OpTypeTranspose && cur.Shape.Rank() == 4 && next.Shape.Rank() == 4 {
+					if next.OpType == compute.OpTypeDynamicReshape {
+						abs = append(abs, cur.ID)
+						cur = next
+						continue
+					}
+					if next.OpType == compute.OpTypeTranspose && len(next.Inputs) == 1 && cur.Shape.Rank() == 4 && next.Shape.Rank() == 4 {
 						if tp, ok := next.Data.(TransposePermInfo); ok {
 							perm := tp.GetPermutation()
 							if len(perm) == 4 && perm[0] == 0 && perm[1] == 2 && perm[2] == 1 && perm[3] == 3 {

@@ -1262,8 +1262,25 @@ func (e *Executable) execFuncInContextWithProf(
 			sinBuf := lookupBuf(qpSpec.SinID)
 			posBuf := lookupBuf(qpSpec.PosID)
 
-			qOutShape := cf.nodes[qpSpec.QOutID].shape
-			kOutShape := cf.nodes[qpSpec.KOutID].shape
+			resolveQKVOutShape := func(tmpl shapes.Shape, inBuf *Buffer) shapes.Shape {
+				if !tmpl.IsDynamic() {
+					return tmpl
+				}
+				sh := tmpl.Clone()
+				dims := sh.Dimensions
+				headAxis := 3 - qpSpec.SeqAxis
+				if dims[0] < 0 {
+					dims[0] = inBuf.shape.Dimensions[0]
+				}
+				if dims[qpSpec.SeqAxis] < 0 {
+					denom := dims[0] * dims[headAxis] * dims[3]
+					if denom > 0 {
+						dims[qpSpec.SeqAxis] = inBuf.shape.Size() / denom
+					}
+				}
+				return sh
+			}
+			qOutShape := resolveQKVOutShape(cf.nodes[qpSpec.QOutID].shape, qInBuf)
 			qOutBuf, aErr := b.newExecBufferOnStreamInContextLocked(deviceNum, qOutShape, stream)
 			if aErr != nil {
 				cleanupOnErr()
@@ -1281,6 +1298,7 @@ func (e *Executable) execFuncInContextWithProf(
 			}
 			if qpSpec.HasKCache {
 				kCacheOrig := lookupBuf(qpSpec.KCacheID)
+				kOutShape := kCacheOrig.shape
 				kOutBuf = tryReuseInputLocked(step, kOutShape, cf.nodes[qpSpec.KCacheID])
 				if kOutBuf == nil {
 					kOutBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, kOutShape, stream)
@@ -1292,6 +1310,7 @@ func (e *Executable) execFuncInContextWithProf(
 					kCacheCopySrc = kCacheOrig
 				}
 			} else {
+				kOutShape := resolveQKVOutShape(cf.nodes[qpSpec.KOutID].shape, kInBuf)
 				kOutBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, kOutShape, stream)
 				if aErr != nil {
 					cleanupQKV()
@@ -1300,8 +1319,8 @@ func (e *Executable) execFuncInContextWithProf(
 				}
 			}
 			if qpSpec.HasVCache {
-				vOutShape := cf.nodes[qpSpec.VOutID].shape
 				vCacheOrig := lookupBuf(qpSpec.VCacheID)
+				vOutShape := vCacheOrig.shape
 				vOutBuf = tryReuseInputLocked(step, vOutShape, cf.nodes[qpSpec.VCacheID])
 				if vOutBuf == nil {
 					vOutBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, vOutShape, stream)
