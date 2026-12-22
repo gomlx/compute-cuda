@@ -427,7 +427,7 @@ __device__ __forceinline__ void load_ggml_w_tile(
     const uint64_t n_global = block_n + n_local;
 
     if constexpr (Family == 4) {
-        // Dedicated zero-branch 2x-coalesced split loader for Q4_K.
+        // Dedicated zero-branch 2x-coalesced split loader for Q4_K (fallback when not using cp.async raw path).
         if (n_global >= N || k_base >= K) {
             smem_store_u4(smem_B, n_local, kb, make_uint4(0U, 0U, 0U, 0U));
             smem_store_u4(smem_B, n_local, 2U + kb, make_uint4(0U, 0U, 0U, 0U));
@@ -443,11 +443,21 @@ __device__ __forceinline__ void load_ggml_w_tile(
             p.x & 0x0F0F0F0FU, p.y & 0x0F0F0F0FU, p.z & 0x0F0F0F0FU, p.w & 0x0F0F0F0FU));
         smem_store_u4(smem_B, n_local, 2U + kb, make_uint4(
             (p.x >> 4) & 0x0F0F0F0FU, (p.y >> 4) & 0x0F0F0F0FU, (p.z >> 4) & 0x0F0F0F0FU, (p.w >> 4) & 0x0F0F0F0FU));
-        float d = f16_to_f32(mmq_read_u16(blk));
-        float dmin = f16_to_f32(mmq_read_u16(blk + 2U));
-        uint8_t sc, mn;
-        mmq_get_scale_min_k4(sub, blk + 4U, sc, mn);
-        smem_B_scale[kb][n_local] = make_float2(d * static_cast<float>(sc), -dmin * static_cast<float>(mn));
+        uint4 hdr = *reinterpret_cast<const uint4*>(blk);
+        float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&hdr.x));
+        const uint32_t sh = (sub & 3U) * 8U;
+        uint32_t sc, mn;
+        if (chunk < 2U) {
+            sc = (hdr.y >> sh) & 63U;
+            mn = (hdr.z >> sh) & 63U;
+        } else {
+            const uint32_t bw = hdr.w >> sh;
+            const uint32_t by = hdr.y >> sh;
+            const uint32_t bz = hdr.z >> sh;
+            sc = (bw & 0x0FU) | ((by >> 2) & 0x30U);
+            mn = ((bw >> 4) & 0x0FU) | ((bz >> 2) & 0x30U);
+        }
+        smem_B_scale[kb][n_local] = make_float2(dm.x * static_cast<float>(sc), -dm.y * static_cast<float>(mn));
         return;
     }
 
@@ -463,11 +473,21 @@ __device__ __forceinline__ void load_ggml_w_tile(
             const uint32_t chunk = static_cast<uint32_t>((k_base >> 6) & 3ULL);
             const uint32_t sub = chunk * 2U + kb;
             const uint8_t* blk = w_row + (k_base >> 8) * 176ULL;
-            float d = f16_to_f32(mmq_read_u16(blk));
-            float dmin = f16_to_f32(mmq_read_u16(blk + 2U));
-            uint8_t sc, mn;
-            mmq_get_scale_min_k4(sub, blk + 4U, sc, mn);
-            smem_B_scale[kb][n_local] = make_float2(d * static_cast<float>(sc), -dmin * static_cast<float>(mn));
+            uint4 hdr = *reinterpret_cast<const uint4*>(blk);
+            float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&hdr.x));
+            const uint32_t sh = (sub & 3U) * 8U;
+            uint32_t sc, mn;
+            if (chunk < 2U) {
+                sc = (hdr.y >> sh) & 63U;
+                mn = (hdr.z >> sh) & 63U;
+            } else {
+                const uint32_t bw = hdr.w >> sh;
+                const uint32_t by = hdr.y >> sh;
+                const uint32_t bz = hdr.z >> sh;
+                sc = (bw & 0x0FU) | ((by >> 2) & 0x30U);
+                mn = ((bw >> 4) & 0x0FU) | ((bz >> 2) & 0x30U);
+            }
+            smem_B_scale[kb][n_local] = make_float2(dm.x * static_cast<float>(sc), -dm.y * static_cast<float>(mn));
             uint4 h = reinterpret_cast<const uint4*>(blk + 16U)[kb];
             uint4 p = reinterpret_cast<const uint4*>(blk + 48U + chunk * 32U)[kb];
             uint32_t sub0 = chunk * 2U;
@@ -1135,6 +1155,471 @@ DEFINE_MMQ_FAMILY_KERNELS(ggml_aff, 1)
 DEFINE_MMQ_FAMILY_KERNELS(ggml_q2k, 2)
 DEFINE_MMQ_FAMILY_KERNELS(ggml_k16, 3)
 DEFINE_MMQ_FAMILY_KERNELS(q4_k,     4)
+
+// ============================================================================
+// 7b. Q8_K Superblock-Accumulating INT8 Tensor Core MMQ for Q4_K and Q5_K
+//     Quantizes activations X[M, K] into SoA Q8_K (1 float d + 8 int16 bsums
+//     per 256 elements), enabling 8 consecutive k=32 INT8 Tensor Core MMAs to
+//     accumulate purely in INT32 (IMAD by 6-bit integer scale sc) and convert
+//     to FP32 only ONCE per 256 K-elements (4x fewer I2F/FMUL and 8x fewer
+//     FFMA than per-32 Q8_1 scaling), with hardware __dp2a_lo/__dp2a_hi for
+//     the 8-subblock min term.
+// ============================================================================
+
+extern "C" __global__ void quant_x_to_q8_k_soa(
+    const uint8_t* __restrict__ x,
+    int8_t* __restrict__ x_qs,
+    float* __restrict__ x_d,
+    uint4* __restrict__ x_bsums,
+    uint64_t total_superblocks,
+    uint32_t x_dt
+) {
+    uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    uint32_t lane = threadIdx.x & 31U;
+    uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;
+
+    for (uint64_t blk = warp_id; blk < total_superblocks; blk += num_warps) {
+        const uint64_t base = blk * 256ULL + lane;
+        float vals[8];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int sub = 0; sub < 8; ++sub) {
+            float v = mmq_load_float(x, base + static_cast<uint64_t>(sub) * 32ULL, x_dt);
+            vals[sub] = v;
+            float av = fabsf(v);
+            if (av > amax) amax = av;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float other = __shfl_xor_sync(0xFFFFFFFFU, amax, off);
+            if (other > amax) amax = other;
+        }
+        float d = amax * (1.0f / 127.0f);
+        float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+        int16_t bsums[8];
+        #pragma unroll
+        for (int sub = 0; sub < 8; ++sub) {
+            int32_t q = __float2int_rn(vals[sub] * inv_d);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            x_qs[base + static_cast<uint64_t>(sub) * 32ULL] = static_cast<int8_t>(q);
+            int32_t s = q;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                s += __shfl_xor_sync(0xFFFFFFFFU, s, off);
+            }
+            bsums[sub] = static_cast<int16_t>(s);
+        }
+        if (lane == 0U) {
+            x_d[blk] = d;
+            uint4 packed;
+            packed.x = (static_cast<uint32_t>(static_cast<uint16_t>(bsums[0]))) |
+                       (static_cast<uint32_t>(static_cast<uint16_t>(bsums[1])) << 16);
+            packed.y = (static_cast<uint32_t>(static_cast<uint16_t>(bsums[2]))) |
+                       (static_cast<uint32_t>(static_cast<uint16_t>(bsums[3])) << 16);
+            packed.z = (static_cast<uint32_t>(static_cast<uint16_t>(bsums[4]))) |
+                       (static_cast<uint32_t>(static_cast<uint16_t>(bsums[5])) << 16);
+            packed.w = (static_cast<uint32_t>(static_cast<uint16_t>(bsums[6]))) |
+                       (static_cast<uint32_t>(static_cast<uint16_t>(bsums[7])) << 16);
+            x_bsums[blk] = packed;
+        }
+    }
+}
+
+template <int BM, int NTHREADS>
+__device__ __forceinline__ void load_x_qs_only_async(
+    const int8_t* __restrict__ x_qs,
+    uint64_t M, uint64_t K,
+    uint64_t block_m, uint64_t k_base,
+    uint32_t tid,
+    uint4* smem_A
+) {
+    constexpr uint32_t rows_per_iter = NTHREADS / 4U;
+    const uint32_t q = tid & 3U;
+    const uint32_t r_off = tid >> 2;
+    const uint64_t k_col = k_base + static_cast<uint64_t>(q) * 16ULL;
+    const bool k_in = (k_col < K);
+
+    #pragma unroll
+    for (uint32_t r_base = 0U; r_base < BM; r_base += rows_per_iter) {
+        uint32_t r = r_base + r_off;
+        if (r < BM) {
+            uint64_t m_global = block_m + r;
+            uint4* dst = &smem_A[r * 4U + swiz_q(r, q)];
+            if (m_global < M && k_in) {
+                cp_async_cg_16(dst, x_qs + m_global * K + k_col);
+            } else {
+                *dst = make_uint4(0U, 0U, 0U, 0U);
+            }
+        }
+    }
+    cp_async_commit();
+}
+
+template <bool IsQ5K, int BN, int NTHREADS>
+__device__ __forceinline__ void load_q4k_q5k_superblock_meta(
+    const uint8_t* __restrict__ w,
+    uint64_t N, uint64_t w_bytes_per_row,
+    uint64_t block_n, uint64_t sb_idx,
+    uint32_t tid,
+    float2 smem_B_dm[BN],
+    uint8_t smem_B_sc[8][BN],
+    uint2 smem_B_mn[BN]
+) {
+    constexpr uint64_t BLK_BYTES = IsQ5K ? 176ULL : 144ULL;
+    const uint64_t blk_off = sb_idx * BLK_BYTES;
+    #pragma unroll
+    for (uint32_t n_local = tid; n_local < static_cast<uint32_t>(BN); n_local += static_cast<uint32_t>(NTHREADS)) {
+        const uint64_t n_global = block_n + n_local;
+        if (n_global >= N) {
+            smem_B_dm[n_local] = make_float2(0.0f, 0.0f);
+            smem_B_mn[n_local] = make_uint2(0U, 0U);
+            #pragma unroll
+            for (int s = 0; s < 8; ++s) smem_B_sc[s][n_local] = 0U;
+            continue;
+        }
+        const uint8_t* blk = w + n_global * w_bytes_per_row + blk_off;
+        const uint4 hdr = *reinterpret_cast<const uint4*>(blk);
+        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&hdr.x));
+        smem_B_dm[n_local] = make_float2(dm.x, -dm.y);
+        const uint32_t sc03 = hdr.y & 0x3F3F3F3FU;
+        const uint32_t mn03 = hdr.z & 0x3F3F3F3FU;
+        const uint32_t sc47 = (hdr.w & 0x0F0F0F0FU) | ((hdr.y >> 2) & 0x30303030U);
+        const uint32_t mn47 = ((hdr.w >> 4) & 0x0F0F0F0FU) | ((hdr.z >> 2) & 0x30303030U);
+        smem_B_mn[n_local] = make_uint2(mn03, mn47);
+        smem_B_sc[0][n_local] = static_cast<uint8_t>(sc03);
+        smem_B_sc[1][n_local] = static_cast<uint8_t>(sc03 >> 8);
+        smem_B_sc[2][n_local] = static_cast<uint8_t>(sc03 >> 16);
+        smem_B_sc[3][n_local] = static_cast<uint8_t>(sc03 >> 24);
+        smem_B_sc[4][n_local] = static_cast<uint8_t>(sc47);
+        smem_B_sc[5][n_local] = static_cast<uint8_t>(sc47 >> 8);
+        smem_B_sc[6][n_local] = static_cast<uint8_t>(sc47 >> 16);
+        smem_B_sc[7][n_local] = static_cast<uint8_t>(sc47 >> 24);
+    }
+}
+
+template <bool IsQ5K, int BN>
+__device__ __forceinline__ void store_q4k_q5k_qs_chunk(
+    uint4 p, uint4 h,
+    uint32_t n_local, uint32_t kb, uint32_t chunk,
+    uint4* smem_B
+) {
+    if constexpr (!IsQ5K) {
+        smem_store_u4(smem_B, n_local, kb, make_uint4(
+            p.x & 0x0F0F0F0FU, p.y & 0x0F0F0F0FU, p.z & 0x0F0F0F0FU, p.w & 0x0F0F0F0FU));
+        smem_store_u4(smem_B, n_local, 2U + kb, make_uint4(
+            (p.x >> 4) & 0x0F0F0F0FU, (p.y >> 4) & 0x0F0F0F0FU, (p.z >> 4) & 0x0F0F0F0FU, (p.w >> 4) & 0x0F0F0F0FU));
+    } else {
+        const uint32_t sub0 = chunk * 2U;
+        const uint32_t sub1 = sub0 + 1U;
+        auto hi_bit = [](uint32_t h_w, uint32_t s) -> uint32_t {
+            return ((s <= 4U) ? (h_w << (4U - s)) : (h_w >> (s - 4U))) & 0x10101010U;
+        };
+        smem_store_u4(smem_B, n_local, kb, make_uint4(
+            (p.x & 0x0F0F0F0FU) | hi_bit(h.x, sub0), (p.y & 0x0F0F0F0FU) | hi_bit(h.y, sub0),
+            (p.z & 0x0F0F0F0FU) | hi_bit(h.z, sub0), (p.w & 0x0F0F0F0FU) | hi_bit(h.w, sub0)));
+        smem_store_u4(smem_B, n_local, 2U + kb, make_uint4(
+            ((p.x >> 4) & 0x0F0F0F0FU) | hi_bit(h.x, sub1), ((p.y >> 4) & 0x0F0F0F0FU) | hi_bit(h.y, sub1),
+            ((p.z >> 4) & 0x0F0F0F0FU) | hi_bit(h.z, sub1), ((p.w >> 4) & 0x0F0F0F0FU) | hi_bit(h.w, sub1)));
+    }
+}
+
+template <bool IsQ5K>
+__device__ __forceinline__ void fetch_q4k_q5k_qs_reg(
+    const uint8_t* __restrict__ w_row, bool w_in,
+    uint64_t sb_idx, uint32_t chunk, uint32_t kb,
+    uint4& p, uint4& h
+) {
+    if (!w_in) {
+        p = make_uint4(0U, 0U, 0U, 0U);
+        h = make_uint4(0U, 0U, 0U, 0U);
+        return;
+    }
+    constexpr uint64_t BLK_BYTES = IsQ5K ? 176ULL : 144ULL;
+    const uint8_t* blk = w_row + sb_idx * BLK_BYTES;
+    if constexpr (!IsQ5K) {
+        p = reinterpret_cast<const uint4*>(blk + 16U + chunk * 32U)[kb];
+        h = make_uint4(0U, 0U, 0U, 0U);
+    } else {
+        h = reinterpret_cast<const uint4*>(blk + 16U)[kb];
+        p = reinterpret_cast<const uint4*>(blk + 48U + chunk * 32U)[kb];
+    }
+}
+
+template <int BM, int BN, int WM, int WN>
+__device__ __forceinline__ void mmq_mma_i32_stage(
+    const uint4* sA,
+    const uint4* sB,
+    const uint8_t sB_sc[8][BN],
+    uint32_t chunk,
+    uint32_t warp_m_base,
+    uint32_t warp_n_base,
+    uint32_t lane,
+    uint32_t tid_g,
+    int32_t acc_i32[WM][WN][4]
+) {
+    const uint32_t m_idx = (lane >> 3) & 3U;
+    const uint32_t r_in = lane & 7U;
+
+    #pragma unroll 1
+    for (int kb = 0; kb < 2; ++kb) {
+        const uint32_t q_lo = static_cast<uint32_t>(kb * 2);
+        const uint32_t q_hi = q_lo + 1U;
+        const uint32_t sub = chunk * 2U + static_cast<uint32_t>(kb);
+
+        uint32_t bf[WN][2];
+        {
+            uint32_t q_sel = (m_idx & 1U) ? q_hi : q_lo;
+            uint32_t r0 = warp_n_base + (m_idx >> 1) * 8U + r_in;
+            ldmatrix_x4(bf[0][0], bf[0][1], bf[1][0], bf[1][1], &sB[r0 * 4U + swiz_q(r0, q_sel)]);
+            if constexpr (WN >= 4) {
+                uint32_t r1 = warp_n_base + 16U + (m_idx >> 1) * 8U + r_in;
+                ldmatrix_x4(bf[2][0], bf[2][1], bf[3][0], bf[3][1], &sB[r1 * 4U + swiz_q(r1, q_sel)]);
+            }
+        }
+
+        int32_t sc0_arr[WN], sc1_arr[WN];
+        #pragma unroll
+        for (int ni = 0; ni < WN; ++ni) {
+            uint32_t c0 = warp_n_base + ni * 8U + tid_g * 2U;
+            uint32_t sc_pair = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&sB_sc[sub][c0]));
+            sc0_arr[ni] = static_cast<int32_t>(sc_pair & 0xFFU);
+            sc1_arr[ni] = static_cast<int32_t>(sc_pair >> 8);
+        }
+
+        #pragma unroll
+        for (int mi = 0; mi < WM; ++mi) {
+            uint32_t a_row = warp_m_base + mi * 16U + ((m_idx & 1U) ? 8U : 0U) + r_in;
+            uint32_t a_q = (m_idx >= 2U) ? q_hi : q_lo;
+            uint32_t a0, a1, a2, a3;
+            ldmatrix_x4(a0, a1, a2, a3, &sA[a_row * 4U + swiz_q(a_row, a_q)]);
+
+            #pragma unroll
+            for (int ni = 0; ni < WN; ++ni) {
+                int32_t d0, d1, d2, d3;
+                mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, bf[ni][0], bf[ni][1]);
+                acc_i32[mi][ni][0] += d0 * sc0_arr[ni];
+                acc_i32[mi][ni][1] += d1 * sc1_arr[ni];
+                acc_i32[mi][ni][2] += d2 * sc0_arr[ni];
+                acc_i32[mi][ni][3] += d3 * sc1_arr[ni];
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ int32_t dp2a_8x(uint4 bs, uint32_t mn_lo, uint32_t mn_hi) {
+    int32_t m = __dp2a_lo(static_cast<int32_t>(bs.x), static_cast<int32_t>(mn_lo), 0);
+    m = __dp2a_hi(static_cast<int32_t>(bs.y), static_cast<int32_t>(mn_lo), m);
+    m = __dp2a_lo(static_cast<int32_t>(bs.z), static_cast<int32_t>(mn_hi), m);
+    m = __dp2a_hi(static_cast<int32_t>(bs.w), static_cast<int32_t>(mn_hi), m);
+    return m;
+}
+
+template <bool IsQ5K, int BM, int BN, int WARPS_M, int WARPS_N>
+__device__ void mmq_q4k_q8k_impl(
+    const int8_t* __restrict__ x_qs,
+    const float* __restrict__ x_d,
+    const uint4* __restrict__ x_bsums,
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ bias,
+    uint8_t* __restrict__ out,
+    QuantMMQSpec spec
+) {
+    constexpr int NTHREADS = WARPS_M * WARPS_N * 32;
+    constexpr int WM = (BM / WARPS_M) / 16;
+    constexpr int WN = (BN / WARPS_N) / 8;
+
+    uint32_t tile_m, tile_n;
+    mmq_swizzle_cta(blockIdx.x, spec.grid_m, spec.grid_n, tile_m, tile_n);
+    const uint64_t block_m = static_cast<uint64_t>(tile_m) * BM;
+    const uint64_t block_n = static_cast<uint64_t>(tile_n) * BN;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t lane = tid & 31U;
+    const uint32_t gid = lane >> 2;
+    const uint32_t tid_g = lane & 3U;
+    const uint32_t warp_m = warp_id / WARPS_N;
+    const uint32_t warp_n = warp_id % WARPS_N;
+    const uint32_t warp_m_base = warp_m * (BM / WARPS_M);
+    const uint32_t warp_n_base = warp_n * (BN / WARPS_N);
+
+    __shared__ uint4 smem_A[2][BM * 4];
+    __shared__ uint4 smem_B[2][BN * 4];
+    __shared__ float smem_A_d[BM];
+    __shared__ uint4 smem_A_bsums[BM];
+    __shared__ float2 smem_B_dm[BN];
+    __shared__ uint8_t smem_B_sc[8][BN];
+    __shared__ uint2 smem_B_mn[BN];
+
+    float acc[WM][WN][4];
+    #pragma unroll
+    for (int mi = 0; mi < WM; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < WN; ++ni) {
+            acc[mi][ni][0] = 0.0f;
+            acc[mi][ni][1] = 0.0f;
+            acc[mi][ni][2] = 0.0f;
+            acc[mi][ni][3] = 0.0f;
+        }
+    }
+
+    const uint32_t w_n_local = tid >> 1;
+    const uint32_t w_kb = tid & 1U;
+    const uint64_t w_n_global = block_n + w_n_local;
+    const bool w_in = (w_n_global < spec.N);
+    const uint8_t* w_row_ptr = w_in ? (w + w_n_global * spec.w_bytes_per_row) : w;
+
+    const uint64_t num_sb_total = spec.K >> 8;
+    uint64_t sb_start = 0ULL;
+    uint64_t sb_end = num_sb_total;
+    if (gridDim.y > 1U) {
+        sb_start = (static_cast<uint64_t>(blockIdx.y) * num_sb_total) / static_cast<uint64_t>(gridDim.y);
+        sb_end = (static_cast<uint64_t>(blockIdx.y + 1U) * num_sb_total) / static_cast<uint64_t>(gridDim.y);
+    }
+
+    if (sb_start < sb_end) {
+        int stage = 0;
+        // Prologue: load first chunk (chunk=0) of sb_start.
+        load_x_qs_only_async<BM, NTHREADS>(x_qs, spec.M, spec.K, block_m, sb_start << 8, tid, smem_A[0]);
+        uint4 p0, h0;
+        fetch_q4k_q5k_qs_reg<IsQ5K>(w_row_ptr, w_in, sb_start, 0U, w_kb, p0, h0);
+        store_q4k_q5k_qs_chunk<IsQ5K, BN>(p0, h0, w_n_local, w_kb, 0U, smem_B[0]);
+        load_q4k_q5k_superblock_meta<IsQ5K, BN, NTHREADS>(w, spec.N, spec.w_bytes_per_row, block_n, sb_start, tid, smem_B_dm, smem_B_sc, smem_B_mn);
+        if (tid < BM) {
+            uint64_t m_g = block_m + tid;
+            if (m_g < spec.M) {
+                smem_A_d[tid] = x_d[m_g * num_sb_total + sb_start];
+                smem_A_bsums[tid] = x_bsums[m_g * num_sb_total + sb_start];
+            } else {
+                smem_A_d[tid] = 0.0f;
+                smem_A_bsums[tid] = make_uint4(0U, 0U, 0U, 0U);
+            }
+        }
+        cp_async_wait_all();
+        __syncthreads();
+
+        for (uint64_t sb = sb_start; sb < sb_end; ++sb) {
+            int32_t acc_i32[WM][WN][4];
+            #pragma unroll
+            for (int mi = 0; mi < WM; ++mi) {
+                #pragma unroll
+                for (int ni = 0; ni < WN; ++ni) {
+                    acc_i32[mi][ni][0] = 0;
+                    acc_i32[mi][ni][1] = 0;
+                    acc_i32[mi][ni][2] = 0;
+                    acc_i32[mi][ni][3] = 0;
+                }
+            }
+
+            // Chunks 0, 1, 2: overlap BOTH X[chunk+1] (cp.async) AND W[chunk+1] (LDG.128) with INT32 MMA!
+            #pragma unroll 1
+            for (uint32_t chunk = 0U; chunk < 3U; ++chunk) {
+                const int next_stage = stage ^ 1;
+                load_x_qs_only_async<BM, NTHREADS>(x_qs, spec.M, spec.K, block_m, (sb << 8) + static_cast<uint64_t>(chunk + 1U) * 64ULL, tid, smem_A[next_stage]);
+                uint4 next_p, next_h;
+                fetch_q4k_q5k_qs_reg<IsQ5K>(w_row_ptr, w_in, sb, chunk + 1U, w_kb, next_p, next_h);
+                mmq_mma_i32_stage<BM, BN, WM, WN>(smem_A[stage], smem_B[stage], smem_B_sc, chunk, warp_m_base, warp_n_base, lane, tid_g, acc_i32);
+                store_q4k_q5k_qs_chunk<IsQ5K, BN>(next_p, next_h, w_n_local, w_kb, chunk + 1U, smem_B[next_stage]);
+                cp_async_wait_all();
+                __syncthreads();
+                stage = next_stage;
+            }
+
+            // Chunk 3: overlap next superblock's X[0] + W[0] with chunk 3 MMA + once-per-256 FP32 scaling.
+            const int next_stage = stage ^ 1;
+            const uint64_t next_sb = sb + 1ULL;
+            uint4 next_p = make_uint4(0U, 0U, 0U, 0U), next_h = make_uint4(0U, 0U, 0U, 0U);
+            if (next_sb < sb_end) {
+                load_x_qs_only_async<BM, NTHREADS>(x_qs, spec.M, spec.K, block_m, next_sb << 8, tid, smem_A[next_stage]);
+                fetch_q4k_q5k_qs_reg<IsQ5K>(w_row_ptr, w_in, next_sb, 0U, w_kb, next_p, next_h);
+            }
+            mmq_mma_i32_stage<BM, BN, WM, WN>(smem_A[stage], smem_B[stage], smem_B_sc, 3U, warp_m_base, warp_n_base, lane, tid_g, acc_i32);
+
+            // Fold 256-element INT32 accumulator + 8-subblock min term into FP32 acc ONCE per superblock.
+            #pragma unroll
+            for (int mi = 0; mi < WM; ++mi) {
+                uint32_t r0 = warp_m_base + mi * 16U + gid;
+                uint32_t r1 = r0 + 8U;
+                float xd0 = smem_A_d[r0];
+                float xd1 = smem_A_d[r1];
+                uint4 bs0 = smem_A_bsums[r0];
+                uint4 bs1 = smem_A_bsums[r1];
+                #pragma unroll
+                for (int ni = 0; ni < WN; ++ni) {
+                    uint32_t c0 = warp_n_base + ni * 8U + tid_g * 2U;
+                    float4 dm = *reinterpret_cast<const float4*>(&smem_B_dm[c0]);
+                    uint4 mns = *reinterpret_cast<const uint4*>(&smem_B_mn[c0]);
+                    int32_t min00 = dp2a_8x(bs0, mns.x, mns.y);
+                    int32_t min01 = dp2a_8x(bs0, mns.z, mns.w);
+                    int32_t min10 = dp2a_8x(bs1, mns.x, mns.y);
+                    int32_t min11 = dp2a_8x(bs1, mns.z, mns.w);
+                    acc[mi][ni][0] = fmaf(xd0, fmaf(dm.x, __int2float_rn(acc_i32[mi][ni][0]), dm.y * __int2float_rn(min00)), acc[mi][ni][0]);
+                    acc[mi][ni][1] = fmaf(xd0, fmaf(dm.z, __int2float_rn(acc_i32[mi][ni][1]), dm.w * __int2float_rn(min01)), acc[mi][ni][1]);
+                    acc[mi][ni][2] = fmaf(xd1, fmaf(dm.x, __int2float_rn(acc_i32[mi][ni][2]), dm.y * __int2float_rn(min10)), acc[mi][ni][2]);
+                    acc[mi][ni][3] = fmaf(xd1, fmaf(dm.z, __int2float_rn(acc_i32[mi][ni][3]), dm.w * __int2float_rn(min11)), acc[mi][ni][3]);
+                }
+            }
+
+            if (next_sb < sb_end) {
+                __syncthreads();
+                store_q4k_q5k_qs_chunk<IsQ5K, BN>(next_p, next_h, w_n_local, w_kb, 0U, smem_B[next_stage]);
+                load_q4k_q5k_superblock_meta<IsQ5K, BN, NTHREADS>(w, spec.N, spec.w_bytes_per_row, block_n, next_sb, tid, smem_B_dm, smem_B_sc, smem_B_mn);
+                if (tid < BM) {
+                    uint64_t m_g = block_m + tid;
+                    if (m_g < spec.M) {
+                        smem_A_d[tid] = x_d[m_g * num_sb_total + next_sb];
+                        smem_A_bsums[tid] = x_bsums[m_g * num_sb_total + next_sb];
+                    } else {
+                        smem_A_d[tid] = 0.0f;
+                        smem_A_bsums[tid] = make_uint4(0U, 0U, 0U, 0U);
+                    }
+                }
+                cp_async_wait_all();
+                __syncthreads();
+            }
+            stage = next_stage;
+        }
+    }
+
+    if (gridDim.y > 1U) {
+        uint8_t* partial_out = out + static_cast<uint64_t>(blockIdx.y) * spec.M * spec.N * sizeof(float);
+        mmq_store_epilogue<BM, BN, WARPS_M, WARPS_N, WM, WN>(
+            acc, reinterpret_cast<float*>(smem_B), nullptr, partial_out, spec.M, spec.N, block_m, block_n,
+            warp_m, warp_m_base, warp_n_base, tid, gid, tid_g, QDT_FLOAT32, QDT_FLOAT32, 0U, ACT_NONE);
+    } else {
+        mmq_store_epilogue<BM, BN, WARPS_M, WARPS_N, WM, WN>(
+            acc, reinterpret_cast<float*>(smem_B), bias, out, spec.M, spec.N, block_m, block_n,
+            warp_m, warp_m_base, warp_n_base, tid, gid, tid_g, spec.out_dt, spec.bias_dt, spec.has_bias, spec.act_type);
+    }
+}
+
+#define DEFINE_MMQ_Q8K_KERNELS(NAME, IS_Q5K)                                                           \
+extern "C" __global__ __launch_bounds__(256, 2) void quant_mmq_##NAME##_q8k_med(                       \
+    const int8_t* __restrict__ x_qs, const float* __restrict__ x_d, const uint4* __restrict__ x_bsums, \
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias,                                   \
+    uint8_t* __restrict__ out, QuantMMQSpec spec                                                       \
+) {                                                                                                    \
+    mmq_q4k_q8k_impl<IS_Q5K, 64, 128, 2, 4>(x_qs, x_d, x_bsums, w, bias, out, spec);                   \
+}                                                                                                      \
+extern "C" __global__ __launch_bounds__(128, 4) void quant_mmq_##NAME##_q8k_small(                     \
+    const int8_t* __restrict__ x_qs, const float* __restrict__ x_d, const uint4* __restrict__ x_bsums, \
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias,                                   \
+    uint8_t* __restrict__ out, QuantMMQSpec spec                                                       \
+) {                                                                                                    \
+    mmq_q4k_q8k_impl<IS_Q5K, 64, 64, 2, 2>(x_qs, x_d, x_bsums, w, bias, out, spec);                    \
+}                                                                                                      \
+extern "C" __global__ __launch_bounds__(128, 4) void quant_mmq_##NAME##_q8k_tiny(                      \
+    const int8_t* __restrict__ x_qs, const float* __restrict__ x_d, const uint4* __restrict__ x_bsums, \
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias,                                   \
+    uint8_t* __restrict__ out, QuantMMQSpec spec                                                       \
+) {                                                                                                    \
+    mmq_q4k_q8k_impl<IS_Q5K, 16, 64, 1, 4>(x_qs, x_d, x_bsums, w, bias, out, spec);                    \
+}
+
+DEFINE_MMQ_Q8K_KERNELS(q4_k, false)
+DEFINE_MMQ_Q8K_KERNELS(q5_k, true)
 
 // ============================================================================
 // 8. QuantLinear INT8 Tensor Core MMQ (Int8/Uint8/Int4/Uint4/Int2/Uint2)

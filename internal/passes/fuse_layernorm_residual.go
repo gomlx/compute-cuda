@@ -2,7 +2,10 @@
 
 package passes
 
-import "github.com/gomlx/compute"
+import (
+	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/dtypes"
+)
 
 func init() {
 	Register(80, &FuseLayerNormResidual{})
@@ -181,6 +184,7 @@ func (*FuseLayerNormResidual) Apply(g *Graph, state *State) bool {
 				state.LayerNormSumSkipped = make(map[int]int)
 			}
 			state.LayerNormSumSkipped[addNode.ID] = step
+			addNode.Inputs = nil
 			modified = true
 		}
 	}
@@ -263,6 +267,100 @@ func (*FuseLayerNormResidual) Apply(g *Graph, state *State) bool {
 		node.Data = p
 		state.Live[lnNode.ID] = false
 		delete(state.FusedActMul, step)
+		modified = true
+	}
+
+	if modified {
+		useCount = state.CountUses(g)
+	}
+
+	// 4. Sandwich-norm fusion (Gemma-2/3/4, Muse-Glimmer):
+	//    When a single-consumer trailing-axis RMSNorm ln1 feeds one addend of a downstream
+	//    trailing-axis Pre-Norm RMSNorm ln2 (ResidualPre or ResidualPreWriteSum), fuse both
+	//    RMSNorms + residual add into a single register-resident kernel:
+	//      sum = RMSNorm(x, g1, eps1, off1) + residual  [optionally written to sum_out]
+	//      out = RMSNorm(sum, g2, eps2, off2)
+	//    Input order: [x, (gamma2 if HasGamma), (gamma1 if HasPostNormGamma), residual].
+	for step, node := range g.Nodes {
+		if !state.Live[step] || node.OpType != compute.OpTypeFusedLayerNorm {
+			continue
+		}
+		p2 := node.Data.(FusedLayerNormParams)
+		if !p2.IsRMSNorm || p2.IsL2Norm || p2.HasBeta || p2.HasOutputScale {
+			continue
+		}
+		if p2.ResidualMode != LayerNormResidualPre && p2.ResidualMode != LayerNormResidualPreWriteSum {
+			continue
+		}
+		if len(p2.Axes) != 1 || p2.Axes[0] != node.Shape.Rank()-1 {
+			continue
+		}
+		var vecElems, maxVecs int
+		switch node.Shape.DType {
+		case dtypes.Float32:
+			vecElems = 4
+			maxVecs = 4096
+		case dtypes.Float16, dtypes.BFloat16:
+			vecElems = 8
+			maxVecs = 2048
+		default:
+			continue
+		}
+		normSize := node.Shape.Dimensions[p2.Axes[0]]
+		if normSize <= 0 || normSize%vecElems != 0 || normSize/vecElems > maxVecs {
+			continue
+		}
+		resIdx := len(node.Inputs) - 1
+		a, b := node.Inputs[0], node.Inputs[resIdx]
+		canFuseInnerRMS := func(cand *Node) bool {
+			if !state.Live[cand.ID] || cand.OpType != compute.OpTypeFusedLayerNorm {
+				return false
+			}
+			if useCount[cand.ID] != 1 || state.IsOutput[cand.ID] || cand.IsCaptured {
+				return false
+			}
+			p1 := cand.Data.(FusedLayerNormParams)
+			if !p1.IsRMSNorm || p1.IsL2Norm || p1.HasBeta || p1.HasOutputScale || p1.ResidualMode != LayerNormResidualNone {
+				return false
+			}
+			if len(p1.Axes) != 1 || p1.Axes[0] != p2.Axes[0] {
+				return false
+			}
+			if !ShapesMatchForBinaryFusion(cand.Shape, node.Shape) || cand.Shape.DType != node.Shape.DType {
+				return false
+			}
+			return true
+		}
+		var ln1, resNode *Node
+		if canFuseInnerRMS(a) {
+			ln1, resNode = a, b
+		} else if canFuseInnerRMS(b) {
+			ln1, resNode = b, a
+		} else {
+			continue
+		}
+		p1 := ln1.Data.(FusedLayerNormParams)
+		newInputs := make([]*Node, 0, 4)
+		newInputs = append(newInputs, ln1.Inputs[0])
+		if p2.HasGamma {
+			newInputs = append(newInputs, node.Inputs[1])
+		}
+		if p1.HasGamma {
+			newInputs = append(newInputs, ln1.Inputs[1])
+		}
+		newInputs = append(newInputs, resNode)
+
+		if p2.ResidualMode == LayerNormResidualPreWriteSum {
+			p2.ResidualMode = LayerNormResidualPostNormWriteSum
+		} else {
+			p2.ResidualMode = LayerNormResidualPostNorm
+		}
+		p2.PostNormEpsilon = p1.Epsilon
+		p2.PostNormGammaOffset = p1.GammaOffset
+		p2.HasPostNormGamma = p1.HasGamma
+		node.Inputs = newInputs
+		node.Data = p2
+		state.Live[ln1.ID] = false
 		modified = true
 	}
 

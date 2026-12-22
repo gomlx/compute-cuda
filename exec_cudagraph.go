@@ -608,6 +608,9 @@ func (e *Executable) execCompiledFuncWithCUDAGraphInContext(
 		var hostOk bool
 		dimSpecKey, outHostMeta, hostOk = evalClosureHostMetaCached(cache, cf, paramBufs, nil, nil)
 		if !hostOk {
+			if debugCUDAGraph {
+				fmt.Fprintf(os.Stderr, "[cudagraph] %q skip: hostMeta eval failed\n", cf.name)
+			}
 			return nil, nil, false, nil
 		}
 	}
@@ -777,10 +780,16 @@ func (e *Executable) execCompiledFuncWithCUDAGraphInContext(
 	// 2. Preload PTX modules and warm up cuBLAS/cuBLASLt BEFORE stream capture so no lazy
 	//    driver module load or cuBLAS context init happens inside cuStreamBeginCapture.
 	if err := b.ptxReg.PreloadModulesInContext(cf.neededPTXModules); err != nil {
+		if debugCUDAGraph {
+			fmt.Fprintf(os.Stderr, "[cudagraph] %q skip: PreloadModules failed: %v\n", cf.name, err)
+		}
 		return nil, nil, false, nil
 	}
 	if cf.usesCuBLAS {
 		if err := lane.warmupCuBLASForCaptureInContext(); err != nil {
+			if debugCUDAGraph {
+				fmt.Fprintf(os.Stderr, "[cudagraph] %q skip: warmupCuBLAS failed: %v\n", cf.name, err)
+			}
 			return nil, nil, false, nil
 		}
 	}
@@ -813,6 +822,9 @@ func (e *Executable) execCompiledFuncWithCUDAGraphInContext(
 	for attempt := range 2 {
 		arenaPtr, gen, aErr := lane.ensureGraphArenaInContext(neededBytes)
 		if aErr != nil {
+			if debugCUDAGraph {
+				fmt.Fprintf(os.Stderr, "[cudagraph] %q skip: ensureGraphArena(%d MiB) failed: %v\n", cf.name, neededBytes>>20, aErr)
+			}
 			return nil, nil, false, nil
 		}
 		arenaGen = gen
@@ -1051,6 +1063,9 @@ func (e *Executable) execCompiledFuncWithCUDAGraphInContext(
 		ge, iErr := api.GraphInstantiate(capturedGraph, 0)
 		_ = api.GraphDestroy(capturedGraph)
 		if iErr != nil {
+			if debugCUDAGraph {
+				fmt.Fprintf(os.Stderr, "[cudagraph] %q skip: GraphInstantiate failed: %v\n", cf.name, iErr)
+			}
 			e.recordCaptureFailure(cache, key)
 			return nil, nil, false, nil
 		}

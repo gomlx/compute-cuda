@@ -224,7 +224,7 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 
 func (e *Executable) execFusedGatedDenseInContext(
 	spec fusedGatedDenseSpec,
-	xBuf, mergedW, outBuf *Buffer,
+	xBuf, mergedW, outBuf, xQ8Cached *Buffer,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) error {
@@ -240,6 +240,30 @@ func (e *Executable) execFusedGatedDenseInContext(
 		return err
 	}
 	dt := outBuf.shape.DType
+
+	// Single-kernel M=1 fused Gated GGML MMVQ fast path: computes gate and up simultaneously
+	// sharing x_row in registers and writes act(gate)*up directly to outBuf (zero mergedBuf,
+	// zero fused_glu_act launch).
+	if spec.IsGGML && spec.QuantizedMatmul && M == 1 &&
+		spec.ActType != compute.ActivationSwiGLU &&
+		(dt == dtypes.Float32 || dt == dtypes.Float16 || dt == dtypes.BFloat16) &&
+		xBuf.shape.DType == dt &&
+		e.backend.devCtx.Info().SupportsDP4A() {
+		wPtr, wErr := mergedW.devicePtrLocked()
+		xPtr, xErr := xBuf.devicePtrLocked()
+		if wErr == nil && xErr == nil {
+			if mmvqSuffix, ok := ggmlMMVQM1Suffix(spec.GGMLType, wPtr, uint64(K)); ok {
+				if xDT, okX := ptx.QuantDTypeCode(dt); okX {
+					return e.execGGMLMMVQM1GatedInContext(
+						mmvqSuffix, xPtr, wPtr, outPtr,
+						uint64(K), uint64(halfDim), uint64(spec.WBytesPerRow),
+						xDT, xDT, uint32(spec.ActType), xQ8Cached, deviceNum, stream,
+					)
+				}
+			}
+		}
+	}
+
 	useBF16Merged := spec.IsGGML && dt == dtypes.Float32 && xBuf.shape.DType == dtypes.Float32 &&
 		M >= 32 && halfDim%8 == 0 && uint64(outPtr)%16 == 0 &&
 		e.backend.cfg.tf32 && e.backend.devCtx.Info().SupportsNativeBF16()
@@ -326,6 +350,7 @@ func (e *Executable) execFusedMultiDenseInContext(
 	xBuf, mergedW *Buffer,
 	biasBufs []*Buffer,
 	outBufs []*Buffer,
+	xQ8Cached *Buffer,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) error {
@@ -379,7 +404,7 @@ func (e *Executable) execFusedMultiDenseInContext(
 						return e.execGGMLMMVQM1MultiInContext(
 							mmvqSuffix, xPtr, wPtr, mo,
 							uint64(K), uint64(spec.TotalOut), uint64(spec.WBytesPerRow),
-							xDT, xDT, deviceNum, stream,
+							xDT, xDT, xQ8Cached, deviceNum, stream,
 						)
 					}
 				}

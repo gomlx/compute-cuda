@@ -391,15 +391,7 @@ func (e *Executable) execLinearNF4DequantGemmInContext(
 	if p.wPackedDType != dtypes.InvalidDType {
 		logicalWDType = p.wPackedDType
 	}
-<<<<<<< muse-glimmer-1.5
-	is4Bit := p.wScheme == compute.QuantNF4 || p.wScheme == compute.QuantFP4 || logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4
-=======
-<<<<<<< main
-	is4Bit := p.wScheme == compute.QuantNF4 || logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4
-=======
 	is4Bit := logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4
->>>>>>> local
->>>>>>> local
 	is8Bit := p.wScheme == compute.QuantLinear && (logicalWDType == dtypes.Int8 || logicalWDType == dtypes.Uint8)
 
 	if vecEligible && ((is4Bit && uint64(wPtr)%4 == 0) || (is8Bit && uint64(wPtr)%8 == 0)) {

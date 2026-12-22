@@ -1968,3 +1968,83 @@ Supporting `muse-glimmer-1.5` (NVFP4 `group_size=16` 4-bit floating-point E2M1 w
 4. **Full Op Coverage (`kernels/gomlx/quant.cu`, `quant_fp4_test.go`, `quant_dequant_gemm_test.go`, `dense_bias_act_test.go`)**:
    - Wired `QSCHEME_FP4` into `quant_gather_linear_nf4`, `quant_dense_linear_nf4_float`, `quant_dequant_linear_nf4_to_float`, and `quant_dense_vjp_linear_nf4`.
    - Verified across `compute/support/backendtest` (`QuantizedGather`, `FusedQuantizedDense`, `FusedQuantizedDenseVJP`) and new CUDA-specific tests (`TestQuantFP4M1`, `TestQuantFP4UnpackedUint8LargeM`, `TestQuantFP4PrefetchMultiLayerCUDAGraph`, `TestLinearNF4LargeMDequantGemm`, `TestFuseQuantizedDenseColScaleAndResidual`).
+
+---
+
+### Follow-Up 30: `Muse-Glimmer-1.5-30B-GGUF` (`Q4_K`) Prefill & Decode Parity with `llama.cpp` (2026-12-22)
+
+#### 1. Workload, Hardware & Baseline Profiling
+
+Benchmark workload on **NVIDIA GeForce RTX 5090** (`sm_120`, 31.4 GiB VRAM, 170 SMs, CUDA 13.5, `~1,650 GB/s` cold DRAM ceiling): `meta-models/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`: 52 layers, `hidden=6656`, `ffn=19968`, `heads=32`, `kv_heads=2`, `head_dim=128`, `vocab=202048`, `Float32` activations, 39 sliding-window interleaved-RoPE layers + 13 global NoPE layers, Gemma-style sandwich norms, attention output gate `attn_out * sigmoid(gate)`), benchmarked via `go-huggingface/benchmarks/generate` against saved Ollama (`llama.cpp`, `muse-glimmer-1.5:30b-nodraft`, no DFlash2 draft) on both `swebench` and `dolly` (`-prompt_tokens=1024 -gen_tokens=128`, iterating at `-n=11` and verifying at `-n=50`).
+
+At baseline, GoMLX `"cuda"` lagged Ollama significantly on both prefill and decode:
+- `dolly -n=11`: Prefill **`2,759 tok/s`** (`1.10s`) vs Ollama `3,690 tok/s` (`788ms`); Decode **`65.00 tok/s`** vs Ollama `92.25 tok/s`; Wall `13.4s` vs `9.5s`.
+- `swebench -n=11`: Prefill **`2,506 tok/s`**; Decode **`64.51 tok/s`** vs Ollama `89.54 tok/s`.
+
+Profiling (`GOMLX_OP_PROFILE=1`, `GOMLX_CUDA_GRAPH_DEBUG=1`, and cold-DRAM microbenchmarks added to `quant_mmq_test.go`) uncovered nine compounding bottlenecks:
+1. **CUDA Graph capture blocked by arena overestimation (`graph_arena.go`):** `estimateGraphArenaBytes` estimated full FP32/BF16 dequantization buffers (`[N, K]`, e.g., `202048 × 6656 × 4 = 5.0 GiB` for `lm_head`) even for `M=1` quantized decode, triggering OOM and forcing eager dispatch of all ~1,200 decode ops/token.
+2. **Slow scalar `FusedLayerNorm` at `hidden=6656` (`exec_fused.go`, `kernels/gomlx/fused.cu`):** Vectorized register-cached `fused_layernorm_block_*` capped at `nVecs <= 1024` (`normSize <= 4096` in F32), dropping all 209 hidden-size `RMSNorm(6656)` ops (`nVecs=1664`) onto the scalar 256-thread fallback (`128 B` local-memory stack frame on dynamic `reg[4][8]` indexing as well).
+3. **Unbounded/untiled 1024-token BSHD SDPA (`exec_fused.go`, `kernels/gomlx/fused.cu`):** Batched-GEMM SDPA computed all `kvLen=2048` keys even when `Causal=true` (`effTotalKV = min(KV, S)`), fell back to slow FlashAttention whenever `scoresBytes > 64 MiB` (e.g., `S=1024, H=32` = `128 MiB`), and warp softmax only register-cached `kvLen <= 512`, causing 1024-token SDPA to take `173.8 ms`.
+4. **Unvectorized AoS `Q4_K` M=1 MMVQ & unfused gated MLP (`kernels/gomlx/quant.cu`, `exec_quant.go`, `exec_multidense.go`):** Reading `BlockQ8_1` (40 B AoS) + 1-row/warp `Q4_K` + separate `FusedGatedDense` + `fused_glu_act` saturated far below DRAM bandwidth, and 2-rows/warp under-populated moderate-`N` projections (`N=6656..8704`) on 170 SMs.
+5. **Per-32-element FP32 rescaling in `Q4_K`/`Q5_K` INT8 Tensor Core MMQ (`kernels/gomlx/quant_mmq.cu`):** Standard `Q8_1` MMQ converted INT32 accumulators to FP32 and rescaled every 32 elements, and `128×128` tiles padded `M=288` by 25%.
+6. **203 redundant scalar GPU ops/token & unfused interleaved-RoPE / NoPE layers (`internal/passes/`):** 52 sliding-window layers emitted duplicate `Rem`/`Min`/`Add`/`BroadcastInDim` index expressions, and `FuseAttentionQKVPrep` only matched split-half RoPE (missing interleaved RoPE and global NoPE layers).
+7. **104 back-to-back sandwich-norm pairs (`PostNorm + ResidualAdd + NextPreNorm`) & 157 standalone `quant_x_to_q8_1_soa_m1` launches/token:** Gemma/Muse-Glimmer sandwich norms ran as two separate RMSNorm kernels with an intermediate global read/write, and every `RMSNorm` / `FusedActMul` feeding a `Q4_K` M=1 GEMV launched a separate `quant_x_to_q8_1_soa_m1` kernel.
+
+#### 2. Implemented Optimizations (Generalized Across DTypes & Models)
+
+1. **Accurate `M`- & Scheme-Aware Arena Estimation (`graph_arena.go`, `exec_cudagraph.go`):**
+   - Updated `estimateGraphArenaBytes` for `FusedQuantizedDense`, `FusedGatedDense`, and `FusedMultiDense` to estimate actual `Q8_1`/`Q8_K`/SoA activation scratch instead of `[N, K]` dequantized weights when using MMVQ/MMQ paths. Decode CUDA Graph capture now succeeds cleanly (`highWater=0 MiB`).
+2. **Zero-Stack-Frame Wide Vectorized `FusedLayerNorm` (`kernels/gomlx/fused.cu`, `exec_fused.go`):**
+   - Expanded `fused_layernorm_block_*` from `nVecs <= 1024` to `nVecs <= 4096` (F32, `normSize <= 16,384`, `__launch_bounds__(1024, 1)`) and `nVecs <= 2048` (F16/BF16, `normSize <= 16,384`, `__launch_bounds__(512, 1)`), and replaced dynamic `n_reg` indexing on `reg[4][8]` with compile-time unrolled `r=0..3` over `float reg[4][VEC]` — dropping stack frame from `128 B → 0 B` (0 spills).
+3. **Causal-Bounded & Query-Tiled Batched-GEMM SDPA (`exec_fused.go`, `kernels/gomlx/fused.cu`):**
+   - Clamped `effTotalKV = min(kvLen, seqLen)` when `Causal=true` and `mask == nil`; tiled BSHD queries into `<= 32 MiB` score chunks; raised `fused_softmax_warp_*` register cache to `kvLen <= 1024`. Cut 1024-token SDPA **`9.6×`** (`173.8 ms → 18.07 ms`).
+4. **128-Bit Global SoA `Q4_K` M=1 MMVQ, Fused Gated MMVQ & Adaptive 1-Row/2-Row Dispatch (`kernels/gomlx/quant.cu`, `exec_quant.go`, `exec_multidense.go`):**
+   - Added `quant_x_to_q8_1_soa_m1` and 128-bit SoA kernels (`quant_mmvq_m1_soa_{q4_k,1row_q4_k,gated_q4_k,multi_q4_k,multi_1row_q4_k}`) using 7× `LDG.128` (`uint4` header + `uint4` `qs` + `uint4` `x_qs` + `float4` `x_ds`) per superblock and branchless scale extraction, plus fused single-kernel `quant_mmvq_m1_gated_*` across all 5 M=1 GGML formats (`Q4_K`/`Q6_K`/`Q8_0`/`Q4_0`/`Q4_1`).
+   - Adaptive dispatch uses 1-row/warp (`quant_mmvq_m1_soa_[multi_]1row_q4_k`) for moderate `N <= 64*SMs && K <= 8192` (eliminating tail waves on `qkvg_multi`: `1,340 → 1,388 GB/s`) and 2-rows/warp for wide/deep projections (`lm_head`: **`1,650 GB/s`**, `ffn_gated`: **`1,595 GB/s`**, `ffn_down`: **`1,512 GB/s`**).
+5. **`Q8_K` Superblock-Accumulating INT8 Tensor Core MMQ for `Q4_K` & `Q5_K` (`kernels/gomlx/quant_mmq.cu`, `exec_quant.go`):**
+   - Added SoA `Q8_K` activation quantization (`quant_x_to_q8_k_soa`: 1 `float d` + 8 `int16` `bsums` per 256 elements) and `quant_mmq_{q4_k,q5_k}_q8k_{med,small,tiny}` (`64×128`, `64×64`, `16×64` tiles + Split-K). Accumulates 8 consecutive `k=32` `m16n8k32` MMAs in INT32 (`IMAD` by 6-bit integer scale `sc`), folds into FP32 + hardware `__dp2a_lo`/`__dp2a_hi` 8-subblock min term **once per 256 elements** (cutting `I2F`/`FMUL` 4× and `FFMA` 8×), and overlaps both `X` (`cp.async`) and `W` (`LDG.E.128` register prefetch) with MMA.
+   - `BenchmarkGGMLQ4KPrefill` (RTX 5090): `M1024_gate_up` `282 → 293 TFLOPS`, `M1024_down` `209 → 266 TFLOPS` (`+28%`), `M1024_qkvg` `227 → 270 TFLOPS`, `M1024_o` `192 → 266 TFLOPS` (`+38%`), `M288_gate_up` `201 → 245 TFLOPS`, `M288_down` `131 → 191 TFLOPS` (`+46%`), `M288_qkvg` `130 → 253 TFLOPS` (`+95%`).
+6. **`ScalarCSE` Pass & Interleaved RoPE / NoPE `FuseAttentionQKVPrep` (`internal/passes/{cse_scalar,fuse_qkv_prep}.go`, `exec_rope.go`, `kernels/gomlx/fused.cu`):**
+   - Added priority-105 `ScalarCSE` deduplicating pure scalar constants, arithmetic, and `BroadcastInDim` ops (eliminating **203 redundant scalar GPU ops/token** in `Muse-Glimmer`).
+   - Extended `FuseAttentionQKVPrep` with `QKVPrepFlagInterleaved` (`interleaved=true`) and NoPE (`CosID=-1`) fusion across `F32`/`F16`/`BF16`, fusing all **52/52** layers (39 interleaved RoPE + 13 NoPE, absorbing all 104 Q/K RMSNorms and 104 KV-cache `DynamicUpdateSlice`s into 52 kernels).
+7. **Sandwich-Norm Fusion (`internal/passes/fuse_layernorm_residual.go`, `kernels/gomlx/fused.cu`, `exec_fused.go`, `executable.go`, `const_hoist.go`, `graph_arena.go`):**
+   - Added `LayerNormResidualPostNorm` and `LayerNormResidualPostNormWriteSum` (`fused_layernorm_sandwich_{f32,f16,bf16}`, 0-stack-frame), collapsing all **104/104** `PostNorm + ResidualAdd + NextPreNorm` pairs into single register-resident kernels; also cleared `addNode.Inputs = nil` when `LayerNormResidualPreWriteSum` skips an `Add` node to prevent ghost `useCount == 2`.
+8. **Fused Producer → SoA `Q8_1` Epilogue (`builder.go`, `kernels/gomlx/fused.cu`, `exec_fused.go`, `exec_quant.go`, `exec_multidense.go`, `executable.go`):**
+   - Added `planLayerNormQ8Fusion` and sub-warp shuffle `ln_store_q8_soa_vec` emitting 16-byte aligned SoA `Q8_1` directly from `fused_layernorm_{block,sandwich}_q8_{f32,f16,bf16}` and `fused_act_mul_vec_q8_{f32,f16,bf16}` with zero extra SMEM/barriers/global reads, eliminating **157** standalone `quant_x_to_q8_1_soa_m1` launches/token (`105` LayerNorm/SandwichNorm + `52` `FusedActMul`).
+
+#### 3. Attempted & Discarded Experiments
+
+1. **BF16 dequant + cuBLAS (`QuantizedMatmul=false`) vs INT8 MMQ for `Q4_K` prefill:** INT8 MMQ beat BF16 dequant+cuBLAS on every shape (`282 vs 188 TFLOPS` on `M1024_gate_up`, `201 vs 124 TFLOPS` on `M288_gate_up`). Discarded.
+2. **`cp.async` raw `Q4_K` SMEM buffer + `ni_pair` outer MMA loop in `128×128` MMQ:** Regressed `282 → 260 TFLOPS` because `ni_pair` outer doubled `LDSM`/`LDS` traffic for `A`/`sA_meta` and extra SMEM round-trips hurt LSU throughput. Reverted in favor of `Q8_K` register-prefetched `64×128` MMQ (`293 TFLOPS`).
+3. **Direct L1-cached float-X `Q4_K` M=1 (`quant_mmvq_m1_direct_q4_k_*` with `0x6400` FP16 nibble unpack):** Regressed `qkvg_multi` (`1,326 → 1,164 GB/s`) and `ffn_gated` (`1,601 → 1,565 GB/s`) due to 4× higher activation L1 traffic (`float4` vs `int8`) and higher ALU instruction count vs hardware `__dp4a`. Reverted.
+4. **In-CTA dynamic-SMEM `x → SoA Q8_1` quantization (`quant_mmvq_m1_smem_*_q4_k`):** Regressed sharply to `410–867 GB/s` (2–3× slower) because 832–4,992 CTAs redundantly quantized `x` and dynamic SMEM hurt occupancy + caused bank conflicts. Removed.
+5. **Single-pass SDPA decode (`fused_sdpa_decode_gqa_vec32_f32`) & 1-wave Split-KV (`numSMs/totalGroups`) for GQA 32:2 `kv=2048`:** Single-pass launched only 8 CTAs on 170 SMs (`462 → 1,721 µs` at `eff=300`, `556 → 5,281 µs` at `eff=1024`); 1-wave Split-KV regressed `eff=1024` (`556 → 619 µs`). Kept `numSMs*2`.
+6. **Fused `FusedGatedDense → SoA Q8_1` (`quant_mmvq_m1_soa_gated_q8_q4_k`, `block=256`, 32 outputs/CTA):** Regressed end-to-end decode (`dolly`: `91.72 → 90.65 tok/s`, `swebench`: `90.89 → 89.74 tok/s`, `+98 µs/tok`) because `half_dim=19968` produced `624` heavy CTAs (`624 = 3×170 + 114` = 18% partial tail wave on 170 SMs) plus an extra `__syncthreads()`, outweighing the `~2 µs` saved by dropping `quant_x_to_q8_1_soa_m1`. Reverted.
+
+#### 4. Progression (`-n=11`, 10 warm examples, RTX 5090) & Final `-n=50` Results vs Ollama (`llama.cpp`)
+
+**Step-by-Step Progression (`-n=11`, 10 warm examples):**
+
+| Stage | `swebench` Prefill | `swebench` Decode | `dolly` Prefill | `dolly` Decode | `dolly` Wall |
+|---|---:|---:|---:|---:|---:|
+| Baseline | `2,506 tok/s` | `64.51 tok/s` | `2,759 tok/s` (`1.10s`) | `65.00 tok/s` | `13.4s` |
+| + Arena Fix + Wide LN + Causal/Tiled SDPA | `3,990 tok/s` | `78.40 tok/s` | `3,122 tok/s` (`931ms`) | `79.01 tok/s` | `11.1s` |
+| + `uint4` 2-Row `Q4_K` MMVQ + Fused Gated | `3,999 tok/s` | `85.12 tok/s` | `3,132 tok/s` (`928ms`) | `85.94 tok/s` | `10.3s` |
+| + `Q8_K` Superblock INT8 TC MMQ (`Q4_K`/`Q5_K`) | `4,514 tok/s` | `85.17 tok/s` | `3,886 tok/s` (`748ms`) | `85.95 tok/s` | `10.0s` |
+| + `ScalarCSE` + Interleaved/NoPE QKVPrep + SoA MMVQ | `4,522 tok/s` | `88.13 tok/s` | `3,893 tok/s` (`746ms`) | `89.03 tok/s` | `9.7s` |
+| + Sandwich-Norm Fusion | `4,532 tok/s` | `90.07 tok/s` | `3,911 tok/s` (`743ms`) | `91.05 tok/s` | `9.5s` |
+| **+ 0-Stack LN + Producer→Q8_1 + 1-Row SoA MMVQ** | **`4,560 tok/s`** | **`90.88 tok/s`** | **`3,921 tok/s` (`741ms`)** | **`91.76 tok/s`** | **`9.4s`** |
+| Ollama (`llama.cpp` saved, no draft) | `4,696 tok/s`* | `89.54 tok/s` | `3,690 tok/s` (`788ms`) | `92.25 tok/s` | `9.5s` |
+
+*\*Note: saved `swebench` Ollama reference ran with `-prompt_tokens=8192` (longer prompts, avg `1,919` tok/ex at `-n=11` and `1,058` tok/ex at `-n=50`) vs our `-prompt_tokens=1024` (avg `940` / `707` tok/ex).*
+
+**Final Full Benchmark (`-n=50`, 49 warm examples, RTX 5090):**
+
+| Dataset (`-n=50`) | Backend | Prompt / Gen Tokens | Prefill | Decode | Total Wall | Token Match | JIT Compile / MaxRSS |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`swebench`** | **GoMLX (`cuda`)** | `34,645 / 6,212` | `4,444.41 tok/s` (`7.8s`) | **`91.20 tok/s` (`1m7s`)** | **`1m15s`** | `93.63%` (`5936/6340`) | `44.8ms` / `1.7 GiB` |
+| `swebench` | Ollama (`llama.cpp`) | `51,824* / 6,212` | `4,863.31 tok/s`* (`10.7s`) | `90.45 tok/s` (`1m8s`) | `1m19s` | ref | — |
+| **`dolly`** | **GoMLX (`cuda`)** | `12,594 / 4,409` | `3,635.83 tok/s` (`3.5s`) | **`91.78 tok/s` (`47.5s`)** | **`51.0s`** | `98.33%` (`4360/4434`) | `46.8ms` / `1.7 GiB` |
+| `dolly` | Ollama (`llama.cpp`) | `12,724 / 4,409` | `3,782.22 tok/s` (`3.4s`) | `92.17 tok/s` (`47.8s`) | `51.4s` | ref | — |
+
+*(Verified with new CUDA unit tests in `decode_prefill_opt_test.go` covering wide 6656 & sandwich `FusedLayerNorm`, producer→`Q8_1` fusion across `LayerNorm`/`SandwichNorm`/`FusedActMul`, `Q8_K` MMQ for `Q4_K` & `Q5_K`, `ScalarCSE`, interleaved-RoPE & NoPE `FuseAttentionQKVPrep`, causal-bounded & query-tiled BSHD SDPA, and `Q4_K` M=1 1-row/2-row SoA + tight `estimateGraphArenaBytes` under `CGO_ENABLED=0`, `-race`, and `GOWORK=off`.)*

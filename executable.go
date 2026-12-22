@@ -768,14 +768,23 @@ func (e *Executable) execFuncInContextWithProf(
 
 		case isBinaryElementwiseOp(node.opType):
 			if gdSpec, isGD := cf.fusedGatedDense[node.id]; isGD {
-				xBuf := nodeBufs[node.inputs[0].id]
+				xNodeID := node.inputs[0].id
+				xBuf := nodeBufs[xNodeID]
 				outShape := makeDenseOutShape(xBuf.shape, gdSpec.HalfDim)
 				outBuf, err := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 				if err != nil {
 					cleanupOnErr()
 					return nil, err
 				}
-				if err = e.execFusedGatedDenseInContext(gdSpec, xBuf, cf.mergedWeights[node.id], outBuf, deviceNum, stream); err != nil {
+				var xQ8Cached *Buffer
+				if q8QuantCache != nil {
+					q8Key := xNodeID
+					if cf.q8RootID != nil {
+						q8Key = cf.q8RootID[xNodeID]
+					}
+					xQ8Cached = q8QuantCache[q8Key]
+				}
+				if err = e.execFusedGatedDenseInContext(gdSpec, xBuf, cf.mergedWeights[node.id], outBuf, xQ8Cached, deviceNum, stream); err != nil {
 					_ = outBuf.finalizeOnStreamInContextLocked(stream)
 					cleanupOnErr()
 					return nil, err
@@ -873,9 +882,18 @@ func (e *Executable) execFuncInContextWithProf(
 			if rhsBuf == nil {
 				rhsBuf = outBuf
 			}
+			var actQ8Buf *Buffer
+			var actQ8Written bool
 			if actType, isFusedActMul := cf.fusedActMul[node.id]; isFusedActMul {
 				if lhsBuf.shape.EqualDimensions(rhsBuf.shape) {
-					err = e.execFusedActMulInContext(actType, lhsBuf, rhsBuf, outBuf, stream)
+					if cf.lnEmitQ8SoA != nil && cf.lnEmitQ8SoA[node.id] {
+						k := uint64(outShape.Size())
+						totalBytes := ((k + 15) &^ 15) + (k/32)*8
+						actQ8Buf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Uint8, int(totalBytes)), stream)
+					}
+					if err == nil {
+						actQ8Written, err = e.execFusedActMulInContext(actType, lhsBuf, rhsBuf, outBuf, actQ8Buf, stream)
+					}
 				} else {
 					// Defensive fallback if unnamed dynamic axes broadcast at runtime: never drop activation.
 					actBuf, aErr := b.newExecBufferOnStreamInContextLocked(deviceNum, lhsBuf.shape, stream)
@@ -898,8 +916,21 @@ func (e *Executable) execFuncInContextWithProf(
 			}
 			if err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
+				if actQ8Buf != nil {
+					_ = actQ8Buf.finalizeOnStreamInContextLocked(stream)
+				}
 				cleanupOnErr()
 				return nil, err
+			}
+			if actQ8Buf != nil {
+				if actQ8Written {
+					if q8QuantCache == nil {
+						q8QuantCache = make(map[int]*Buffer)
+					}
+					q8QuantCache[node.id] = actQ8Buf
+				} else {
+					_ = actQ8Buf.finalizeOnStreamInContextLocked(stream)
+				}
 			}
 			if hasHostScalar {
 				setBufferHostScalarInt(outBuf, hostScalarVal)
@@ -2224,7 +2255,7 @@ func (e *Executable) execFuncInContextWithProf(
 				} else {
 					inBufs[resIdx] = nodeBufs[node.inputs[resIdx].id]
 				}
-				if lnParams.ResidualMode == layerNormResidualPreWriteSum {
+				if isLayerNormWriteSum(lnParams.ResidualMode) {
 					sumBuf = tryReuseInputLocked(step, outShape, node.inputs[0], node.inputs[resIdx])
 					if sumBuf != nil {
 						if nodeBufs[node.inputs[0].id] == nil && inBufs[0] != outBuf {
@@ -2256,7 +2287,7 @@ func (e *Executable) execFuncInContextWithProf(
 					return nil, err
 				}
 			}
-			if lnParams.ResidualMode == layerNormResidualPreWriteSum && sumBuf == nil {
+			if isLayerNormWriteSum(lnParams.ResidualMode) && sumBuf == nil {
 				sumBuf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 				if err != nil {
 					_ = outBuf.finalizeOnStreamInContextLocked(stream)
@@ -2264,17 +2295,45 @@ func (e *Executable) execFuncInContextWithProf(
 					return nil, err
 				}
 			}
-			if err = e.execFusedLayerNormInContext(node, inBufs, outBuf, sumBuf, deviceNum, stream); err != nil {
+			var q8Buf *Buffer
+			if cf.lnEmitQ8SoA != nil && cf.lnEmitQ8SoA[node.id] {
+				k := uint64(outShape.Size())
+				totalBytes := ((k + 15) &^ 15) + (k/32)*8
+				q8Buf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Uint8, int(totalBytes)), stream)
+				if err != nil {
+					_ = outBuf.finalizeOnStreamInContextLocked(stream)
+					if sumBuf != nil {
+						_ = sumBuf.finalizeOnStreamInContextLocked(stream)
+					}
+					cleanupOnErr()
+					return nil, err
+				}
+			}
+			var q8Written bool
+			if q8Written, err = e.execFusedLayerNormInContext(node, inBufs, outBuf, sumBuf, q8Buf, deviceNum, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				if sumBuf != nil {
 					_ = sumBuf.finalizeOnStreamInContextLocked(stream)
+				}
+				if q8Buf != nil {
+					_ = q8Buf.finalizeOnStreamInContextLocked(stream)
 				}
 				cleanupOnErr()
 				return nil, err
 			}
 			nodeBufs[node.id] = outBuf
 			owned[node.id] = true
-			if lnParams.ResidualMode == layerNormResidualPreWriteSum {
+			if q8Buf != nil {
+				if q8Written {
+					if q8QuantCache == nil {
+						q8QuantCache = make(map[int]*Buffer)
+					}
+					q8QuantCache[node.id] = q8Buf
+				} else {
+					_ = q8Buf.finalizeOnStreamInContextLocked(stream)
+				}
+			}
+			if isLayerNormWriteSum(lnParams.ResidualMode) {
 				nodeBufs[lnParams.ResidualSumOutID] = sumBuf
 				owned[lnParams.ResidualSumOutID] = true
 			}
@@ -2342,7 +2401,7 @@ func (e *Executable) execFuncInContextWithProf(
 					}
 					outBufs[i] = ob
 				}
-				if err = e.execFusedMultiDenseInContext(mdSpec, xBuf, cf.mergedWeights[node.id], biasBufs, outBufs, deviceNum, stream); err != nil {
+				if err = e.execFusedMultiDenseInContext(mdSpec, xBuf, cf.mergedWeights[node.id], biasBufs, outBufs, nil, deviceNum, stream); err != nil {
 					for _, ob := range outBufs {
 						_ = ob.finalizeOnStreamInContextLocked(stream)
 					}
@@ -2513,12 +2572,22 @@ func (e *Executable) execFuncInContextWithProf(
 						}
 						q8QuantCache[xNodeID] = xQ8Produced
 					}
-				} else if err = e.execFusedMultiDenseInContext(mdSpec, xBuf, cf.mergedWeights[node.id], nil, outBufs, deviceNum, stream); err != nil {
-					for _, ob := range outBufs {
-						_ = ob.finalizeOnStreamInContextLocked(stream)
+				} else {
+					var xQ8Cached *Buffer
+					if q8QuantCache != nil {
+						q8Key := node.inputs[0].id
+						if cf.q8RootID != nil {
+							q8Key = cf.q8RootID[q8Key]
+						}
+						xQ8Cached = q8QuantCache[q8Key]
 					}
-					cleanupOnErr()
-					return nil, err
+					if err = e.execFusedMultiDenseInContext(mdSpec, xBuf, cf.mergedWeights[node.id], nil, outBufs, xQ8Cached, deviceNum, stream); err != nil {
+						for _, ob := range outBufs {
+							_ = ob.finalizeOnStreamInContextLocked(stream)
+						}
+						cleanupOnErr()
+						return nil, err
+					}
 				}
 				for i, memID := range mdSpec.MemberIDs {
 					nodeBufs[memID] = outBufs[i]
@@ -2543,7 +2612,11 @@ func (e *Executable) execFuncInContextWithProf(
 				xBF16Cached = bf16CastCache[xNodeID]
 			}
 			if q8QuantCache != nil {
-				xQ8Cached = q8QuantCache[xNodeID]
+				q8Key := xNodeID
+				if cf.q8RootID != nil {
+					q8Key = cf.q8RootID[xNodeID]
+				}
+				xQ8Cached = q8QuantCache[q8Key]
 			}
 			var xBF16Produced, xQ8Produced *Buffer
 			var qp *quantDequantPrefetcher
@@ -2628,12 +2701,21 @@ func (e *Executable) execFuncInContextWithProf(
 
 		// Eagerly release intermediate buffers whose last consumer was this step.
 		for _, in := range node.inputs {
+			if cf.q8RootID != nil && cf.lnQ8LastUse != nil {
+				rid := cf.q8RootID[in.id]
+				if cf.lnQ8LastUse[rid] == step {
+					if qb, ok := q8QuantCache[rid]; ok {
+						_ = qb.finalizeOnStreamInContextLocked(stream)
+						delete(q8QuantCache, rid)
+					}
+				}
+			}
 			if cf.lastUse[in.id] == step {
 				if cb, ok := bf16CastCache[in.id]; ok {
 					_ = cb.finalizeOnStreamInContextLocked(stream)
 					delete(bf16CastCache, in.id)
 				}
-				if qb, ok := q8QuantCache[in.id]; ok {
+				if qb, ok := q8QuantCache[in.id]; ok && (cf.lnQ8LastUse == nil || cf.lnQ8LastUse[in.id] <= step) {
 					_ = qb.finalizeOnStreamInContextLocked(stream)
 					delete(q8QuantCache, in.id)
 				}
