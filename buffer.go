@@ -99,6 +99,8 @@ type bufferStorage struct {
 	promoted           atomic.Bool
 	version            atomic.Uint64
 	hasTransposedCache atomic.Bool
+	// repackFmt is immutable once published: non-zero when VRAM holds 16x256 Tensor-Core repacked GGML weights.
+	repackFmt ggmlRepackFormat
 
 	mu      sync.Mutex
 	ptr     driver.DevicePtr

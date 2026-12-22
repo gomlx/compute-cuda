@@ -62,6 +62,17 @@ func (e *Executable) execQuantizedGatherInContext(node *irNode, inBufs []*Buffer
 	total := uint64(out.shape.Size())
 
 	if p.scheme == compute.QuantGGML {
+		if tableBuf.storage.repackFmt != repackNone {
+			unpacked, uErr := e.unpackRepackedGGMLTempInContext(tableBuf, vocabSize, K, uint64(tableBuf.shape.Dimensions[1]), tableBuf.deviceNum, stream)
+			if uErr != nil {
+				return uErr
+			}
+			defer func() { _ = unpacked.finalizeOnStreamInContextLocked(stream) }()
+			tablePtr, err = unpacked.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+		}
 		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, "quant_gather_ggml")
 		if err != nil {
 			return err
@@ -374,6 +385,31 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 			inBufs[p.biasIdx].shape.DType == dtypes.Float32 ||
 			inBufs[p.biasIdx].shape.DType == dtypes.Float16 ||
 			inBufs[p.biasIdx].shape.DType == dtypes.BFloat16
+
+		// 16x256 Tensor-Core repacked weight fast paths (when donated constant or merged weight was repacked):
+		// handles both M >= 2 zero-smem_B Tensor-Core MMQ and M == 1 high-bandwidth MMVQ.
+		if wBuf.storage.repackFmt != repackNone {
+			if !p.xHasQuant && !p.outHasQuant && p.quantizedMatmul &&
+				p.activation.Type != compute.ActivationSwiGLU &&
+				isFloatX && isFloatOut && isFloatBias {
+				if M >= 2 {
+					return e.execGGMLRepackedMMQInContext(p, xBuf, wBuf, wPtr, biasPtr, outPtr, spec, xQ8Cached, keepXAux, xQ8Produced, M, K, N, deviceNum, stream)
+				}
+				return e.execGGMLRepackedMMVQM1InContext(wBuf.storage.repackFmt, xPtr, wPtr, biasPtr, outPtr, K, N, spec.XDT, spec.OutDT, spec.BiasDT, spec.HasBias, spec.ActType, xQ8Cached, keepXAux, xQ8Produced, deviceNum, stream)
+			}
+			// Defensive lossless unpack if a previously repacked SharedConstant is ever read by a
+			// native-only mode (e.g., QuantizedMatmul=false or pre-quantized X) in another graph.
+			unpacked, uErr := e.unpackRepackedGGMLTempInContext(wBuf, N, K, spec.WBytesPerRow, deviceNum, stream)
+			if uErr != nil {
+				return uErr
+			}
+			defer func() { _ = unpacked.finalizeOnStreamInContextLocked(stream) }()
+			wBuf = unpacked
+			wPtr, err = unpacked.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+		}
 
 		// Ampere+ INT8 Tensor Core MMQ fast path for prefill / batching (M >= 2) when
 		// QuantizedMatmul is enabled: quantizes x[M, K] once into SoA Q8_1 and computes
@@ -2345,6 +2381,19 @@ func (e *Executable) execFusedQuantizedDenseVJPInContext(
 			spec.VPB = uint32(p.wGGMLType.ValuesPerBlock())
 			spec.BPBW = uint32(p.wGGMLType.BytesPerBlock())
 			spec.WBytesPerRow = uint64(wBuf.shape.Dimensions[1])
+			if wBuf.storage.repackFmt != repackNone {
+				unpacked, uErr := e.unpackRepackedGGMLTempInContext(wBuf, N, K, spec.WBytesPerRow, deviceNum, stream)
+				if uErr != nil {
+					cleanupOuts()
+					return nil, uErr
+				}
+				temps = append(temps, unpacked)
+				wPtr, err = unpacked.devicePtrLocked()
+				if err != nil {
+					cleanupOuts()
+					return nil, err
+				}
+			}
 
 			fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, "quant_dense_vjp_ggml")
 			if err != nil {

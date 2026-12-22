@@ -841,6 +841,13 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		cleanupConsts()
 		return nil, err
 	}
+	if err := b.backend.prepareRepackedGGMLWeightsLocked(cf, deviceNum); err != nil {
+		for _, mb := range cf.mergedWeights {
+			_ = mb.finalizeLocked()
+		}
+		cleanupConsts()
+		return nil, err
+	}
 	return cf, nil
 }
 
@@ -1241,7 +1248,8 @@ func (f *Function) Constant(flat any, dims ...int) (compute.Value, error) {
 		scalarBoolVal:  scalarBoolVal,
 		hasScalarFloat: hasScalarFloat,
 		scalarFloatVal: scalarFloatVal,
-		hostIntVec:    hostIntVec,
+		hostIntVec:     hostIntVec,
+		donated:        true,
 	}
 	if shape.Size() == 1 && len(copied) > 0 && len(copied) <= len(sc.scalarBytes) {
 		copy(sc.scalarBytes[:], copied)
@@ -1291,6 +1299,7 @@ func (f *Function) ConstantFromBuffer(buf compute.Buffer, donate bool) (compute.
 		backend: b,
 		shape:   constBuf.shape.Clone(),
 		buf:     constBuf,
+		donated: donate,
 	}
 	return f.addNode(&irNode{
 		opType:      compute.OpTypeConstant,
@@ -1377,13 +1386,17 @@ func planLayerNormQ8Fusion(cf *compiledFunc) {
 			continue
 		}
 		if gd, ok := cf.fusedGatedDense[step]; ok {
-			if gd.IsGGML && gd.GGMLType == compute.GGMLQ4_K && gd.QuantizedMatmul && gd.ActType != compute.ActivationSwiGLU {
+			mb := cf.mergedWeights[step]
+			isRepacked := mb != nil && mb.storage != nil && mb.storage.repackFmt != repackNone
+			if gd.IsGGML && (gd.GGMLType == compute.GGMLQ4_K || isRepacked) && gd.QuantizedMatmul && gd.ActType != compute.ActivationSwiGLU {
 				markConsumer(step, node.inputs[0], gd.InDim)
 			}
 			continue
 		}
 		if md, ok := cf.fusedMultiDense[step]; ok {
-			if md.IsGGML && !md.IsLinear4Bit && md.GGMLType == compute.GGMLQ4_K && md.QuantizedMatmul && len(md.MemberIDs) <= 4 {
+			mb := cf.mergedWeights[step]
+			isRepacked := mb != nil && mb.storage != nil && mb.storage.repackFmt != repackNone
+			if md.IsGGML && !md.IsLinear4Bit && (md.GGMLType == compute.GGMLQ4_K || isRepacked) && md.QuantizedMatmul && len(md.MemberIDs) <= 4 {
 				markConsumer(step, node.inputs[0], md.InDim)
 			}
 			continue
@@ -1393,11 +1406,18 @@ func planLayerNormQ8Fusion(cf *compiledFunc) {
 		}
 		if node.opType == compute.OpTypeFusedQuantizedDense {
 			p, ok := node.data.(fusedQuantizedDenseParams)
-			if ok && p.wScheme == compute.QuantGGML && p.wGGMLType == compute.GGMLQ4_K &&
+			if ok && p.wScheme == compute.QuantGGML &&
 				p.quantizedMatmul && !p.xHasQuant && !p.outHasQuant &&
-				p.activation.Type != compute.ActivationSwiGLU &&
-				!(p.info.N <= 4096 && p.info.K >= 2048) {
-				markConsumer(step, node.inputs[0], p.info.K)
+				p.activation.Type != compute.ActivationSwiGLU {
+				var isRepacked bool
+				if len(node.inputs) >= 2 && node.inputs[1] != nil {
+					if cb := cf.constBufs[node.inputs[1].id]; cb != nil && cb.storage != nil && cb.storage.repackFmt != repackNone {
+						isRepacked = true
+					}
+				}
+				if isRepacked || (p.wGGMLType == compute.GGMLQ4_K && !(p.info.N <= 4096 && p.info.K >= 2048)) {
+					markConsumer(step, node.inputs[0], p.info.K)
+				}
 			}
 		}
 	}

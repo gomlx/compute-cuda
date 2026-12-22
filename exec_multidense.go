@@ -155,6 +155,152 @@ func (b *Backend) launchTransposeCopyInContext(src, dst *Buffer, total uint64, s
 	return err
 }
 
+// getOrBuildRepackedMergedGGMLWeightLocked returns a cached (or newly built) merged GGML weight
+// buffer in the Ampere+ 16x256 Tensor-Core repacked layout (exact same byte size as native).
+func (b *Backend) getOrBuildRepackedMergedGGMLWeightLocked(
+	weightBufs []*Buffer,
+	rfmt ggmlRepackFormat,
+	inDim, totalOut, wBytesPerRow int,
+	deviceNum compute.DeviceNum,
+) (*Buffer, error) {
+	if len(weightBufs) < 2 || len(weightBufs) > maxMergedDenseSiblings {
+		return nil, errors.Errorf("backend %q: invalid merged weight count %d", BackendName, len(weightBufs))
+	}
+	dt := weightBufs[0].shape.DType
+	mergedShape := shapes.Make(dt, totalOut, wBytesPerRow)
+
+	var key mergedWeightKey
+	key.count = len(weightBufs)
+	key.layout = compute.DenseLayoutOutputsInput
+	key.repackFmt = rfmt
+	for i, wb := range weightBufs {
+		key.storages[i] = wb.storage
+		key.offsets[i] = wb.byteOffset
+	}
+
+	b.mergedWeightMu.Lock()
+	if cached, ok := b.mergedWeights[key]; ok {
+		alias, err := cached.aliasWithShapeLocked(mergedShape)
+		b.mergedWeightMu.Unlock()
+		if err == nil {
+			return alias, nil
+		}
+	} else {
+		b.mergedWeightMu.Unlock()
+	}
+
+	allMembersAligned16 := true
+	for _, wb := range weightBufs {
+		if wb.shape.Dimensions[0]%16 != 0 {
+			allMembersAligned16 = false
+			break
+		}
+	}
+
+	var merged *Buffer
+	lane := b.acquireExecLane()
+	defer b.releaseExecLane(lane)
+	err := b.devCtx.WithContext(func() error {
+		stream := lane.stream
+		var allocErr error
+		merged, allocErr = b.newDeviceBufferOnStreamInContextLocked(deviceNum, mergedShape, stream)
+		if allocErr != nil {
+			return allocErr
+		}
+		dstBase, ptrErr := merged.devicePtrLocked()
+		if ptrErr != nil {
+			_ = merged.finalizeOnStreamInContextLocked(stream)
+			return ptrErr
+		}
+
+		if allMembersAligned16 {
+			// Direct zero-copy-temp repack of each member directly into its macro-tile slice!
+			rowOffset := 0
+			for _, wb := range weightBufs {
+				srcPtr, err := wb.devicePtrLocked()
+				if err != nil {
+					_ = merged.finalizeOnStreamInContextLocked(stream)
+					return err
+				}
+				nOut := wb.shape.Dimensions[0]
+				dstPtr := dstBase + driver.DevicePtr(uintptr(rowOffset*wBytesPerRow))
+				if wb.storage.repackFmt == rfmt {
+					if err := b.api.MemcpyDtoDAsync(dstPtr, srcPtr, uintptr(nOut*wBytesPerRow), stream); err != nil {
+						_ = merged.finalizeOnStreamInContextLocked(stream)
+						return err
+					}
+				} else {
+					if err := b.launchRepackGGMLInContext(rfmt, srcPtr, dstPtr, uint64(nOut), uint64(inDim), uint64(wBytesPerRow), stream); err != nil {
+						_ = merged.finalizeOnStreamInContextLocked(stream)
+						return err
+					}
+				}
+				rowOffset += nOut
+			}
+		} else {
+			// Fallback when individual members aren't multiples of 16 rows (while totalOut is):
+			// concat native rows into a temporary buffer, then repack the full matrix once.
+			tmpNative, tmpErr := b.newDeviceBufferOnStreamInContextLocked(deviceNum, mergedShape, stream)
+			if tmpErr != nil {
+				_ = merged.finalizeOnStreamInContextLocked(stream)
+				return tmpErr
+			}
+			defer func() { _ = tmpNative.finalizeOnStreamInContextLocked(stream) }()
+			tmpBase, tmpPtrErr := tmpNative.devicePtrLocked()
+			if tmpPtrErr != nil {
+				_ = merged.finalizeOnStreamInContextLocked(stream)
+				return tmpPtrErr
+			}
+			rowOffset := 0
+			for _, wb := range weightBufs {
+				srcPtr, err := wb.devicePtrLocked()
+				if err != nil {
+					_ = merged.finalizeOnStreamInContextLocked(stream)
+					return err
+				}
+				nOut := wb.shape.Dimensions[0]
+				dstPtr := tmpBase + driver.DevicePtr(uintptr(rowOffset*wBytesPerRow))
+				if wb.storage.repackFmt != repackNone {
+					if err := b.launchUnpackGGMLInContext(wb.storage.repackFmt, srcPtr, dstPtr, uint64(nOut), uint64(inDim), uint64(wBytesPerRow), stream); err != nil {
+						_ = merged.finalizeOnStreamInContextLocked(stream)
+						return err
+					}
+				} else {
+					if err := b.api.MemcpyDtoDAsync(dstPtr, srcPtr, uintptr(nOut*wBytesPerRow), stream); err != nil {
+						_ = merged.finalizeOnStreamInContextLocked(stream)
+						return err
+					}
+				}
+				rowOffset += nOut
+			}
+			if err := b.launchRepackGGMLInContext(rfmt, tmpBase, dstBase, uint64(totalOut), uint64(inDim), uint64(wBytesPerRow), stream); err != nil {
+				_ = merged.finalizeOnStreamInContextLocked(stream)
+				return err
+			}
+		}
+		return b.api.StreamSynchronize(stream)
+	})
+	if err != nil {
+		return nil, err
+	}
+	merged.storage.repackFmt = rfmt
+
+	b.mergedWeightMu.Lock()
+	if b.mergedWeights == nil {
+		b.mergedWeights = make(map[mergedWeightKey]*Buffer)
+	}
+	if existing, ok := b.mergedWeights[key]; ok {
+		alias, aliasErr := existing.aliasWithShapeLocked(mergedShape)
+		b.mergedWeightMu.Unlock()
+		_ = merged.finalizeLocked()
+		return alias, aliasErr
+	}
+	b.mergedWeights[key] = merged
+	alias, err := merged.aliasWithShapeLocked(mergedShape)
+	b.mergedWeightMu.Unlock()
+	return alias, err
+}
+
 // prepareMergedWeightsLocked builds (or retrieves from backend cache) merged weight buffers
 // for all fusedGatedDense and fusedMultiDense nodes in cf.
 func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute.DeviceNum) error {
@@ -167,23 +313,37 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 			_ = mb.finalizeLocked()
 		}
 	}
+	supportsTC := b.devCtx.Info().SupportsInt8TensorCore()
 
 	for nodeID, spec := range cf.fusedGatedDense {
 		if !cf.live[nodeID] {
 			continue
 		}
 		node := cf.nodes[nodeID]
-		wGate := cf.constBufs[node.inputs[1].id]
-		wUp := cf.constBufs[node.inputs[2].id]
+		wGateNode := node.inputs[1]
+		wUpNode := node.inputs[2]
+		wGate := cf.constBufs[wGateNode.id]
+		wUp := cf.constBufs[wUpNode.id]
 		if wGate == nil || wUp == nil {
 			cleanup()
 			return errors.Errorf("backend %q: missing constant weight for fusedGatedDense node %d", BackendName, nodeID)
 		}
-		rowWidth := spec.InDim
-		if spec.IsGGML {
-			rowWidth = spec.WBytesPerRow
+		var mb *Buffer
+		var err error
+		donatedBoth := wGateNode.sharedConst != nil && wGateNode.sharedConst.donated &&
+			wUpNode.sharedConst != nil && wUpNode.sharedConst.donated
+		if spec.IsGGML && spec.QuantizedMatmul && supportsTC && donatedBoth &&
+			spec.ActType != compute.ActivationSwiGLU &&
+			canRepackGGML(spec.GGMLType, 2*spec.HalfDim, spec.InDim) && spec.HalfDim%16 == 0 {
+			rfmt, _, _ := ggmlTypeToRepackFormat(spec.GGMLType)
+			mb, err = b.getOrBuildRepackedMergedGGMLWeightLocked([]*Buffer{wGate, wUp}, rfmt, spec.InDim, 2*spec.HalfDim, spec.WBytesPerRow, deviceNum)
+		} else {
+			rowWidth := spec.InDim
+			if spec.IsGGML {
+				rowWidth = spec.WBytesPerRow
+			}
+			mb, err = b.getOrBuildMergedWeightLocked([]*Buffer{wGate, wUp}, spec.Layout, rowWidth, 2*spec.HalfDim, deviceNum)
 		}
-		mb, err := b.getOrBuildMergedWeightLocked([]*Buffer{wGate, wUp}, spec.Layout, rowWidth, 2*spec.HalfDim, deviceNum)
 		if err != nil {
 			cleanup()
 			return err
@@ -198,19 +358,32 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 		node := cf.nodes[nodeID]
 		count := len(spec.MemberIDs)
 		wBufs := make([]*Buffer, count)
+		allDonated := true
 		for i := range count {
-			wb := cf.constBufs[node.inputs[1+i].id]
+			wn := node.inputs[1+i]
+			wb := cf.constBufs[wn.id]
 			if wb == nil {
 				cleanup()
 				return errors.Errorf("backend %q: missing constant weight %d for fusedMultiDense node %d", BackendName, i, nodeID)
 			}
+			if wn.sharedConst == nil || !wn.sharedConst.donated {
+				allDonated = false
+			}
 			wBufs[i] = wb
 		}
-		rowWidth := spec.InDim
-		if spec.IsGGML {
-			rowWidth = spec.WBytesPerRow
+		var mb *Buffer
+		var err error
+		if spec.IsGGML && spec.QuantizedMatmul && supportsTC && allDonated &&
+			canRepackGGML(spec.GGMLType, spec.TotalOut, spec.InDim) {
+			rfmt, _, _ := ggmlTypeToRepackFormat(spec.GGMLType)
+			mb, err = b.getOrBuildRepackedMergedGGMLWeightLocked(wBufs, rfmt, spec.InDim, spec.TotalOut, spec.WBytesPerRow, deviceNum)
+		} else {
+			rowWidth := spec.InDim
+			if spec.IsGGML {
+				rowWidth = spec.WBytesPerRow
+			}
+			mb, err = b.getOrBuildMergedWeightLocked(wBufs, spec.Layout, rowWidth, spec.TotalOut, deviceNum)
 		}
-		mb, err := b.getOrBuildMergedWeightLocked(wBufs, spec.Layout, rowWidth, spec.TotalOut, deviceNum)
 		if err != nil {
 			cleanup()
 			return err
@@ -252,6 +425,15 @@ func (e *Executable) execFusedGatedDenseInContext(
 		wPtr, wErr := mergedW.devicePtrLocked()
 		xPtr, xErr := xBuf.devicePtrLocked()
 		if wErr == nil && xErr == nil {
+			if mergedW.storage.repackFmt != repackNone && halfDim%16 == 0 {
+				if xDT, okX := ptx.QuantDTypeCode(dt); okX {
+					return e.execGGMLRepackedMMVQM1GatedInContext(
+						mergedW.storage.repackFmt, xPtr, wPtr, outPtr,
+						uint64(K), uint64(halfDim),
+						xDT, xDT, uint32(spec.ActType), xQ8Cached, deviceNum, stream,
+					)
+				}
+			}
 			if mmvqSuffix, ok := ggmlMMVQM1Suffix(spec.GGMLType, wPtr, uint64(K)); ok {
 				if xDT, okX := ptx.QuantDTypeCode(dt); okX {
 					return e.execGGMLMMVQM1GatedInContext(
@@ -371,7 +553,9 @@ func (e *Executable) execFusedMultiDenseInContext(
 		wPtr, wErr := mergedW.devicePtrLocked()
 		xPtr, xErr := xBuf.devicePtrLocked()
 		if wErr == nil && xErr == nil {
-			if mmvqSuffix, ok := ggmlMMVQM1Suffix(spec.GGMLType, wPtr, uint64(K)); ok {
+			repackFmt := mergedW.storage.repackFmt
+			mmvqSuffix, okNative := ggmlMMVQM1Suffix(spec.GGMLType, wPtr, uint64(K))
+			if repackFmt != repackNone || okNative {
 				xDT, okX := ptx.QuantDTypeCode(dt)
 				if okX {
 					var mo ptx.QuantMMVQMultiOut
@@ -401,6 +585,13 @@ func (e *Executable) execFusedMultiDenseInContext(
 						offset += spec.MemberDims[i]
 					}
 					if allOK {
+						if repackFmt != repackNone {
+							return e.execGGMLRepackedMMVQM1MultiInContext(
+								repackFmt, xPtr, wPtr, mo,
+								uint64(K), uint64(spec.TotalOut),
+								xDT, xDT, xQ8Cached, deviceNum, stream,
+							)
+						}
 						return e.execGGMLMMVQM1MultiInContext(
 							mmvqSuffix, xPtr, wPtr, mo,
 							uint64(K), uint64(spec.TotalOut), uint64(spec.WBytesPerRow),

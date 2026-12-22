@@ -1,0 +1,885 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+package cudabackend
+
+import (
+	"bytes"
+	"fmt"
+	"math"
+	"testing"
+
+	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/shapes"
+)
+
+func repackReadFloat32s(t *testing.T, _ *Backend, buf compute.Buffer) []float32 {
+	t.Helper()
+	f64 := bufferToFloat64s(t, buf)
+	out := make([]float32, len(f64))
+	for i, v := range f64 {
+		out[i] = float32(v)
+	}
+	return out
+}
+
+func assertRelCloseF32(t *testing.T, label string, got, want []float32, relTol, absTol float64) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: length mismatch got=%d want=%d", label, len(got), len(want))
+	}
+	var maxDiff, maxRef float64
+	maxIdx := -1
+	for i := range want {
+		g := float64(got[i])
+		w := float64(want[i])
+		if math.IsNaN(g) || math.IsInf(g, 0) {
+			t.Fatalf("%s[%d]: non-finite got=%v want=%v", label, i, g, w)
+		}
+		if aw := math.Abs(w); aw > maxRef {
+			maxRef = aw
+		}
+		d := math.Abs(g - w)
+		if d > maxDiff {
+			maxDiff = d
+			maxIdx = i
+		}
+	}
+	thresh := absTol + relTol*maxRef
+	if maxDiff > thresh {
+		t.Fatalf("%s: maxDiff=%.6g > thresh=%.6g (maxRef=%.6g, worst[%d] got=%.6g want=%.6g)",
+			label, maxDiff, thresh, maxRef, maxIdx, got[maxIdx], want[maxIdx])
+	}
+}
+
+// TestGGMLRepackUnpackRoundTrip verifies bit-exact lossless round-tripping
+// (native -> quant_repack_ggml_* -> quant_unpack_ggml_* == native) for all 4 repacked GGML formats.
+func TestGGMLRepackUnpackRoundTrip(t *testing.T) {
+	bk := newInternalBackendOrSkip(t, "streams=1,nograph")
+	defer bk.Finalize()
+	if !bk.devCtx.Info().SupportsInt8TensorCore() {
+		t.Skip("GPU does not support sm_80+ INT8 Tensor Cores")
+	}
+
+	types := []compute.GGMLQuantType{
+		compute.GGMLQ4_K,
+		compute.GGMLQ5_K,
+		compute.GGMLQ8_0,
+		compute.GGMLQ4_0,
+	}
+	for _, qt := range types {
+		t.Run(qt.String(), func(t *testing.T) {
+			const (
+				N = 64
+				K = 512
+			)
+			rfmt, _, ok := ggmlTypeToRepackFormat(qt)
+			if !ok {
+				t.Fatalf("expected repack format for %s", qt)
+			}
+			wBytes := makeDeterministicGGMLWeights(qt, N, K)
+			bpr := len(wBytes) / N
+			sh := shapes.Make(dtypes.Uint8, N, bpr)
+
+			srcBufI, err := bk.BufferFromFlatData(0, wBytes, sh)
+			if err != nil {
+				t.Fatalf("BufferFromFlatData: %+v", err)
+			}
+			defer srcBufI.Finalize()
+			srcBuf := srcBufI.(*Buffer)
+
+			var repackedBuf, unpackedBuf *Buffer
+			lane := bk.acquireExecLane()
+			err = bk.devCtx.WithContext(func() error {
+				stream := lane.stream
+				var allocErr error
+				repackedBuf, allocErr = bk.newDeviceBufferOnStreamInContextLocked(0, sh, stream)
+				if allocErr != nil {
+					return allocErr
+				}
+				unpackedBuf, allocErr = bk.newDeviceBufferOnStreamInContextLocked(0, sh, stream)
+				if allocErr != nil {
+					return allocErr
+				}
+				sp, _ := srcBuf.devicePtrLocked()
+				rp, _ := repackedBuf.devicePtrLocked()
+				up, _ := unpackedBuf.devicePtrLocked()
+				if err := bk.launchRepackGGMLInContext(rfmt, sp, rp, N, K, uint64(bpr), stream); err != nil {
+					return err
+				}
+				if err := bk.launchUnpackGGMLInContext(rfmt, rp, up, N, K, uint64(bpr), stream); err != nil {
+					return err
+				}
+				return bk.api.StreamSynchronize(stream)
+			})
+			bk.releaseExecLane(lane)
+			if err != nil {
+				t.Fatalf("repack/unpack failed: %+v", err)
+			}
+			defer repackedBuf.Finalize()
+			defer unpackedBuf.Finalize()
+
+			got := make([]uint8, len(wBytes))
+			if err := unpackedBuf.ToFlatData(got); err != nil {
+				t.Fatalf("ToFlatData: %+v", err)
+			}
+			if !bytes.Equal(got, wBytes) {
+				for i := range wBytes {
+					if got[i] != wBytes[i] {
+						t.Fatalf("%s round-trip mismatch at byte %d: got 0x%02x want 0x%02x", qt, i, got[i], wBytes[i])
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestGGMLRepackedAndNonRepackedAllFormats verifies numerical accuracy across all 4 formats
+// (Q4_K, Q5_K, Q8_0, Q4_0) and all 3 float dtypes (F32, F16, BF16) for BOTH:
+//   - Repacked donated constants (ConstantFromBuffer(w, true))
+//   - Non-repacked constants (ConstantFromBuffer(w, false)) & Parameter weights
+// covering M=1 (standalone, gated, multi), M=8 (tiny+SplitK), M=48 (small), M=128 (med),
+// bias + activation, CUDA Graph capture/replay, cross-graph SharedConstant reuse, and
+// QuantizedGather / tied-embedding safety.
+func TestGGMLRepackedAndNonRepackedAllFormats(t *testing.T) {
+	bk := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer bk.Finalize()
+	if !bk.devCtx.Info().SupportsInt8TensorCore() {
+		t.Skip("GPU does not support sm_80+ INT8 Tensor Cores")
+	}
+
+	formats := []compute.GGMLQuantType{
+		compute.GGMLQ4_K,
+		compute.GGMLQ5_K,
+		compute.GGMLQ8_0,
+		compute.GGMLQ4_0,
+	}
+	floatDTypes := []dtypes.DType{
+		dtypes.Float32,
+		dtypes.Float16,
+		dtypes.BFloat16,
+	}
+
+	// 1. Standalone FusedQuantizedDense: donated (repacked) vs non-donated (native) vs Parameter (native)
+	// across all 4 formats, all 3 dtypes, M=1 / M=8 (tiny+SplitK) / M=48 (small) / M=128 (med).
+	type standaloneCase struct {
+		name     string
+		M, K, N  int
+		withBias bool
+		act      compute.ActivationType
+	}
+	standaloneCases := []standaloneCase{
+		{"M1_nobias", 1, 512, 64, false, compute.ActivationNone},
+		{"M1_bias_silu", 1, 512, 96, true, compute.ActivationSilu},
+		{"M8_tiny_splitk", 8, 1024, 64, true, compute.ActivationGelu},
+		{"M48_small", 48, 512, 64, false, compute.ActivationNone},
+		{"M128_med_bias", 128, 512, 128, true, compute.ActivationRelu},
+	}
+
+	for _, qt := range formats {
+		expectedFmt, _, _ := ggmlTypeToRepackFormat(qt)
+		for _, dt := range floatDTypes {
+			for _, sc := range standaloneCases {
+				name := fmt.Sprintf("Standalone/%s/%s/%s", qt, dt, sc.name)
+				t.Run(name, func(t *testing.T) {
+					wBytes := makeDeterministicGGMLWeights(qt, sc.N, sc.K)
+					bpr := len(wBytes) / sc.N
+					wShape := shapes.Make(dtypes.Uint8, sc.N, bpr)
+
+					xVals := make([]float64, sc.M*sc.K)
+					for i := range xVals {
+						xVals[i] = float64((i%19)-9) * 0.05
+					}
+					var biasVals []float64
+					if sc.withBias {
+						biasVals = make([]float64, sc.N)
+						for i := range biasVals {
+							biasVals[i] = float64((i%11)-5) * 0.1
+						}
+					}
+
+					cfg := compute.FusedQuantizedDenseConfig{
+						WeightLayout:       compute.DenseLayoutOutputsInput,
+						WeightQuantization: &compute.Quantization{Scheme: compute.QuantGGML, GGMLType: qt},
+						QuantizedMatmul:    true,
+						Activation:         compute.ActivationConfig{Type: sc.act},
+					}
+					refCfg := cfg
+					refCfg.QuantizedMatmul = false // float dequant + cuBLAS reference
+
+					runGraph := func(mode string, useCfg compute.FusedQuantizedDenseConfig) ([]float32, ggmlRepackFormat) {
+						bld := bk.Builder("test_" + mode)
+						fn := bld.Main()
+						px, err := fn.Parameter("x", shapes.Make(dt, sc.M, sc.K), nil)
+						if err != nil {
+							t.Fatal(err)
+						}
+						var pw compute.Value
+						var wParamBuf compute.Buffer
+						switch mode {
+						case "donated":
+							wb, err := bk.BufferFromFlatData(0, wBytes, wShape)
+							if err != nil {
+								t.Fatal(err)
+							}
+							pw, err = fn.ConstantFromBuffer(wb, true)
+							if err != nil {
+								t.Fatal(err)
+							}
+						case "nondonated":
+							wb, err := bk.BufferFromFlatData(0, wBytes, wShape)
+							if err != nil {
+								t.Fatal(err)
+							}
+							defer wb.Finalize()
+							pw, err = fn.ConstantFromBuffer(wb, false)
+							if err != nil {
+								t.Fatal(err)
+							}
+						case "param":
+							pw, err = fn.Parameter("w", wShape, nil)
+							if err != nil {
+								t.Fatal(err)
+							}
+							wParamBuf, err = bk.BufferFromFlatData(0, wBytes, wShape)
+							if err != nil {
+								t.Fatal(err)
+							}
+							defer wParamBuf.Finalize()
+						}
+						var biasVal compute.Value
+						if sc.withBias {
+							biasVal, err = fn.Constant(floatSliceForDType(dt, biasVals), sc.N)
+							if err != nil {
+								t.Fatal(err)
+							}
+						}
+						y, err := fn.FusedQuantizedDense(px, pw, biasVal, useCfg)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := fn.Return([]compute.Value{y}, nil); err != nil {
+							t.Fatal(err)
+						}
+						execI, err := bld.Compile()
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer execI.Finalize()
+						exec := execI.(*Executable)
+
+						var gotFmt ggmlRepackFormat
+						if mode != "param" {
+							wNodeID := pw.(*irNode).id
+							if cb := exec.mainFn.constBufs[wNodeID]; cb != nil && cb.storage != nil {
+								gotFmt = cb.storage.repackFmt
+							}
+						}
+
+						bx := mmqBufFromFloat64s(t, bk, dt, xVals, sc.M, sc.K)
+						defer bx.Finalize()
+						ins := []compute.Buffer{bx}
+						if wParamBuf != nil {
+							ins = append(ins, wParamBuf)
+						}
+						// Run twice to exercise both capture and replay on CUDA Graph!
+						var last []float32
+						for range 2 {
+							outs, err := exec.Execute(ins, nil, 0)
+							if err != nil {
+								t.Fatal(err)
+							}
+							last = repackReadFloat32s(t, bk, outs[0])
+							_ = outs[0].Finalize()
+						}
+						return last, gotFmt
+					}
+
+					refOut, _ := runGraph("param", refCfg)
+					repackedOut, repackedFmt := runGraph("donated", cfg)
+					nativeConstOut, nativeConstFmt := runGraph("nondonated", cfg)
+					nativeParamOut, _ := runGraph("param", cfg)
+
+					if repackedFmt != expectedFmt {
+						t.Fatalf("donated constant expected repackFmt=%d, got %d", expectedFmt, repackedFmt)
+					}
+					if nativeConstFmt != repackNone {
+						t.Fatalf("non-donated constant must NOT repack: got repackFmt=%d", nativeConstFmt)
+					}
+
+					relTol, absTol := 0.025, 0.05
+					if dt != dtypes.Float32 {
+						relTol, absTol = 0.04, 0.1
+					}
+					assertRelCloseF32(t, "repacked_vs_ref", repackedOut, refOut, relTol, absTol)
+					assertRelCloseF32(t, "repacked_vs_native_const", repackedOut, nativeConstOut, relTol, absTol)
+					assertRelCloseF32(t, "repacked_vs_native_param", repackedOut, nativeParamOut, relTol, absTol)
+				})
+			}
+		}
+	}
+
+	// 2. FusedGatedDense (gate+up+SiLU) and FusedMultiDense (Q+K+V) for M=1 and M=64 across all 4 formats
+	// comparing donated (repacked merged) vs non-donated (native merged).
+	for _, qt := range formats {
+		expectedFmt, _, _ := ggmlTypeToRepackFormat(qt)
+		for _, M := range []int{1, 64} {
+			t.Run(fmt.Sprintf("GatedAndMulti/%s/M%d", qt, M), func(t *testing.T) {
+				const (
+					K       = 512
+					halfDim = 64
+				)
+				qDims := []int{64, 32, 32}
+				wGate := makeDeterministicGGMLWeights(qt, halfDim, K)
+				wUp := makeDeterministicGGMLWeights(qt, halfDim, K)
+				for i := range wUp {
+					wUp[i] ^= 0x11
+				}
+				wQKV := make([][]uint8, len(qDims))
+				for i, d := range qDims {
+					w := makeDeterministicGGMLWeights(qt, d, K)
+					for j := range w {
+						w[j] ^= uint8(i * 7)
+					}
+					wQKV[i] = w
+				}
+				bpr := len(wGate) / halfDim
+
+				xVals := make([]float64, M*K)
+				for i := range xVals {
+					xVals[i] = float64((i%23)-11) * 0.04
+				}
+
+				run := func(donate bool) (gatedOut []float32, qkvOuts [][]float32, gatedFmt, multiFmt ggmlRepackFormat) {
+					bld := bk.Builder(fmt.Sprintf("gm_%v", donate))
+					fn := bld.Main()
+					px, err := fn.Parameter("x", shapes.Make(dtypes.Float32, M, K), nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					mkConst := func(data []uint8, N int) compute.Value {
+						buf, err := bk.BufferFromFlatData(0, data, shapes.Make(dtypes.Uint8, N, bpr))
+						if err != nil {
+							t.Fatal(err)
+						}
+						if !donate {
+							defer buf.Finalize()
+						}
+						v, err := fn.ConstantFromBuffer(buf, donate)
+						if err != nil {
+							t.Fatal(err)
+						}
+						return v
+					}
+					cfg := compute.FusedQuantizedDenseConfig{
+						WeightLayout:       compute.DenseLayoutOutputsInput,
+						WeightQuantization: &compute.Quantization{Scheme: compute.QuantGGML, GGMLType: qt},
+						QuantizedMatmul:    true,
+					}
+					wg := mkConst(wGate, halfDim)
+					wu := mkConst(wUp, halfDim)
+					gOut, err := fn.FusedQuantizedDense(px, wg, nil, cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					uOut, err := fn.FusedQuantizedDense(px, wu, nil, cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					gAct, err := fn.FusedActivation(gOut, compute.ActivationConfig{Type: compute.ActivationSilu})
+					if err != nil {
+						t.Fatal(err)
+					}
+					glu, err := fn.Mul(gAct, uOut)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					// MultiDense on a separate LayerNorm'd branch so gate+up and QKV are distinct groups.
+					gamma, _ := fn.Constant(floatSliceForDType(dtypes.Float32, makeOnes(K)), K)
+					xNorm, err := fn.FusedLayerNorm(px, gamma, nil, compute.FusedLayerNormConfig{Axes: []int{1}, Epsilon: 1e-5, RMSNorm: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					outsVal := []compute.Value{glu}
+					for i, d := range qDims {
+						wv := mkConst(wQKV[i], d)
+						o, err := fn.FusedQuantizedDense(xNorm, wv, nil, cfg)
+						if err != nil {
+							t.Fatal(err)
+						}
+						outsVal = append(outsVal, o)
+					}
+					if err := fn.Return(outsVal, nil); err != nil {
+						t.Fatal(err)
+					}
+					execI, err := bld.Compile()
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer execI.Finalize()
+					exec := execI.(*Executable)
+					for id := range exec.mainFn.fusedGatedDense {
+						if mb := exec.mainFn.mergedWeights[id]; mb != nil {
+							gatedFmt = mb.storage.repackFmt
+						}
+					}
+					for id := range exec.mainFn.fusedMultiDense {
+						if mb := exec.mainFn.mergedWeights[id]; mb != nil {
+							multiFmt = mb.storage.repackFmt
+						}
+					}
+
+					bx := mmqBufFromFloat64s(t, bk, dtypes.Float32, xVals, M, K)
+					defer bx.Finalize()
+					outs, err := exec.Execute([]compute.Buffer{bx}, nil, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					gatedOut = repackReadFloat32s(t, bk, outs[0])
+					qkvOuts = make([][]float32, len(qDims))
+					for i := range qDims {
+						qkvOuts[i] = repackReadFloat32s(t, bk, outs[1+i])
+					}
+					for _, o := range outs {
+						_ = o.Finalize()
+					}
+					return gatedOut, qkvOuts, gatedFmt, multiFmt
+				}
+
+				gRep, qkvRep, gFmt, mFmt := run(true)
+				gNat, qkvNat, gNatFmt, mNatFmt := run(false)
+				if gFmt != expectedFmt || mFmt != expectedFmt {
+					t.Fatalf("donated merged expected repackFmt=%d, got gated=%d multi=%d", expectedFmt, gFmt, mFmt)
+				}
+				if gNatFmt != repackNone || mNatFmt != repackNone {
+					t.Fatalf("non-donated merged must stay native, got gated=%d multi=%d", gNatFmt, mNatFmt)
+				}
+				assertRelCloseF32(t, "gated", gRep, gNat, 0.02, 0.05)
+				for i := range qDims {
+					assertRelCloseF32(t, fmt.Sprintf("multi[%d]", i), qkvRep[i], qkvNat[i], 0.02, 0.05)
+				}
+			})
+		}
+	}
+
+	// 3. Cross-Graph SharedConstant Reuse + QuantizedGather / Tied-Embedding Safety
+	t.Run("SharedConstantCrossGraphAndGatherSafety", func(t *testing.T) {
+		const (
+			N = 64
+			K = 512
+		)
+		qt := compute.GGMLQ4_K
+		wBytes := makeDeterministicGGMLWeights(qt, N, K)
+		bpr := len(wBytes) / N
+		wShape := shapes.Make(dtypes.Uint8, N, bpr)
+
+		// Graph 1: Prefill (M=32) with donated SharedConstant -> repacks sc.buf in-place!
+		wb, err := bk.BufferFromFlatData(0, wBytes, wShape)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b1 := bk.Builder("g1_prefill")
+		f1 := b1.Main()
+		px1, _ := f1.Parameter("x", shapes.Make(dtypes.Float32, 32, K), nil)
+		cw, err := f1.ConstantFromBuffer(wb, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := compute.FusedQuantizedDenseConfig{
+			WeightLayout:       compute.DenseLayoutOutputsInput,
+			WeightQuantization: &compute.Quantization{Scheme: compute.QuantGGML, GGMLType: qt},
+			QuantizedMatmul:    true,
+		}
+		y1, err := f1.FusedQuantizedDense(px1, cw, nil, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f1.Return([]compute.Value{y1}, nil); err != nil {
+			t.Fatal(err)
+		}
+		e1I, err := b1.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e1I.Finalize()
+		e1 := e1I.(*Executable)
+		if cb := e1.mainFn.constBufs[cw.(*irNode).id]; cb == nil || cb.storage.repackFmt != repackQ4K {
+			t.Fatalf("Graph 1 expected repacked Q4_K constant, got %v", cb)
+		}
+
+		// Graph 2: Decode (M=1) reusing the SAME SharedConstant cw -> already repacked!
+		b2 := bk.Builder("g2_decode")
+		f2 := b2.Main()
+		px2, _ := f2.Parameter("x", shapes.Make(dtypes.Float32, 1, K), nil)
+		y2, err := f2.FusedQuantizedDense(px2, cw, nil, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f2.Return([]compute.Value{y2}, nil); err != nil {
+			t.Fatal(err)
+		}
+		e2, err := b2.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e2.Finalize()
+
+		// Graph 3: QuantizedGather on the SAME (now repacked!) SharedConstant cw -> defensive unpack!
+		b3 := bk.Builder("g3_gather_after_repack")
+		f3 := b3.Main()
+		pIdx, _ := f3.Parameter("idx", shapes.Make(dtypes.Int32, 4, 1), nil)
+		gOut, err := f3.QuantizedGather(cw, pIdx, &compute.Quantization{Scheme: compute.QuantGGML, GGMLType: qt})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f3.Return([]compute.Value{gOut}, nil); err != nil {
+			t.Fatal(err)
+		}
+		e3, err := b3.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e3.Finalize()
+
+		// Reference QuantizedGather on fresh native weights.
+		bRef := bk.Builder("g3_gather_ref")
+		fRef := bRef.Main()
+		pIdxRef, _ := fRef.Parameter("idx", shapes.Make(dtypes.Int32, 4, 1), nil)
+		wbNative, _ := bk.BufferFromFlatData(0, wBytes, wShape)
+		defer wbNative.Finalize()
+		cwNative, _ := fRef.ConstantFromBuffer(wbNative, false)
+		gOutRef, err := fRef.QuantizedGather(cwNative, pIdxRef, &compute.Quantization{Scheme: compute.QuantGGML, GGMLType: qt})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fRef.Return([]compute.Value{gOutRef}, nil); err != nil {
+			t.Fatal(err)
+		}
+		eRef, err := bRef.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eRef.Finalize()
+
+		idxBuf, _ := bk.BufferFromFlatData(0, []int32{0, 7, 15, 63}, shapes.Make(dtypes.Int32, 4, 1))
+		defer idxBuf.Finalize()
+		gotG, err := e3.Execute([]compute.Buffer{idxBuf}, nil, 0)
+		if err != nil {
+			t.Fatalf("QuantizedGather on repacked shared constant failed: %+v", err)
+		}
+		refG, err := eRef.Execute([]compute.Buffer{idxBuf}, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertRelCloseF32(t, "gather_after_repack", repackReadFloat32s(t, bk, gotG[0]), repackReadFloat32s(t, bk, refG[0]), 0, 0)
+		_ = gotG[0].Finalize()
+		_ = refG[0].Finalize()
+
+		// Graph 4: Single graph with tied embeddings (both QuantizedGather and FusedQuantizedDense
+		// on a fresh donated constant) -> skips in-place repack cleanly!
+		wbTied, _ := bk.BufferFromFlatData(0, wBytes, wShape)
+		b4 := bk.Builder("g4_tied")
+		f4 := b4.Main()
+		pIdx4, _ := f4.Parameter("idx", shapes.Make(dtypes.Int32, 2, 1), nil)
+		cwTied, _ := f4.ConstantFromBuffer(wbTied, true)
+		emb, err := f4.QuantizedGather(cwTied, pIdx4, &compute.Quantization{Scheme: compute.QuantGGML, GGMLType: qt})
+		if err != nil {
+			t.Fatal(err)
+		}
+		logits, err := f4.FusedQuantizedDense(emb, cwTied, nil, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f4.Return([]compute.Value{logits}, nil); err != nil {
+			t.Fatal(err)
+		}
+		e4I, err := b4.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e4I.Finalize()
+		e4 := e4I.(*Executable)
+		if cb := e4.mainFn.constBufs[cwTied.(*irNode).id]; cb == nil || cb.storage.repackFmt != repackNone {
+			t.Fatalf("tied embedding constant must remain native (repackNone), got %v", cb.storage.repackFmt)
+		}
+		idx2, _ := bk.BufferFromFlatData(0, []int32{3, 19}, shapes.Make(dtypes.Int32, 2, 1))
+		defer idx2.Finalize()
+		o4, err := e4.Execute([]compute.Buffer{idx2}, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = o4[0].Finalize()
+	})
+}
+
+func makeOnes(n int) []float64 {
+	v := make([]float64, n)
+	for i := range v {
+		v[i] = 1.0
+	}
+	return v
+}
+
+// BenchmarkGGMLRepackedPrefill compares Native vs Repacked GGML Tensor-Core MMQ prefill
+// across all 4 formats (Q4_K, Q5_K, Q8_0, Q4_0) and Muse-Glimmer-1.5-30B projection shapes.
+func BenchmarkGGMLRepackedPrefill(b *testing.B) {
+	bk := newInternalBackendOrSkip(b, "streams=1,nograph")
+	defer bk.Finalize()
+	if !bk.devCtx.Info().SupportsInt8TensorCore() {
+		b.Skip("GPU does not support sm_80+ INT8 Tensor Cores")
+	}
+	syncGPU := func() {
+		if err := bk.devCtx.WithContext(func() error { return bk.api.CtxSynchronize() }); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	type benchCase struct {
+		name    string
+		qt      compute.GGMLQuantType
+		M, K, N int
+	}
+	cases := []benchCase{
+		{"Q4_K_M1024_gate_up_39936x6656", compute.GGMLQ4_K, 1024, 6656, 39936},
+		{"Q4_K_M1024_down_6656x19968", compute.GGMLQ4_K, 1024, 19968, 6656},
+		{"Q4_K_M1024_qkvg_8704x6656", compute.GGMLQ4_K, 1024, 6656, 8704},
+		{"Q4_K_M1024_o_6656x4096", compute.GGMLQ4_K, 1024, 4096, 6656},
+		{"Q4_K_M288_gate_up_39936x6656", compute.GGMLQ4_K, 288, 6656, 39936},
+		{"Q4_K_M288_down_6656x19968", compute.GGMLQ4_K, 288, 19968, 6656},
+		{"Q5_K_M1024_gate_up_18432x4096", compute.GGMLQ5_K, 1024, 4096, 18432},
+		{"Q8_0_M1024_gate_up_18432x4096", compute.GGMLQ8_0, 1024, 4096, 18432},
+		{"Q4_0_M1024_gate_up_18432x4096", compute.GGMLQ4_0, 1024, 4096, 18432},
+	}
+
+	for _, tc := range cases {
+		for _, donate := range []bool{false, true} {
+			mode := "native"
+			if donate {
+				mode = "repacked"
+			}
+			b.Run(fmt.Sprintf("%s_%s", tc.name, mode), func(b *testing.B) {
+				bpr := (tc.K / tc.qt.ValuesPerBlock()) * tc.qt.BytesPerBlock()
+				wShape := shapes.Make(dtypes.Uint8, tc.N, bpr)
+				wBytes := make([]uint8, tc.N*bpr)
+				bw, err := bk.BufferFromFlatData(0, wBytes, wShape)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if !donate {
+					defer bw.Finalize()
+				}
+
+				bld := bk.Builder("bench_" + tc.name + "_" + mode)
+				fn := bld.Main()
+				px, err := fn.Parameter("x", shapes.Make(dtypes.Float32, tc.M, tc.K), nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				cw, err := fn.ConstantFromBuffer(bw, donate)
+				if err != nil {
+					b.Fatal(err)
+				}
+				y, err := fn.FusedQuantizedDense(px, cw, nil, compute.FusedQuantizedDenseConfig{
+					WeightLayout:       compute.DenseLayoutOutputsInput,
+					WeightQuantization: &compute.Quantization{Scheme: compute.QuantGGML, GGMLType: tc.qt},
+					QuantizedMatmul:    true,
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := fn.Return([]compute.Value{y}, nil); err != nil {
+					b.Fatal(err)
+				}
+				exec, err := bld.Compile()
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer exec.Finalize()
+
+				xF32 := make([]float32, tc.M*tc.K)
+				for i := range xF32 {
+					xF32[i] = float32((i%13)-6) * 0.02
+				}
+				bx, err := bk.BufferFromFlatData(0, xF32, shapes.Make(dtypes.Float32, tc.M, tc.K))
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer bx.Finalize()
+				ins := []compute.Buffer{bx}
+				for range 3 {
+					outs, err := exec.Execute(ins, nil, 0)
+					if err != nil {
+						b.Fatal(err)
+					}
+					_ = outs[0].Finalize()
+				}
+				syncGPU()
+
+				flops := 2.0 * float64(tc.M) * float64(tc.K) * float64(tc.N)
+				b.ResetTimer()
+				for range b.N {
+					outs, err := exec.Execute(ins, nil, 0)
+					if err != nil {
+						b.Fatal(err)
+					}
+					_ = outs[0].Finalize()
+				}
+				syncGPU()
+				elapsed := b.Elapsed()
+				b.StopTimer()
+				tflops := (flops * float64(b.N)) / (float64(elapsed.Nanoseconds()) * 1e3)
+				b.ReportMetric(tflops, "TFLOPS")
+			})
+		}
+	}
+}
+
+// BenchmarkGGMLRepackedM1ColdDRAM compares cold-DRAM M=1 decode bandwidth (GB/s) of
+// Native vs Repacked weights across Q4_K (all Muse-Glimmer shapes) and Q5_K/Q8_0/Q4_0.
+func BenchmarkGGMLRepackedM1ColdDRAM(b *testing.B) {
+	bk := newInternalBackendOrSkip(b, "streams=1,graph=true")
+	defer bk.Finalize()
+	if !bk.devCtx.Info().SupportsInt8TensorCore() {
+		b.Skip("GPU does not support sm_80+ INT8 Tensor Cores")
+	}
+	syncGPU := func() {
+		if err := bk.devCtx.WithContext(func() error { return bk.api.CtxSynchronize() }); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	type coldCase struct {
+		name   string
+		qt     compute.GGMLQuantType
+		K      int
+		Ns     []int
+		gated  bool
+		layers int
+	}
+	cases := []coldCase{
+		{"Q4_K_qkvg_multi_8704x6656", compute.GGMLQ4_K, 6656, []int{4096, 256, 256, 4096}, false, 16},
+		{"Q4_K_attn_o_6656x4096", compute.GGMLQ4_K, 4096, []int{6656}, false, 32},
+		{"Q4_K_ffn_gated_19968x6656", compute.GGMLQ4_K, 6656, []int{19968, 19968}, true, 4},
+		{"Q4_K_ffn_down_6656x19968", compute.GGMLQ4_K, 19968, []int{6656}, false, 8},
+		{"Q4_K_lm_head_202048x6656", compute.GGMLQ4_K, 6656, []int{202048}, false, 1},
+		{"Q5_K_ffn_down_6656x19968", compute.GGMLQ5_K, 19968, []int{6656}, false, 6},
+		{"Q8_0_ffn_down_6656x19968", compute.GGMLQ8_0, 19968, []int{6656}, false, 4},
+		{"Q4_0_ffn_down_6656x19968", compute.GGMLQ4_0, 19968, []int{6656}, false, 8},
+	}
+
+	for _, tc := range cases {
+		for _, donate := range []bool{false, true} {
+			mode := "native"
+			if donate {
+				mode = "repacked"
+			}
+			b.Run(fmt.Sprintf("%s_%s", tc.name, mode), func(b *testing.B) {
+				bpr := (tc.K / tc.qt.ValuesPerBlock()) * tc.qt.BytesPerBlock()
+				bld := bk.Builder("cold_" + tc.name + "_" + mode)
+				fn := bld.Main()
+				pxAll, err := fn.Parameter("x_all", shapes.Make(dtypes.Float32, tc.layers, tc.K), nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				var totalBytes int64
+				var scalars []compute.Value
+				var keepAliveBufs []compute.Buffer
+				defer func() {
+					for _, kb := range keepAliveBufs {
+						_ = kb.Finalize()
+					}
+				}()
+				for l := range tc.layers {
+					pxL, err := fn.Slice(pxAll, []int{l, 0}, []int{l + 1, tc.K}, []int{1, 1})
+					if err != nil {
+						b.Fatal(err)
+					}
+					var outs []compute.Value
+					for _, N := range tc.Ns {
+						wBytes := make([]uint8, N*bpr)
+						wb, err := bk.BufferFromFlatData(0, wBytes, shapes.Make(dtypes.Uint8, N, bpr))
+						if err != nil {
+							b.Fatal(err)
+						}
+						if !donate {
+							keepAliveBufs = append(keepAliveBufs, wb)
+						}
+						cw, err := fn.ConstantFromBuffer(wb, donate)
+						if err != nil {
+							b.Fatal(err)
+						}
+						y, err := fn.FusedQuantizedDense(pxL, cw, nil, compute.FusedQuantizedDenseConfig{
+							WeightLayout:       compute.DenseLayoutOutputsInput,
+							WeightQuantization: &compute.Quantization{Scheme: compute.QuantGGML, GGMLType: tc.qt},
+							QuantizedMatmul:    true,
+						})
+						if err != nil {
+							b.Fatal(err)
+						}
+						outs = append(outs, y)
+						totalBytes += int64(N * bpr)
+					}
+					if tc.gated {
+						act, _ := fn.FusedActivation(outs[0], compute.ActivationConfig{Type: compute.ActivationSilu})
+						mul, _ := fn.Mul(act, outs[1])
+						s0, _ := fn.Slice(mul, []int{0, 0}, []int{1, 1}, []int{1, 1})
+						scalars = append(scalars, s0)
+					} else {
+						for _, y := range outs {
+							s0, _ := fn.Slice(y, []int{0, 0}, []int{1, 1}, []int{1, 1})
+							scalars = append(scalars, s0)
+						}
+					}
+				}
+				sum := scalars[0]
+				for i := 1; i < len(scalars); i++ {
+					sum, _ = fn.Add(sum, scalars[i])
+				}
+				if err := fn.Return([]compute.Value{sum}, nil); err != nil {
+					b.Fatal(err)
+				}
+				exec, err := bld.Compile()
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer exec.Finalize()
+
+				xF32 := make([]float32, tc.layers*tc.K)
+				for i := range xF32 {
+					xF32[i] = float32((i%13)-6) * 0.02
+				}
+				bx, err := bk.BufferFromFlatData(0, xF32, shapes.Make(dtypes.Float32, tc.layers, tc.K))
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer bx.Finalize()
+				ins := []compute.Buffer{bx}
+				for range 3 {
+					outs, err := exec.Execute(ins, nil, 0)
+					if err != nil {
+						b.Fatal(err)
+					}
+					_ = outs[0].Finalize()
+				}
+				syncGPU()
+
+				b.ResetTimer()
+				for range b.N {
+					outs, err := exec.Execute(ins, nil, 0)
+					if err != nil {
+						b.Fatal(err)
+					}
+					_ = outs[0].Finalize()
+				}
+				syncGPU()
+				elapsed := b.Elapsed()
+				b.StopTimer()
+				gbps := (float64(totalBytes) * float64(b.N)) / float64(elapsed.Nanoseconds())
+				usPerLayer := float64(elapsed.Microseconds()) / (float64(b.N) * float64(tc.layers))
+				b.ReportMetric(gbps, "GB/s")
+				b.ReportMetric(usPerLayer, "us/layer")
+			})
+		}
+	}
+}

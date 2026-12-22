@@ -2093,3 +2093,67 @@ Implemented a dedicated lazy-loaded `compute_80` PTX module (`ptx.ModuleSDPAFA2`
 | `swebench` Decode | `90.52 tok/s` | **`90.58 tok/s`** | — | `85.02 tok/s` | **`+6.5%` faster** |
 
 *(1024-token `FusedScaledDotProductAttention` GPU time across 52 layers dropped from `18.39 ms → ~9.0 ms` warm and `69.89 ms → ~9.0 ms` cold. Verified with `TestSDPAFA2PrefillComprehensive` + full Pure-Go / `-race` / `GOWORK=off` suites.)*
+
+---
+
+### Follow-Up 32: Optional Donated-Weight Tensor-Core Repacking (`Q4_K`, `Q5_K`, `Q8_0`, `Q4_0`, `compute_80` `ModuleQuantRepack`, 2026-12-22, RTX 5090 @ 400W)
+
+#### 1. Motivation & Design (`kernels/gomlx/quant_repack.cu`, `internal/ptx/{registry.go,gen_quant_repack.ptx}`, `scripts/build_kernels.sh`, `buffer.go`, `shared_const.go`, `builder.go`, `exec_quant_repack.go`, `exec_multidense.go`, `exec_quant.go`, `quant_repack_test.go`)
+
+After Follow-Up 31 (FlashAttention-2), ~90% (`~230 ms` of `~256 ms`) of 1024-token prefill on `Muse-Glimmer-1.5-30B-GGUF` (`Q4_K`) was spent in INT8 Tensor Core MMQ (`~236–243 TFLOPS`), where native GGML row-major weights incur three structural overheads:
+1. Non-power-of-2 row strides (`144 B` for `Q4_K`, `176 B` for `Q5_K`, `34 B` for `Q8_0`, `18 B` for `Q4_0`) require scattered per-row loads and nibble/bit unpacking into expanded 8-bit `smem_B` (`16 KiB` for `BN=128`), blocking `128×128` tiles within default 48 KiB SMEM.
+2. Inner MMA loops execute `ldmatrix.x2` on expanded `smem_B` and decode packed 12-byte scales on the fly.
+3. Non-repacked weights (`Parameter`, `ConstantFromBuffer(..., donate=false)`, Turing `sm_75`, tied embeddings) must continue working seamlessly without mutation.
+
+Implemented an optional, zero-extra-VRAM, dual-friendly **16×256 macro-tile Tensor-Core repacked layout** in lazy-loaded `compute_80` module `ptx.ModuleQuantRepack` (`gen_quant_repack.ptx`) covering **`Q4_K`, `Q5_K`, `Q8_0`, and `Q4_0`** across **`Float32`, `Float16`, and `BFloat16`** activations/outputs:
+- **Exact Same Byte Footprint (0 Extra Net VRAM):** Each `16 rows × 256 K` macro-tile occupies the exact same bytes as native GGML (`2,304 B` `Q4_K`, `2,816 B` `Q5_K`, `4,352 B` `Q8_0`, `2,304 B` `Q4_0`) with a uniform 256-byte metadata header (`dm[16]` + pre-decoded `sc_words[3][16]` for `Q4_K`/`Q5_K`, `d[8][16]` for `Q8_0`/`Q4_0`) followed by quants pre-interleaved in exact `mma.sync.m16n8k32` `B`-operand lane order.
+- **Handles Both Repacked & Non-Repacked Weights Cleanly:**
+  - `sharedConstData.donated` tracks ownership (`Constant(...)` and `ConstantFromBuffer(buf, true)` set `donated=true`; `ConstantFromBuffer(buf, false)` and `Parameter` weights stay `repackNone` and execute existing native kernels untouched).
+  - For donated standalone `FusedQuantizedDense` constants (not referenced by `QuantizedGather`, `FusedQuantizedDenseVJP`, or `QuantizedMatmul=false` in the graph), `prepareRepackedGGMLWeightsLocked` repacks `sc.buf` in-place via `quant_repack_ggml_{q4_k,q5_k,q8_0,q4_0}` and frees the old native buffer immediately (O(1) no-op when shared across subsequent graphs such as prefill + decode).
+  - For donated sibling `FusedGatedDense` (`gate+up`) and `FusedMultiDense` (`Q+K+V+gate`), `getOrBuildRepackedMergedGGMLWeightLocked` repacks directly into the merged VRAM buffer.
+  - Lossless inverse `quant_unpack_ggml_{q4_k,q5_k,q8_0,q4_0}` kernels provide an airtight defensive fallback if a previously repacked `SharedConstant` is ever read by `QuantizedGather`, `QuantizedMatmul=false`, or `FusedQuantizedDenseVJP` in a separate graph.
+- **Architecture Iteration (Zero-`smem_B` vs. `cp.async`-Pipelined Compact `smem_B` + `128×128` `xl` Tile):**
+  - *Initial attempt (discarded):* Direct global `LDG.64` per MMA step with zero `smem_B` improved `Q5_K`/`Q8_0`/`Q4_0` (`+4.5%` to `+16%`), but regressed `Q4_K` (`241.8 → 202.2 TFLOPS`, `-16%`) due to unhidden L2/DRAM load-to-use latency and `WARPS_M×` redundant weight reads across warps.
+  - *Final design (kept):* Double-buffered hardware `cp.async.cg.16` directly from contiguous 512-byte repacked chunks into compact compressed `smem_B_q4` (half the SMEM of expanded int8 `smem_B`, ZERO register unpacking on load, ZERO `STS`, ZERO `ldmatrix` on `B`, 0-bank-conflict `LDS.64`/`LDS.128` reads) + double-buffered `smem_B_hdr` (`dm` + pre-decoded `sc_words`). Because compressed `smem_B` halves SMEM usage, **`128×128` (`xl`, 16 warps, 4× X & 4× W reuse)** fits comfortably in `30.7–38.9 KiB` static SMEM across all 4 formats! Added a padding-waste guard (`M >= 512 || M%128 == 0 || M%128 > 64`) so medium prompts like `M=288` select `64×128` (`med`, jumping `M288_gate_up` from `230.6 → 266.4 TFLOPS`).
+- **Dual-Friendly `M=1` Decode MMVQ + Producer→`Q8_1` Fusion:** `quant_mmvq_m1_repacked[_gated|_multi]_{q4_k,q5_k,q8_0,q4_0}` (4 warps/CTA per 16-row macro-tile, 0 spills, 256–512 B SMEM) reads the exact same repacked layout and shares the SoA `Q8_1` activation buffer, extending `planLayerNormQ8Fusion` to all 4 repacked formats including `ffn_down` and `attn_o`.
+
+#### 2. Results (RTX 5090 @ 400W)
+
+**Prefill Microbenchmark (`BenchmarkGGMLRepackedPrefill`, Native vs. Repacked):**
+
+| Shape & Format | Native MMQ | **Repacked MMQ** | Gain |
+|---|---:|---:|---:|
+| `Q4_K` `M1024_gate_up` (`39936×6656`) | `242.9 TFLOPS` (`2.24 ms`) | **`320.5 TFLOPS` (`1.70 ms`)** | **`+31.9%`** |
+| `Q4_K` `M1024_down` (`6656×19968`) | `235.8 TFLOPS` (`1.15 ms`) | **`281.8 TFLOPS` (`0.97 ms`)** | **`+19.5%`** |
+| `Q4_K` `M1024_qkvg` (`8704×6656`) | `240.9 TFLOPS` (`0.49 ms`) | **`272.5 TFLOPS` (`0.44 ms`)** | **`+13.1%`** |
+| `Q4_K` `M1024_o` (`6656×4096`) | `240.0 TFLOPS` (`0.23 ms`) | **`263.2 TFLOPS` (`0.21 ms`)** | **`+9.7%`** |
+| `Q4_K` `M288_gate_up` (`39936×6656`) | `214.7 TFLOPS` (`0.71 ms`) | **`266.4 TFLOPS` (`0.57 ms`)** | **`+24.1%`** |
+| `Q4_K` `M288_down` (`6656×19968`) | `166.7 TFLOPS` (`0.46 ms`) | **`204.4 TFLOPS` (`0.37 ms`)** | **`+22.6%`** |
+| `Q5_K` `M1024_gate_up` (`18432×4096`) | `195.1 TFLOPS` (`0.79 ms`) | **`264.0 TFLOPS` (`0.59 ms`)** | **`+35.3%`** |
+| `Q8_0` `M1024_gate_up` (`18432×4096`) | `186.6 TFLOPS` (`0.83 ms`) | **`266.4 TFLOPS` (`0.58 ms`)** | **`+42.8%`** |
+| `Q4_0` `M1024_gate_up` (`18432×4096`) | `203.5 TFLOPS` (`0.76 ms`) | **`250.4 TFLOPS` (`0.62 ms`)** | **`+23.0%`** |
+
+**Cold-DRAM `M=1` Decode Microbenchmark (`BenchmarkGGMLRepackedM1ColdDRAM`, Native vs. Repacked):**
+
+| Shape & Format | Native M=1 | **Repacked M=1** | Delta |
+|---|---:|---:|---:|
+| `Q4_K` `qkvg_multi` (`8704×6656`) | `1,278 GB/s` (`25.5 µs`) | **`1,282 GB/s` (`25.4 µs`)** | `+0.3%` |
+| `Q4_K` `attn_o` (`6656×4096`) | `1,181 GB/s` (`13.0 µs`) | **`1,190 GB/s` (`12.9 µs`)** | `+0.8%` |
+| `Q4_K` `ffn_gated` (`19968×6656`) | `1,589 GB/s` (`94.1 µs`) | `1,564 GB/s` (`95.6 µs`) | `-1.5%` |
+| `Q4_K` `ffn_down` (`6656×19968`) | `1,502 GB/s` (`49.8 µs`) | **`1,515 GB/s` (`49.4 µs`)** | `+0.9%` |
+| `Q4_K` `lm_head` (`202048×6656`) | `1,653 GB/s` (`457.6 µs`) | `1,652 GB/s` (`458.0 µs`) | `-0.1%` |
+| `Q5_K` `ffn_down` (`6656×19968`) | `256.5 GB/s` (`356.2 µs`) | **`1,451 GB/s` (`63.0 µs`)** | **`5.66×`** |
+| `Q8_0` `ffn_down` (`6656×19968`) | `1,438 GB/s` (`98.2 µs`) | **`1,560 GB/s` (`90.5 µs`)** | **`+8.5%`** |
+| `Q4_0` `ffn_down` (`6656×19968`) | `1,462 GB/s` (`51.1 µs`) | **`1,470 GB/s` (`50.9 µs`)** | `+0.5%` |
+
+**End-to-End `Muse-Glimmer-1.5-30B-GGUF` (`Q4_K`, `-n=11`, 10 warm examples, RTX 5090 @ 400W):**
+
+| Dataset (`-n=11`, 400W) | Before (FA2) | **After (FA2 + Repacking)** | Step Gain | Ollama (400W ref) | GoMLX vs Ollama |
+|---|---:|---:|---:|---:|---:|
+| `dolly` Prefill | `3,448.59 tok/s` (`842.7ms`) | **`4,277.43 tok/s` (`679.4ms`)** | **`+24.0%`** | `3,100.41 tok/s` (`937.3ms`) | **`+38.0%` faster** |
+| `dolly` Decode | `91.78 tok/s` | **`91.83 tok/s`** | `+0.1%` | `88.22 tok/s` | **`+4.1%` faster** |
+| `dolly` Wall | `9.5s` | **`9.3s`** | `-2.1%` | `10.1s` | **`8.6%` faster** |
+| `swebench` Prefill (`-prompt_tokens=1024`) | `3,785.51 tok/s` | **`4,922.10 tok/s`** | **`+30.0%`** | `3,775.59 tok/s`* | **`+30.4%` faster** |
+| `swebench` Decode | `90.58 tok/s` | **`90.86 tok/s`** | `+0.3%` | `85.02 tok/s` | **`+6.9%` faster** |
+
+*(JIT compile time stayed ~61–62 ms including GPU repacking of all 52 layers, MaxRSS 1.7 GiB, 0 extra VRAM, 98.55% dolly teacher-forced token match. Verified with `TestGGMLRepackUnpackRoundTrip` + `TestGGMLRepackedAndNonRepackedAllFormats` across all 4 formats, all 3 float dtypes, donated/non-donated/Parameter weights, cross-graph SharedConstant + QuantizedGather safety, and full Pure-Go / `-race` / `GOWORK=off` suites.)*

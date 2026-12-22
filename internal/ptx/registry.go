@@ -32,6 +32,7 @@ const (
 	ModuleLinearAttn   = "linear_attn"
 	ModuleQuant        = "quant"
 	ModuleQuantMMQ     = "quant_mmq"
+	ModuleQuantRepack  = "quant_repack"
 	ModuleElemVM       = "elem_vm"
 	ModuleElemVMReduce = "elem_vm_reduce"
 )
@@ -78,6 +79,9 @@ var quantPTX []byte
 //go:embed gen_quant_mmq.ptx
 var quantMMQPTX []byte
 
+//go:embed gen_quant_repack.ptx
+var quantRepackPTX []byte
+
 //go:embed gen_elem_vm.ptx
 var elemVMPTX []byte
 
@@ -99,6 +103,7 @@ var embeddedModules = map[string][]byte{
 	ModuleLinearAttn:   linearAttnPTX,
 	ModuleQuant:        quantPTX,
 	ModuleQuantMMQ:     quantMMQPTX,
+	ModuleQuantRepack:  quantRepackPTX,
 	ModuleElemVM:       elemVMPTX,
 	ModuleElemVMReduce: elemVMReducePTX,
 }
