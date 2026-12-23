@@ -76,6 +76,8 @@ const (
 	QKVPrepFlagHasVCache   uint32 = 1 << 5
 	QKVPrepFlagCosIsF32    uint32 = 1 << 6
 	QKVPrepFlagInterleaved uint32 = 1 << 7
+	QKVPrepFlagQGammaIsF32 uint32 = 1 << 8
+	QKVPrepFlagKGammaIsF32 uint32 = 1 << 9
 )
 
 // QKVPrepSpec matches struct QKVPrepSpec in kernels/gomlx/fused.cu (216 bytes, 8-byte aligned).
@@ -110,4 +112,9 @@ type QKVPrepSpec struct {
 	KGammaOffset    float32
 	Flags           uint32
 	PosDType        uint32
+}
+
+// QKVPrepScatterPos matches struct QKVPrepScatterPos in kernels/gomlx/fused.cu (256 bytes, 8-byte aligned).
+type QKVPrepScatterPos struct {
+	Ptrs [32]uint64
 }

@@ -14,7 +14,10 @@ import (
 )
 
 func init() {
-	Register(75, &FuseDecomposedNorm{})
+	// Run just before FuseLayerNormResidual (80) and FuseAttentionQKVPrep (70) so
+	// fused decomposed RMSNorms (including F16/BF16 -> F32 -> F16/BF16 patterns)
+	// immediately unlock residual-add, sandwich-norm, and QKV-prep fusion.
+	Register(81, &FuseDecomposedNorm{})
 }
 
 // FuseDecomposedNorm recognizes decomposed trailing-axis L2Norm and RMSNorm subgraphs
@@ -25,7 +28,11 @@ func init() {
 //
 // Recognized patterns (both static and dynamic shapes):
 //   - L2Norm:  x * rsqrt(sum(x^2, axis=-1) + eps) [* scalarScale]
-//   - RMSNorm: x * rsqrt(mean(x^2, axis=-1) + eps) [* gamma[D] | * scalarScale]
+//   - RMSNorm: x * rsqrt(mean(x^2, axis=-1) + eps) [* (gamma[D] + off) | * scalarScale]
+//   - RMSNorm: x / sqrt(mean(x^2, axis=-1) + eps) [* (gamma[D] + off) | * scalarScale]
+//   - Mixed-precision F16/BF16 RMSNorm:
+//     ConvertDType(FusedLayerNorm(ConvertDType(x[F16/BF16], F32), gamma[F32]?), F16/BF16)
+//     -> FusedLayerNorm(x[F16/BF16], gamma[F32]?) (all internal stats run in FP32).
 type FuseDecomposedNorm struct{}
 
 func (*FuseDecomposedNorm) Name() string { return "FuseDecomposedNorm" }
@@ -43,17 +50,25 @@ func (*FuseDecomposedNorm) Apply(g *Graph, state *State) bool {
 	}
 	modified := false
 
-	// Stage 1: Fuse x * rsqrt(reduce_sum(x^2, -1) [* 1/D] + eps) -> FusedLayerNorm.
+	// Stage 1: Fuse x * rsqrt(reduce_sum(x^2, -1) [* 1/D] + eps) or
+	// x / sqrt(reduce_sum(x^2, -1) [* 1/D] + eps) -> FusedLayerNorm.
 	for step, node := range g.Nodes {
-		if !state.Live[step] || node.OpType != compute.OpTypeMul || len(node.Inputs) != 2 {
+		if !state.Live[step] || len(node.Inputs) != 2 {
 			continue
 		}
 		if !IsFusedFloatDType(node.Shape.DType) || node.Shape.Rank() < 1 || node.Shape.IsZeroSize() {
 			continue
 		}
-		if tryFuseNormMul(node, node.Inputs[0], node.Inputs[1], state, useCount, consumers) ||
-			tryFuseNormMul(node, node.Inputs[1], node.Inputs[0], state, useCount, consumers) {
-			modified = true
+		switch node.OpType {
+		case compute.OpTypeMul:
+			if tryFuseNormOp(node, node.Inputs[0], node.Inputs[1], false, state, useCount, consumers) ||
+				tryFuseNormOp(node, node.Inputs[1], node.Inputs[0], false, state, useCount, consumers) {
+				modified = true
+			}
+		case compute.OpTypeDiv:
+			if tryFuseNormOp(node, node.Inputs[0], node.Inputs[1], true, state, useCount, consumers) {
+				modified = true
+			}
 		}
 	}
 
@@ -62,8 +77,9 @@ func (*FuseDecomposedNorm) Apply(g *Graph, state *State) bool {
 		useCount = state.CountUses(g)
 	}
 
-	// Stage 2: Fold a trailing scalar scale or 1D per-channel gamma multiply into a
+	// Stage 2: Fold a trailing scalar scale or 1D per-channel (gamma [+ offset]) multiply into a
 	// single-consumer trailing-axis FusedLayerNorm that has no gamma/beta/residual yet.
+	stage2Mod := false
 	for step, node := range g.Nodes {
 		if !state.Live[step] || node.OpType != compute.OpTypeMul || len(node.Inputs) != 2 {
 			continue
@@ -73,15 +89,64 @@ func (*FuseDecomposedNorm) Apply(g *Graph, state *State) bool {
 		}
 		if tryFoldTrailingScaleOrGamma(node, node.Inputs[0], node.Inputs[1], state, useCount) ||
 			tryFoldTrailingScaleOrGamma(node, node.Inputs[1], node.Inputs[0], state, useCount) {
+			stage2Mod = true
 			modified = true
 		}
+	}
+
+	if stage2Mod {
+		state.PruneDead(g)
+		useCount = state.CountUses(g)
+	}
+
+	// Stage 3: Collapse mixed-precision F16/BF16 -> F32 -> FusedLayerNorm(F32) -> F16/BF16
+	// directly into native F16/BF16 FusedLayerNorm (keeping Float32 gamma/beta as-is since
+	// compute-cuda executes all F16/BF16 LayerNorm/RMSNorm math in FP32 and supports F32 params).
+	for step, node := range g.Nodes {
+		if !state.Live[step] || node.OpType != compute.OpTypeConvertDType || len(node.Inputs) != 1 {
+			continue
+		}
+		origDT := node.Shape.DType
+		if origDT != dtypes.Float16 && origDT != dtypes.BFloat16 {
+			continue
+		}
+		lnNode := node.Inputs[0]
+		if !state.Live[lnNode.ID] || lnNode.OpType != compute.OpTypeFusedLayerNorm || lnNode.Shape.DType != dtypes.Float32 {
+			continue
+		}
+		if useCount[lnNode.ID] != 1 || state.IsOutput[lnNode.ID] || lnNode.IsCaptured || len(lnNode.Inputs) < 1 {
+			continue
+		}
+		p, ok := lnNode.Data.(FusedLayerNormParams)
+		if !ok || p.ResidualMode != LayerNormResidualNone {
+			continue
+		}
+		castIn := lnNode.Inputs[0]
+		if !state.Live[castIn.ID] || castIn.OpType != compute.OpTypeConvertDType || len(castIn.Inputs) != 1 {
+			continue
+		}
+		origX := castIn.Inputs[0]
+		if origX.Shape.DType != origDT || !ShapesMatchForBinaryFusion(origX.Shape, node.Shape) {
+			continue
+		}
+		newInputs := make([]*Node, len(lnNode.Inputs))
+		newInputs[0] = origX
+		copy(newInputs[1:], lnNode.Inputs[1:])
+		node.OpType = compute.OpTypeFusedLayerNorm
+		node.Inputs = newInputs
+		node.Data = p
+		state.Live[lnNode.ID] = false
+		if useCount[castIn.ID] == 1 && !state.IsOutput[castIn.ID] && !castIn.IsCaptured {
+			state.Live[castIn.ID] = false
+		}
+		modified = true
 	}
 
 	return modified
 }
 
-func tryFuseNormMul(mulNode, x, invStdCand *Node, state *State, useCount []int, consumers [][]*Node) bool {
-	if x == invStdCand || !ShapesMatchForBinaryFusion(x.Shape, mulNode.Shape) {
+func tryFuseNormOp(outNode, x, denomOrInvStd *Node, isDiv bool, state *State, useCount []int, consumers [][]*Node) bool {
+	if x == denomOrInvStd || !ShapesMatchForBinaryFusion(x.Shape, outNode.Shape) {
 		return false
 	}
 	rank := x.Shape.Rank()
@@ -130,39 +195,47 @@ func tryFuseNormMul(mulNode, x, invStdCand *Node, state *State, useCount []int, 
 	}
 
 	// 1. Unwrap explicit BroadcastInDim or accept implicit NumPy-broadcasted [outer..., 1] input.
-	cur, ok := unwrapTrailingAxisBroadcast(invStdCand, x.Shape)
+	cur, ok := unwrapTrailingAxisBroadcast(denomOrInvStd, x.Shape)
 	if ok {
-		if !canAbsorb(invStdCand) {
+		if !canAbsorb(denomOrInvStd) {
 			return false
 		}
-		absorbed = append(absorbed, invStdCand)
-	} else if isImplicitTrailingBroadcastShape(invStdCand.Shape, x.Shape) || normDim == 1 {
-		cur = invStdCand
+		absorbed = append(absorbed, denomOrInvStd)
+	} else if isImplicitTrailingBroadcastShape(denomOrInvStd.Shape, x.Shape) || normDim == 1 {
+		cur = denomOrInvStd
 	} else {
 		return false
 	}
 
-	// 2. Match Rsqrt(v) or Div(1.0, Sqrt(v)).
-	switch cur.OpType {
-	case compute.OpTypeRsqrt:
-		if len(cur.Inputs) != 1 || !canAbsorb(cur) {
+	// 2. For Div: match Sqrt(v); for Mul: match Rsqrt(v) or Div(1.0, Sqrt(v)).
+	if isDiv {
+		if cur.OpType != compute.OpTypeSqrt || len(cur.Inputs) != 1 || !canAbsorb(cur) {
 			return false
 		}
 		absorbed = append(absorbed, cur)
 		cur = cur.Inputs[0]
-	case compute.OpTypeDiv:
-		if len(cur.Inputs) != 2 || !canAbsorb(cur) {
+	} else {
+		switch cur.OpType {
+		case compute.OpTypeRsqrt:
+			if len(cur.Inputs) != 1 || !canAbsorb(cur) {
+				return false
+			}
+			absorbed = append(absorbed, cur)
+			cur = cur.Inputs[0]
+		case compute.OpTypeDiv:
+			if len(cur.Inputs) != 2 || !canAbsorb(cur) {
+				return false
+			}
+			one, okOne := extractHostFloatScalar(cur.Inputs[0])
+			sqrtNode := cur.Inputs[1]
+			if !okOne || one != 1.0 || sqrtNode.OpType != compute.OpTypeSqrt || len(sqrtNode.Inputs) != 1 || !canAbsorb(sqrtNode) {
+				return false
+			}
+			absorbed = append(absorbed, cur, sqrtNode)
+			cur = sqrtNode.Inputs[0]
+		default:
 			return false
 		}
-		one, okOne := extractHostFloatScalar(cur.Inputs[0])
-		sqrtNode := cur.Inputs[1]
-		if !okOne || one != 1.0 || sqrtNode.OpType != compute.OpTypeSqrt || len(sqrtNode.Inputs) != 1 || !canAbsorb(sqrtNode) {
-			return false
-		}
-		absorbed = append(absorbed, cur, sqrtNode)
-		cur = sqrtNode.Inputs[0]
-	default:
-		return false
 	}
 
 	// 3. Optional Add(stat, eps) or Add(eps, stat) with finite eps >= 0.
@@ -280,10 +353,10 @@ func tryFuseNormMul(mulNode, x, invStdCand *Node, state *State, useCount []int, 
 	}
 	absorbed = append(absorbed, sqNode)
 
-	// Rewrite mulNode in-place into OpTypeFusedLayerNorm.
-	mulNode.OpType = compute.OpTypeFusedLayerNorm
-	mulNode.Inputs = []*Node{x}
-	mulNode.Data = FusedLayerNormParams{
+	// Rewrite outNode in-place into OpTypeFusedLayerNorm.
+	outNode.OpType = compute.OpTypeFusedLayerNorm
+	outNode.Inputs = []*Node{x}
+	outNode.Data = FusedLayerNormParams{
 		Axes:      []int{lastAxis},
 		Epsilon:   eps,
 		IsRMSNorm: true,
@@ -330,30 +403,63 @@ func tryFoldTrailingScaleOrGamma(postMul, normCand, other *Node, state *State, u
 	}
 
 	// Option B: Fold trailing 1D per-channel gamma (explicit BroadcastInDim or implicit
-	// NumPy broadcast of [D] / [1,...,1,D] into Mul, e.g. RMSNorm(x) * gamma).
+	// NumPy broadcast of [D] / [1,...,1,D], optionally preceded by Reshape and/or Add(gamma, scalarOffset)).
 	normDim := normCand.Shape.Dimensions[lastAxis]
 	if normDim <= 0 || rank < 2 || !state.Live[other.ID] {
 		return false
 	}
+	var gammaSrc *Node
+	var deadGammaNodes []*Node
 	if useCount[other.ID] == 1 && !state.IsOutput[other.ID] && !other.IsCaptured {
-		if gammaSrc, okGamma := unwrapLastAxisGammaBroadcast(other, normCand.Shape); okGamma {
-			p.HasGamma = true
-			p.GammaOffset = 0
-			postMul.OpType = compute.OpTypeFusedLayerNorm
-			postMul.Inputs = []*Node{normCand.Inputs[0], gammaSrc}
-			postMul.Data = p
-			state.Live[normCand.ID] = false
-			state.Live[other.ID] = false
-			return true
+		if src, okGamma := unwrapLastAxisGammaBroadcast(other, normCand.Shape); okGamma {
+			gammaSrc = src
+			deadGammaNodes = append(deadGammaNodes, other)
 		}
 	}
-	if isImplicitLastAxisGammaShape(other.Shape, normCand.Shape) {
+	if gammaSrc == nil && isImplicitLastAxisGammaShape(other.Shape, normCand.Shape) {
+		gammaSrc = other
+	}
+	if gammaSrc != nil {
+		gammaOffset := 0.0
+		// Unwrap optional single-use Reshape([D] -> [1,...,1,D]) and Add(gamma, scalarOffset).
+		for range 3 {
+			if useCount[gammaSrc.ID] != 1 || state.IsOutput[gammaSrc.ID] || gammaSrc.IsCaptured {
+				break
+			}
+			if gammaSrc.OpType == compute.OpTypeReshape && len(gammaSrc.Inputs) == 1 &&
+				!gammaSrc.Inputs[0].Shape.IsDynamic() && gammaSrc.Inputs[0].Shape.Size() == normDim &&
+				gammaSrc.Inputs[0].Shape.DType == gammaSrc.Shape.DType {
+				deadGammaNodes = append(deadGammaNodes, gammaSrc)
+				gammaSrc = gammaSrc.Inputs[0]
+				continue
+			}
+			if gammaOffset == 0 && gammaSrc.OpType == compute.OpTypeAdd && len(gammaSrc.Inputs) == 2 {
+				if c, okC := extractHostFloatScalar(gammaSrc.Inputs[1]); okC && !math.IsNaN(c) && !math.IsInf(c, 0) &&
+					gammaSrc.Inputs[0].Shape.DType == gammaSrc.Shape.DType && gammaSrc.Inputs[0].Shape.Size() == normDim {
+					gammaOffset = c
+					deadGammaNodes = append(deadGammaNodes, gammaSrc)
+					gammaSrc = gammaSrc.Inputs[0]
+					continue
+				}
+				if c, okC := extractHostFloatScalar(gammaSrc.Inputs[0]); okC && !math.IsNaN(c) && !math.IsInf(c, 0) &&
+					gammaSrc.Inputs[1].Shape.DType == gammaSrc.Shape.DType && gammaSrc.Inputs[1].Shape.Size() == normDim {
+					gammaOffset = c
+					deadGammaNodes = append(deadGammaNodes, gammaSrc)
+					gammaSrc = gammaSrc.Inputs[1]
+					continue
+				}
+			}
+			break
+		}
 		p.HasGamma = true
-		p.GammaOffset = 0
+		p.GammaOffset = gammaOffset
 		postMul.OpType = compute.OpTypeFusedLayerNorm
-		postMul.Inputs = []*Node{normCand.Inputs[0], other}
+		postMul.Inputs = []*Node{normCand.Inputs[0], gammaSrc}
 		postMul.Data = p
 		state.Live[normCand.ID] = false
+		for _, dn := range deadGammaNodes {
+			state.Live[dn.ID] = false
+		}
 		return true
 	}
 	return false

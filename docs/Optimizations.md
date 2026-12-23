@@ -2566,3 +2566,99 @@ Steady-state decode profiling (`GOMLX_OP_PROFILE=1`) showed 52 layers of `FusedS
 | **`swebench`** (`93.88%` match, `7/50` exact) | **Total Wall** | **`41.4s`** | `46.4s` | **`12.1%` faster (`-5.0s`)** |
 
 *(Verified with `CGO_ENABLED=0 go test ./...`, `go test -race ./...`, and `GOWORK=off CGO_ENABLED=0 go test ./...`; `MaxRSS = 1.7 GiB`, `JIT Compile = 76–80 ms`.)*
+
+---
+
+### Follow-Up 40: Multi-Row Small-M Repacked GGML Tensor-Core `nano_m8` (`M = 2..8`), Native `Float32` Norm Weights in `F16`/`BF16` Fused Ops & GGML Compliance Micro-Benchmarks
+
+#### Motivation & Audit Findings
+Following Follow-Up 39, profiling speculative verification (`block = 5..8`) and auditing `F16`/`BF16` readiness for quantized GGUF models identified two high-leverage backend gaps and clarified one false alarm:
+1. **Small-`M` (`M = 2..8`) Quantized Matmul Gap:** At `M = 1`, repacked `MMVQ` sustained ~1,600 GB/s (`qkvg 1,306`, `attn_o 1,218`, `ffn_gated 1,588`, `lm_head 1,657 GB/s`). For any `M >= 2`, `exec_quant.go` fell through to `BM = 16` Tensor-Core `tiny` MMQ + `Split-K` (`5–6`) + `splitk_reduce`, paying `2×` padded `M` overhead, `cp.async` SMEM pipeline stalls, and Split-K partial-buffer round-trips (`attn_o 888 GB/s`, `qkvg 1,055 GB/s`).
+2. **Mixed-Precision `Float16`/`BFloat16` Activations with `Float32` Norm Weights (`NormDType = Float32`):** All fused ops used in Prefill, Verify, and Draft (`FusedQuantizedDense`, `FusedGatedDense`, `FusedMultiDense`, `FusedSDPA` FA2 + Split-KV + Decode, `FusedRoPE`, `FusedTopK`, `FusedActivation`, `FusedActMul`, `FuseDynamicUpdateSliceChain`, `ArgMinMax`) already supported `Float16`/`BFloat16`, **except** `FusedLayerNorm` and `FusedQKVPrep` rejected `Float32` `gamma`/`beta` parameters on `Float16`/`BFloat16` activations, and `FuseDecomposedNorm` (priority 75) ran *after* `FuseLayerNormResidual` (80) and did not collapse `ConvertDType(F16/BF16 -> F32) -> Div(x, Sqrt(Mean(x^2)+eps)) * (gamma+off) -> ConvertDType(F32 -> F16/BF16)`.
+3. **Residual-Add + RMSNorm Audit (Already 100% Fused in Verify):** Inspecting the compiled Verify graph on `Muse-Glimmer-1.5-30B-GGUF` confirmed all `104` residual `Add`s across 52 layers were *already* fused into `104` Sandwich-Norms (`fused_layernorm_sandwich_*`), and `78` Q/K RMSNorms were fused into `FusedQKVPrep` (`314 - 104 - 78 = 132` remaining `FusedLayerNorm` nodes: `104` sandwich + `2` embed/layer0 + `26` NoPE Q/K norms; the 17 remaining `Add`s are scalar position-index adds). Enabling `Float32` `gamma`/`beta` + priority-81 `FuseDecomposedNorm` guarantees all 104 Sandwich-Norms and `FusedQKVPrep` continue firing under `Float16`/`BFloat16` activations as well.
+
+#### Step 1: Superblock-Parallel Tensor-Core "Nano" MMQ for `M = 2..8` (`kernels/gomlx/quant_repack.cu`, `internal/ptx/gen_quant_repack.ptx`, `exec_quant_repack.go`, `exec_quant.go`, `exec_multidense.go`, `quant_repack_test.go`)
+- **Architecture (`quant_mmq_repacked_nano_m8[_gated|_multi]_{q4_k,q5_k,q8_0,q4_0}`, 12 kernels):**
+  - Streams each `16×256` repacked macro-tile **once** from DRAM via `LDG.128` directly into registers (zero `smem_A`, zero `smem_B`, zero `cp.async`, zero `__syncthreads()` in the K-loop, zero Split-K partial buffers/reductions, zero `mergedBuf`), dotting against `M <= 8` SoA `Q8_1` activation rows via `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`.
+  - Runs `8` warps (`256` threads, `__launch_bounds__(256, 4)` → `4` CTAs/SM = `680` CTAs/wave on RTX 5090, fitting `attn_o` 416 / `qkvg` 544 / `ffn_down` 416 in **1 single wave**) with **48–52 registers and 0 spills** (`4 KiB` SMEM) on `Q4_K`, reducing across the 8 warps once at the end and emitting standalone, gated (`act(gate) * up`), or multi-output (`<= 4` outputs with optional per-member bias) results across `Float32`/`Float16`/`BFloat16`.
+- **Negative / Abandoned Experiments Documented:**
+  1. **Pure DP4A Multi-Row MMVQ (`quant_mmvq_m{2,4,5,8}_repacked_*` with SoA `Q8_1` + `__dp4a`):** Compiled with 0 spills on `Q4_K` and passed all 23 correctness tests, but `5 × M` LSU loads + `16 × M` FP32 `I2F`/`FMUL`/`FMA` instructions per chunk scaled linearly with `M`: at `M=5`, `qkvg` hit `1,052 GB/s`, `attn_o 981 GB/s`, `ffn_gated 1,384 GB/s`, `ffn_down 1,185 GB/s`, `lm_head 1,445 GB/s` (slower than `tiny` MMQ on `ffn_down`/`lm_head`); at `M=8`, bandwidth collapsed to `726 / 662 / 870 / 745 / 964 GB/s`. Replacing DP4A with `mma.sync.m16n8k32` `nano_m8` boosted `M=8` by **`+64–88%`**.
+  2. **16-Row Extension `nano_m16` (`M = 9..16`, `M_CAP = 16`, `8 KiB` SMEM, no `smem_A`):** Regressed `M=16` across every shape vs `tiny` MMQ (`qkvg 731 vs 1,055 GB/s`, `ffn_down 899 vs 1,326 GB/s`, `lm_head 924 vs 1,558 GB/s`) due to doubling L1 `x_qs` traffic without `smem_A` sharing and lower occupancy (`62` regs + `8 KiB` SMEM). Kept `nano_m8` strictly for `M = 2..8` and `tiny` MMQ + `Split-K` for `M >= 9`.
+  3. **16-Warp `w16` Variant (`NWARPS = 16`, `512` threads, `2` CTAs/SM) for `nano_m8`:** Slightly regressed `attn_o` (`1,086 → 1,065 GB/s`), `ffn_gated` (`1,512 → 1,480 GB/s`), `ffn_down` (`1,399 → 1,344 GB/s`), `Q5_K` (`1,397 → 1,390 GB/s`), and `Q4_0` (`1,412 → 1,385 GB/s`) because `2` CTAs/SM (`340` CTAs/wave) spills `416..544`-CTA shapes into 2 waves. Retained pure `w8` (`256` threads, `4` CTAs/SM).
+- **Cold-DRAM Microbenchmark (`BenchmarkGGMLRepackedMultiRowColdDRAM`, RTX 5090 @ 400W):**
+
+| Shape (`Q4_K` / format) | Old `tiny` Split-K (`M=5`) | New `nano_m8` (`M=5`) | Gain (`M=5`) | New `nano_m8` (`M=8`) |
+|---|---:|---:|---:|---:|
+| `Q4_K qkvg` (`8704×6656`) | `1,055 GB/s` (`30.90 µs`) | **`1,194 GB/s` (`27.29 µs`)** | **`+13.2%`** | **`1,188 GB/s` (`27.43 µs`)** |
+| `Q4_K attn_o` (`6656×4096`) | `888 GB/s` (`17.27 µs`) | **`1,086 GB/s` (`14.11 µs`)** | **`+22.3%`** | **`1,081 GB/s` (`14.18 µs`)** |
+| `Q4_K ffn_gated` (`19968×6656`) | `1,449 GB/s` (`103.2 µs`) | **`1,512 GB/s` (`98.92 µs`)** | **`+4.3%`** | **`1,506 GB/s` (`99.27 µs`)** |
+| `Q4_K ffn_down` (`6656×19968`) | `1,326 GB/s` (`56.39 µs`) | **`1,397 GB/s` (`53.50 µs`)** | **`+5.5%`** | **`1,399 GB/s` (`53.44 µs`)** |
+| `Q4_K lm_head` (`202048×6656`) | `1,558 GB/s` (`485.6 µs`) | **`1,629 GB/s` (`464.3 µs`)** | **`+4.6%`** | **`1,596 GB/s` (`473.8 µs`)** |
+| `Q5_K ffn_down` (`6656×19968`) | `1,309 GB/s` | **`1,397 GB/s`** | **`+6.7%`** | — |
+| `Q8_0 ffn_down` (`6656×19968`) | `1,406 GB/s` | **`1,508 GB/s`** | **`+7.3%`** | — |
+| `Q4_0 ffn_down` (`6656×19968`) | `1,299 GB/s` | **`1,412 GB/s`** | **`+8.7%`** | — |
+
+- **End-to-End Impact (`Muse-Glimmer-1.5-30B-GGUF` `Q4_K` + DFlash2, `-n=5`, 4 warm examples, RTX 5090 @ 400W):**
+  - `dolly -draft_block=5`: `149.71` → **`161.51 tok/s` (`+7.9%`, Total Wall `1.3s` vs Ollama `1.5s`)**.
+  - `dolly -draft_block=8`: `160.65` → **`176.55 tok/s` (`+9.9%`, `+7.6%` faster than Ollama's `164.10 tok/s` even on `-n=5`)**.
+  - `swebench -draft_block=5`: `147.62` → **`172.09 tok/s` (`+16.6%`)**.
+  - `swebench -draft_block=8`: `157.29` → **`184.38 tok/s` (`+17.2%`, matching Ollama's `186.84 tok/s` on `-n=5`)**.
+  - Verified with `TestGGMLRepackedMultiRowMMVQ` (23 subtests covering `M=2..8`, standalone/gated/multi, partial bias, odd dims, `Q4_K`/`Q5_K`/`Q8_0`/`Q4_0`, `F32`/`F16`/`BF16`, and CUDA Graphs).
+
+#### Step 2: Native `Float32` `gamma`/`beta` in `Float16`/`BFloat16` `FusedLayerNorm` & `FusedQKVPrep`, plus Mixed-Precision `FuseDecomposedNorm` (`kernels/gomlx/fused.cu`, `internal/ptx/{gen_fused.ptx,fused_specs.go}`, `ops_fused.go`, `exec_{fused,rope}.go`, `internal/passes/{fuse_norm,fuse_layernorm_residual}.go`, `decode_prefill_opt_test.go`)
+- Encoded `is_f32` in bit 2 (`4U`) of `has_gamma`/`has_beta`/`has_g1`/`has_g2` across all `FusedLayerNorm` kernels (scalar, warp-vec, block-vec, block-vec `Q8_1`, sandwich-norm, sandwich-norm `Q8_1`, and mid-axis apply, loading `2 × float4` for 8 `F32` params on `F16`/`BF16`), and added `QKVPrepFlagQGammaIsF32` (`1<<8`) / `QKVPrepFlagKGammaIsF32` (`1<<9`) to `fused_qkv_prep_{f16,bf16}`.
+- Bumped `FuseDecomposedNorm` priority `75 → 81` (before `FuseLayerNormResidual` at 80 and `FuseAttentionQKVPrep` at 70), added `Div(x, Sqrt(...))` + `(gamma + offset)` matching, and added Stage 3 collapsing `ConvertDType(F16/BF16 -> F32) -> FusedLayerNorm(F32, gamma[F32]?) -> ConvertDType(F32 -> F16/BF16)` directly into `FusedLayerNorm(F16/BF16, gamma[F32]?)`, unlocking all 104 Sandwich-Norms and `FusedQKVPrep` on `F16`/`BF16` graphs. Also guarded `FuseLayerNormResidual` Stage 2 (`LayerNormResidualPost`) against absorbing single-use `BroadcastInDim`/`DynamicBroadcastInDim` nodes (preventing unnecessary broadcast materialization).
+- Verified with `TestHalfPrecisionF32NormWeightsAndDecomposedFusion` (12 subtests across `Float16` and `BFloat16` covering warp/block/scalar/mid-axis F32 params, decomposed RMSNorm → Sandwich-Norm fusion, and `FusedQKVPrep` with F32 Q/K gamma + cos/sin under CUDA Graphs).
+
+#### Step 3: Cross-Backend Compliance Micro-Benchmarks (`compute/support/backendtest/bench_quantized_dense_ggml.go`)
+- Added `BenchmarkQuantizedDenseGGML` to `compute/support/backendtest` (wired into `RunAllBenchmarks`) benchmarking small-`M` (`M = 1, 2, 4, 5, 8, 16`) standalone (`Q4_K`/`Q5_K`/`Q8_0`/`Q4_0`, `F32`/`F16`/`BF16`), SwiGLU `GatedMLP` (`4096×11008`), and multi-output `QKV` (`4096 → 4096,1024,1024`) with donated `ConstantFromBuffer` weights and `GB/s` + duration/op reporting.
+
+---
+
+### Follow-Up 41: `-dtype=f16` Apples-to-Apples Speculative Decode Optimizations (`FuseActMul` for `Logistic`/`Tanh`, `M >= 2` `Q8_K` Producer Epilogues, Scatter/K-Only `FusedQKVPrep` & Adaptive `BC=32` GQA Split-KV FA2)
+
+#### Profiling Findings (`Muse-Glimmer-1.5-30B-GGUF` `Q4_K` + DFlash2 `block=5`, `-dtype=f16`, RTX 5090 @ 400W)
+After merging `compute` PR #128 and adopting the new apples-to-apples `-dtype=f16` benchmark command (which picks `draft_block=5` from the Ollama teacher file), profiling the Verify (`52` layers, `M=5`) and Draft (`5` layers, `M=5`) graphs revealed four concrete remaining inefficiencies:
+1. **52 Unfused `attn_out * sigmoid(attn_gate)` Ops + 157 Separate `quant_x_to_q8_k_soa` Launches per Verify Step:** `FuseActMul` only matched `OpTypeFusedActivation`, missing standard unary `OpTypeLogistic` (sigmoid) and `OpTypeTanh`, sending all 52 attention output gates to the `8.3 µs` `FusedElemVM` bytecode interpreter (`~0.43 ms/step`). Meanwhile, `planLayerNormQ8Fusion` only emitted `Q8_1` for `M == 1`, leaving all `M >= 2` (`block = 5`, `block = 8`, prefill) `FusedLayerNorm`, Sandwich-Norm, and `FusedActMul` producers followed by separate `quant_x_to_q8_k_soa` launches (`157` launches/step in Verify + `10` in Draft).
+2. **104 Unfused Ring-Wrapped `FusedDUSChain`s + 26 Unfused NoPE Q/K `FusedLayerNorm`s in Verify + 20 Unfused `ctxKV` `FusedRoPE`/`DynamicUpdateSlice` Ops in Draft:** `FuseDynamicUpdateSliceChain` (priority 65) ran *after* `FuseAttentionQKVPrep` (priority 70), and `FuseAttentionQKVPrep` only accepted contiguous single `DynamicUpdateSlice` nodes and required a Q stream, leaving all 52 ring-wrapped Verify layers (39 RoPE + 13 NoPE) and all 5 Draft `ctxKV` K-only RoPE+KV-cache chains unfused.
+3. **Under-Saturated Small-Block `S=5` `D=128` GQA Split-KV FA2:** At `S=5, GQA=16, KV=2048` (`4` KV heads × `32` `BC=64` tiles = `128` CTAs < `170` SMs on RTX 5090), `sdpa_fa2_gqa_splitkv_d128_{f16,bf16}` (`BC=64`) left ~25% of SMs idle.
+
+#### Step 1: `FuseActMul` for `OpTypeLogistic`/`OpTypeTanh` + `Q8_K` Producer Epilogue for All `M >= 2` (`internal/passes/fuse_act_mul.go`, `kernels/gomlx/fused.cu`, `builder.go`, `exec_fused.go`, `executable.go`, `exec_quant_repack.go`, `exec_multidense.go`, `decode_prefill_opt_test.go`)
+- Extended `canFuseAct` in `internal/passes/fuse_act_mul.go` to match `OpTypeLogistic` (`ActivationSigmoid`) and `OpTypeTanh` (`ActivationTanh`), collapsing all 52 Verify `attn_out * sigmoid(attn_gate)` ops from `FusedElemVM` into native `FusedActMul`.
+- Added warp-local zero-SMEM `ln_store_q8k_soa_vec8` and `fused_{act_mul_vec,layernorm_block,layernorm_sandwich}_q8k_{f32,f16,bf16}` in `kernels/gomlx/fused.cu` producing the exact SoA `Q8_K` layout (`q8_qs`, `q8_d`, `q8_bsums`) directly from FP32 registers during the producer's writeback (bit-exact on `F32`, equal-or-better accuracy than unfused `F16/BF16 → Q8_K` since quantization skips intermediate `F16`/`BF16` truncation).
+- Generalized `cf.lnEmitQ8SoA` from `[]bool` to `[]uint8` (`q8EmitNone=0`, `q8EmitQ8_1=1` for `M == 1`, `q8EmitQ8_K=2` for `M >= 2` or dynamic-`M` feeding `Q4_K`/`Q5_K` `FusedQuantizedDense`/`FusedGatedDense`/`FusedMultiDense`), forwarding `xQ8Cached` into `execGGMLRepackedNanoGatedMMQInContext`, `execGGMLRepackedNanoMultiMMQInContext`, `execGGMLRepackedGatedMMQInContext`, and `tryExecGGMLRepackedMultiSplitKInContext` (eliminating `157` `quant_x_to_q8_k_soa` launches/step in Verify and `10` in Draft, as well as prefill!).
+- **End-to-End Impact (`-n=5`, `-dtype=f16`, 4 warm examples):**
+  - `dolly`: `165.30` → **`169.20 tok/s` (`+2.4%`)**; `swebench`: `176.61` → **`180.76 tok/s` (`+2.4%`)**.
+  - Verified with `TestFuseActMulLogisticTanhAndQ8KEpilogue` across `F32`/`F16`/`BF16` and CUDA Graphs.
+
+#### Step 2: Ring-Wrapped Scatter `FusedDUSChain` & K-Only `FusedQKVPrep` (`internal/passes/{fuse_dus_chain,fuse_qkv_prep}.go`, `internal/ptx/fused_specs.go`, `kernels/gomlx/fused.cu`, `exec_rope.go`, `executable.go`, `decode_prefill_opt_test.go`)
+- Raised `FuseDynamicUpdateSliceChain` priority `65 → 71` (immediately before `FuseAttentionQKVPrep` at `70`).
+- Extended `FuseAttentionQKVPrep` Pass 1 (RoPE) and Pass 2 (NoPE) to absorb `FusedDUSChain` (`Axis == seqAxis`, `SrcOffset == 0`, `ChainLen == S <= 32`) alongside contiguous `DynamicUpdateSlice`, and added **Pass 3** fusing standalone K-only `FusedRoPE` + sibling K/V cache `DynamicUpdateSlice`/`FusedDUSChain` (`QInID = QOutID = -1`, supporting dynamic `ctx_len`).
+- Added `QKVPrepScatterPos { Ptrs [32]uint64 }` and `fused_qkv_prep_scatter_{f32,f16,bf16}` (`qkv_prep_impl<..., ScatterPos=true>`) preserving exact sequential last-write-wins duplicate/clamped index semantics in registers without extra memory traffic.
+- Chrome trace verification (`prof_f16_v2_trace.json.gz`): Verify dropped **`1,070 → 874` ops** (`52/52` layers in `FusedQKVPrep`, **0** remaining `FusedDUSChain`s, **0** remaining NoPE Q/K `FusedLayerNorm`s); Draft reached **`10/10` `FusedQKVPrep`** (`5` self-attn + `5` K-only `ctxKV`, **0** remaining `DynamicUpdateSlice`s).
+- **End-to-End Impact (`-n=5`, `-dtype=f16`, 4 warm examples):**
+  - `dolly`: `169.20` → **`172.77 tok/s` (`+4.5%` cumulative)**; `swebench`: `180.76` → **`183.69 tok/s` (`+4.0%` cumulative)**.
+  - Verified with `TestFuseAttentionQKVPrepScatterAndKOnly` (9 subtests: `RoPE_Scatter`, wrap-around `NoPE_Scatter`, and `KOnly_DynamicCtxKV` across `F32`/`F16`/`BF16`).
+
+#### Step 3: Adaptive `BC = 32` Half-Precision `D=128` GQA Split-KV FA2 (`kernels/gomlx/sdpa_fa2.cu`, `exec_fused.go`, `sdpa_fa2_test.go`)
+- Added `sdpa_fa2_gqa_splitkv_d128_bc32_{f16,bf16}` (`BC = 32`, `32 KiB` SMEM) in `kernels/gomlx/sdpa_fa2.cu` and dispatched it only when `seqLen <= 6 && totalGroupsGQA*((kvLen+63)/64) < numSMs` (under-saturated small-block GQA).
+- **Microbenchmark (`BenchmarkSDPAFA2GQASplitKV`, RTX 5090 @ 400W):**
+  - `MuseVerify_F16_GQA16_S5_KV2048_Act320`: `11.10` → **`9.85 µs/layer` (`-11.3%`, `-65 µs/step`)**.
+  - `MuseVerify_F16_GQA16_S5_KV2048_Act1024`: `11.52` → **`10.45 µs/layer` (`-9.3%`, `-55 µs/step`)**.
+  - Zero regression on `S=8`, `S=16`, and `Draft` (`BC=64` retained).
+- **Negative Experiments Documented:**
+  1. **Routing `S = 5..8` GQA SDPA to FlashDecoding (`fused_sdpa_splitkv_gqa_vec16_f16`):** Regressed every case by **`1.43–2.50×`** (`S=5 Act320`: `11.10 → 15.89 µs/layer`; `S=5 Act1024`: `11.52 → 17.48 µs/layer`; `S=8 Act1024`: `11.49 → 28.71 µs/layer`; `Draft S=5 GQA4`: `13.43 → 18.49 µs/layer`) because FlashDecoding shares each KV load across only 4 Q-rows vs Tensor-Core FA2's 64 Q-rows. Reverted.
+  2. **Applying `BC = 32` to `S >= 8` / `S = 16` Half-Precision `D=128` GQA Split-KV FA2:** Regressed `S=8` (`11.49 → 12.57 µs/layer`, `-9.4%`) and `S=16` (`12.97 → 14.91 µs/layer`, `-15.0%`) due to halving K/V tile reuse when `>= 128` Q-rows are active. Gated strictly to `seqLen <= 6 && totalGroupsGQA*((kvLen+63)/64) < numSMs`.
+
+#### End-to-End Verification (`Muse-Glimmer-1.5-30B-GGUF` `Q4_K` + DFlash2 `block=5`, `-dtype=f16`, `-n=10`, 9 warm examples, RTX 5090 @ 400W)
+
+| Dataset (`-n=10`, `-dtype=f16`, 400W) | Metric | **GoMLX (`cuda`, Follow-Up 41)** | Ollama (`llama.cpp`, DFlash2 ref) | GoMLX vs Ollama |
+|---|---|---:|---:|---:|
+| **`dolly`** (`2,621` prompt tok) | **Prefill** | **`4,533.91 tok/s` (`577.9ms`)** | `3,092.70 tok/s` (`847.2ms`) | **`+46.6%` faster** |
+| **`dolly`** (`620` gen tok) | **Decode** | **`196.53 tok/s` (`3.1s`)** | `182.55 tok/s` (`3.4s`) | **`+7.7%` faster** |
+| **`dolly`** (`98.31%` match, `7/10` exact) | **Total Wall** | **`3.7s`** | `4.3s` | **`16.2%` faster (`-0.6s`)** |
+| **`swebench`** (`8,359` prompt tok) | **Prefill** | **`5,326.33 tok/s` (`1.6s`)** | `3,749.12 tok/s` (`4.8s`) | **`+42.1%` faster** |
+| **`swebench`** (`1,103` gen tok) | **Decode** | **`192.38 tok/s` (`5.6s`)** | `191.91 tok/s` (`5.7s`) | **`+0.2%` faster** |
+| **`swebench`** | **Total Wall** | **`7.2s`** | `10.7s` | **`48.6%` faster (`-3.5s`)** |
+
+*(Both Verify and Draft execute 100% inside captured CUDA Graphs: Verify `874` ops, Draft `~105` ops, `~13.6 ms/step` combined.)*

@@ -24,22 +24,33 @@ func (*FuseActMul) Apply(g *Graph, state *State) bool {
 	modified := false
 
 	canFuseAct := func(cand, other *Node) (compute.ActivationType, bool) {
-		if !state.Live[cand.ID] || cand.OpType != compute.OpTypeFusedActivation {
+		if !state.Live[cand.ID] || len(cand.Inputs) < 1 {
 			return compute.ActivationNone, false
 		}
 		if useCount[cand.ID] != 1 || state.IsOutput[cand.ID] {
 			return compute.ActivationNone, false
 		}
-		p := cand.Data.(FusedActivationParams)
-		if p.Cfg.Type == compute.ActivationSwiGLU ||
-			(p.Cfg.Type == compute.ActivationSoftplus && p.Cfg.EffectiveBeta() != 1.0) {
+		var actType compute.ActivationType
+		switch cand.OpType {
+		case compute.OpTypeFusedActivation:
+			p := cand.Data.(FusedActivationParams)
+			if p.Cfg.Type == compute.ActivationSwiGLU ||
+				(p.Cfg.Type == compute.ActivationSoftplus && p.Cfg.EffectiveBeta() != 1.0) {
+				return compute.ActivationNone, false
+			}
+			actType = p.Cfg.Type
+		case compute.OpTypeLogistic:
+			actType = compute.ActivationSigmoid
+		case compute.OpTypeTanh:
+			actType = compute.ActivationTanh
+		default:
 			return compute.ActivationNone, false
 		}
 		gate := cand.Inputs[0]
 		if !ShapesMatchForBinaryFusion(gate.Shape, other.Shape) {
 			return compute.ActivationNone, false
 		}
-		return p.Cfg.Type, true
+		return actType, true
 	}
 
 	// Recognize self-gated SiLU (Mul(g, Sigmoid(g)) already rewritten to FusedActMul(g, g, Sigmoid))

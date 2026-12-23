@@ -236,7 +236,7 @@ func (e *Executable) execFusedSoftplusInContext(in, out *Buffer, beta float64, s
 	return err
 }
 
-func (e *Executable) execFusedActMulInContext(actType compute.ActivationType, gate, up, out, q8Out *Buffer, stream driver.Stream) (bool, error) {
+func (e *Executable) execFusedActMulInContext(actType compute.ActivationType, gate, up, out, q8Out *Buffer, q8Mode uint8, stream driver.Stream) (bool, error) {
 	if !gate.shape.Equal(up.shape) {
 		return false, errors.Errorf("backend %q: FusedActMul input shape mismatch: %s vs %s", BackendName, gate.shape, up.shape)
 	}
@@ -272,9 +272,10 @@ func (e *Executable) execFusedActMulInContext(actType compute.ActivationType, ga
 		vecElems = 8
 	}
 	if vecElems > 0 && n%vecElems == 0 && uint64(gatePtr)%16 == 0 && uint64(upPtr)%16 == 0 && uint64(outPtr)%16 == 0 {
-		var q8QsPtr, q8DsPtr driver.DevicePtr
+		var q8QsPtr, q8DsPtr, q8BsumsPtr driver.DevicePtr
 		kname := "fused_act_mul_vec_" + suffix
-		if q8Out != nil && n%32 == 0 {
+		nVecs := n / vecElems
+		if q8Out != nil && q8Mode == q8EmitQ8_1 && n%32 == 0 {
 			ptr, ptrErr := q8Out.devicePtrLocked()
 			if ptrErr != nil {
 				return false, ptrErr
@@ -284,18 +285,35 @@ func (e *Executable) execFusedActMulInContext(actType compute.ActivationType, ga
 				q8DsPtr = q8QsPtr + driver.DevicePtr((n+15)&^15)
 				kname = "fused_act_mul_vec_q8_" + suffix
 			}
+		} else if q8Out != nil && q8Mode == q8EmitQ8_K && n%256 == 0 {
+			ptr, ptrErr := q8Out.devicePtrLocked()
+			if ptrErr != nil {
+				return false, ptrErr
+			}
+			if uint64(ptr)%16 == 0 {
+				dOff := (n + 15) &^ 15
+				totalSB := n / 256
+				bsumsOff := (dOff + totalSB*4 + 15) &^ 15
+				q8QsPtr = ptr
+				q8DsPtr = ptr + driver.DevicePtr(dOff)
+				q8BsumsPtr = ptr + driver.DevicePtr(bsumsOff)
+				kname = "fused_act_mul_vec_q8k_" + suffix
+				nVecs = n / 8
+			}
 		}
 		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
 		if err != nil {
 			return false, err
 		}
-		nVecs := n / vecElems
 		ka.PushUint64(uint64(gatePtr))
 		ka.PushUint64(uint64(upPtr))
 		ka.PushUint64(uint64(outPtr))
 		if q8QsPtr != 0 {
 			ka.PushUint64(uint64(q8QsPtr))
 			ka.PushUint64(uint64(q8DsPtr))
+			if q8BsumsPtr != 0 {
+				ka.PushUint64(uint64(q8BsumsPtr))
+			}
 		}
 		ka.PushUint64(nVecs)
 		ka.PushUint32(uint32(actType))
@@ -540,7 +558,7 @@ func layerNormMidAxes(dims []int, axes []int) (outer, normSize, inner uint64, ok
 	return outer, normSize, inner, inner > 1 && normSize > 0 && outer > 0
 }
 
-func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer, out, sumOut, q8Out *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) (bool, error) {
+func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer, out, sumOut, q8Out *Buffer, q8Mode uint8, deviceNum compute.DeviceNum, stream driver.Stream) (bool, error) {
 	if out.shape.IsZeroSize() {
 		return false, nil
 	}
@@ -600,6 +618,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 				return false, err
 			}
 			hasG1 = 1
+			if postGammaBuf.shape.DType == dtypes.Float32 && out.shape.DType != dtypes.Float32 {
+				hasG1 |= 4
+			}
 		}
 		if gammaBuf != nil {
 			g2Ptr, err = gammaBuf.devicePtrLocked()
@@ -607,6 +628,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 				return false, err
 			}
 			hasG2 = 1
+			if gammaBuf.shape.DType == dtypes.Float32 && out.shape.DType != dtypes.Float32 {
+				hasG2 |= 4
+			}
 		}
 		if sumOut != nil {
 			sumOutPtr, err = sumOut.devicePtrLocked()
@@ -619,8 +643,8 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			return false, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLayerNorm sandwich dtype %s", BackendName, out.shape.DType)
 		}
 		kname := "fused_layernorm_sandwich_" + suffix
-		var q8QsPtr, q8DsPtr driver.DevicePtr
-		if q8Out != nil && outer == 1 && normSize%32 == 0 {
+		var q8QsPtr, q8DsPtr, q8BsumsPtr driver.DevicePtr
+		if q8Out != nil && q8Mode == q8EmitQ8_1 && outer == 1 && normSize%32 == 0 {
 			ptr, ptrErr := q8Out.devicePtrLocked()
 			if ptrErr != nil {
 				return false, ptrErr
@@ -629,6 +653,21 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 				q8QsPtr = ptr
 				q8DsPtr = q8QsPtr + driver.DevicePtr((normSize+15)&^15)
 				kname = "fused_layernorm_sandwich_q8_" + suffix
+			}
+		} else if q8Out != nil && q8Mode == q8EmitQ8_K && normSize%256 == 0 {
+			ptr, ptrErr := q8Out.devicePtrLocked()
+			if ptrErr != nil {
+				return false, ptrErr
+			}
+			if uint64(ptr)%16 == 0 {
+				totalElems := outer * normSize
+				dOff := (totalElems + 15) &^ 15
+				totalSB := totalElems / 256
+				bsumsOff := (dOff + totalSB*4 + 15) &^ 15
+				q8QsPtr = ptr
+				q8DsPtr = ptr + driver.DevicePtr(dOff)
+				q8BsumsPtr = ptr + driver.DevicePtr(bsumsOff)
+				kname = "fused_layernorm_sandwich_q8k_" + suffix
 			}
 		}
 		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
@@ -639,8 +678,12 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 		if out.shape.DType != dtypes.Float32 {
 			hardMax = 512
 		}
-		minThreads := (((nVecs + 3) / 4) + 31) / 32 * 32
-		bt := ((nVecs + 31) / 32) * 32
+		alignT := uint64(32)
+		if q8BsumsPtr != 0 && out.shape.DType == dtypes.Float32 {
+			alignT = 64
+		}
+		minThreads := (((nVecs + 3) / 4) + alignT - 1) / alignT * alignT
+		bt := ((nVecs + alignT - 1) / alignT) * alignT
 		maxCap := uint64(256)
 		if outer <= 64 {
 			maxCap = hardMax
@@ -665,6 +708,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 		if q8QsPtr != 0 {
 			ka.PushUint64(uint64(q8QsPtr))
 			ka.PushUint64(uint64(q8DsPtr))
+			if q8BsumsPtr != 0 {
+				ka.PushUint64(uint64(q8BsumsPtr))
+			}
 		}
 		ka.PushUint64(outer)
 		ka.PushUint64(nVecs)
@@ -705,6 +751,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 					return false, err
 				}
 				hasGamma = 1
+				if gammaBuf.shape.DType == dtypes.Float32 && out.shape.DType != dtypes.Float32 {
+					hasGamma |= 4
+				}
 			}
 			if betaBuf != nil {
 				betaPtr, err = betaBuf.devicePtrLocked()
@@ -712,6 +761,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 					return false, err
 				}
 				hasBeta = 1
+				if betaBuf.shape.DType == dtypes.Float32 && out.shape.DType != dtypes.Float32 {
+					hasBeta |= 4
+				}
 			}
 			if resBuf != nil {
 				resPtr, err = resBuf.devicePtrLocked()
@@ -874,6 +926,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			return false, err
 		}
 		hasGamma = 1
+		if gammaBuf.shape.DType == dtypes.Float32 && out.shape.DType != dtypes.Float32 {
+			hasGamma |= 4
+		}
 	}
 	if betaBuf != nil {
 		betaPtr, err = betaBuf.devicePtrLocked()
@@ -881,6 +936,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			return false, err
 		}
 		hasBeta = 1
+		if betaBuf.shape.DType == dtypes.Float32 && out.shape.DType != dtypes.Float32 {
+			hasBeta |= 4
+		}
 	}
 	if workRes != nil {
 		resPtr, err = workRes.devicePtrLocked()
@@ -921,8 +979,8 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 		vecElems = 8
 	}
 	aligned := uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 &&
-		(hasGamma != 1 || uint64(gammaPtr)%16 == 0) &&
-		(hasBeta == 0 || uint64(betaPtr)%16 == 0) &&
+		((hasGamma&3) != 1 || uint64(gammaPtr)%16 == 0) &&
+		((hasBeta&1) == 0 || uint64(betaPtr)%16 == 0) &&
 		(p.ResidualMode == layerNormResidualNone || uint64(resPtr)%16 == 0) &&
 		(sumOut == nil || uint64(sumOutPtr)%16 == 0)
 	if vecElems > 0 && aligned && normSize > 0 && normSize%vecElems == 0 {
@@ -936,14 +994,14 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 		if nVecs <= maxVecs {
 			var kname string
 			var grid, block uint32
-			var q8QsPtr, q8DsPtr driver.DevicePtr
+			var q8QsPtr, q8DsPtr, q8BsumsPtr driver.DevicePtr
 			if nVecs <= 64 && q8Out == nil {
 				kname = "fused_layernorm_warp_" + suffix
 				grid = warpGridForOutputs(outer)
 				block = ptx.QuantWarpBlockSize
 			} else {
 				kname = "fused_layernorm_block_" + suffix
-				if q8Out != nil && isTrailing && outer == 1 && normSize%32 == 0 {
+				if q8Out != nil && isTrailing && q8Mode == q8EmitQ8_1 && outer == 1 && normSize%32 == 0 {
 					ptr, ptrErr := q8Out.devicePtrLocked()
 					if ptrErr != nil {
 						return false, ptrErr
@@ -953,11 +1011,30 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 						q8DsPtr = q8QsPtr + driver.DevicePtr((normSize+15)&^15)
 						kname = "fused_layernorm_block_q8_" + suffix
 					}
+				} else if q8Out != nil && isTrailing && q8Mode == q8EmitQ8_K && normSize%256 == 0 {
+					ptr, ptrErr := q8Out.devicePtrLocked()
+					if ptrErr != nil {
+						return false, ptrErr
+					}
+					if uint64(ptr)%16 == 0 {
+						totalElems := outer * normSize
+						dOff := (totalElems + 15) &^ 15
+						totalSB := totalElems / 256
+						bsumsOff := (dOff + totalSB*4 + 15) &^ 15
+						q8QsPtr = ptr
+						q8DsPtr = ptr + driver.DevicePtr(dOff)
+						q8BsumsPtr = ptr + driver.DevicePtr(bsumsOff)
+						kname = "fused_layernorm_block_q8k_" + suffix
+					}
 				}
 				grid = cappedGrid(outer)
-				// Minimum multiple of 32 threads keeping <= 4 vecs/thread (reg[4][VEC]).
-				minThreads := (((nVecs + 3) / 4) + 31) / 32 * 32
-				bt := ((nVecs + 31) / 32) * 32
+				alignT := uint64(32)
+				if q8BsumsPtr != 0 && out.shape.DType == dtypes.Float32 {
+					alignT = 64
+				}
+				// Minimum multiple of alignT threads keeping <= 4 vecs/thread (reg[4][VEC]).
+				minThreads := (((nVecs + 3) / 4) + alignT - 1) / alignT * alignT
+				bt := ((nVecs + alignT - 1) / alignT) * alignT
 				maxCap := uint64(256)
 				if outer <= 64 {
 					maxCap = hardMax
@@ -988,6 +1065,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			if q8QsPtr != 0 {
 				ka.PushUint64(uint64(q8QsPtr))
 				ka.PushUint64(uint64(q8DsPtr))
+				if q8BsumsPtr != 0 {
+					ka.PushUint64(uint64(q8BsumsPtr))
+				}
 			}
 			ka.PushUint64(outer)
 			ka.PushUint64(nVecs)
@@ -2215,7 +2295,21 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 			useGQASplitKV := seqLen >= 5 && totalGroupsGQA <= 65535 &&
 				((seqLen < 64 && (groupSize > 1 || stdCTAs < numSMs)) || (stdCTAs < numSMs && kvLen >= 256))
 			if useGQASplitKV {
-				numKVTiles := (kvLen + fa2BC - 1) / fa2BC
+				gqaTag := fa2Tag
+				gqaBC := fa2BC
+				// For half-precision D=128, BC=64 can under-saturate SMs on small-block GQA
+				// (e.g. S=5, GQA=16, KV=2048 -> 4*32=128 CTAs < 170 SMs). Switch to BC=32
+				// when BC=64 produces fewer than numSMs total CTAs.
+				if seqLen <= 6 && (fa2Tag == "d128_f16" || fa2Tag == "d128_bf16") &&
+					totalGroupsGQA*((kvLen+63)/64) < numSMs {
+					gqaBC = 32
+					if fa2Tag == "d128_f16" {
+						gqaTag = "d128_bc32_f16"
+					} else {
+						gqaTag = "d128_bc32_bf16"
+					}
+				}
+				numKVTiles := (kvLen + gqaBC - 1) / gqaBC
 				numSplits := uint64(1)
 				if totalGroupsGQA < numSMs*2 && numKVTiles >= 2 {
 					want := (numSMs*2 + totalGroupsGQA - 1) / totalGroupsGQA
@@ -2230,7 +2324,7 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 						numSplits = (numKVTiles + tilesPerSplit - 1) / tilesPerSplit
 					}
 				}
-				fnFA2GQA, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleSDPAFA2, "sdpa_fa2_gqa_splitkv_"+fa2Tag)
+				fnFA2GQA, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleSDPAFA2, "sdpa_fa2_gqa_splitkv_"+gqaTag)
 				if err != nil {
 					return err
 				}

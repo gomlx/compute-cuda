@@ -209,6 +209,13 @@ func (*FuseLayerNormResidual) Apply(g *Graph, state *State) bool {
 		if !ShapesMatchForBinaryFusion(cand.Shape, res.Shape) {
 			return false
 		}
+		// Do not force a single-use BroadcastInDim/DynamicBroadcastInDim to materialize
+		// a full tensor in DRAM just to feed LayerNormResidualPost; leaving it for
+		// FuseElementwiseSubgraphs avoids materializing the broadcast.
+		if (res.OpType == compute.OpTypeBroadcastInDim || res.OpType == compute.OpTypeDynamicBroadcastInDim) &&
+			useCount[res.ID] == 1 && !state.IsOutput[res.ID] {
+			return false
+		}
 		return true
 	}
 

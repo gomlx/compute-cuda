@@ -754,6 +754,10 @@ func BenchmarkSDPAFA2GQASplitKV(b *testing.B) {
 	}{
 		{"MuseVerify_F32_GQA16_S16_KV1152_Act1024", dtypes.Float32, 16, 1152, 32, 2, 128, 1024, 52},
 		{"MuseVerify_F32_GQA16_S16_KV1152_Act320", dtypes.Float32, 16, 1152, 32, 2, 128, 320, 52},
+		{"MuseVerify_F16_GQA16_S5_KV2048_Act320", dtypes.Float16, 5, 2048, 32, 2, 128, 320, 52},
+		{"MuseVerify_F16_GQA16_S5_KV2048_Act1024", dtypes.Float16, 5, 2048, 32, 2, 128, 1024, 52},
+		{"MuseVerify_F16_GQA16_S8_KV2048_Act1024", dtypes.Float16, 8, 2048, 32, 2, 128, 1024, 52},
+		{"MuseDraft_F16_GQA4_S5_KV2058_Act320", dtypes.Float16, 5, 2058, 32, 8, 128, 320, 5},
 		{"MuseDraft_F32_GQA4_S16_KV2064_Act1024", dtypes.Float32, 16, 2064, 32, 8, 128, 1024, 5},
 		{"Verify_BF16_GQA16_S16_KV1152_Act1024", dtypes.BFloat16, 16, 1152, 32, 2, 128, 1024, 52},
 		{"Verify_F16_GQA8_S16_KV2048_Act1024", dtypes.Float16, 16, 2048, 32, 4, 128, 1024, 32},

@@ -2103,3 +2103,548 @@ DEFINE_MMVQ_REPACKED(q4_k, 0)
 DEFINE_MMVQ_REPACKED(q5_k, 1)
 DEFINE_MMVQ_REPACKED(q8_0, 2)
 DEFINE_MMVQ_REPACKED(q4_0, 3)
+
+// ============================================================================
+// 6. Superblock-Parallel Tensor-Core "Nano" MMQ (M = 2..16, BN = 16 Macro-Tile)
+//    Streams each 16x256 repacked weight macro-tile ONCE from DRAM via LDG.128
+//    directly into registers (ZERO smem_A, ZERO smem_B, ZERO cp.async, ZERO
+//    __syncthreads() in the K-loop) and executes mma.sync.m16n8k32 against
+//    L1-resident SoA Q8_K (Q4_K/Q5_K) or Q8_1 (Q8_0/Q4_0) activations.
+//    - BN = 16 naturally produces 416..544+ CTAs on LLM projections (saturating
+//      all SMs with ZERO Split-K partial buffers and ZERO splitk_reduce launches).
+//    - M_CAP = 8 skips upper-half A loads & halves SMEM for M = 2..8 (block=5, 8);
+//      M_CAP = 16 covers M = 9..16 (block=16) in 16 registers total.
+//    - Covers all 4 formats (Q4_K, Q5_K, Q8_0, Q4_0) and all 3 modes
+//      (standalone, single-kernel gated MLP, single-kernel multi-output).
+// ============================================================================
+
+template <bool IsQ5K, int M_CAP>
+__device__ __forceinline__ void mmq_repacked_nano_q4k_q5k_tile(
+    const uint32_t* __restrict__ x_qs_u32,
+    const float* __restrict__ x_d,
+    const uint4* __restrict__ x_bsums,
+    const uint8_t* __restrict__ w_tile_base,
+    uint64_t K_u32,
+    uint64_t num_sb,
+    uint32_t M_actual,
+    uint32_t wid, uint32_t nwarps,
+    uint32_t lane,
+    float (&acc)[2][4]
+) {
+    constexpr uint64_t TILE_BYTES = IsQ5K ? REPACK_TILE_Q5K_BYTES : REPACK_TILE_Q4K_BYTES;
+    const uint32_t gid = lane >> 2;
+    const uint32_t tid_g = lane & 3U;
+    const uint32_t c0_lo = tid_g * 2U;
+    const uint32_t c0_hi = 8U + c0_lo;
+    const bool r0_valid = (gid < M_actual);
+    const bool r1_valid = (M_CAP > 8) && (gid + 8U < M_actual);
+
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+        acc[ni][0] = 0.0f;
+        acc[ni][1] = 0.0f;
+        acc[ni][2] = 0.0f;
+        acc[ni][3] = 0.0f;
+    }
+
+    for (uint64_t sb = wid; sb < num_sb; sb += nwarps) {
+        const uint8_t* tb = w_tile_base + sb * TILE_BYTES;
+        const uint32_t* dm_p = reinterpret_cast<const uint32_t*>(tb);
+        const uint32_t* sc_p = reinterpret_cast<const uint32_t*>(tb + 64U);
+        const uint4* qs_p = reinterpret_cast<const uint4*>(tb + 256U);
+
+        int32_t acc_i32[2][4];
+        #pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            acc_i32[ni][0] = 0;
+            acc_i32[ni][1] = 0;
+            acc_i32[ni][2] = 0;
+            acc_i32[ni][3] = 0;
+        }
+
+        const uint64_t sb_k_u32 = sb * 64ULL;
+        const uint32_t* xq_r0_sb = r0_valid ? (x_qs_u32 + static_cast<uint64_t>(gid) * K_u32 + sb_k_u32) : nullptr;
+        const uint32_t* xq_r1_sb = r1_valid ? (x_qs_u32 + static_cast<uint64_t>(gid + 8U) * K_u32 + sb_k_u32) : nullptr;
+
+        #pragma unroll 1
+        for (uint32_t c = 0U; c < 4U; ++c) {
+            uint4 q = qs_p[c * 32U + lane];
+            uint32_t qh = 0U;
+            if constexpr (IsQ5K) {
+                qh = reinterpret_cast<const uint32_t*>(tb + 2304U)[c * 32U + lane];
+            }
+            const uint32_t sc_word_row = (c >> 1) * 16U;
+            const uint32_t sc_base_shift = (c & 1U) * 16U;
+            const uint32_t* sc_row = sc_p + sc_word_row;
+
+            // kh = 0 (sub-block 2*c)
+            {
+                uint32_t a0 = 0U, a1 = 0U, a2 = 0U, a3 = 0U;
+                const uint32_t off = c * 16U;
+                if (r0_valid) {
+                    a0 = xq_r0_sb[off + tid_g];
+                    a2 = xq_r0_sb[off + 4U + tid_g];
+                }
+                if constexpr (M_CAP > 8) {
+                    if (r1_valid) {
+                        a1 = xq_r1_sb[off + tid_g];
+                        a3 = xq_r1_sb[off + 4U + tid_g];
+                    }
+                }
+                uint32_t b0 = q.x & 0x0F0F0F0FU;
+                uint32_t b1 = (q.x >> 4) & 0x0F0F0F0FU;
+                if constexpr (IsQ5K) {
+                    b0 |= r_expand_q5_hi4(qh & 0xFU);
+                    b1 |= r_expand_q5_hi4((qh >> 4) & 0xFU);
+                }
+                int32_t s0 = static_cast<int32_t>((sc_row[c0_lo] >> sc_base_shift) & 0x3FU);
+                int32_t s1 = static_cast<int32_t>((sc_row[c0_lo + 1U] >> sc_base_shift) & 0x3FU);
+                int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                r_mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+                acc_i32[0][0] += d0 * s0;
+                acc_i32[0][1] += d1 * s1;
+                if constexpr (M_CAP > 8) {
+                    acc_i32[0][2] += d2 * s0;
+                    acc_i32[0][3] += d3 * s1;
+                }
+
+                uint32_t b0_8 = q.y & 0x0F0F0F0FU;
+                uint32_t b1_8 = (q.y >> 4) & 0x0F0F0F0FU;
+                if constexpr (IsQ5K) {
+                    b0_8 |= r_expand_q5_hi4((qh >> 8) & 0xFU);
+                    b1_8 |= r_expand_q5_hi4((qh >> 12) & 0xFU);
+                }
+                int32_t s0_8 = static_cast<int32_t>((sc_row[c0_hi] >> sc_base_shift) & 0x3FU);
+                int32_t s1_8 = static_cast<int32_t>((sc_row[c0_hi + 1U] >> sc_base_shift) & 0x3FU);
+                d0 = 0; d1 = 0; d2 = 0; d3 = 0;
+                r_mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0_8, b1_8);
+                acc_i32[1][0] += d0 * s0_8;
+                acc_i32[1][1] += d1 * s1_8;
+                if constexpr (M_CAP > 8) {
+                    acc_i32[1][2] += d2 * s0_8;
+                    acc_i32[1][3] += d3 * s1_8;
+                }
+            }
+
+            // kh = 1 (sub-block 2*c + 1)
+            {
+                const uint32_t sc_shift = sc_base_shift + 8U;
+                uint32_t a0 = 0U, a1 = 0U, a2 = 0U, a3 = 0U;
+                const uint32_t off = c * 16U + 8U;
+                if (r0_valid) {
+                    a0 = xq_r0_sb[off + tid_g];
+                    a2 = xq_r0_sb[off + 4U + tid_g];
+                }
+                if constexpr (M_CAP > 8) {
+                    if (r1_valid) {
+                        a1 = xq_r1_sb[off + tid_g];
+                        a3 = xq_r1_sb[off + 4U + tid_g];
+                    }
+                }
+                uint32_t b0 = q.z & 0x0F0F0F0FU;
+                uint32_t b1 = (q.z >> 4) & 0x0F0F0F0FU;
+                if constexpr (IsQ5K) {
+                    b0 |= r_expand_q5_hi4((qh >> 16) & 0xFU);
+                    b1 |= r_expand_q5_hi4((qh >> 20) & 0xFU);
+                }
+                int32_t s0 = static_cast<int32_t>((sc_row[c0_lo] >> sc_shift) & 0x3FU);
+                int32_t s1 = static_cast<int32_t>((sc_row[c0_lo + 1U] >> sc_shift) & 0x3FU);
+                int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                r_mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+                acc_i32[0][0] += d0 * s0;
+                acc_i32[0][1] += d1 * s1;
+                if constexpr (M_CAP > 8) {
+                    acc_i32[0][2] += d2 * s0;
+                    acc_i32[0][3] += d3 * s1;
+                }
+
+                uint32_t b0_8 = q.w & 0x0F0F0F0FU;
+                uint32_t b1_8 = (q.w >> 4) & 0x0F0F0F0FU;
+                if constexpr (IsQ5K) {
+                    b0_8 |= r_expand_q5_hi4((qh >> 24) & 0xFU);
+                    b1_8 |= r_expand_q5_hi4((qh >> 28) & 0xFU);
+                }
+                int32_t s0_8 = static_cast<int32_t>((sc_row[c0_hi] >> sc_shift) & 0x3FU);
+                int32_t s1_8 = static_cast<int32_t>((sc_row[c0_hi + 1U] >> sc_shift) & 0x3FU);
+                d0 = 0; d1 = 0; d2 = 0; d3 = 0;
+                r_mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0_8, b1_8);
+                acc_i32[1][0] += d0 * s0_8;
+                acc_i32[1][1] += d1 * s1_8;
+                if constexpr (M_CAP > 8) {
+                    acc_i32[1][2] += d2 * s0_8;
+                    acc_i32[1][3] += d3 * s1_8;
+                }
+            }
+        }
+
+        // Once-per-256 superblock FP32 fold + hardware __dp2a min term.
+        float xd0 = r0_valid ? x_d[static_cast<uint64_t>(gid) * num_sb + sb] : 0.0f;
+        uint4 bs0 = r0_valid ? x_bsums[static_cast<uint64_t>(gid) * num_sb + sb] : make_uint4(0U, 0U, 0U, 0U);
+        float xd1 = 0.0f;
+        uint4 bs1 = make_uint4(0U, 0U, 0U, 0U);
+        if constexpr (M_CAP > 8) {
+            if (r1_valid) {
+                xd1 = x_d[static_cast<uint64_t>(gid + 8U) * num_sb + sb];
+                bs1 = x_bsums[static_cast<uint64_t>(gid + 8U) * num_sb + sb];
+            }
+        }
+
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            uint32_t col0 = static_cast<uint32_t>(sub * 8U) + c0_lo;
+            uint32_t col1 = col0 + 1U;
+            uint32_t dm0 = dm_p[col0];
+            uint32_t dm1 = dm_p[col1];
+            float d_c0 = f16_to_f32(static_cast<uint16_t>(dm0 & 0xFFFFU));
+            float m_c0 = -f16_to_f32(static_cast<uint16_t>(dm0 >> 16));
+            float d_c1 = f16_to_f32(static_cast<uint16_t>(dm1 & 0xFFFFU));
+            float m_c1 = -f16_to_f32(static_cast<uint16_t>(dm1 >> 16));
+            uint32_t mn0_lo, mn0_hi, mn1_lo, mn1_hi;
+            r_decode_predecoded_mins(sc_p[col0], sc_p[16U + col0], sc_p[32U + col0], mn0_lo, mn0_hi);
+            r_decode_predecoded_mins(sc_p[col1], sc_p[16U + col1], sc_p[32U + col1], mn1_lo, mn1_hi);
+
+            int32_t min00 = r_dp2a_8x(bs0, mn0_lo, mn0_hi);
+            int32_t min01 = r_dp2a_8x(bs0, mn1_lo, mn1_hi);
+            acc[sub][0] = fmaf(xd0, fmaf(d_c0, __int2float_rn(acc_i32[sub][0]), m_c0 * __int2float_rn(min00)), acc[sub][0]);
+            acc[sub][1] = fmaf(xd0, fmaf(d_c1, __int2float_rn(acc_i32[sub][1]), m_c1 * __int2float_rn(min01)), acc[sub][1]);
+            if constexpr (M_CAP > 8) {
+                int32_t min10 = r_dp2a_8x(bs1, mn0_lo, mn0_hi);
+                int32_t min11 = r_dp2a_8x(bs1, mn1_lo, mn1_hi);
+                acc[sub][2] = fmaf(xd1, fmaf(d_c0, __int2float_rn(acc_i32[sub][2]), m_c0 * __int2float_rn(min10)), acc[sub][2]);
+                acc[sub][3] = fmaf(xd1, fmaf(d_c1, __int2float_rn(acc_i32[sub][3]), m_c1 * __int2float_rn(min11)), acc[sub][3]);
+            }
+        }
+    }
+}
+
+template <bool IsQ80, int M_CAP>
+__device__ __forceinline__ void mmq_repacked_nano_q80_q40_tile(
+    const uint32_t* __restrict__ x_qs_u32,
+    const RepackXQ8Meta* __restrict__ x_meta,
+    const uint8_t* __restrict__ w_tile_base,
+    uint64_t K_u32,
+    uint64_t num_k32,
+    uint64_t num_sb,
+    uint32_t M_actual,
+    uint32_t wid, uint32_t nwarps,
+    uint32_t lane,
+    float (&acc)[2][4]
+) {
+    constexpr uint64_t TILE_BYTES = IsQ80 ? REPACK_TILE_Q80_BYTES : REPACK_TILE_Q40_BYTES;
+    const uint32_t gid = lane >> 2;
+    const uint32_t tid_g = lane & 3U;
+    const uint32_t c0_lo = tid_g * 2U;
+    const uint32_t c0_hi = 8U + c0_lo;
+    const bool r0_valid = (gid < M_actual);
+    const bool r1_valid = (M_CAP > 8) && (gid + 8U < M_actual);
+
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+        acc[ni][0] = 0.0f;
+        acc[ni][1] = 0.0f;
+        acc[ni][2] = 0.0f;
+        acc[ni][3] = 0.0f;
+    }
+
+    for (uint64_t sb = wid; sb < num_sb; sb += nwarps) {
+        const uint8_t* tb = w_tile_base + sb * TILE_BYTES;
+        const uint16_t* d_p = reinterpret_cast<const uint16_t*>(tb);
+        const uint4* qs_p = reinterpret_cast<const uint4*>(tb + 256U);
+        const uint64_t sb_k_u32 = sb * 64ULL;
+        const uint64_t sb_k32 = sb * 8ULL;
+        const uint32_t* xq_r0_sb = r0_valid ? (x_qs_u32 + static_cast<uint64_t>(gid) * K_u32 + sb_k_u32) : nullptr;
+        const uint32_t* xq_r1_sb = r1_valid ? (x_qs_u32 + static_cast<uint64_t>(gid + 8U) * K_u32 + sb_k_u32) : nullptr;
+        const RepackXQ8Meta* xm_r0 = r0_valid ? (x_meta + static_cast<uint64_t>(gid) * num_k32 + sb_k32) : nullptr;
+        const RepackXQ8Meta* xm_r1 = r1_valid ? (x_meta + static_cast<uint64_t>(gid + 8U) * num_k32 + sb_k32) : nullptr;
+
+        #pragma unroll 1
+        for (uint32_t c = 0U; c < 4U; ++c) {
+            uint4 q4_packed;
+            if constexpr (!IsQ80) {
+                q4_packed = qs_p[c * 32U + lane];
+            }
+            #pragma unroll
+            for (uint32_t kh = 0U; kh < 2U; ++kh) {
+                const uint32_t k_sub = c * 2U + kh;
+                const uint32_t off = k_sub * 8U;
+                uint32_t a0 = 0U, a1 = 0U, a2 = 0U, a3 = 0U;
+                float xd0 = 0.0f, xd1 = 0.0f;
+                if (r0_valid) {
+                    a0 = xq_r0_sb[off + tid_g];
+                    a2 = xq_r0_sb[off + 4U + tid_g];
+                    xd0 = xm_r0[k_sub].d;
+                }
+                if constexpr (M_CAP > 8) {
+                    if (r1_valid) {
+                        a1 = xq_r1_sb[off + tid_g];
+                        a3 = xq_r1_sb[off + 4U + tid_g];
+                        xd1 = xm_r1[k_sub].d;
+                    }
+                }
+                uint32_t b0_0, b1_0, b0_1, b1_1;
+                if constexpr (IsQ80) {
+                    uint4 q8 = qs_p[k_sub * 32U + lane];
+                    b0_0 = q8.x; b1_0 = q8.y;
+                    b0_1 = q8.z; b1_1 = q8.w;
+                } else {
+                    uint32_t w0 = (kh == 0U) ? q4_packed.x : q4_packed.z;
+                    uint32_t w1 = (kh == 0U) ? q4_packed.y : q4_packed.w;
+                    b0_0 = __vsub4(w0 & 0x0F0F0F0FU, 0x08080808U);
+                    b1_0 = __vsub4((w0 >> 4) & 0x0F0F0F0FU, 0x08080808U);
+                    b0_1 = __vsub4(w1 & 0x0F0F0F0FU, 0x08080808U);
+                    b1_1 = __vsub4((w1 >> 4) & 0x0F0F0F0FU, 0x08080808U);
+                }
+
+                const uint16_t* d_row = d_p + k_sub * 16U;
+                {
+                    float wd0 = f16_to_f32(d_row[c0_lo]);
+                    float wd1 = f16_to_f32(d_row[c0_lo + 1U]);
+                    int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                    r_mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0_0, b1_0);
+                    acc[0][0] = fmaf(xd0 * wd0, __int2float_rn(d0), acc[0][0]);
+                    acc[0][1] = fmaf(xd0 * wd1, __int2float_rn(d1), acc[0][1]);
+                    if constexpr (M_CAP > 8) {
+                        acc[0][2] = fmaf(xd1 * wd0, __int2float_rn(d2), acc[0][2]);
+                        acc[0][3] = fmaf(xd1 * wd1, __int2float_rn(d3), acc[0][3]);
+                    }
+                }
+                {
+                    float wd0 = f16_to_f32(d_row[c0_hi]);
+                    float wd1 = f16_to_f32(d_row[c0_hi + 1U]);
+                    int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                    r_mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0_1, b1_1);
+                    acc[1][0] = fmaf(xd0 * wd0, __int2float_rn(d0), acc[1][0]);
+                    acc[1][1] = fmaf(xd0 * wd1, __int2float_rn(d1), acc[1][1]);
+                    if constexpr (M_CAP > 8) {
+                        acc[1][2] = fmaf(xd1 * wd0, __int2float_rn(d2), acc[1][2]);
+                        acc[1][3] = fmaf(xd1 * wd1, __int2float_rn(d3), acc[1][3]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int Fmt, int NWARPS, int M_CAP>
+__device__ __forceinline__ void nano_scatter_to_smem(
+    float (&s_part)[NWARPS][M_CAP][16],
+    const float (&acc)[2][4],
+    uint32_t wid, uint32_t gid, uint32_t tid_g
+) {
+    const uint32_t c0 = tid_g * 2U;
+    s_part[wid][gid][c0]      = acc[0][0];
+    s_part[wid][gid][c0 + 1U] = acc[0][1];
+    s_part[wid][gid][8U + c0] = acc[1][0];
+    s_part[wid][gid][9U + c0] = acc[1][1];
+    if constexpr (M_CAP > 8) {
+        s_part[wid][gid + 8U][c0]      = acc[0][2];
+        s_part[wid][gid + 8U][c0 + 1U] = acc[0][3];
+        s_part[wid][gid + 8U][8U + c0] = acc[1][2];
+        s_part[wid][gid + 8U][9U + c0] = acc[1][3];
+    }
+}
+
+template <int Fmt, int NWARPS, int M_CAP>
+__device__ void mmq_repacked_nano_impl(
+    const uint32_t* __restrict__ x_qs_u32,
+    const void* __restrict__ x_meta0,
+    const void* __restrict__ x_meta1,
+    const uint8_t* __restrict__ w_repacked,
+    const uint8_t* __restrict__ bias,
+    uint8_t* __restrict__ out,
+    uint64_t M_actual_64, uint64_t K, uint64_t N,
+    uint32_t out_dt, uint32_t bias_dt, uint32_t has_bias, uint32_t act_type
+) {
+    constexpr uint64_t TILE_BYTES = (Fmt == 0) ? REPACK_TILE_Q4K_BYTES :
+                                    (Fmt == 1) ? REPACK_TILE_Q5K_BYTES :
+                                    (Fmt == 2) ? REPACK_TILE_Q80_BYTES : REPACK_TILE_Q40_BYTES;
+    __shared__ float s_part[NWARPS][M_CAP][16];
+    const uint32_t wid = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31U;
+    const uint32_t gid = lane >> 2;
+    const uint32_t tid_g = lane & 3U;
+    const uint32_t M_actual = static_cast<uint32_t>(M_actual_64);
+    const uint64_t K_u32 = K >> 2;
+    const uint64_t num_k32 = K >> 5;
+    const uint64_t num_sb = K >> 8;
+    const uint64_t num_nt = N >> 4;
+    const uint32_t total_out_tile = M_actual * 16U;
+
+    for (uint64_t nt = blockIdx.x; nt < num_nt; nt += gridDim.x) {
+        const uint8_t* tb = w_repacked + nt * num_sb * TILE_BYTES;
+        float acc[2][4];
+        if constexpr (Fmt == 0) {
+            mmq_repacked_nano_q4k_q5k_tile<false, M_CAP>(x_qs_u32, static_cast<const float*>(x_meta0), static_cast<const uint4*>(x_meta1), tb, K_u32, num_sb, M_actual, wid, NWARPS, lane, acc);
+        } else if constexpr (Fmt == 1) {
+            mmq_repacked_nano_q4k_q5k_tile<true, M_CAP>(x_qs_u32, static_cast<const float*>(x_meta0), static_cast<const uint4*>(x_meta1), tb, K_u32, num_sb, M_actual, wid, NWARPS, lane, acc);
+        } else if constexpr (Fmt == 2) {
+            mmq_repacked_nano_q80_q40_tile<true, M_CAP>(x_qs_u32, static_cast<const RepackXQ8Meta*>(x_meta0), tb, K_u32, num_k32, num_sb, M_actual, wid, NWARPS, lane, acc);
+        } else {
+            mmq_repacked_nano_q80_q40_tile<false, M_CAP>(x_qs_u32, static_cast<const RepackXQ8Meta*>(x_meta0), tb, K_u32, num_k32, num_sb, M_actual, wid, NWARPS, lane, acc);
+        }
+        nano_scatter_to_smem<Fmt, NWARPS, M_CAP>(s_part, acc, wid, gid, tid_g);
+        __syncthreads();
+        for (uint32_t idx = threadIdx.x; idx < total_out_tile; idx += static_cast<uint32_t>(NWARPS * 32)) {
+            uint32_t m = idx >> 4;
+            uint32_t r = idx & 15U;
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0U; w < static_cast<uint32_t>(NWARPS); ++w) {
+                sum += s_part[w][m][r];
+            }
+            uint64_t n = nt * 16ULL + r;
+            if (has_bias) sum += r_load_any_f32(bias, n, bias_dt);
+            if (act_type != RACT_NONE) sum = r_apply_act(sum, act_type);
+            r_store_f32(out, static_cast<uint64_t>(m) * N + n, out_dt, sum);
+        }
+        if (nt + gridDim.x < num_nt) __syncthreads();
+    }
+}
+
+template <int Fmt, int NWARPS, int M_CAP>
+__device__ void mmq_repacked_nano_gated_impl(
+    const uint32_t* __restrict__ x_qs_u32,
+    const void* __restrict__ x_meta0,
+    const void* __restrict__ x_meta1,
+    const uint8_t* __restrict__ w_repacked,
+    uint8_t* __restrict__ out,
+    uint64_t M_actual_64, uint64_t K, uint64_t half_dim,
+    uint32_t out_dt, uint32_t act_type
+) {
+    constexpr uint64_t TILE_BYTES = (Fmt == 0) ? REPACK_TILE_Q4K_BYTES :
+                                    (Fmt == 1) ? REPACK_TILE_Q5K_BYTES :
+                                    (Fmt == 2) ? REPACK_TILE_Q80_BYTES : REPACK_TILE_Q40_BYTES;
+    constexpr uint32_t HALF_W = NWARPS >> 1;
+    __shared__ float s_part[NWARPS][M_CAP][16];
+    const uint32_t wid = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31U;
+    const uint32_t gid = lane >> 2;
+    const uint32_t tid_g = lane & 3U;
+    const uint32_t local_wid = wid & (HALF_W - 1U);
+    const uint32_t is_up = wid / HALF_W;
+    const uint32_t M_actual = static_cast<uint32_t>(M_actual_64);
+    const uint64_t K_u32 = K >> 2;
+    const uint64_t num_k32 = K >> 5;
+    const uint64_t num_sb = K >> 8;
+    const uint64_t num_nt = half_dim >> 4;
+    const uint32_t total_out_tile = M_actual * 16U;
+    const uint8_t* w_half_base = is_up ? (w_repacked + num_nt * num_sb * TILE_BYTES) : w_repacked;
+
+    for (uint64_t nt = blockIdx.x; nt < num_nt; nt += gridDim.x) {
+        const uint8_t* tb = w_half_base + nt * num_sb * TILE_BYTES;
+        float acc[2][4];
+        if constexpr (Fmt == 0) {
+            mmq_repacked_nano_q4k_q5k_tile<false, M_CAP>(x_qs_u32, static_cast<const float*>(x_meta0), static_cast<const uint4*>(x_meta1), tb, K_u32, num_sb, M_actual, local_wid, HALF_W, lane, acc);
+        } else if constexpr (Fmt == 1) {
+            mmq_repacked_nano_q4k_q5k_tile<true, M_CAP>(x_qs_u32, static_cast<const float*>(x_meta0), static_cast<const uint4*>(x_meta1), tb, K_u32, num_sb, M_actual, local_wid, HALF_W, lane, acc);
+        } else if constexpr (Fmt == 2) {
+            mmq_repacked_nano_q80_q40_tile<true, M_CAP>(x_qs_u32, static_cast<const RepackXQ8Meta*>(x_meta0), tb, K_u32, num_k32, num_sb, M_actual, local_wid, HALF_W, lane, acc);
+        } else {
+            mmq_repacked_nano_q80_q40_tile<false, M_CAP>(x_qs_u32, static_cast<const RepackXQ8Meta*>(x_meta0), tb, K_u32, num_k32, num_sb, M_actual, local_wid, HALF_W, lane, acc);
+        }
+        nano_scatter_to_smem<Fmt, NWARPS, M_CAP>(s_part, acc, wid, gid, tid_g);
+        __syncthreads();
+        for (uint32_t idx = threadIdx.x; idx < total_out_tile; idx += static_cast<uint32_t>(NWARPS * 32)) {
+            uint32_t m = idx >> 4;
+            uint32_t r = idx & 15U;
+            float g = 0.0f, u = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0U; w < HALF_W; ++w) {
+                g += s_part[w][m][r];
+                u += s_part[HALF_W + w][m][r];
+            }
+            r_store_f32(out, static_cast<uint64_t>(m) * half_dim + nt * 16ULL + r, out_dt, r_apply_act(g, act_type) * u);
+        }
+        if (nt + gridDim.x < num_nt) __syncthreads();
+    }
+}
+
+template <int Fmt, int NWARPS, int M_CAP>
+__device__ void mmq_repacked_nano_multi_impl(
+    const uint32_t* __restrict__ x_qs_u32,
+    const void* __restrict__ x_meta0,
+    const void* __restrict__ x_meta1,
+    const uint8_t* __restrict__ w_repacked,
+    RepackMMVQMultiOut mo,
+    uint64_t M_actual_64, uint64_t K, uint64_t total_out,
+    uint32_t out_dt
+) {
+    constexpr uint64_t TILE_BYTES = (Fmt == 0) ? REPACK_TILE_Q4K_BYTES :
+                                    (Fmt == 1) ? REPACK_TILE_Q5K_BYTES :
+                                    (Fmt == 2) ? REPACK_TILE_Q80_BYTES : REPACK_TILE_Q40_BYTES;
+    __shared__ float s_part[NWARPS][M_CAP][16];
+    const uint32_t wid = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31U;
+    const uint32_t gid = lane >> 2;
+    const uint32_t tid_g = lane & 3U;
+    const uint32_t M_actual = static_cast<uint32_t>(M_actual_64);
+    const uint64_t K_u32 = K >> 2;
+    const uint64_t num_k32 = K >> 5;
+    const uint64_t num_sb = K >> 8;
+    const uint64_t num_nt = total_out >> 4;
+    const uint32_t total_out_tile = M_actual * 16U;
+
+    for (uint64_t nt = blockIdx.x; nt < num_nt; nt += gridDim.x) {
+        const uint8_t* tb = w_repacked + nt * num_sb * TILE_BYTES;
+        float acc[2][4];
+        if constexpr (Fmt == 0) {
+            mmq_repacked_nano_q4k_q5k_tile<false, M_CAP>(x_qs_u32, static_cast<const float*>(x_meta0), static_cast<const uint4*>(x_meta1), tb, K_u32, num_sb, M_actual, wid, NWARPS, lane, acc);
+        } else if constexpr (Fmt == 1) {
+            mmq_repacked_nano_q4k_q5k_tile<true, M_CAP>(x_qs_u32, static_cast<const float*>(x_meta0), static_cast<const uint4*>(x_meta1), tb, K_u32, num_sb, M_actual, wid, NWARPS, lane, acc);
+        } else if constexpr (Fmt == 2) {
+            mmq_repacked_nano_q80_q40_tile<true, M_CAP>(x_qs_u32, static_cast<const RepackXQ8Meta*>(x_meta0), tb, K_u32, num_k32, num_sb, M_actual, wid, NWARPS, lane, acc);
+        } else {
+            mmq_repacked_nano_q80_q40_tile<false, M_CAP>(x_qs_u32, static_cast<const RepackXQ8Meta*>(x_meta0), tb, K_u32, num_k32, num_sb, M_actual, wid, NWARPS, lane, acc);
+        }
+        nano_scatter_to_smem<Fmt, NWARPS, M_CAP>(s_part, acc, wid, gid, tid_g);
+        __syncthreads();
+        for (uint32_t idx = threadIdx.x; idx < total_out_tile; idx += static_cast<uint32_t>(NWARPS * 32)) {
+            uint32_t m = idx >> 4;
+            uint32_t r = idx & 15U;
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0U; w < static_cast<uint32_t>(NWARPS); ++w) {
+                sum += s_part[w][m][r];
+            }
+            uint64_t n = nt * 16ULL + r;
+            for (uint32_t seg = 0U; seg < mo.count; ++seg) {
+                uint64_t off = mo.offsets[seg];
+                uint64_t dim = mo.dims[seg];
+                if (n >= off && n < off + dim) {
+                    uint64_t local_n = n - off;
+                    if (mo.has_bias && mo.bias_ptrs[seg] != 0ULL) {
+                        sum += r_load_any_f32(reinterpret_cast<const uint8_t*>(mo.bias_ptrs[seg]), local_n, out_dt);
+                    }
+                    r_store_f32(reinterpret_cast<uint8_t*>(mo.out_ptrs[seg]), static_cast<uint64_t>(m) * dim + local_n, out_dt, sum);
+                    break;
+                }
+            }
+        }
+        if (nt + gridDim.x < num_nt) __syncthreads();
+    }
+}
+
+#define DEFINE_MMQ_NANO_M8(NAME, FMT) \
+extern "C" __global__ __launch_bounds__(256, 4) void quant_mmq_repacked_nano_m8_##NAME( \
+    const uint32_t* __restrict__ x_qs, const void* __restrict__ x_m0, const void* __restrict__ x_m1, \
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ bias, uint8_t* __restrict__ out, \
+    uint64_t M, uint64_t K, uint64_t N, uint32_t out_dt, uint32_t bias_dt, uint32_t has_bias, uint32_t act_type) { \
+    mmq_repacked_nano_impl<FMT, 8, 8>(x_qs, x_m0, x_m1, w, bias, out, M, K, N, out_dt, bias_dt, has_bias, act_type); \
+} \
+extern "C" __global__ __launch_bounds__(256, 4) void quant_mmq_repacked_nano_m8_gated_##NAME( \
+    const uint32_t* __restrict__ x_qs, const void* __restrict__ x_m0, const void* __restrict__ x_m1, \
+    const uint8_t* __restrict__ w, uint8_t* __restrict__ out, \
+    uint64_t M, uint64_t K, uint64_t half_dim, uint32_t out_dt, uint32_t act_type) { \
+    mmq_repacked_nano_gated_impl<FMT, 8, 8>(x_qs, x_m0, x_m1, w, out, M, K, half_dim, out_dt, act_type); \
+} \
+extern "C" __global__ __launch_bounds__(256, 4) void quant_mmq_repacked_nano_m8_multi_##NAME( \
+    const uint32_t* __restrict__ x_qs, const void* __restrict__ x_m0, const void* __restrict__ x_m1, \
+    const uint8_t* __restrict__ w, RepackMMVQMultiOut mo, \
+    uint64_t M, uint64_t K, uint64_t total_out, uint32_t out_dt) { \
+    mmq_repacked_nano_multi_impl<FMT, 8, 8>(x_qs, x_m0, x_m1, w, mo, M, K, total_out, out_dt); \
+}
+
+DEFINE_MMQ_NANO_M8(q4_k, 0)
+DEFINE_MMQ_NANO_M8(q5_k, 1)
+DEFINE_MMQ_NANO_M8(q8_0, 2)
+DEFINE_MMQ_NANO_M8(q4_0, 3)

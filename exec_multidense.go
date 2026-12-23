@@ -446,6 +446,29 @@ func (e *Executable) execFusedGatedDenseInContext(
 		}
 	}
 
+	// Single-kernel M = 2..8 fused Gated Repacked GGML superblock-parallel Tensor-Core "nano" MMQ:
+	// streams each 16x256 weight macro-tile once via LDG.128 with zero smem_A/smem_B, zero Split-K,
+	// and zero mergedBuf.
+	if spec.IsGGML && spec.QuantizedMatmul && M >= 2 && M <= 8 &&
+		mergedW.storage.repackFmt != repackNone && halfDim%16 == 0 &&
+		spec.ActType != compute.ActivationSwiGLU &&
+		(dt == dtypes.Float32 || dt == dtypes.Float16 || dt == dtypes.BFloat16) &&
+		(xBuf.shape.DType == dtypes.Float32 || xBuf.shape.DType == dtypes.Float16 || xBuf.shape.DType == dtypes.BFloat16) &&
+		e.backend.devCtx.Info().SupportsInt8TensorCore() {
+		wPtr, wErr := mergedW.devicePtrLocked()
+		if wErr == nil {
+			xDT, okX := ptx.QuantDTypeCode(xBuf.shape.DType)
+			outDT, okOut := ptx.QuantDTypeCode(dt)
+			if okX && okOut {
+				return e.execGGMLRepackedNanoGatedMMQInContext(
+					mergedW.storage.repackFmt, xBuf, wPtr, outPtr,
+					uint64(M), uint64(K), uint64(halfDim),
+					xDT, outDT, uint32(spec.ActType), xQ8Cached, deviceNum, stream,
+				)
+			}
+		}
+	}
+
 	// Single-kernel M >= 2 fused Gated Repacked GGML Tensor-Core MMQ fast path:
 	// shares smem_A between gate and up warps, computes act(gate)*up in full FP32 precision
 	// via SMEM staging, and writes directly to outBuf (zero mergedBuf allocation, zero fused_glu_act launch).
@@ -458,7 +481,7 @@ func (e *Executable) execFusedGatedDenseInContext(
 			spec.GGMLType, mergedW.storage.repackFmt,
 			xBuf, mergedW, outBuf,
 			uint64(M), uint64(K), uint64(halfDim), uint64(spec.WBytesPerRow),
-			uint32(spec.ActType), deviceNum, stream,
+			uint32(spec.ActType), xQ8Cached, deviceNum, stream,
 		)
 	}
 
@@ -619,6 +642,52 @@ func (e *Executable) execFusedMultiDenseInContext(
 		}
 	}
 
+	// Single-kernel M = 2..8 fused Multi-Output Repacked GGML superblock-parallel Tensor-Core "nano" MMQ:
+	// writes directly into outBufs[0..count-1] with zero mergedBuf and zero Split-K partial buffers.
+	if spec.IsGGML && spec.QuantizedMatmul && M >= 2 && M <= 8 && count <= 4 &&
+		mergedW.storage.repackFmt != repackNone &&
+		(dt == dtypes.Float32 || dt == dtypes.Float16 || dt == dtypes.BFloat16) &&
+		e.backend.devCtx.Info().SupportsInt8TensorCore() {
+		wPtr, wErr := mergedW.devicePtrLocked()
+		if wErr == nil {
+			if xDT, okX := ptx.QuantDTypeCode(dt); okX {
+				var mo ptx.QuantMMVQMultiOut
+				mo.Count = uint32(count)
+				if spec.HasBias {
+					mo.HasBias = 1
+				}
+				offset := 0
+				allOK := true
+				for i := range count {
+					op, err := outBufs[i].devicePtrLocked()
+					if err != nil || outBufs[i].shape.DType != dt {
+						allOK = false
+						break
+					}
+					mo.OutPtrs[i] = uint64(op)
+					mo.Offsets[i] = uint64(offset)
+					mo.Dims[i] = uint64(spec.MemberDims[i])
+					if spec.HasBias && biasBufs[i] != nil {
+						bp, err := biasBufs[i].devicePtrLocked()
+						if err != nil || biasBufs[i].shape.DType != dt {
+							allOK = false
+							break
+						}
+						mo.BiasPtrs[i] = uint64(bp)
+					}
+					offset += spec.MemberDims[i]
+				}
+				if allOK {
+					return e.execGGMLRepackedNanoMultiMMQInContext(
+						mergedW.storage.repackFmt, xBuf, wPtr, mo,
+						uint64(M), uint64(K), uint64(spec.TotalOut),
+						xDT, xDT, xQ8Cached, deviceNum, stream,
+					)
+				}
+			}
+		}
+	}
+
 	// Fused M >= 2 Split-K repacked Multi-Output GGML fast path: writes Split-K reduction
 	// directly into outBufs[0..count-1] (zero mergedBuf, zero fused_split_multi launch).
 	if spec.IsGGML && spec.QuantizedMatmul && M >= 2 && count <= 4 &&
@@ -656,7 +725,7 @@ func (e *Executable) execFusedMultiDenseInContext(
 				handled, err := e.tryExecGGMLRepackedMultiSplitKInContext(
 					spec.GGMLType, mergedW.storage.repackFmt, xBuf, mergedW, mo,
 					uint64(M), uint64(K), uint64(spec.TotalOut), uint64(spec.WBytesPerRow),
-					outDT, deviceNum, stream,
+					outDT, xQ8Cached, deviceNum, stream,
 				)
 				if err != nil {
 					return err
