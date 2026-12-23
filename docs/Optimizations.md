@@ -2454,3 +2454,29 @@ Steady-state decode profiling (`GOMLX_OP_PROFILE=1`) showed 52 layers of `FusedS
 | **`swebench`** (`93.43%` match, `2/50` exact) | **Total Wall** | **`1m31s`** | `2m5s` | **`1.37×` faster (`-34s`)** |
 
 *(Verified with `TestQuantFP4PrefillTensorCore` (16 subtests covering `sm_89+` FP8 & `sm_80+` BF16/F16 paths, all tile sizes, Split-K, gated, shared-X multi-dense, NVFP4/MXFP4/g64/per-row/per-tensor/negative scales, and CUDA Graph replay) + full `CGO_ENABLED=0`, `-race`, and `GOWORK=off` suites; `MaxRSS = 1.7 GiB`, `JIT Compile = 40–44 ms`, zero extra VRAM.)*
+
+---
+
+### Follow-Up 39 — DFlash2 Speculative Decoding (`Muse-Glimmer-1.5-30B-GGUF` `Q4_K` Draft & `M=16` Verification)
+
+**Goal:** Investigate and optimize why DFlash2 speculative decoding on `meta-models/Muse-Glimmer-1.5-30B-GGUF` (`block=16`, 5-layer DFlash2 drafter + 52-layer 30B `Q4_K` verifier) ran at `81.46 tok/s` (`dolly`) and `71.27 tok/s` (`swebench`) vs Ollama `164.10 tok/s` (`dolly`) and `186.84 tok/s` (`swebench`) on RTX 5090 @ 400W.
+
+#### Baseline Profiling (`-n=5`, 4 warm examples, RTX 5090 @ 400W)
+`GOMLX_OP_PROFILE=1` + `GOMLX_CUDA_GRAPH_DEBUG=1` + `pprof` immediately isolated 4 primary bottlenecks across the `~32–36 ms` speculative step (`~9.6 ms` Draft + `~20–26 ms` Target `M=16` Verify):
+1. **`FusedTopK` (`5.67 ms/step` = 56–59% of Draft) + CUDA Graph blacklist:** `fused_topk_*` launched only 15 CTAs on 170 SMs (`[1, 15, 202048]`, `k=16`) doing `k` sequential passes with an `O(k²)` skip loop, AND `exec_cudagraph.go` blacklisted all `OpTypeFusedTopK` from CUDA Graph capture — splitting the Draft graph at step 984 and running `FusedTopK` + all 15 sequential `selectCandidateBlock` iterations eagerly on CPU.
+2. **`FusedScaledDotProductAttention` at `seqLen=16` (`7.77 ms` Verify + `0.70 ms` Draft = `8.47 ms/step` on `swebench`; `3.30 ms/step` on `dolly`):** `sdpa_fa2_d128_f32` launched only `gridX=1 × numHeads=32 = 32` CTAs on 170 SMs (`BM=64` wasting 75% of tile rows, 16× redundant KV reads for `GQA=16:1`, zero Split-KV).
+3. **`FusedQuantizedDense` + `FusedGatedDense` at `M=16` (`15.27 ms` Verify + `2.15 ms` Draft):** `M=16` repacked `Q4_K` `tiny` + `Q6_K` `lm_head` ran at `~1,020 GB/s` vs `~1,550 GB/s` at `M=1` (`~9.5 ms`).
+4. **1,664 `DynamicUpdateSlice` + 1,664 `Slice` per Verify step (`7.55 ms` eager):** `kvcache.Update` unrolls 16 per-token `Slice + DynamicUpdateSlice` ops per K/V tensor across 52 layers when `position != 0`.
+
+#### Step 1: Single-Pass & 2-Stage Split-Axis `FusedTopK` + CUDA Graph Capture (`kernels/gomlx/fused.cu`, `exec_fused.go`, `exec_cudagraph.go`, `graph_arena.go`, `fused_test.go`)
+- **Kernel Redesign (All 12 Sortable DTypes, `k <= 64`, Largest/Smallest, Exact IEEE Total Order + Lower-Index Tie-Breaking):**
+  - Replaced the `O(k² * axis_dim)` multi-pass `topk_impl` with a single-pass threshold-pruned block algorithm (`topk_scan_range`): 4× unrolled coalesced loads (`1,024` elems/iter/CTA), dynamic register threshold filtering (`topk_better`), warp-ballot compaction (`__ballot_sync` + `__popc` + 1 `atomicAdd`/warp), race-free `__syncthreads_or(w_end >= 256)` flush trigger, and parallel 512-element SMEM bitonic sort (`topk_bitonic_sort`).
+  - Added 2-stage split kernels (`fused_topk_split_stage1_<dt>`, `fused_topk_split_stage2_<dt>`) for large `axis_dim >= 2048` and low slice counts (`totalSlices < 2*numSMs`), splitting `axis_dim` across up to 64 CTAs per slice (`4 * numSMs` total CTAs) with a fast single-load Stage 2 when `numSplits * k <= 512`.
+- **Full Draft CUDA Graph Capture:** Allowed `OpTypeFusedTopK` with `k <= ptx.TopKMaxKernelK` (`64`) in `exec_cudagraph.go` (retaining eager fallback only for host-synced `k > 64`) and added Stage-1 scratch sizing in `graph_arena.go`. Confirmed via `GOMLX_CUDA_GRAPH_DEBUG=1` that 100% of the DFlash2 Draft graph (including `FusedTopK` and all 15 `selectCandidateBlock` steps) captures into a single CUDA Graph.
+- **Microbenchmark (`BenchmarkFusedTopK`, CUDA Graph, RTX 5090 @ 400W):**
+  - `DFlash2_F32_15x202048_k16`: `5,670 µs` → **`54.56 µs`** (incl. full Go `Execute` + sync; **>100× faster**).
+  - `DFlash2_BF16_15x202048_k16`: **`54.63 µs`**, `DFlash2_F16_15x202048_k16`: **`54.76 µs`**, `Vocab_F32_1x202048_k64`: **`58.75 µs`**, `MoE_F32_4096x128_k8`: **`38.17 µs`**.
+- **End-to-End Impact (`Muse-Glimmer-1.5-30B-GGUF` `Q4_K`, `-n=5`, 4 warm examples, RTX 5090 @ 400W):**
+  - **`dolly` Decode:** `81.46 tok/s` (`2.2s`) → **`98.69 tok/s` (`1.8s`, `+21.2%`)** — identical `2.79 tok/step` (`122/1020` accepted) and `98.09%` match (`205/209`).
+  - **`swebench` Decode:** `71.27 tok/s` (`6.2s`) → **`84.03 tok/s` (`5.3s`, `+17.9%`)** — identical `3.29 tok/step` (`389/2550` accepted) and `85.27%` match (`492/577`).
+  - Verified with `TestFusedTopKComprehensive` (13 subtests across all 12 sortable dtypes, single-stage & 2-stage split, non-trailing axes, adversarial ascending/all-equal, IEEE NaN/`-0.0`/`+0.0` total order, and CUDA Graph replay).

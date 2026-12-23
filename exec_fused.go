@@ -3012,6 +3012,25 @@ func (e *Executable) execFusedQKVInContext(node *irNode, inBufs []*Buffer, devic
 	return outBufs, nil
 }
 
+// topKSplitCount chooses the number of axis splits for 2-stage FusedTopK when axisDim is large
+// and totalSlices alone would under-utilize GPU SMs (e.g., vocab-sized [1, 15, 202048] logits).
+func topKSplitCount(totalSlices, axisDim uint64, numSMs int) uint64 {
+	if axisDim < 2048 || totalSlices == 0 || totalSlices > 65535 {
+		return 1
+	}
+	sms := uint64(max(numSMs, 1))
+	if totalSlices >= sms*2 {
+		return 1
+	}
+	want := (sms*4 + totalSlices - 1) / totalSlices
+	maxByAxis := axisDim / 1024
+	splits := min(want, min(maxByAxis, uint64(64)))
+	if splits < 2 {
+		return 1
+	}
+	return splits
+}
+
 func (e *Executable) execFusedTopKInContext(node *irNode, inBuf *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) ([]*Buffer, error) {
 	p := node.data.(fusedTopKParams)
 	dims := inBuf.shape.Dimensions
@@ -3047,7 +3066,8 @@ func (e *Executable) execFusedTopKInContext(node *irNode, inBuf *Buffer, deviceN
 		inner *= uint64(dims[i])
 	}
 
-	// Fast GPU path for k <= TopKMaxKernelK (64), covering top-k sampling, MoE routing, and common workloads.
+	// Fast GPU path for k <= TopKMaxKernelK (64), covering top-k sampling, MoE routing,
+	// DFlash2 candidate selection, and common workloads.
 	if p.k <= ptx.TopKMaxKernelK {
 		inPtr, err := inBuf.devicePtrLocked()
 		if err != nil {
@@ -3073,15 +3093,103 @@ func (e *Executable) execFusedTopKInContext(node *irNode, inBuf *Buffer, deviceN
 			_ = idxBuf.finalizeOnStreamInContextLocked(stream)
 			return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedTopK dtype %s", BackendName, inBuf.shape.DType)
 		}
+		var smallest uint32
+		if p.smallest {
+			smallest = 1
+		}
+
+		totalSlices := outer * inner
+		numSplits := topKSplitCount(totalSlices, uint64(axisDim), e.backend.devCtx.Info().MultiprocessorCount)
+		if numSplits >= 2 {
+			fn1, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_topk_split_stage1_"+suffix)
+			if err != nil {
+				_ = valBuf.finalizeOnStreamInContextLocked(stream)
+				_ = idxBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+			fn2, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_topk_split_stage2_"+suffix)
+			if err != nil {
+				_ = valBuf.finalizeOnStreamInContextLocked(stream)
+				_ = idxBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+			partValsBuf, err := e.backend.newExecBufferOnStreamInContextLocked(
+				deviceNum, shapes.Make(inBuf.shape.DType, int(totalSlices), int(numSplits), p.k), stream,
+			)
+			if err != nil {
+				_ = valBuf.finalizeOnStreamInContextLocked(stream)
+				_ = idxBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+			defer func() { _ = partValsBuf.finalizeOnStreamInContextLocked(stream) }()
+			partIdxsBuf, err := e.backend.newExecBufferOnStreamInContextLocked(
+				deviceNum, shapes.Make(dtypes.Int32, int(totalSlices), int(numSplits), p.k), stream,
+			)
+			if err != nil {
+				_ = valBuf.finalizeOnStreamInContextLocked(stream)
+				_ = idxBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+			defer func() { _ = partIdxsBuf.finalizeOnStreamInContextLocked(stream) }()
+
+			partValsPtr, err := partValsBuf.devicePtrLocked()
+			if err != nil {
+				_ = valBuf.finalizeOnStreamInContextLocked(stream)
+				_ = idxBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+			partIdxsPtr, err := partIdxsBuf.devicePtrLocked()
+			if err != nil {
+				_ = valBuf.finalizeOnStreamInContextLocked(stream)
+				_ = idxBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+
+			ka1 := arena.GetKernelArgs()
+			ka1.PushUint64(uint64(inPtr))
+			ka1.PushUint64(uint64(partValsPtr))
+			ka1.PushUint64(uint64(partIdxsPtr))
+			ka1.PushUint64(outer)
+			ka1.PushUint64(uint64(axisDim))
+			ka1.PushUint64(inner)
+			ka1.PushUint32(uint32(p.k))
+			ka1.PushUint32(smallest)
+			ka1.PushUint32(uint32(numSplits))
+			err = e.backend.api.LaunchKernel(fn1, uint32(numSplits), uint32(totalSlices), 1, 256, 1, 1, 0, stream, ka1.ParamsPtr())
+			runtime.KeepAlive(ka1)
+			arena.PutKernelArgs(ka1)
+			if err != nil {
+				_ = valBuf.finalizeOnStreamInContextLocked(stream)
+				_ = idxBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+
+			ka2 := arena.GetKernelArgs()
+			ka2.PushUint64(uint64(partValsPtr))
+			ka2.PushUint64(uint64(partIdxsPtr))
+			ka2.PushUint64(uint64(valPtr))
+			ka2.PushUint64(uint64(idxPtr))
+			ka2.PushUint64(outer)
+			ka2.PushUint64(inner)
+			ka2.PushUint32(uint32(p.k))
+			ka2.PushUint32(smallest)
+			ka2.PushUint32(uint32(numSplits))
+			err = e.backend.api.LaunchKernel(fn2, cappedGrid(totalSlices), 1, 1, 256, 1, 1, 0, stream, ka2.ParamsPtr())
+			runtime.KeepAlive(ka2)
+			arena.PutKernelArgs(ka2)
+			if err != nil {
+				_ = valBuf.finalizeOnStreamInContextLocked(stream)
+				_ = idxBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+			return []*Buffer{valBuf, idxBuf}, nil
+		}
+
 		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_topk_"+suffix)
 		if err != nil {
 			_ = valBuf.finalizeOnStreamInContextLocked(stream)
 			_ = idxBuf.finalizeOnStreamInContextLocked(stream)
 			return nil, err
-		}
-		var smallest uint32
-		if p.smallest {
-			smallest = 1
 		}
 		ka := arena.GetKernelArgs()
 		defer arena.PutKernelArgs(ka)
@@ -3093,7 +3201,7 @@ func (e *Executable) execFusedTopKInContext(node *irNode, inBuf *Buffer, deviceN
 		ka.PushUint64(inner)
 		ka.PushUint32(uint32(p.k))
 		ka.PushUint32(smallest)
-		err = e.backend.api.LaunchKernel(fn, cappedGrid(outer*inner), 1, 1, 256, 1, 1, 0, stream, ka.ParamsPtr())
+		err = e.backend.api.LaunchKernel(fn, cappedGrid(totalSlices), 1, 1, 256, 1, 1, 0, stream, ka.ParamsPtr())
 		runtime.KeepAlive(ka)
 		if err != nil {
 			_ = valBuf.finalizeOnStreamInContextLocked(stream)

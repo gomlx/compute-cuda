@@ -7,6 +7,7 @@ import (
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute-cuda/internal/driver"
+	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
 )
@@ -524,6 +525,28 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 					cIn := uintptr(max(kShape.Dimensions[p.Axes.KernelInputChannels], 1))
 					cOut := uintptr(max(kShape.Dimensions[p.Axes.KernelOutputChannels], 1))
 					scratch = alignUp256((inBytes / cIn) * kSp * cOut)
+				}
+			}
+		} else if node.opType == compute.OpTypeFusedTopK {
+			if p, ok := node.data.(fusedTopKParams); ok && p.k <= ptx.TopKMaxKernelK && len(node.inputs) > 0 {
+				inShape := node.inputs[0].shape
+				if p.axis >= 0 && p.axis < inShape.Rank() {
+					axisDim := inShape.Dimensions[p.axis]
+					if axisDim < 0 && p.axis < len(inShape.AxisNames) && axisBindings != nil {
+						axisDim = axisBindings[inShape.AxisNames[p.axis]]
+					}
+					if axisDim >= 2048 {
+						totalElems := resolveElems(inShape)
+						totalSlices := totalElems / uint64(axisDim)
+						if totalSlices > 0 && totalSlices <= 65535 {
+							// Upper bound on Stage-1 partial candidates (numSplits <= 64):
+							// partVals + partIdxs.
+							maxSplits := min(uint64(axisDim)/1024, uint64(64))
+							cands := totalSlices * maxSplits * uint64(p.k)
+							scratch = alignUp256(uintptr(cands)*uintptr(inShape.DType.Size())) +
+								alignUp256(uintptr(cands)*4)
+						}
+					}
 				}
 			}
 		} else if node.opType == compute.OpTypeFusedScaledDotProductAttention {
