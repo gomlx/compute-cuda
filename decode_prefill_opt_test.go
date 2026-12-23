@@ -1283,3 +1283,394 @@ func TestFuseAttentionQKVPrepDynamicShapes(t *testing.T) {
 		})
 	}
 }
+
+// TestHalfPrecisionF32NormWeightsAndDecomposedFusion verifies native Float32 gamma/beta
+// support on Float16/BFloat16 FusedLayerNorm (warp, block, scalar, mid-axis, sandwich-norm),
+// FusedQKVPrep (with Float32 Q/K gamma + cos/sin), and FuseDecomposedNorm collapsing
+// mixed-precision F16/BF16 -> F32 -> Div(x, Sqrt(Mean(x^2)+eps)) * (gamma+off) -> F16/BF16
+// directly into FusedLayerNorm and downstream Sandwich-Norm under CUDA Graphs.
+func TestHalfPrecisionF32NormWeightsAndDecomposedFusion(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer b.Finalize()
+
+	for _, dt := range []dtypes.DType{dtypes.Float16, dtypes.BFloat16} {
+		tol := 0.03
+		if dt == dtypes.BFloat16 {
+			tol = 0.06
+		}
+		t.Run(dt.String(), func(t *testing.T) {
+			// 1. Direct FusedLayerNorm (warp D=128, block D=1024, odd scalar D=13, mid-axis [2,16,8])
+			// with Float32 gamma & beta.
+			for _, cfg := range []struct {
+				name    string
+				dims    []int
+				axes    []int
+				rms     bool
+				hasBeta bool
+				gOff    float64
+			}{
+				{"Warp_RMSNorm_D128", []int{4, 128}, []int{1}, true, false, 1.0},
+				{"Block_LayerNorm_D1024", []int{3, 1024}, []int{1}, false, true, 0.0},
+				{"Scalar_RMSNorm_D13", []int{2, 13}, []int{1}, true, false, 0.5},
+				{"MidAxis_LayerNorm_2x16x8", []int{2, 16, 8}, []int{1}, false, true, 0.0},
+			} {
+				t.Run(cfg.name, func(t *testing.T) {
+					bld := b.Builder("f32norm_" + dt.String() + "_" + cfg.name)
+					fn := bld.Main()
+					xShape := shapes.Make(dt, cfg.dims...)
+					normDim := cfg.dims[cfg.axes[0]]
+					px, _ := fn.Parameter("x", xShape, nil)
+					gF32 := make([]float32, normDim)
+					bF32 := make([]float32, normDim)
+					for i := range normDim {
+						gF32[i] = 0.7 + 0.01*float32(i%31)
+						bF32[i] = -0.2 + 0.005*float32(i%23)
+					}
+					cG, _ := fn.Constant(gF32, normDim)
+					var cB compute.Value
+					if cfg.hasBeta {
+						cB, _ = fn.Constant(bF32, normDim)
+					}
+					y, err := fn.FusedLayerNorm(px, cG, cB, compute.FusedLayerNormConfig{
+						Axes:               cfg.axes,
+						Epsilon:            1e-5,
+						RMSNorm:            cfg.rms,
+						GammaOffset:        cfg.gOff,
+						NormalizationDType: dtypes.Float32,
+					})
+					if err != nil {
+						t.Fatalf("FusedLayerNorm: %+v", err)
+					}
+					if err := fn.Return([]compute.Value{y}, nil); err != nil {
+						t.Fatal(err)
+					}
+					exec, err := bld.Compile()
+					if err != nil {
+						t.Fatalf("Compile: %+v", err)
+					}
+					defer exec.Finalize()
+
+					xF32 := make([]float32, xShape.Size())
+					for i := range xF32 {
+						xF32[i] = float32(((i*7 + 3) % 29) - 14) * 0.11
+					}
+					bx := makeTypedBuf(t, b, dt, xF32, xShape)
+					defer bx.Finalize()
+					// Read back quantized input so reference matches exact input values.
+					xIn := bufferToFloat64s(t, bx)
+
+					var got []float64
+					for range 2 {
+						outs, err := exec.Execute([]compute.Buffer{bx}, nil, 0)
+						if err != nil {
+							t.Fatalf("Execute: %+v", err)
+						}
+						got = bufferToFloat64s(t, outs[0])
+						_ = outs[0].Finalize()
+					}
+
+					// CPU reference for arbitrary single axis.
+					outer, inner := 1, 1
+					for a := 0; a < cfg.axes[0]; a++ {
+						outer *= cfg.dims[a]
+					}
+					for a := cfg.axes[0] + 1; a < len(cfg.dims); a++ {
+						inner *= cfg.dims[a]
+					}
+					for o := range outer {
+						for in := range inner {
+							mean := 0.0
+							if !cfg.rms {
+								for k := range normDim {
+									mean += xIn[(o*normDim+k)*inner+in]
+								}
+								mean /= float64(normDim)
+							}
+							sq := 0.0
+							for k := range normDim {
+								d := xIn[(o*normDim+k)*inner+in] - mean
+								sq += d * d
+							}
+							invStd := 1.0 / math.Sqrt(sq/float64(normDim)+1e-5)
+							for k := range normDim {
+								idx := (o*normDim+k)*inner + in
+								want := (xIn[idx] - mean) * invStd * (float64(gF32[k]) + cfg.gOff)
+								if cfg.hasBeta {
+									want += float64(bF32[k])
+								}
+								if diff := math.Abs(got[idx] - want); diff > tol {
+									t.Fatalf("idx=%d got=%v want=%v diff=%v", idx, got[idx], want, diff)
+								}
+							}
+						}
+					}
+				})
+			}
+
+			// 2. FuseDecomposedNorm (rmsNormDecomposed F16/BF16 -> F32 -> F16/BF16 with Float32 gamma+offset)
+			//    + FuseLayerNormResidual Sandwich-Norm (PostNorm + ResidualAdd + PreNorm WriteSum).
+			t.Run("DecomposedRMSNormToSandwichNorm", func(t *testing.T) {
+				const M, D = 5, 1024
+				const eps1, eps2 = 1e-8, 1e-5
+				bld := b.Builder("decomposed_sandwich_" + dt.String())
+				fn := bld.Main()
+				px, _ := fn.Parameter("x", shapes.Make(dt, M, D), nil)
+				pres, _ := fn.Parameter("res", shapes.Make(dt, M, D), nil)
+				g1 := make([]float32, D)
+				g2 := make([]float32, D)
+				for i := range D {
+					g1[i] = 0.6 + 0.004*float32(i%29)
+					g2[i] = 0.9 - 0.003*float32(i%37)
+				}
+				cG1, _ := fn.Constant(g1, D)
+				cG2, _ := fn.Constant(g2, D)
+
+				buildDecomposedRMS := func(inp compute.Value, gamma compute.Value, eps, gOff float64) compute.Value {
+					xf, _ := fn.ConvertDType(inp, dtypes.Float32)
+					sq, _ := fn.Mul(xf, xf)
+					sum, _ := fn.ReduceSum(sq, 1)
+					sumKeep, _ := fn.Reshape(sum, M, 1)
+					cInvD, _ := fn.Constant([]float32{float32(1.0 / float64(D))})
+					invDB, _ := fn.BroadcastInDim(cInvD, shapes.Make(dtypes.Float32, M, 1), nil)
+					mean, _ := fn.Mul(sumKeep, invDB)
+					cEps, _ := fn.Constant([]float32{float32(eps)})
+					epsB, _ := fn.BroadcastInDim(cEps, shapes.Make(dtypes.Float32, M, 1), nil)
+					addE, _ := fn.Add(mean, epsB)
+					rms, _ := fn.Sqrt(addE)
+					rmsB, _ := fn.BroadcastInDim(rms, shapes.Make(dtypes.Float32, M, D), []int{0, 1})
+					normed, _ := fn.Div(xf, rmsB)
+					scale := gamma
+					if gOff != 0 {
+						cOff, _ := fn.Constant([]float32{float32(gOff)})
+						offB, _ := fn.BroadcastInDim(cOff, shapes.Make(dtypes.Float32, D), nil)
+						scale, _ = fn.Add(scale, offB)
+					}
+					scaleR, _ := fn.Reshape(scale, 1, D)
+					scaleB, _ := fn.BroadcastInDim(scaleR, shapes.Make(dtypes.Float32, M, D), []int{0, 1})
+					scaled, _ := fn.Mul(normed, scaleB)
+					out, _ := fn.ConvertDType(scaled, dt)
+					return out
+				}
+
+				postNorm := buildDecomposedRMS(px, cG1, eps1, 1.0)
+				sumNode, _ := fn.Add(postNorm, pres)
+				nextNorm := buildDecomposedRMS(sumNode, cG2, eps2, 0.0)
+				if err := fn.Return([]compute.Value{nextNorm, sumNode}, nil); err != nil {
+					t.Fatal(err)
+				}
+				execI, err := bld.Compile()
+				if err != nil {
+					t.Fatalf("Compile: %+v", err)
+				}
+				defer execI.Finalize()
+				exec := execI.(*Executable)
+
+				// Verify BOTH decomposed RMSNorms + residual Add collapsed into ONE sandwich FusedLayerNorm!
+				liveLN, liveAdd, liveConv := 0, 0, 0
+				for i, n := range exec.mainFn.nodes {
+					if !exec.mainFn.live[i] {
+						continue
+					}
+					if _, skipped := exec.mainFn.layerNormSumSkipped[i]; skipped {
+						continue
+					}
+					switch n.opType {
+					case compute.OpTypeFusedLayerNorm:
+						liveLN++
+					case compute.OpTypeAdd:
+						liveAdd++
+					case compute.OpTypeConvertDType:
+						liveConv++
+					}
+				}
+				if liveLN != 1 || liveAdd != 0 || liveConv != 0 {
+					t.Fatalf("expected 1 fused sandwich FusedLayerNorm (0 Add, 0 ConvertDType), got LN=%d Add=%d Conv=%d", liveLN, liveAdd, liveConv)
+				}
+
+				xF32 := make([]float32, M*D)
+				rF32 := make([]float32, M*D)
+				for i := range xF32 {
+					xF32[i] = float32(((i*11 + 5) % 31) - 15) * 0.09
+					rF32[i] = float32(((i*13 + 7) % 23) - 11) * 0.07
+				}
+				bx := makeTypedBuf(t, b, dt, xF32, shapes.Make(dt, M, D))
+				defer bx.Finalize()
+				br := makeTypedBuf(t, b, dt, rF32, shapes.Make(dt, M, D))
+				defer br.Finalize()
+				xIn := bufferToFloat64s(t, bx)
+				rIn := bufferToFloat64s(t, br)
+
+				var gotOut, gotSum []float64
+				for range 2 {
+					outs, err := exec.Execute([]compute.Buffer{bx, br}, nil, 0)
+					if err != nil {
+						t.Fatalf("Execute: %+v", err)
+					}
+					gotOut = bufferToFloat64s(t, outs[0])
+					gotSum = bufferToFloat64s(t, outs[1])
+					_ = outs[0].Finalize()
+					_ = outs[1].Finalize()
+				}
+
+				for m := range M {
+					sq1 := 0.0
+					for d := range D {
+						v := xIn[m*D+d]
+						sq1 += v * v
+					}
+					inv1 := 1.0 / math.Sqrt(sq1/float64(D)+eps1)
+					sumRow := make([]float64, D)
+					sq2 := 0.0
+					for d := range D {
+						s := xIn[m*D+d]*inv1*(float64(g1[d])+1.0) + rIn[m*D+d]
+						sumRow[d] = s
+						sq2 += s * s
+					}
+					inv2 := 1.0 / math.Sqrt(sq2/float64(D)+eps2)
+					for d := range D {
+						idx := m*D + d
+						if diff := math.Abs(gotSum[idx] - sumRow[d]); diff > tol {
+							t.Fatalf("sum[%d,%d] got=%v want=%v diff=%v", m, d, gotSum[idx], sumRow[d], diff)
+						}
+						wantOut := sumRow[d] * inv2 * float64(g2[d])
+						if diff := math.Abs(gotOut[idx] - wantOut); diff > tol {
+							t.Fatalf("out[%d,%d] got=%v want=%v diff=%v", m, d, gotOut[idx], wantOut, diff)
+						}
+					}
+				}
+			})
+
+			// 3. FusedQKVPrep with Float16/BFloat16 Q/K/V + Float32 Q/K gamma + Float32 cos/sin.
+			t.Run("FusedQKVPrep_F32GammaAndCosSin", func(t *testing.T) {
+				const B, S, Hq, Hkv, D, kvCap = 1, 5, 4, 2, 128, 32
+				const halfD = D / 2
+				const eps = 1e-5
+				bld := b.Builder("qkv_f32gamma_" + dt.String())
+				fn := bld.Main()
+				pq, _ := fn.Parameter("q", shapes.Make(dt, B, S, Hq, D), nil)
+				pk, _ := fn.Parameter("k", shapes.Make(dt, B, S, Hkv, D), nil)
+				pv, _ := fn.Parameter("v", shapes.Make(dt, B, S, Hkv, D), nil)
+				pkc, _ := fn.Parameter("kc", shapes.Make(dt, B, kvCap, Hkv, D), nil)
+				pvc, _ := fn.Parameter("vc", shapes.Make(dt, B, kvCap, Hkv, D), nil)
+				pPos, _ := fn.Parameter("pos", shapes.Make(dtypes.Int32), nil)
+				pCos, _ := fn.Parameter("cos", shapes.Make(dtypes.Float32, S, halfD), nil)
+				pSin, _ := fn.Parameter("sin", shapes.Make(dtypes.Float32, S, halfD), nil)
+
+				qg := make([]float32, D)
+				kg := make([]float32, D)
+				for i := range D {
+					qg[i] = 1.2 + 0.005*float32(i)
+					kg[i] = 0.8 + 0.004*float32(i)
+				}
+				cQG, _ := fn.Constant(qg, D)
+				cKG, _ := fn.Constant(kg, D)
+				qn, err := fn.FusedLayerNorm(pq, cQG, nil, compute.FusedLayerNormConfig{Axes: []int{3}, Epsilon: eps, RMSNorm: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				kn, err := fn.FusedLayerNorm(pk, cKG, nil, compute.FusedLayerNormConfig{Axes: []int{3}, Epsilon: eps, RMSNorm: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				qr, err := fn.FusedRoPE(qn, pCos, pSin, compute.FusedRoPEConfig{SeqAxis: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				kr, err := fn.FusedRoPE(kn, pCos, pSin, compute.FusedRoPEConfig{SeqAxis: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				z0, _ := fn.Constant([]int32{0})
+				kOut, _ := fn.DynamicUpdateSlice(pkc, kr, []compute.Value{z0, pPos, z0, z0})
+				vOut, _ := fn.DynamicUpdateSlice(pvc, pv, []compute.Value{z0, pPos, z0, z0})
+				if err := fn.Return([]compute.Value{qr, kOut, vOut}, nil); err != nil {
+					t.Fatal(err)
+				}
+				execI, err := bld.Compile()
+				if err != nil {
+					t.Fatalf("Compile: %+v", err)
+				}
+				defer execI.Finalize()
+				exec := execI.(*Executable)
+				if len(exec.mainFn.fusedQKVPrep) != 1 {
+					t.Fatalf("expected 1 fusedQKVPrep with F32 Q/K gamma, got %d", len(exec.mainFn.fusedQKVPrep))
+				}
+
+				qF32 := make([]float32, B*S*Hq*D)
+				kF32 := make([]float32, B*S*Hkv*D)
+				vF32 := make([]float32, B*S*Hkv*D)
+				for i := range qF32 {
+					qF32[i] = float32((i%23)-11) * 0.06
+				}
+				for i := range kF32 {
+					kF32[i] = float32((i%19)-9) * 0.07
+					vF32[i] = float32((i%17)-8) * 0.05
+				}
+				cosF32 := make([]float32, S*halfD)
+				sinF32 := make([]float32, S*halfD)
+				for s := range S {
+					for d := range halfD {
+						ang := float64(s+1) * float64(d+1) * 0.02
+						cosF32[s*halfD+d] = float32(math.Cos(ang))
+						sinF32[s*halfD+d] = float32(math.Sin(ang))
+					}
+				}
+				bq := makeTypedBuf(t, b, dt, qF32, shapes.Make(dt, B, S, Hq, D))
+				bkBuf := makeTypedBuf(t, b, dt, kF32, shapes.Make(dt, B, S, Hkv, D))
+				bvBuf := makeTypedBuf(t, b, dt, vF32, shapes.Make(dt, B, S, Hkv, D))
+				bkc := makeTypedBuf(t, b, dt, make([]float32, B*kvCap*Hkv*D), shapes.Make(dt, B, kvCap, Hkv, D))
+				bvc := makeTypedBuf(t, b, dt, make([]float32, B*kvCap*Hkv*D), shapes.Make(dt, B, kvCap, Hkv, D))
+				bPos, _ := b.BufferFromFlatData(0, []int32{3}, shapes.Make(dtypes.Int32))
+				bCos, _ := b.BufferFromFlatData(0, cosF32, shapes.Make(dtypes.Float32, S, halfD))
+				bSin, _ := b.BufferFromFlatData(0, sinF32, shapes.Make(dtypes.Float32, S, halfD))
+				ins := []compute.Buffer{bq, bkBuf, bvBuf, bkc, bvc, bPos, bCos, bSin}
+				defer func() {
+					for _, ib := range ins {
+						_ = ib.Finalize()
+					}
+				}()
+				qIn := bufferToFloat64s(t, bq)
+				kIn := bufferToFloat64s(t, bkBuf)
+
+				outs, err := exec.Execute(ins, nil, 0)
+				if err != nil {
+					t.Fatalf("Execute: %+v", err)
+				}
+				gotQ := bufferToFloat64s(t, outs[0])
+				gotK := bufferToFloat64s(t, outs[1])
+				for _, o := range outs {
+					_ = o.Finalize()
+				}
+				checkHead := func(in []float64, got []float64, gamma []float32, numH, dstPosOffset int, label string) {
+					for s := range S {
+						for h := range numH {
+							inOff := (s*numH + h) * D
+							outOff := ((dstPosOffset+s)*numH + h) * D
+							sq := 0.0
+							for d := range D {
+								sq += in[inOff+d] * in[inOff+d]
+							}
+							invR := 1.0 / math.Sqrt(sq/float64(D)+eps)
+							for d := range halfD {
+								a := in[inOff+d] * invR * float64(gamma[d])
+								bv := in[inOff+d+halfD] * invR * float64(gamma[d+halfD])
+								c := float64(cosF32[s*halfD+d])
+								sn := float64(sinF32[s*halfD+d])
+								w0 := a*c - bv*sn
+								w1 := bv*c + a*sn
+								if diff := math.Abs(got[outOff+d] - w0); diff > tol {
+									t.Fatalf("%s[s=%d,h=%d,d=%d] got=%v want=%v diff=%v", label, s, h, d, got[outOff+d], w0, diff)
+								}
+								if diff := math.Abs(got[outOff+d+halfD] - w1); diff > tol {
+									t.Fatalf("%s[s=%d,h=%d,d=%d] got=%v want=%v diff=%v", label, s, h, d+halfD, got[outOff+d+halfD], w1, diff)
+								}
+							}
+						}
+					}
+				}
+				checkHead(qIn, gotQ, qg, Hq, 0, "Q")
+				checkHead(kIn, gotK, kg, Hkv, 3, "K")
+			})
+		})
+	}
+}

@@ -261,13 +261,20 @@ func (f *Function) FusedLayerNorm(x, gamma, beta compute.Value, config compute.F
 		return nil, err
 	}
 
+	layerNormParamDTypeOK := func(paramDT, xDT dtypes.DType) bool {
+		if paramDT == xDT {
+			return true
+		}
+		return paramDT == dtypes.Float32 && (xDT == dtypes.Float16 || xDT == dtypes.BFloat16)
+	}
+
 	inputs := []*irNode{xn}
 	if gamma != nil {
 		gn, err := f.unwrapNode(gamma, "FusedLayerNorm(gamma)")
 		if err != nil {
 			return nil, err
 		}
-		if gn.shape.DType != xn.shape.DType {
+		if !layerNormParamDTypeOK(gn.shape.DType, xn.shape.DType) {
 			return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLayerNorm gamma dtype %s != x dtype %s", BackendName, gn.shape.DType, xn.shape.DType)
 		}
 		if !normDynamic && !gn.shape.IsDynamic() && gn.shape.Size() != normSize {
@@ -280,7 +287,7 @@ func (f *Function) FusedLayerNorm(x, gamma, beta compute.Value, config compute.F
 		if err != nil {
 			return nil, err
 		}
-		if bn.shape.DType != xn.shape.DType {
+		if !layerNormParamDTypeOK(bn.shape.DType, xn.shape.DType) {
 			return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLayerNorm beta dtype %s != x dtype %s", BackendName, bn.shape.DType, xn.shape.DType)
 		}
 		if !normDynamic && !bn.shape.IsDynamic() && bn.shape.Size() != normSize {

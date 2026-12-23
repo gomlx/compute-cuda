@@ -824,3 +824,189 @@ func (e *Executable) execGGMLRepackedMMVQM1MultiInContext(
 	runtime.KeepAlive(ka)
 	return err
 }
+
+// execGGMLRepackedNanoMMQInContext executes M=2..8 decode/verification MMQ directly on
+// 16x256 repacked GGML weights via zero-smem-K-loop superblock-parallel mma.sync.m16n8k32
+// (BN=16 macro-tile/CTA -> natural SM saturation with zero Split-K partial buffers).
+func (e *Executable) execGGMLRepackedNanoMMQInContext(
+	rfmt ggmlRepackFormat,
+	xBuf *Buffer,
+	wPtr, biasPtr, outPtr driver.DevicePtr,
+	M, K, N uint64,
+	xDT, outDT, biasDT, hasBias, actType uint32,
+	xQ8Cached *Buffer,
+	keepXAux bool,
+	xQ8Produced **Buffer,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
+	suffix, ok := repackFormatSuffix(rfmt)
+	if !ok {
+		return errors.Errorf("backend %q: unsupported repacked nano format %d", BackendName, rfmt)
+	}
+	var xQsPtr, xM0Ptr, xM1Ptr driver.DevicePtr
+	if rfmt == repackQ4K || rfmt == repackQ5K {
+		qBuf, qOwned, qs, xd, xbs, err := e.getOrQuantizeXQ8KInContext(
+			xBuf, xDT, M, K, xQ8Cached, keepXAux, xQ8Produced, deviceNum, stream,
+		)
+		if err != nil {
+			return err
+		}
+		if qOwned {
+			defer func() { _ = qBuf.finalizeOnStreamInContextLocked(stream) }()
+		}
+		xQsPtr, xM0Ptr, xM1Ptr = qs, xd, xbs
+	} else {
+		qBuf, qOwned, qs, xm, err := e.getOrQuantizeXQ8InContext(
+			xBuf, xDT, false, M, K, xQ8Cached, keepXAux, xQ8Produced, deviceNum, stream,
+		)
+		if err != nil {
+			return err
+		}
+		if qOwned {
+			defer func() { _ = qBuf.finalizeOnStreamInContextLocked(stream) }()
+		}
+		xQsPtr, xM0Ptr = qs, xm
+	}
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuantRepack, "quant_mmq_repacked_nano_m8_"+suffix)
+	if err != nil {
+		return err
+	}
+	grid := cappedGrid(N >> 4)
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(xQsPtr))
+	ka.PushUint64(uint64(xM0Ptr))
+	ka.PushUint64(uint64(xM1Ptr))
+	ka.PushUint64(uint64(wPtr))
+	ka.PushUint64(uint64(biasPtr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(M)
+	ka.PushUint64(K)
+	ka.PushUint64(N)
+	ka.PushUint32(outDT)
+	ka.PushUint32(biasDT)
+	ka.PushUint32(hasBias)
+	ka.PushUint32(actType)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
+func (e *Executable) execGGMLRepackedNanoGatedMMQInContext(
+	rfmt ggmlRepackFormat,
+	xBuf *Buffer,
+	wPtr, outPtr driver.DevicePtr,
+	M, K, halfDim uint64,
+	xDT, outDT, actType uint32,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
+	suffix, ok := repackFormatSuffix(rfmt)
+	if !ok {
+		return errors.Errorf("backend %q: unsupported repacked nano gated format %d", BackendName, rfmt)
+	}
+	var xQsPtr, xM0Ptr, xM1Ptr driver.DevicePtr
+	if rfmt == repackQ4K || rfmt == repackQ5K {
+		qBuf, qOwned, qs, xd, xbs, err := e.getOrQuantizeXQ8KInContext(
+			xBuf, xDT, M, K, nil, false, nil, deviceNum, stream,
+		)
+		if err != nil {
+			return err
+		}
+		if qOwned {
+			defer func() { _ = qBuf.finalizeOnStreamInContextLocked(stream) }()
+		}
+		xQsPtr, xM0Ptr, xM1Ptr = qs, xd, xbs
+	} else {
+		qBuf, qOwned, qs, xm, err := e.getOrQuantizeXQ8InContext(
+			xBuf, xDT, false, M, K, nil, false, nil, deviceNum, stream,
+		)
+		if err != nil {
+			return err
+		}
+		if qOwned {
+			defer func() { _ = qBuf.finalizeOnStreamInContextLocked(stream) }()
+		}
+		xQsPtr, xM0Ptr = qs, xm
+	}
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuantRepack, "quant_mmq_repacked_nano_m8_gated_"+suffix)
+	if err != nil {
+		return err
+	}
+	grid := cappedGrid(halfDim >> 4)
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(xQsPtr))
+	ka.PushUint64(uint64(xM0Ptr))
+	ka.PushUint64(uint64(xM1Ptr))
+	ka.PushUint64(uint64(wPtr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(M)
+	ka.PushUint64(K)
+	ka.PushUint64(halfDim)
+	ka.PushUint32(outDT)
+	ka.PushUint32(actType)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
+func (e *Executable) execGGMLRepackedNanoMultiMMQInContext(
+	rfmt ggmlRepackFormat,
+	xBuf *Buffer,
+	wPtr driver.DevicePtr,
+	mo ptx.QuantMMVQMultiOut,
+	M, K, totalOut uint64,
+	xDT, outDT uint32,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
+	suffix, ok := repackFormatSuffix(rfmt)
+	if !ok {
+		return errors.Errorf("backend %q: unsupported repacked nano multi format %d", BackendName, rfmt)
+	}
+	var xQsPtr, xM0Ptr, xM1Ptr driver.DevicePtr
+	if rfmt == repackQ4K || rfmt == repackQ5K {
+		qBuf, qOwned, qs, xd, xbs, err := e.getOrQuantizeXQ8KInContext(
+			xBuf, xDT, M, K, nil, false, nil, deviceNum, stream,
+		)
+		if err != nil {
+			return err
+		}
+		if qOwned {
+			defer func() { _ = qBuf.finalizeOnStreamInContextLocked(stream) }()
+		}
+		xQsPtr, xM0Ptr, xM1Ptr = qs, xd, xbs
+	} else {
+		qBuf, qOwned, qs, xm, err := e.getOrQuantizeXQ8InContext(
+			xBuf, xDT, false, M, K, nil, false, nil, deviceNum, stream,
+		)
+		if err != nil {
+			return err
+		}
+		if qOwned {
+			defer func() { _ = qBuf.finalizeOnStreamInContextLocked(stream) }()
+		}
+		xQsPtr, xM0Ptr = qs, xm
+	}
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuantRepack, "quant_mmq_repacked_nano_m8_multi_"+suffix)
+	if err != nil {
+		return err
+	}
+	grid := cappedGrid(totalOut >> 4)
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(xQsPtr))
+	ka.PushUint64(uint64(xM0Ptr))
+	ka.PushUint64(uint64(xM1Ptr))
+	ka.PushUint64(uint64(wPtr))
+	arena.PushValue(ka, mo)
+	ka.PushUint64(M)
+	ka.PushUint64(K)
+	ka.PushUint64(totalOut)
+	ka.PushUint32(outDT)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}

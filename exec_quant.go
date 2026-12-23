@@ -388,15 +388,19 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 			inBufs[p.biasIdx].shape.DType == dtypes.BFloat16
 
 		// 16x256 Tensor-Core repacked weight fast paths (when donated constant or merged weight was repacked):
-		// handles both M >= 2 zero-smem_B Tensor-Core MMQ and M == 1 high-bandwidth MMVQ.
+		// handles M == 1 high-bandwidth MMVQ, M == 2..8 multi-row DP4A MMVQ (zero BM=16 padding,
+		// zero Split-K partial buffers), and M >= 9 zero-smem_B Tensor-Core MMQ.
 		if wBuf.storage.repackFmt != repackNone {
 			if !p.xHasQuant && !p.outHasQuant && p.quantizedMatmul &&
 				p.activation.Type != compute.ActivationSwiGLU &&
 				isFloatX && isFloatOut && isFloatBias {
-				if M >= 2 {
-					return e.execGGMLRepackedMMQInContext(p, xBuf, wBuf, wPtr, biasPtr, outPtr, spec, xQ8Cached, keepXAux, xQ8Produced, M, K, N, deviceNum, stream)
+				if M == 1 {
+					return e.execGGMLRepackedMMVQM1InContext(wBuf.storage.repackFmt, xPtr, wPtr, biasPtr, outPtr, K, N, spec.XDT, spec.OutDT, spec.BiasDT, spec.HasBias, spec.ActType, xQ8Cached, keepXAux, xQ8Produced, deviceNum, stream)
 				}
-				return e.execGGMLRepackedMMVQM1InContext(wBuf.storage.repackFmt, xPtr, wPtr, biasPtr, outPtr, K, N, spec.XDT, spec.OutDT, spec.BiasDT, spec.HasBias, spec.ActType, xQ8Cached, keepXAux, xQ8Produced, deviceNum, stream)
+				if M <= 8 {
+					return e.execGGMLRepackedNanoMMQInContext(wBuf.storage.repackFmt, xBuf, wPtr, biasPtr, outPtr, M, K, N, spec.XDT, spec.OutDT, spec.BiasDT, spec.HasBias, spec.ActType, xQ8Cached, keepXAux, xQ8Produced, deviceNum, stream)
+				}
+				return e.execGGMLRepackedMMQInContext(p, xBuf, wBuf, wPtr, biasPtr, outPtr, spec, xQ8Cached, keepXAux, xQ8Produced, M, K, N, deviceNum, stream)
 			}
 			// Defensive lossless unpack if a previously repacked SharedConstant is ever read by a
 			// native-only mode (e.g., QuantizedMatmul=false or pre-quantized X) in another graph.
@@ -2122,15 +2126,16 @@ func (e *Executable) getOrQuantizeXQ8M1InContext(
 	return q8Ptr, q8Buf, true, nil
 }
 
-func (e *Executable) quantizeXToQ8_1SoAM1(
+func (e *Executable) quantizeXToQ8_1SoARows(
 	xPtr driver.DevicePtr,
-	K uint64,
+	M, K uint64,
 	xDT uint32,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) (qsPtr, dsPtr driver.DevicePtr, q8Buf *Buffer, err error) {
-	totalQ8Blocks := K / 32
-	dsOff := (K + 15) &^ 15
+	totalElems := M * K
+	totalQ8Blocks := totalElems / 32
+	dsOff := (totalElems + 15) &^ 15
 	totalBytes := dsOff + totalQ8Blocks*8
 	q8Buf, err = e.backend.newExecBufferOnStreamInContextLocked(
 		deviceNum, shapes.Make(dtypes.Uint8, int(totalBytes)), stream,
@@ -2165,6 +2170,38 @@ func (e *Executable) quantizeXToQ8_1SoAM1(
 	return qsPtr, dsPtr, q8Buf, nil
 }
 
+func (e *Executable) getOrQuantizeXQ8_1SoARowsInContext(
+	xPtr driver.DevicePtr,
+	M, K uint64,
+	xDT uint32,
+	xQ8Cached *Buffer,
+	keepXAux bool,
+	xQ8Produced **Buffer,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) (qsPtr, dsPtr driver.DevicePtr, q8Buf *Buffer, owned bool, err error) {
+	totalElems := M * K
+	totalQ8Blocks := totalElems / 32
+	dsOff := (totalElems + 15) &^ 15
+	totalBytes := dsOff + totalQ8Blocks*8
+	if xQ8Cached != nil && uint64(xQ8Cached.shape.ByteSize()) == totalBytes {
+		qsPtr, err = xQ8Cached.devicePtrLocked()
+		if err != nil {
+			return 0, 0, nil, false, err
+		}
+		return qsPtr, qsPtr + driver.DevicePtr(dsOff), xQ8Cached, false, nil
+	}
+	qsPtr, dsPtr, q8Buf, err = e.quantizeXToQ8_1SoARows(xPtr, M, K, xDT, deviceNum, stream)
+	if err != nil {
+		return 0, 0, nil, false, err
+	}
+	if keepXAux && xQ8Produced != nil {
+		*xQ8Produced = q8Buf
+		return qsPtr, dsPtr, q8Buf, false, nil
+	}
+	return qsPtr, dsPtr, q8Buf, true, nil
+}
+
 func (e *Executable) getOrQuantizeXQ8_1SoAM1InContext(
 	xPtr driver.DevicePtr,
 	K uint64,
@@ -2175,25 +2212,7 @@ func (e *Executable) getOrQuantizeXQ8_1SoAM1InContext(
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) (qsPtr, dsPtr driver.DevicePtr, q8Buf *Buffer, owned bool, err error) {
-	totalQ8Blocks := K / 32
-	dsOff := (K + 15) &^ 15
-	totalBytes := dsOff + totalQ8Blocks*8
-	if xQ8Cached != nil && uint64(xQ8Cached.shape.ByteSize()) == totalBytes {
-		qsPtr, err = xQ8Cached.devicePtrLocked()
-		if err != nil {
-			return 0, 0, nil, false, err
-		}
-		return qsPtr, qsPtr + driver.DevicePtr(dsOff), xQ8Cached, false, nil
-	}
-	qsPtr, dsPtr, q8Buf, err = e.quantizeXToQ8_1SoAM1(xPtr, K, xDT, deviceNum, stream)
-	if err != nil {
-		return 0, 0, nil, false, err
-	}
-	if keepXAux && xQ8Produced != nil {
-		*xQ8Produced = q8Buf
-		return qsPtr, dsPtr, q8Buf, false, nil
-	}
-	return qsPtr, dsPtr, q8Buf, true, nil
+	return e.getOrQuantizeXQ8_1SoARowsInContext(xPtr, 1, K, xDT, xQ8Cached, keepXAux, xQ8Produced, deviceNum, stream)
 }
 
 func (e *Executable) execGGMLMMVQM1InContext(

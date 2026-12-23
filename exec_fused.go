@@ -600,6 +600,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 				return false, err
 			}
 			hasG1 = 1
+			if postGammaBuf.shape.DType == dtypes.Float32 && out.shape.DType != dtypes.Float32 {
+				hasG1 |= 4
+			}
 		}
 		if gammaBuf != nil {
 			g2Ptr, err = gammaBuf.devicePtrLocked()
@@ -607,6 +610,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 				return false, err
 			}
 			hasG2 = 1
+			if gammaBuf.shape.DType == dtypes.Float32 && out.shape.DType != dtypes.Float32 {
+				hasG2 |= 4
+			}
 		}
 		if sumOut != nil {
 			sumOutPtr, err = sumOut.devicePtrLocked()
@@ -705,6 +711,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 					return false, err
 				}
 				hasGamma = 1
+				if gammaBuf.shape.DType == dtypes.Float32 && out.shape.DType != dtypes.Float32 {
+					hasGamma |= 4
+				}
 			}
 			if betaBuf != nil {
 				betaPtr, err = betaBuf.devicePtrLocked()
@@ -712,6 +721,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 					return false, err
 				}
 				hasBeta = 1
+				if betaBuf.shape.DType == dtypes.Float32 && out.shape.DType != dtypes.Float32 {
+					hasBeta |= 4
+				}
 			}
 			if resBuf != nil {
 				resPtr, err = resBuf.devicePtrLocked()
@@ -874,6 +886,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			return false, err
 		}
 		hasGamma = 1
+		if gammaBuf.shape.DType == dtypes.Float32 && out.shape.DType != dtypes.Float32 {
+			hasGamma |= 4
+		}
 	}
 	if betaBuf != nil {
 		betaPtr, err = betaBuf.devicePtrLocked()
@@ -881,6 +896,9 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			return false, err
 		}
 		hasBeta = 1
+		if betaBuf.shape.DType == dtypes.Float32 && out.shape.DType != dtypes.Float32 {
+			hasBeta |= 4
+		}
 	}
 	if workRes != nil {
 		resPtr, err = workRes.devicePtrLocked()
@@ -921,8 +939,8 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 		vecElems = 8
 	}
 	aligned := uint64(inPtr)%16 == 0 && uint64(outPtr)%16 == 0 &&
-		(hasGamma != 1 || uint64(gammaPtr)%16 == 0) &&
-		(hasBeta == 0 || uint64(betaPtr)%16 == 0) &&
+		((hasGamma&3) != 1 || uint64(gammaPtr)%16 == 0) &&
+		((hasBeta&1) == 0 || uint64(betaPtr)%16 == 0) &&
 		(p.ResidualMode == layerNormResidualNone || uint64(resPtr)%16 == 0) &&
 		(sumOut == nil || uint64(sumOutPtr)%16 == 0)
 	if vecElems > 0 && aligned && normSize > 0 && normSize%vecElems == 0 {

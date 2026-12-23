@@ -327,6 +327,12 @@ func (e *Executable) execFusedQKVPrepInContext(
 	if cosBuf != nil && cosBuf.shape.DType == dtypes.Float32 && (dt == dtypes.Float16 || dt == dtypes.BFloat16) {
 		flags |= ptx.QKVPrepFlagCosIsF32
 	}
+	if qGammaBuf != nil && qGammaBuf.shape.DType == dtypes.Float32 && (dt == dtypes.Float16 || dt == dtypes.BFloat16) {
+		flags |= ptx.QKVPrepFlagQGammaIsF32
+	}
+	if kGammaBuf != nil && kGammaBuf.shape.DType == dtypes.Float32 && (dt == dtypes.Float16 || dt == dtypes.BFloat16) {
+		flags |= ptx.QKVPrepFlagKGammaIsF32
+	}
 	if spec.Interleaved {
 		flags |= ptx.QKVPrepFlagInterleaved
 	}
