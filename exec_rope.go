@@ -269,34 +269,39 @@ func (e *Executable) execFusedQKVPrepInContext(
 	kvCap := uint64(0)
 	if spec.HasKCache {
 		kvCap = uint64(kOutBuf.shape.Dimensions[spec.SeqAxis])
+		if seqLen > kvCap {
+			return errors.Errorf("backend %q: FusedQKVPrep runtime seqLen %d exceeds KV cache capacity %d", BackendName, seqLen, kvCap)
+		}
 	}
 
-	cosRank := cosBuf.shape.Rank()
-	halfDim := uint64(cosBuf.shape.Dimensions[cosRank-1])
-	var cosBatchStride, cosSeqStride uint64
-	switch cosRank {
-	case 2:
-		if cosBuf.shape.Dimensions[0] > 1 {
-			cosSeqStride = 1
+	var halfDim, cosBatchStride, cosSeqStride uint64
+	if cosBuf != nil {
+		cosRank := cosBuf.shape.Rank()
+		halfDim = uint64(cosBuf.shape.Dimensions[cosRank-1])
+		switch cosRank {
+		case 2:
+			if cosBuf.shape.Dimensions[0] > 1 {
+				cosSeqStride = 1
+			}
+		case 3:
+			sDim := cosBuf.shape.Dimensions[1]
+			if sDim > 1 {
+				cosSeqStride = 1
+			}
+			if cosBuf.shape.Dimensions[0] > 1 {
+				cosBatchStride = uint64(sDim)
+			}
+		case 4:
+			sDim := cosBuf.shape.Dimensions[spec.SeqAxis]
+			if sDim > 1 {
+				cosSeqStride = 1
+			}
+			if cosBuf.shape.Dimensions[0] > 1 {
+				cosBatchStride = uint64(sDim)
+			}
+		default:
+			return errors.Errorf("backend %q: FusedQKVPrep unsupported cos rank %d", BackendName, cosRank)
 		}
-	case 3:
-		sDim := cosBuf.shape.Dimensions[1]
-		if sDim > 1 {
-			cosSeqStride = 1
-		}
-		if cosBuf.shape.Dimensions[0] > 1 {
-			cosBatchStride = uint64(sDim)
-		}
-	case 4:
-		sDim := cosBuf.shape.Dimensions[spec.SeqAxis]
-		if sDim > 1 {
-			cosSeqStride = 1
-		}
-		if cosBuf.shape.Dimensions[0] > 1 {
-			cosBatchStride = uint64(sDim)
-		}
-	default:
-		return errors.Errorf("backend %q: FusedQKVPrep unsupported cos rank %d", BackendName, cosRank)
 	}
 
 	var flags uint32
@@ -319,8 +324,11 @@ func (e *Executable) execFusedQKVPrepInContext(
 		flags |= ptx.QKVPrepFlagHasVCache
 	}
 	dt := qOutBuf.shape.DType
-	if cosBuf.shape.DType == dtypes.Float32 && (dt == dtypes.Float16 || dt == dtypes.BFloat16) {
+	if cosBuf != nil && cosBuf.shape.DType == dtypes.Float32 && (dt == dtypes.Float16 || dt == dtypes.BFloat16) {
 		flags |= ptx.QKVPrepFlagCosIsF32
+	}
+	if spec.Interleaved {
+		flags |= ptx.QKVPrepFlagInterleaved
 	}
 
 	var posDType uint32
@@ -404,11 +412,11 @@ func (e *Executable) execFusedQKVPrepInContext(
 	if err != nil {
 		return err
 	}
-	cosPtr, err := cosBuf.devicePtrLocked()
+	cosPtr, err := optPtr(cosBuf)
 	if err != nil {
 		return err
 	}
-	sinPtr, err := sinBuf.devicePtrLocked()
+	sinPtr, err := optPtr(sinBuf)
 	if err != nil {
 		return err
 	}

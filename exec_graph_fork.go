@@ -159,7 +159,7 @@ func newGraphForkScheduler(b *Backend, lane *execLane, cf *compiledFunc, baseStr
 				}
 			}
 		} else if node.opType == compute.OpTypeFusedLayerNorm {
-			if p, ok := node.data.(fusedLayerNormParams); ok && p.ResidualMode == layerNormResidualPreWriteSum && feedsHeavy[p.ResidualSumOutID] {
+			if p, ok := node.data.(fusedLayerNormParams); ok && isLayerNormWriteSum(p.ResidualMode) && feedsHeavy[p.ResidualSumOutID] {
 				feedsHeavy[step] = true
 			}
 		} else if mspec, ok := cf.fusedMultiElemVM[step]; ok {
@@ -439,7 +439,7 @@ func (s *graphForkScheduler) finishStep(cf *compiledFunc, node *irNode, dstIdx i
 			s.nodeStep[outID] = cur
 		}
 	} else if node.opType == compute.OpTypeFusedLayerNorm {
-		if p, ok := node.data.(fusedLayerNormParams); ok && p.ResidualMode == layerNormResidualPreWriteSum {
+		if p, ok := node.data.(fusedLayerNormParams); ok && isLayerNormWriteSum(p.ResidualMode) {
 			s.nodeStream[p.ResidualSumOutID] = dstIdx
 			s.nodeStep[p.ResidualSumOutID] = cur
 		}

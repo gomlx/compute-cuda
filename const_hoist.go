@@ -31,13 +31,20 @@ type (
 )
 
 const (
-	layerNormResidualNone         = passes.LayerNormResidualNone
-	layerNormResidualPre          = passes.LayerNormResidualPre
-	layerNormResidualPost         = passes.LayerNormResidualPost
-	layerNormResidualPreWriteSum  = passes.LayerNormResidualPreWriteSum
-	layerNormResidualPostSiLUGate = passes.LayerNormResidualPostSiLUGate
-	maxMergedDenseSiblings        = passes.MaxMergedDenseSiblings
+	layerNormResidualNone             = passes.LayerNormResidualNone
+	layerNormResidualPre              = passes.LayerNormResidualPre
+	layerNormResidualPost             = passes.LayerNormResidualPost
+	layerNormResidualPreWriteSum      = passes.LayerNormResidualPreWriteSum
+	layerNormResidualPostSiLUGate     = passes.LayerNormResidualPostSiLUGate
+	layerNormResidualPostNorm         = passes.LayerNormResidualPostNorm
+	layerNormResidualPostNormWriteSum = passes.LayerNormResidualPostNormWriteSum
+	maxMergedDenseSiblings            = passes.MaxMergedDenseSiblings
 )
+
+func isLayerNormWriteSum(mode uint32) bool { return passes.IsLayerNormWriteSum(mode) }
+func isLayerNormPostNorm(mode uint32) bool {
+	return mode == layerNormResidualPostNorm || mode == layerNormResidualPostNormWriteSum
+}
 
 func isFusedFloatDType(dt dtypes.DType) bool { return passes.IsFusedFloatDType(dt) }
 
@@ -193,7 +200,7 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 		if _, isSkipped := cf.layerNormSumSkipped[step]; isSkipped {
 			continue
 		}
-		if node.opType == compute.OpTypeFusedLayerNorm && node.data.(fusedLayerNormParams).ResidualMode == layerNormResidualPreWriteSum {
+		if node.opType == compute.OpTypeFusedLayerNorm && isLayerNormWriteSum(node.data.(fusedLayerNormParams).ResidualMode) {
 			continue
 		}
 		maxSingle := int64(passes.MaxHoistSingleTensorBytes)

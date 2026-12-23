@@ -80,6 +80,9 @@ type compiledFunc struct {
 	quantColScaleSafe   map[int]bool
 	cachedWeightNodes   []int
 	constHoisted        []bool
+	lnEmitQ8SoA         []bool // trailing-axis FusedLayerNorm (outer==1) also emits SoA Q8_1 for M=1 Q4_K consumers
+	q8RootID            []int  // maps Reshape/DynamicReshape views back to underlying producer node ID for q8QuantCache lookup
+	lnQ8LastUse         []int  // last step reading q8QuantCache[rootID] (0 if none)
 
 	// Compile-time CUDA Graph capture metadata.
 	graphCapturable  bool
@@ -838,6 +841,13 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		cleanupConsts()
 		return nil, err
 	}
+	if err := b.backend.prepareRepackedGGMLWeightsLocked(cf, deviceNum); err != nil {
+		for _, mb := range cf.mergedWeights {
+			_ = mb.finalizeLocked()
+		}
+		cleanupConsts()
+		return nil, err
+	}
 	return cf, nil
 }
 
@@ -899,6 +909,7 @@ func (b *Builder) Compile() (compute.Executable, error) {
 		exec.preFoldScaledDenseLocked(cf, deviceNum)
 	}
 	for _, cf := range allCompiled {
+		planLayerNormQ8Fusion(cf)
 		analyzeCUDAGraphEligibility(cf)
 		if cf != mainCF && cf.graphCapturable {
 			analyzeClosureHostEval(cf)
@@ -1237,7 +1248,8 @@ func (f *Function) Constant(flat any, dims ...int) (compute.Value, error) {
 		scalarBoolVal:  scalarBoolVal,
 		hasScalarFloat: hasScalarFloat,
 		scalarFloatVal: scalarFloatVal,
-		hostIntVec:    hostIntVec,
+		hostIntVec:     hostIntVec,
+		donated:        true,
 	}
 	if shape.Size() == 1 && len(copied) > 0 && len(copied) <= len(sc.scalarBytes) {
 		copy(sc.scalarBytes[:], copied)
@@ -1287,12 +1299,134 @@ func (f *Function) ConstantFromBuffer(buf compute.Buffer, donate bool) (compute.
 		backend: b,
 		shape:   constBuf.shape.Clone(),
 		buf:     constBuf,
+		donated: donate,
 	}
 	return f.addNode(&irNode{
 		opType:      compute.OpTypeConstant,
 		shape:       constBuf.shape.Clone(),
 		sharedConst: sc,
 	}), nil
+}
+
+// planLayerNormQ8Fusion identifies static M=1 trailing-axis FusedLayerNorm nodes whose
+// output (directly or through zero-copy Reshape/DynamicReshape views) feeds a Q4_K M=1
+// FusedQuantizedDense, FusedGatedDense, or FusedMultiDense op, so FusedLayerNorm can emit
+// the SoA Q8_1 quantized representation in the same kernel launch (eliminating standalone
+// quant_x_to_q8_1_soa_m1 launches and grid barriers during LLM decode).
+func planLayerNormQ8Fusion(cf *compiledFunc) {
+	n := len(cf.nodes)
+	if n == 0 {
+		return
+	}
+	rootID := make([]int, n)
+	for i, node := range cf.nodes {
+		rootID[i] = i
+		if !cf.live[i] {
+			continue
+		}
+		if (node.opType == compute.OpTypeReshape || node.opType == compute.OpTypeDynamicReshape) && len(node.inputs) >= 1 {
+			in := node.inputs[0]
+			if in.shape.Ok() && node.shape.Ok() && in.shape.DType == node.shape.DType {
+				rootID[i] = rootID[in.id]
+			}
+		}
+	}
+
+	var emitQ8 []bool
+	var lastUse []int
+	markConsumer := func(step int, xNode *irNode, K int) {
+		if xNode == nil || K <= 0 || K%256 != 0 || !xNode.shape.Ok() || xNode.shape.IsDynamic() || xNode.shape.Size() != K {
+			return
+		}
+		rid := rootID[xNode.id]
+		root := cf.nodes[rid]
+		if root == nil || !cf.live[rid] || !root.shape.Ok() || root.shape.IsDynamic() ||
+			root.shape.Size() != K || root.shape.DType != xNode.shape.DType {
+			return
+		}
+		var vecElems int
+		switch root.shape.DType {
+		case dtypes.Float32:
+			vecElems = 4
+		case dtypes.Float16, dtypes.BFloat16:
+			vecElems = 8
+		default:
+			return
+		}
+		eligible := false
+		switch {
+		case root.opType == compute.OpTypeFusedLayerNorm:
+			p, ok := root.data.(fusedLayerNormParams)
+			if ok && len(p.Axes) == 1 && p.Axes[0] == root.shape.Rank()-1 {
+				normSize := root.shape.Dimensions[p.Axes[0]]
+				maxVecs := 4096
+				if root.shape.DType != dtypes.Float32 {
+					maxVecs = 2048
+				}
+				eligible = normSize == K && normSize%32 == 0 && normSize/vecElems <= maxVecs
+			}
+		case cf.fusedActMul != nil && cf.fusedActMul[rid] != compute.ActivationNone:
+			eligible = K%32 == 0
+		}
+		if !eligible {
+			return
+		}
+		if emitQ8 == nil {
+			emitQ8 = make([]bool, n)
+			lastUse = make([]int, n)
+		}
+		emitQ8[rid] = true
+		if step > lastUse[rid] {
+			lastUse[rid] = step
+		}
+	}
+
+	for step, node := range cf.nodes {
+		if !cf.live[step] || len(node.inputs) < 1 {
+			continue
+		}
+		if gd, ok := cf.fusedGatedDense[step]; ok {
+			mb := cf.mergedWeights[step]
+			isRepacked := mb != nil && mb.storage != nil && mb.storage.repackFmt != repackNone
+			if gd.IsGGML && (gd.GGMLType == compute.GGMLQ4_K || isRepacked) && gd.QuantizedMatmul && gd.ActType != compute.ActivationSwiGLU {
+				markConsumer(step, node.inputs[0], gd.InDim)
+			}
+			continue
+		}
+		if md, ok := cf.fusedMultiDense[step]; ok {
+			mb := cf.mergedWeights[step]
+			isRepacked := mb != nil && mb.storage != nil && mb.storage.repackFmt != repackNone
+			if md.IsGGML && !md.IsLinear4Bit && (md.GGMLType == compute.GGMLQ4_K || isRepacked) && md.QuantizedMatmul && len(md.MemberIDs) <= 4 {
+				markConsumer(step, node.inputs[0], md.InDim)
+			}
+			continue
+		}
+		if _, skipped := cf.multiDenseSkipped[step]; skipped {
+			continue
+		}
+		if node.opType == compute.OpTypeFusedQuantizedDense {
+			p, ok := node.data.(fusedQuantizedDenseParams)
+			if ok && p.wScheme == compute.QuantGGML &&
+				p.quantizedMatmul && !p.xHasQuant && !p.outHasQuant &&
+				p.activation.Type != compute.ActivationSwiGLU {
+				var isRepacked bool
+				if len(node.inputs) >= 2 && node.inputs[1] != nil {
+					if cb := cf.constBufs[node.inputs[1].id]; cb != nil && cb.storage != nil && cb.storage.repackFmt != repackNone {
+						isRepacked = true
+					}
+				}
+				if isRepacked || (p.wGGMLType == compute.GGMLQ4_K && !(p.info.N <= 4096 && p.info.K >= 2048)) {
+					markConsumer(step, node.inputs[0], p.info.K)
+				}
+			}
+		}
+	}
+
+	if emitQ8 != nil {
+		cf.lnEmitQ8SoA = emitQ8
+		cf.q8RootID = rootID
+		cf.lnQ8LastUse = lastUse
+	}
 }
 
 var _ = slices.Clone[[]int]

@@ -29,6 +29,7 @@ type sharedConstData struct {
 	hasScalarFloat bool
 	scalarFloatVal float64
 	hostIntVec     []int64
+	donated        bool // true when backend owns this constant's VRAM exclusively (safe for in-place weight repacking)
 	finalized      bool
 }
 
@@ -164,12 +165,86 @@ func (n *irNode) Finalize() {
 	}
 }
 
+// repackGGMLInPlaceLocked converts sc.buf from native row-major GGML layout into the
+// 16x256 Ampere+ Tensor-Core repacked layout (exact same byte size, zero net extra VRAM).
+// Safe to call concurrently across Builders sharing this constant; becomes a no-op if already repacked.
+func (sc *sharedConstData) repackGGMLInPlaceLocked(
+	rfmt ggmlRepackFormat,
+	N, K, wBytesPerRow int,
+	deviceNum compute.DeviceNum,
+) error {
+	if sc == nil || !sc.donated || rfmt == repackNone {
+		return nil
+	}
+	// Ensure sc.buf is uploaded to VRAM first if it was created from host bytes.
+	if initAlias, err := sc.aliasBufferLocked(deviceNum); err != nil {
+		return err
+	} else {
+		_ = initAlias.finalizeLocked()
+	}
+	sc.mu.Lock()
+	if sc.finalized || sc.buf == nil {
+		sc.mu.Unlock()
+		return nil
+	}
+	if sc.buf.storage.repackFmt == rfmt {
+		sc.mu.Unlock()
+		return nil
+	}
+	if sc.buf.storage.repackFmt != repackNone {
+		sc.mu.Unlock()
+		return nil
+	}
+	b := sc.backend
+	oldBuf := sc.buf
+	shape := sc.shape.Clone()
+
+	var repacked *Buffer
+	lane := b.acquireExecLane()
+	err := b.devCtx.WithContext(func() error {
+		stream := lane.stream
+		var allocErr error
+		repacked, allocErr = b.newDeviceBufferOnStreamInContextLocked(deviceNum, shape, stream)
+		if allocErr != nil {
+			return allocErr
+		}
+		srcPtr, err := oldBuf.devicePtrLocked()
+		if err != nil {
+			_ = repacked.finalizeOnStreamInContextLocked(stream)
+			return err
+		}
+		dstPtr, err := repacked.devicePtrLocked()
+		if err != nil {
+			_ = repacked.finalizeOnStreamInContextLocked(stream)
+			return err
+		}
+		if err := b.launchRepackGGMLInContext(rfmt, srcPtr, dstPtr, uint64(N), uint64(K), uint64(wBytesPerRow), stream); err != nil {
+			_ = repacked.finalizeOnStreamInContextLocked(stream)
+			return err
+		}
+		return b.api.StreamSynchronize(stream)
+	})
+	b.releaseExecLane(lane)
+	if err != nil {
+		sc.mu.Unlock()
+		return err
+	}
+	repacked.storage.repackFmt = rfmt
+	sc.buf = repacked
+	sc.mu.Unlock()
+
+	// Release old native buffer immediately so net VRAM delta is zero.
+	_ = oldBuf.finalizeLocked()
+	return nil
+}
+
 // mergedWeightKey uniquely identifies a merged sibling FusedDense weight matrix in VRAM.
 type mergedWeightKey struct {
-	count    int
-	storages [maxMergedDenseSiblings]*bufferStorage
-	offsets  [maxMergedDenseSiblings]uintptr
-	layout   compute.DenseLayout
+	count     int
+	storages  [maxMergedDenseSiblings]*bufferStorage
+	offsets   [maxMergedDenseSiblings]uintptr
+	layout    compute.DenseLayout
+	repackFmt ggmlRepackFormat
 }
 
 func (b *Backend) evictMergedWeightsForStorage(s *bufferStorage) {

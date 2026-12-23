@@ -205,6 +205,31 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		}
 	}
 
+	resolveElems := func(s shapes.Shape) uint64 {
+		if s.IsZeroSize() {
+			return 0
+		}
+		if !s.IsDynamic() {
+			return uint64(s.Size())
+		}
+		elems := uint64(1)
+		for d, dim := range s.Dimensions {
+			if dim >= 0 {
+				elems *= uint64(dim)
+				continue
+			}
+			if d < len(s.AxisNames) && axisBindings != nil {
+				if v, ok := axisBindings[s.AxisNames[d]]; ok && v >= 0 {
+					elems *= uint64(v)
+					continue
+				}
+			}
+			// Unknown dynamic axis: conservative fallback estimate (16 elements).
+			elems *= 16
+		}
+		return elems
+	}
+
 	resolveBytes := func(s shapes.Shape) uintptr {
 		if s.IsZeroSize() {
 			return 0
@@ -212,22 +237,7 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		if !s.IsDynamic() {
 			return alignUp256(uintptr(s.ByteSize()))
 		}
-		elems := int64(1)
-		for d, dim := range s.Dimensions {
-			if dim >= 0 {
-				elems *= int64(dim)
-				continue
-			}
-			if d < len(s.AxisNames) && axisBindings != nil {
-				if v, ok := axisBindings[s.AxisNames[d]]; ok && v >= 0 {
-					elems *= int64(v)
-					continue
-				}
-			}
-			// Unknown dynamic axis: conservative fallback estimate (16 elements).
-			elems *= 16
-		}
-		return alignUp256(uintptr(elems) * uintptr(s.DType.Size()))
+		return alignUp256(uintptr(resolveElems(s)) * uintptr(s.DType.Size()))
 	}
 
 	nodeBytes := make([]uintptr, len(cf.nodes))
@@ -279,16 +289,30 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		// Estimate op-internal scratch peaks for ops that allocate temporary buffers.
 		var scratch uintptr
 		if spec, ok := cf.fusedGatedDense[step]; ok {
-			// Double-width [M, 2*halfDim] merged GEMM output (+ GGML dequant/BF16-cast scratch).
+			// Double-width [M, 2*halfDim] merged GEMM output (+ GGML activation/dequant scratch).
 			scratch = nodeBytes[step] * 2
 			if spec.IsGGML {
-				scratch += alignUp256(uintptr(2*spec.HalfDim*spec.InDim) * 4)
+				k := uint64(max(spec.InDim, 1))
+				var m uint64
 				if len(node.inputs) > 0 {
-					scratch += alignUp256(resolveBytes(node.inputs[0].shape))
+					m = resolveElems(node.inputs[0].shape) / k
+				}
+				if spec.QuantizedMatmul {
+					if m <= 1 {
+						scratch += alignUp256(uintptr((k / 32) * 40))
+					} else {
+						scratch += alignUp256(uintptr(m*k + (m*k/32)*8))
+						scratch += min(alignUp256(nodeBytes[step]*2*8), uintptr(16<<20))
+					}
+				} else if m >= 16 {
+					scratch += alignUp256(uintptr(2*uint64(spec.HalfDim)*k) * uintptr(max(node.shape.DType.Size(), 2)))
+					if len(node.inputs) > 0 {
+						scratch += alignUp256(resolveBytes(node.inputs[0].shape))
+					}
 				}
 			}
 		} else if spec, ok := cf.fusedMultiDense[step]; ok {
-			// Merged [M, totalOut] GEMM output + split outputs (+ GGML dequant/BF16-cast scratch).
+			// Merged [M, totalOut] GEMM output + split outputs (+ GGML activation/dequant scratch).
 			var sumOut uintptr
 			for _, id := range spec.MemberIDs {
 				b := resolveBytes(cf.nodes[id].shape)
@@ -298,9 +322,23 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 			live += sumOut - nodeBytes[step]
 			scratch = sumOut
 			if spec.IsGGML {
-				scratch += alignUp256(uintptr(spec.TotalOut*spec.InDim) * 4)
+				k := uint64(max(spec.InDim, 1))
+				var m uint64
 				if len(node.inputs) > 0 {
-					scratch += alignUp256(resolveBytes(node.inputs[0].shape))
+					m = resolveElems(node.inputs[0].shape) / k
+				}
+				if spec.QuantizedMatmul {
+					if m <= 1 {
+						scratch = alignUp256(uintptr((k / 32) * 40))
+					} else {
+						scratch += alignUp256(uintptr(m*k + (m*k/32)*8))
+						scratch += min(alignUp256(sumOut*8), uintptr(16<<20))
+					}
+				} else if m >= 16 {
+					scratch += alignUp256(uintptr(uint64(spec.TotalOut)*k) * uintptr(max(node.shape.DType.Size(), 2)))
+					if len(node.inputs) > 0 {
+						scratch += alignUp256(resolveBytes(node.inputs[0].shape))
+					}
 				}
 			} else if spec.IsLinear4Bit && len(node.inputs) > 0 {
 				scratch += alignUp256(resolveBytes(node.inputs[0].shape) * 2)
@@ -359,7 +397,7 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 			}
 			live += sumOut - nodeBytes[step]
 		} else if node.opType == compute.OpTypeFusedLayerNorm {
-			if p, ok := node.data.(fusedLayerNormParams); ok && p.ResidualMode == layerNormResidualPreWriteSum {
+			if p, ok := node.data.(fusedLayerNormParams); ok && isLayerNormWriteSum(p.ResidualMode) {
 				sb := resolveBytes(cf.nodes[p.ResidualSumOutID].shape)
 				nodeBytes[p.ResidualSumOutID] = sb
 				live += sb
@@ -370,20 +408,46 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 				scratch = alignUp256(resolveBytes(node.inputs[1].shape)) + alignUp256(4096)
 			}
 		} else if node.opType == compute.OpTypeFusedQuantizedDense && len(node.inputs) >= 2 {
-			// BF16/FP32 dequantized weight scratch [N, K] + Split-K partial buffer (up to 32 MiB) + x aux/dequant.
-			wShape := node.inputs[1].shape
-			if wShape.Rank() == 2 && !wShape.IsDynamic() {
-				// Worst-case 8x expansion from packed 4-bit (Uint8 half-width) to Float32,
-				// x2 for the double-buffered CUDA Graph dequantization prefetch ring.
-				scratch = alignUp256(uintptr(wShape.ByteSize())*8) * 2
-			}
-			if qp, ok := node.data.(fusedQuantizedDenseParams); ok && qp.xHasQuant {
-				// Pre-quantized Int8/Uint8 X dequantized to Float32 (4x expansion).
-				scratch += alignUp256(nodeBytes[node.inputs[0].id] * 4)
-			}
-			splitKPeak := min(alignUp256(nodeBytes[step]*32), uintptr(32<<20))
-			if splitKPeak > scratch {
-				scratch = splitKPeak
+			// Estimate actual scratch based on scheme and resolved M so M=1 decode / MMQ
+			// don't reserve multi-GiB dequantization scratch for huge vocab/FFN weights.
+			if qp, ok := node.data.(fusedQuantizedDenseParams); ok {
+				k := uint64(max(qp.info.K, 1))
+				n := uint64(max(qp.info.N, 1))
+				m := resolveElems(node.inputs[0].shape) / k
+				if qp.wScheme == compute.QuantGGML {
+					if qp.quantizedMatmul {
+						if m <= 1 {
+							scratch = alignUp256(uintptr((k / 32) * 40))
+						} else {
+							scratch = alignUp256(uintptr(m*k+(m*k/32)*8)) + min(alignUp256(nodeBytes[step]*8), uintptr(16<<20))
+						}
+					} else if m >= 16 {
+						scratch = alignUp256(uintptr(n*k)*uintptr(max(node.shape.DType.Size(), 2))) + alignUp256(resolveBytes(node.inputs[0].shape))
+					}
+				} else {
+					needsDequant := m >= 8 || qp.colScaleIdx >= 0 || qp.residualIdx >= 0
+					if qp.wScheme == compute.QuantLinear && qp.quantizedMatmul && !qp.xHasQuant && qp.colScaleIdx < 0 && qp.residualIdx < 0 && m >= 2 {
+						// Ampere+ Linear MMQ path: SoA Q8_1 + Split-K partial.
+						needsDequant = false
+						scratch = alignUp256(uintptr(m*k+(m*k/32)*8)) + min(alignUp256(nodeBytes[step]*8), uintptr(16<<20))
+					}
+					if needsDequant {
+						workElemBytes := uintptr(max(node.shape.DType.Size(), 2))
+						if qp.xHasQuant {
+							workElemBytes = 4
+						}
+						wDeqBytes := alignUp256(uintptr(n*k) * workElemBytes)
+						scratch = wDeqBytes
+						// Account for double-buffered CUDA Graph dequantization prefetch ring (capped at 32 MiB/slot).
+						if wDeqBytes <= maxQuantPrefetchSlotBytes {
+							scratch += 2 * wDeqBytes
+						}
+					}
+					if qp.xHasQuant {
+						// Pre-quantized Int8/Uint8 X dequantized to Float32 (4x expansion).
+						scratch += alignUp256(resolveBytes(node.inputs[0].shape) * 4)
+					}
+				}
 			}
 		} else if node.opType == compute.OpTypeConvGeneral && len(node.inputs) >= 2 {
 			if p, ok := node.data.(convGeneralParams); ok && node.shape.Rank() == 3 && p.ChannelGroupCount == 1 {

@@ -68,13 +68,14 @@ type SplitMultiSpec struct {
 
 // QKVPrepFlag bits for QKVPrepSpec.Flags (matching fused.cu).
 const (
-	QKVPrepFlagHasQNorm  uint32 = 1 << 0
-	QKVPrepFlagHasQGamma uint32 = 1 << 1
-	QKVPrepFlagHasKNorm  uint32 = 1 << 2
-	QKVPrepFlagHasKGamma uint32 = 1 << 3
-	QKVPrepFlagHasKCache uint32 = 1 << 4
-	QKVPrepFlagHasVCache uint32 = 1 << 5
-	QKVPrepFlagCosIsF32  uint32 = 1 << 6
+	QKVPrepFlagHasQNorm    uint32 = 1 << 0
+	QKVPrepFlagHasQGamma   uint32 = 1 << 1
+	QKVPrepFlagHasKNorm    uint32 = 1 << 2
+	QKVPrepFlagHasKGamma   uint32 = 1 << 3
+	QKVPrepFlagHasKCache   uint32 = 1 << 4
+	QKVPrepFlagHasVCache   uint32 = 1 << 5
+	QKVPrepFlagCosIsF32    uint32 = 1 << 6
+	QKVPrepFlagInterleaved uint32 = 1 << 7
 )
 
 // QKVPrepSpec matches struct QKVPrepSpec in kernels/gomlx/fused.cu (216 bytes, 8-byte aligned).

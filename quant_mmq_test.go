@@ -1424,3 +1424,359 @@ func BenchmarkQuantLinear4BitM1ColdDRAM(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkGGMLQ4KPrefill(b *testing.B) {
+	bk := newInternalBackendOrSkip(b, "streams=1,nograph")
+	defer bk.Finalize()
+	syncGPU := func() {
+		if err := bk.devCtx.WithContext(func() error { return bk.api.CtxSynchronize() }); err != nil {
+			b.Fatal(err)
+		}
+	}
+	type shapeCase struct {
+		name    string
+		M, K, N int
+	}
+	cases := []shapeCase{
+		{"M1024_gate_up_39936x6656", 1024, 6656, 39936},
+		{"M1024_down_6656x19968", 1024, 19968, 6656},
+		{"M1024_qkvg_8704x6656", 1024, 6656, 8704},
+		{"M1024_o_6656x4096", 1024, 4096, 6656},
+		{"M288_gate_up_39936x6656", 288, 6656, 39936},
+		{"M288_down_6656x19968", 288, 19968, 6656},
+		{"M288_qkvg_8704x6656", 288, 6656, 8704},
+	}
+	for _, sc := range cases {
+		for _, qm := range []bool{true, false} {
+			mode := "mmq"
+			if !qm {
+				mode = "dequant_bf16_cublas"
+			}
+			b.Run(fmt.Sprintf("%s_%s", sc.name, mode), func(b *testing.B) {
+				bpr := (sc.K / compute.GGMLQ4_K.ValuesPerBlock()) * compute.GGMLQ4_K.BytesPerBlock()
+				bld := bk.Builder("bench_q4k_" + sc.name)
+				fn := bld.Main()
+				px, err := fn.Parameter("x", shapes.Make(dtypes.Float32, sc.M, sc.K), nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				pw, err := fn.Parameter("w", shapes.Make(dtypes.Uint8, sc.N, bpr), nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				y, err := fn.FusedQuantizedDense(px, pw, nil, compute.FusedQuantizedDenseConfig{
+					WeightLayout:       compute.DenseLayoutOutputsInput,
+					WeightQuantization: &compute.Quantization{Scheme: compute.QuantGGML, GGMLType: compute.GGMLQ4_K},
+					QuantizedMatmul:    qm,
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := fn.Return([]compute.Value{y}, nil); err != nil {
+					b.Fatal(err)
+				}
+				exec, err := bld.Compile()
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer exec.Finalize()
+
+				xF32 := make([]float32, sc.M*sc.K)
+				for i := range xF32 {
+					xF32[i] = float32((i%13)-6) * 0.02
+				}
+				bx, err := bk.BufferFromFlatData(0, xF32, shapes.Make(dtypes.Float32, sc.M, sc.K))
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer bx.Finalize()
+				wBytes := make([]uint8, sc.N*bpr)
+				bw, err := bk.BufferFromFlatData(0, wBytes, shapes.Make(dtypes.Uint8, sc.N, bpr))
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer bw.Finalize()
+				ins := []compute.Buffer{bx, bw}
+				for range 3 {
+					outs, err := exec.Execute(ins, nil, 0)
+					if err != nil {
+						b.Fatal(err)
+					}
+					_ = outs[0].Finalize()
+				}
+				syncGPU()
+
+				flops := 2.0 * float64(sc.M) * float64(sc.K) * float64(sc.N)
+				b.ResetTimer()
+				for range b.N {
+					outs, err := exec.Execute(ins, nil, 0)
+					if err != nil {
+						b.Fatal(err)
+					}
+					_ = outs[0].Finalize()
+				}
+				syncGPU()
+				elapsed := b.Elapsed()
+				b.StopTimer()
+				tflops := (flops * float64(b.N)) / (float64(elapsed.Nanoseconds()) * 1e3)
+				b.ReportMetric(tflops, "TFLOPS")
+			})
+		}
+	}
+}
+
+func BenchmarkGGMLQ4KM1ColdDRAM(b *testing.B) {
+	bk := newInternalBackendOrSkip(b, "streams=1,graph=true")
+	defer bk.Finalize()
+	syncGPU := func() {
+		if err := bk.devCtx.WithContext(func() error { return bk.api.CtxSynchronize() }); err != nil {
+			b.Fatal(err)
+		}
+	}
+	type coldCase struct {
+		name   string
+		K      int
+		Ns     []int
+		gated  bool
+		layers int
+	}
+	cases := []coldCase{
+		{"qkvg_multi_8704x6656", 6656, []int{4096, 256, 256, 4096}, false, 16},
+		{"attn_o_6656x4096", 4096, []int{6656}, false, 32},
+		{"ffn_gated_19968x6656", 6656, []int{19968, 19968}, true, 4},
+		{"ffn_down_6656x19968", 19968, []int{6656}, false, 8},
+		{"lm_head_202048x6656", 6656, []int{202048}, false, 1},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			bpr := (tc.K / compute.GGMLQ4_K.ValuesPerBlock()) * compute.GGMLQ4_K.BytesPerBlock()
+			bld := bk.Builder("cold_q4k_" + tc.name)
+			fn := bld.Main()
+			pxAll, err := fn.Parameter("x_all", shapes.Make(dtypes.Float32, tc.layers, tc.K), nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			var totalBytes int64
+			var scalars []compute.Value
+			for l := range tc.layers {
+				pxL, err := fn.Slice(pxAll, []int{l, 0}, []int{l + 1, tc.K}, []int{1, 1})
+				if err != nil {
+					b.Fatal(err)
+				}
+				var outs []compute.Value
+				for _, N := range tc.Ns {
+					wBytes := make([]uint8, N*bpr)
+					cw, err := fn.Constant(wBytes, N, bpr)
+					if err != nil {
+						b.Fatal(err)
+					}
+					y, err := fn.FusedQuantizedDense(pxL, cw, nil, compute.FusedQuantizedDenseConfig{
+						WeightLayout:       compute.DenseLayoutOutputsInput,
+						WeightQuantization: &compute.Quantization{Scheme: compute.QuantGGML, GGMLType: compute.GGMLQ4_K},
+						QuantizedMatmul:    true,
+					})
+					if err != nil {
+						b.Fatal(err)
+					}
+					outs = append(outs, y)
+					totalBytes += int64(N * bpr)
+				}
+				if tc.gated {
+					act, err := fn.FusedActivation(outs[0], compute.ActivationConfig{Type: compute.ActivationSilu})
+					if err != nil {
+						b.Fatal(err)
+					}
+					mul, err := fn.Mul(act, outs[1])
+					if err != nil {
+						b.Fatal(err)
+					}
+					s0, err := fn.Slice(mul, []int{0, 0}, []int{1, 1}, []int{1, 1})
+					if err != nil {
+						b.Fatal(err)
+					}
+					scalars = append(scalars, s0)
+				} else {
+					for _, y := range outs {
+						s0, err := fn.Slice(y, []int{0, 0}, []int{1, 1}, []int{1, 1})
+						if err != nil {
+							b.Fatal(err)
+						}
+						scalars = append(scalars, s0)
+					}
+				}
+			}
+			finalOut, err := fn.Concatenate(1, scalars...)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := fn.Return([]compute.Value{finalOut}, nil); err != nil {
+				b.Fatal(err)
+			}
+			exec, err := bld.Compile()
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer exec.Finalize()
+
+			xF32 := make([]float32, tc.layers*tc.K)
+			for i := range xF32 {
+				xF32[i] = float32((i%13)-6) * 0.02
+			}
+			bx, err := bk.BufferFromFlatData(0, xF32, shapes.Make(dtypes.Float32, tc.layers, tc.K))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer bx.Finalize()
+			ins := []compute.Buffer{bx}
+			for range 3 {
+				outs, err := exec.Execute(ins, nil, 0)
+				if err != nil {
+					b.Fatal(err)
+				}
+				for _, o := range outs {
+					_ = o.Finalize()
+				}
+			}
+			syncGPU()
+
+			b.ResetTimer()
+			for range b.N {
+				outs, err := exec.Execute(ins, nil, 0)
+				if err != nil {
+					b.Fatal(err)
+				}
+				for _, o := range outs {
+					_ = o.Finalize()
+				}
+			}
+			syncGPU()
+			elapsed := b.Elapsed()
+			b.StopTimer()
+			perLayerUs := float64(elapsed.Nanoseconds()) / (float64(b.N) * float64(tc.layers) * 1000.0)
+			gbps := (float64(totalBytes) * float64(b.N)) / float64(elapsed.Nanoseconds())
+			b.ReportMetric(perLayerUs, "µs/layer")
+			b.ReportMetric(gbps, "GB/s")
+		})
+	}
+}
+
+func BenchmarkDecodeNonGEMVComponents(b *testing.B) {
+	bk := newInternalBackendOrSkip(b, "streams=1,graph=true")
+	defer bk.Finalize()
+	syncGPU := func() {
+		if err := bk.devCtx.WithContext(func() error { return bk.api.CtxSynchronize() }); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.Run("RMSNorm_1x6656_x209", func(b *testing.B) {
+		bld := bk.Builder("bench_rmsnorm_6656")
+		fn := bld.Main()
+		px, _ := fn.Parameter("x", shapes.Make(dtypes.Float32, 1, 6656), nil)
+		pg, _ := fn.Parameter("g", shapes.Make(dtypes.Float32, 6656), nil)
+		cur := px
+		for range 209 {
+			var err error
+			cur, err = fn.FusedLayerNorm(cur, pg, nil, compute.FusedLayerNormConfig{
+				Axes:    []int{1},
+				Epsilon: 1e-6,
+				RMSNorm: true,
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+		_ = fn.Return([]compute.Value{cur}, nil)
+		exec, err := bld.Compile()
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer exec.Finalize()
+		xF := make([]float32, 6656)
+		gF := make([]float32, 6656)
+		for i := range xF {
+			xF[i] = 0.1
+			gF[i] = 1.0
+		}
+		bx, _ := bk.BufferFromFlatData(0, xF, shapes.Make(dtypes.Float32, 1, 6656))
+		bg, _ := bk.BufferFromFlatData(0, gF, shapes.Make(dtypes.Float32, 6656))
+		defer bx.Finalize()
+		defer bg.Finalize()
+		ins := []compute.Buffer{bx, bg}
+		for range 5 {
+			outs, _ := exec.Execute(ins, nil, 0)
+			_ = outs[0].Finalize()
+		}
+		syncGPU()
+		b.ResetTimer()
+		for range b.N {
+			outs, _ := exec.Execute(ins, nil, 0)
+			_ = outs[0].Finalize()
+		}
+		syncGPU()
+		elapsed := b.Elapsed()
+		b.StopTimer()
+		b.ReportMetric(float64(elapsed.Nanoseconds())/(float64(b.N)*1000.0), "µs/209ops")
+		b.ReportMetric(float64(elapsed.Nanoseconds())/(float64(b.N)*209.0*1000.0), "µs/op")
+	})
+
+	for _, effKV := range []int32{300, 1024} {
+		b.Run(fmt.Sprintf("SDPA_GQA32x2_kv2048_eff%d_x52", effKV), func(b *testing.B) {
+			bld := bk.Builder("bench_sdpa")
+			fn := bld.Main()
+			pq, _ := fn.Parameter("q", shapes.Make(dtypes.Float32, 1, 1, 32, 128), nil)
+			pk, _ := fn.Parameter("k", shapes.Make(dtypes.Float32, 1, 2048, 2, 128), nil)
+			pv, _ := fn.Parameter("v", shapes.Make(dtypes.Float32, 1, 2048, 2, 128), nil)
+			pkvl, _ := fn.Parameter("kvlen", shapes.Make(dtypes.Int32, 1), nil)
+			pql, _ := fn.Parameter("qlen", shapes.Make(dtypes.Int32, 1), nil)
+			var acc compute.Value
+			for i := range 52 {
+				out, _, err := fn.FusedScaledDotProductAttention(pq, pk, pv, compute.AttentionAxesLayoutBSHD, &compute.ScaledDotProductAttentionConfig{
+					Scale:          1.0 / math.Sqrt(128.0),
+					QuerySeqLen:    pql,
+					KeyValueSeqLen: pkvl,
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+				if i == 0 {
+					acc = out
+				} else {
+					acc, _ = fn.Add(acc, out)
+				}
+			}
+			_ = fn.Return([]compute.Value{acc}, nil)
+			exec, err := bld.Compile()
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer exec.Finalize()
+			bq, _ := bk.BufferFromFlatData(0, make([]float32, 32*128), shapes.Make(dtypes.Float32, 1, 1, 32, 128))
+			bkB, _ := bk.BufferFromFlatData(0, make([]float32, 2048*2*128), shapes.Make(dtypes.Float32, 1, 2048, 2, 128))
+			bvB, _ := bk.BufferFromFlatData(0, make([]float32, 2048*2*128), shapes.Make(dtypes.Float32, 1, 2048, 2, 128))
+			blB, _ := bk.BufferFromFlatData(0, []int32{effKV}, shapes.Make(dtypes.Int32, 1))
+			bqL, _ := bk.BufferFromFlatData(0, []int32{1}, shapes.Make(dtypes.Int32, 1))
+			defer bq.Finalize()
+			defer bkB.Finalize()
+			defer bvB.Finalize()
+			defer blB.Finalize()
+			defer bqL.Finalize()
+			ins := []compute.Buffer{bq, bkB, bvB, blB, bqL}
+			for range 5 {
+				outs, _ := exec.Execute(ins, nil, 0)
+				_ = outs[0].Finalize()
+			}
+			syncGPU()
+			b.ResetTimer()
+			for range b.N {
+				outs, _ := exec.Execute(ins, nil, 0)
+				_ = outs[0].Finalize()
+			}
+			syncGPU()
+			elapsed := b.Elapsed()
+			b.StopTimer()
+			b.ReportMetric(float64(elapsed.Nanoseconds())/(float64(b.N)*1000.0), "µs/52ops")
+			b.ReportMetric(float64(elapsed.Nanoseconds())/(float64(b.N)*52.0*1000.0), "µs/op")
+		})
+	}
+}

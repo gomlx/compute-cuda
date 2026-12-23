@@ -65,14 +65,21 @@ func IsCompactWeightPreprocOp(opType compute.OpType, dt dtypes.DType) bool {
 	}
 }
 
-// LayerNormResidualMode selects whether FusedLayerNorm folds a pre-norm, post-norm, or gated op.
+// LayerNormResidualMode selects whether FusedLayerNorm folds a pre-norm, post-norm, gated, or sandwich-norm op.
 const (
-	LayerNormResidualNone         uint32 = 0
-	LayerNormResidualPre          uint32 = 1 // FusedLayerNorm(x + residual)
-	LayerNormResidualPost         uint32 = 2 // FusedLayerNorm(x) + residual
-	LayerNormResidualPreWriteSum  uint32 = 3 // sum = x + residual (written to sum_out) AND FusedLayerNorm(sum)
-	LayerNormResidualPostSiLUGate uint32 = 4 // FusedLayerNorm(x) * SiLU(gate)
+	LayerNormResidualNone             uint32 = 0
+	LayerNormResidualPre              uint32 = 1 // FusedLayerNorm(x + residual)
+	LayerNormResidualPost             uint32 = 2 // FusedLayerNorm(x) + residual
+	LayerNormResidualPreWriteSum      uint32 = 3 // sum = x + residual (written to sum_out) AND FusedLayerNorm(sum)
+	LayerNormResidualPostSiLUGate     uint32 = 4 // FusedLayerNorm(x) * SiLU(gate)
+	LayerNormResidualPostNorm         uint32 = 5 // RMSNorm(RMSNorm(x, g1) + residual, g2)
+	LayerNormResidualPostNormWriteSum uint32 = 6 // sum = RMSNorm(x, g1) + residual (written to sum_out) AND RMSNorm(sum, g2)
 )
+
+// IsLayerNormWriteSum reports whether mode writes a secondary residual-sum output buffer.
+func IsLayerNormWriteSum(mode uint32) bool {
+	return mode == LayerNormResidualPreWriteSum || mode == LayerNormResidualPostNormWriteSum
+}
 
 // BroadcastInDimParams holds immutable parameters for OpTypeBroadcastInDim.
 type BroadcastInDimParams struct {
@@ -249,17 +256,20 @@ type FusedDenseParams struct {
 
 // FusedLayerNormParams holds immutable parameters (and pass-fused residual/norm modes) for OpTypeFusedLayerNorm.
 type FusedLayerNormParams struct {
-	Axes             []int
-	Epsilon          float64
-	HasGamma         bool
-	HasBeta          bool
-	IsRMSNorm        bool
-	IsL2Norm         bool    // when true, omits 1/N mean factor: x * rsqrt(sum(x^2) + eps)
-	HasOutputScale   bool    // when true (and !HasGamma), scales normalized output by OutputScale
-	OutputScale      float64 // scalar output scale when HasOutputScale is true
-	GammaOffset      float64
-	ResidualMode     uint32 // LayerNormResidualNone, Pre, Post, PreWriteSum, or PostSiLUGate; residual/gate is last input when != 0
-	ResidualSumOutID int    // node ID receiving the residual sum when ResidualMode == LayerNormResidualPreWriteSum
+	Axes                []int
+	Epsilon             float64
+	HasGamma            bool
+	HasBeta             bool
+	IsRMSNorm           bool
+	IsL2Norm            bool    // when true, omits 1/N mean factor: x * rsqrt(sum(x^2) + eps)
+	HasOutputScale      bool    // when true (and !HasGamma), scales normalized output by OutputScale
+	OutputScale         float64 // scalar output scale when HasOutputScale is true
+	GammaOffset         float64
+	ResidualMode        uint32  // LayerNormResidualNone, Pre, Post, PreWriteSum, PostSiLUGate, PostNorm, or PostNormWriteSum; residual/gate is last input when != 0
+	ResidualSumOutID    int     // node ID receiving the residual sum when IsLayerNormWriteSum(ResidualMode)
+	PostNormEpsilon     float64 // epsilon for the inner (first) RMSNorm in PostNorm / PostNormWriteSum
+	PostNormGammaOffset float64 // gamma offset for the inner (first) RMSNorm in PostNorm / PostNormWriteSum
+	HasPostNormGamma    bool    // whether the inner (first) RMSNorm has a gamma weight (placed right before residual)
 }
 
 // Node is the driver-free SSA IR node view operated on by compile-time passes.
@@ -656,7 +666,7 @@ func ComputeConstExprMask(g *Graph, state *State) []bool {
 			continue
 		}
 		if node.OpType == compute.OpTypeFusedLayerNorm {
-			if p, ok := node.Data.(FusedLayerNormParams); ok && p.ResidualMode == LayerNormResidualPreWriteSum {
+			if p, ok := node.Data.(FusedLayerNormParams); ok && IsLayerNormWriteSum(p.ResidualMode) {
 				continue
 			}
 		}
