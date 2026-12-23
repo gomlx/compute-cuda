@@ -52,9 +52,9 @@ When navigating the codebase of any related project, read its `.agents/AGENTS.md
 ## Optimizations
 
 - A large part of this project is making the backend as efficient as possible -- sometimes having to make some trade-off between efficiency, memory, compile-time, maintainability (not making the code too complicated or brittle).
-- Notes on optimizaitons and benchmarks used so far are in `docs/Optimizations.md`. When optimizing something always add to the end of it what was done (or discarded), and results on the benchmark used. Even when it doesn't work,
-  it's important to take notes on what was attempted and didn't work.
-- When optimizing a model or a target benchmark, always expand the optimization to cover related cases: different data-types or variations that may be useful for other models/users.
+- Notes on optimizations and benchmarks used so far are in `docs/Optimizations.md`. 
+  - When optimizing something always add to the end of it what was done (or discarded), and results on the benchmark used, even when it doesn't work (it's important to know about negative results).
+- When optimizing a model or a target benchmark, always expand the optimization to cover related cases: different data-types or variations that may be useful for other models/users. We are trying to make optimizations as generic (for future models) as possible.
 
 ---
 
