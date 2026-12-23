@@ -463,7 +463,7 @@ func (e *Executable) execFusedGatedDenseInContext(
 				return e.execGGMLRepackedNanoGatedMMQInContext(
 					mergedW.storage.repackFmt, xBuf, wPtr, outPtr,
 					uint64(M), uint64(K), uint64(halfDim),
-					xDT, outDT, uint32(spec.ActType), deviceNum, stream,
+					xDT, outDT, uint32(spec.ActType), xQ8Cached, deviceNum, stream,
 				)
 			}
 		}
@@ -481,7 +481,7 @@ func (e *Executable) execFusedGatedDenseInContext(
 			spec.GGMLType, mergedW.storage.repackFmt,
 			xBuf, mergedW, outBuf,
 			uint64(M), uint64(K), uint64(halfDim), uint64(spec.WBytesPerRow),
-			uint32(spec.ActType), deviceNum, stream,
+			uint32(spec.ActType), xQ8Cached, deviceNum, stream,
 		)
 	}
 
@@ -681,7 +681,7 @@ func (e *Executable) execFusedMultiDenseInContext(
 					return e.execGGMLRepackedNanoMultiMMQInContext(
 						mergedW.storage.repackFmt, xBuf, wPtr, mo,
 						uint64(M), uint64(K), uint64(spec.TotalOut),
-						xDT, xDT, deviceNum, stream,
+						xDT, xDT, xQ8Cached, deviceNum, stream,
 					)
 				}
 			}
@@ -725,7 +725,7 @@ func (e *Executable) execFusedMultiDenseInContext(
 				handled, err := e.tryExecGGMLRepackedMultiSplitKInContext(
 					spec.GGMLType, mergedW.storage.repackFmt, xBuf, mergedW, mo,
 					uint64(M), uint64(K), uint64(spec.TotalOut), uint64(spec.WBytesPerRow),
-					outDT, deviceNum, stream,
+					outDT, xQ8Cached, deviceNum, stream,
 				)
 				if err != nil {
 					return err

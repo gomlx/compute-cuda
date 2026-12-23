@@ -47,6 +47,22 @@ type irNode struct {
 }
 
 // compiledFunc holds compiled execution metadata and VRAM constants for one Function or closure.
+const (
+	q8EmitNone uint8 = 0
+	q8EmitQ8_1 uint8 = 1 // M == 1 SoA Q8_1 (32-elem blocks: qs + float2 ds)
+	q8EmitQ8_K uint8 = 2 // M >= 2 SoA Q8_K (256-elem superblocks: qs + float d + uint4 bsums)
+)
+
+func q8BufferBytes(mode uint8, totalElems uint64) uint64 {
+	if mode == q8EmitQ8_K {
+		dOff := (totalElems + 15) &^ 15
+		totalSB := totalElems / 256
+		bsumsOff := (dOff + totalSB*4 + 15) &^ 15
+		return bsumsOff + totalSB*16
+	}
+	return ((totalElems + 15) &^ 15) + (totalElems/32)*8
+}
+
 type compiledFunc struct {
 	fn                  *Function
 	name                string
@@ -81,7 +97,7 @@ type compiledFunc struct {
 	quantColScaleSafe   map[int]bool
 	cachedWeightNodes   []int
 	constHoisted        []bool
-	lnEmitQ8SoA         []bool // trailing-axis FusedLayerNorm (outer==1) also emits SoA Q8_1 for M=1 Q4_K consumers
+	lnEmitQ8SoA         []uint8 // 0=none, 1=Q8_1 (M==1), 2=Q8_K (M>=2) fused producer epilogue
 	q8RootID            []int  // maps Reshape/DynamicReshape views back to underlying producer node ID for q8QuantCache lookup
 	lnQ8LastUse         []int  // last step reading q8QuantCache[rootID] (0 if none)
 
@@ -1310,11 +1326,11 @@ func (f *Function) ConstantFromBuffer(buf compute.Buffer, donate bool) (compute.
 	}), nil
 }
 
-// planLayerNormQ8Fusion identifies static M=1 trailing-axis FusedLayerNorm nodes whose
-// output (directly or through zero-copy Reshape/DynamicReshape views) feeds a Q4_K M=1
-// FusedQuantizedDense, FusedGatedDense, or FusedMultiDense op, so FusedLayerNorm can emit
-// the SoA Q8_1 quantized representation in the same kernel launch (eliminating standalone
-// quant_x_to_q8_1_soa_m1 launches and grid barriers during LLM decode).
+// planLayerNormQ8Fusion identifies trailing-axis FusedLayerNorm / FusedActMul nodes whose
+// output (directly or through zero-copy Reshape/DynamicReshape views) feeds a GGML
+// FusedQuantizedDense, FusedGatedDense, or FusedMultiDense op, so the producer can emit
+// SoA Q8_1 (M == 1) or SoA Q8_K (M >= 2, Q4_K/Q5_K) directly in the same kernel launch,
+// eliminating standalone quant_x_to_q8_{1,k}_soa launches and activation read-backs.
 func planLayerNormQ8Fusion(cf *compiledFunc) {
 	n := len(cf.nodes)
 	if n == 0 {
@@ -1334,17 +1350,39 @@ func planLayerNormQ8Fusion(cf *compiledFunc) {
 		}
 	}
 
-	var emitQ8 []bool
+	var emitQ8 []uint8
 	var lastUse []int
-	markConsumer := func(step int, xNode *irNode, K int) {
-		if xNode == nil || K <= 0 || K%256 != 0 || !xNode.shape.Ok() || xNode.shape.IsDynamic() || xNode.shape.Size() != K {
+	markConsumer := func(step int, xNode *irNode, K int, mode uint8) {
+		if xNode == nil || K <= 0 || K%256 != 0 || !xNode.shape.Ok() || mode == q8EmitNone {
 			return
+		}
+		if mode == q8EmitQ8_1 {
+			if xNode.shape.IsDynamic() || xNode.shape.Size() != K {
+				return
+			}
+		} else {
+			// Q8_K supports static M >= 2 and dynamic-M (e.g. prefill / varying-block verify)
+			// as long as the trailing dimension is static K (multiple of 256).
+			if xNode.shape.Rank() < 2 || xNode.shape.Dimensions[xNode.shape.Rank()-1] != K {
+				return
+			}
+			if !xNode.shape.IsDynamic() && xNode.shape.Size() < 2*K {
+				return
+			}
 		}
 		rid := rootID[xNode.id]
 		root := cf.nodes[rid]
-		if root == nil || !cf.live[rid] || !root.shape.Ok() || root.shape.IsDynamic() ||
-			root.shape.Size() != K || root.shape.DType != xNode.shape.DType {
+		if root == nil || !cf.live[rid] || !root.shape.Ok() || root.shape.DType != xNode.shape.DType {
 			return
+		}
+		if mode == q8EmitQ8_1 {
+			if root.shape.IsDynamic() || root.shape.Size() != K {
+				return
+			}
+		} else {
+			if !root.shape.IsDynamic() && !xNode.shape.IsDynamic() && root.shape.Size() != xNode.shape.Size() {
+				return
+			}
 		}
 		var vecElems int
 		switch root.shape.DType {
@@ -1365,22 +1403,44 @@ func planLayerNormQ8Fusion(cf *compiledFunc) {
 				if root.shape.DType != dtypes.Float32 {
 					maxVecs = 2048
 				}
-				eligible = normSize == K && normSize%32 == 0 && normSize/vecElems <= maxVecs
+				eligible = normSize == K && normSize%256 == 0 && normSize/vecElems <= maxVecs
 			}
 		case cf.fusedActMul != nil && cf.fusedActMul[rid] != compute.ActivationNone:
-			eligible = K%32 == 0
+			// FusedActMul requires total elements to be a multiple of 256 (guaranteed when last dim is static K % 256 == 0).
+			eligible = root.shape.Rank() >= 1 && root.shape.Dimensions[root.shape.Rank()-1] == K && K%256 == 0
 		}
 		if !eligible {
 			return
 		}
 		if emitQ8 == nil {
-			emitQ8 = make([]bool, n)
+			emitQ8 = make([]uint8, n)
 			lastUse = make([]int, n)
 		}
-		emitQ8[rid] = true
+		if emitQ8[rid] != q8EmitNone && emitQ8[rid] != mode {
+			// Conflicting Q8 format requirements on same producer; keep first.
+			return
+		}
+		emitQ8[rid] = mode
 		if step > lastUse[rid] {
 			lastUse[rid] = step
 		}
+	}
+
+	pickMode := func(xNode *irNode, K int, qt compute.GGMLQuantType, isRepacked bool, allowNativeM1 bool) uint8 {
+		if xNode == nil || K <= 0 || K%256 != 0 || !xNode.shape.Ok() {
+			return q8EmitNone
+		}
+		if !xNode.shape.IsDynamic() && xNode.shape.Size() == K {
+			if isRepacked || allowNativeM1 {
+				return q8EmitQ8_1
+			}
+			return q8EmitNone
+		}
+		// M >= 2 (or dynamic M): Q4_K and Q5_K use Q8_K SoA for both nano_m8 (M=2..8) and prefill MMQ (M>=9).
+		if qt == compute.GGMLQ4_K || qt == compute.GGMLQ5_K {
+			return q8EmitQ8_K
+		}
+		return q8EmitNone
 	}
 
 	for step, node := range cf.nodes {
@@ -1390,16 +1450,18 @@ func planLayerNormQ8Fusion(cf *compiledFunc) {
 		if gd, ok := cf.fusedGatedDense[step]; ok {
 			mb := cf.mergedWeights[step]
 			isRepacked := mb != nil && mb.storage != nil && mb.storage.repackFmt != repackNone
-			if gd.IsGGML && (gd.GGMLType == compute.GGMLQ4_K || isRepacked) && gd.QuantizedMatmul && gd.ActType != compute.ActivationSwiGLU {
-				markConsumer(step, node.inputs[0], gd.InDim)
+			if gd.IsGGML && gd.QuantizedMatmul && gd.ActType != compute.ActivationSwiGLU {
+				mode := pickMode(node.inputs[0], gd.InDim, gd.GGMLType, isRepacked, gd.GGMLType == compute.GGMLQ4_K)
+				markConsumer(step, node.inputs[0], gd.InDim, mode)
 			}
 			continue
 		}
 		if md, ok := cf.fusedMultiDense[step]; ok {
 			mb := cf.mergedWeights[step]
 			isRepacked := mb != nil && mb.storage != nil && mb.storage.repackFmt != repackNone
-			if md.IsGGML && !md.IsLinear4Bit && (md.GGMLType == compute.GGMLQ4_K || isRepacked) && md.QuantizedMatmul && len(md.MemberIDs) <= 4 {
-				markConsumer(step, node.inputs[0], md.InDim)
+			if md.IsGGML && !md.IsLinear4Bit && md.QuantizedMatmul && len(md.MemberIDs) <= 4 {
+				mode := pickMode(node.inputs[0], md.InDim, md.GGMLType, isRepacked, md.GGMLType == compute.GGMLQ4_K)
+				markConsumer(step, node.inputs[0], md.InDim, mode)
 			}
 			continue
 		}
@@ -1417,9 +1479,9 @@ func planLayerNormQ8Fusion(cf *compiledFunc) {
 						isRepacked = true
 					}
 				}
-				if isRepacked || (p.wGGMLType == compute.GGMLQ4_K && !(p.info.N <= 4096 && p.info.K >= 2048)) {
-					markConsumer(step, node.inputs[0], p.info.K)
-				}
+				allowNativeM1 := p.wGGMLType == compute.GGMLQ4_K && !(p.info.N <= 4096 && p.info.K >= 2048)
+				mode := pickMode(node.inputs[0], p.info.K, p.wGGMLType, isRepacked, allowNativeM1)
+				markConsumer(step, node.inputs[0], p.info.K, mode)
 			}
 		}
 	}

@@ -2102,6 +2102,16 @@ extern "C" __global__ __launch_bounds__(128, 2) void sdpa_fa2_gqa_splitkv_d128_f
     fa2_gqa_splitkv_half_impl<false, 128, 64>(q, k, v, mask, bias, q_lens, kv_lens, part_out, part_max, part_sum, out, num_splits, spec);
 }
 
+extern "C" __global__ __launch_bounds__(128, 2) void sdpa_fa2_gqa_splitkv_d128_bc32_f16(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const uint8_t* __restrict__ mask, const uint16_t* __restrict__ bias,
+    const int32_t* __restrict__ q_lens, const int32_t* __restrict__ kv_lens,
+    float* __restrict__ part_out, float* __restrict__ part_max, float* __restrict__ part_sum,
+    uint16_t* __restrict__ out, uint32_t num_splits, SDPASpec spec
+) {
+    fa2_gqa_splitkv_half_impl<false, 128, 32>(q, k, v, mask, bias, q_lens, kv_lens, part_out, part_max, part_sum, out, num_splits, spec);
+}
+
 extern "C" __global__ __launch_bounds__(128, 1) void sdpa_fa2_gqa_splitkv_d256_f16(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const uint8_t* __restrict__ mask, const uint16_t* __restrict__ bias,
@@ -2130,6 +2140,16 @@ extern "C" __global__ __launch_bounds__(128, 2) void sdpa_fa2_gqa_splitkv_d128_b
     uint16_t* __restrict__ out, uint32_t num_splits, SDPASpec spec
 ) {
     fa2_gqa_splitkv_half_impl<true, 128, 64>(q, k, v, mask, bias, q_lens, kv_lens, part_out, part_max, part_sum, out, num_splits, spec);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void sdpa_fa2_gqa_splitkv_d128_bc32_bf16(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const uint8_t* __restrict__ mask, const uint16_t* __restrict__ bias,
+    const int32_t* __restrict__ q_lens, const int32_t* __restrict__ kv_lens,
+    float* __restrict__ part_out, float* __restrict__ part_max, float* __restrict__ part_sum,
+    uint16_t* __restrict__ out, uint32_t num_splits, SDPASpec spec
+) {
+    fa2_gqa_splitkv_half_impl<true, 128, 32>(q, k, v, mask, bias, q_lens, kv_lens, part_out, part_max, part_sum, out, num_splits, spec);
 }
 
 extern "C" __global__ __launch_bounds__(128, 1) void sdpa_fa2_gqa_splitkv_d256_bf16(

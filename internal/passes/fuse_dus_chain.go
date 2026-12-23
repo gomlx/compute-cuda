@@ -9,7 +9,9 @@ import (
 )
 
 func init() {
-	Register(65, &FuseDynamicUpdateSliceChain{})
+	// Run just before FuseAttentionQKVPrep (70) so ring-wrapped KV cache scatter chains
+	// (sliding-window multi-token updates) can be absorbed directly into FusedQKVPrep.
+	Register(71, &FuseDynamicUpdateSliceChain{})
 }
 
 // FusedDUSChainSpec describes a chain of ChainLen consecutive single-slice

@@ -405,6 +405,7 @@ func (e *Executable) tryExecGGMLRepackedMultiSplitKInContext(
 	mo ptx.QuantMMVQMultiOut,
 	M, K, totalOut, wBytesPerRow uint64,
 	outDT uint32,
+	xQ8Cached *Buffer,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) (bool, error) {
@@ -472,7 +473,7 @@ func (e *Executable) tryExecGGMLRepackedMultiSplitKInContext(
 
 	if rfmt == repackQ4K || rfmt == repackQ5K {
 		qBuf, qOwned, xQsPtr, xDPtr, xBsumsPtr, err := e.getOrQuantizeXQ8KInContext(
-			xBuf, xDT, M, K, nil, false, nil, deviceNum, stream,
+			xBuf, xDT, M, K, xQ8Cached, false, nil, deviceNum, stream,
 		)
 		if err != nil {
 			return false, err
@@ -496,7 +497,7 @@ func (e *Executable) tryExecGGMLRepackedMultiSplitKInContext(
 		}
 	} else {
 		qBuf, qOwned, xQsPtr, xMetaPtr, err := e.getOrQuantizeXQ8InContext(
-			xBuf, xDT, false, M, K, nil, false, nil, deviceNum, stream,
+			xBuf, xDT, false, M, K, xQ8Cached, false, nil, deviceNum, stream,
 		)
 		if err != nil {
 			return false, err
@@ -558,6 +559,7 @@ func (e *Executable) execGGMLRepackedGatedMMQInContext(
 	xBuf, mergedW, outBuf *Buffer,
 	M, K, halfDim, wBytesPerRow uint64,
 	actType uint32,
+	xQ8Cached *Buffer,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) error {
@@ -626,7 +628,7 @@ func (e *Executable) execGGMLRepackedGatedMMQInContext(
 
 	if rfmt == repackQ4K || rfmt == repackQ5K {
 		qBuf, qOwned, xQsPtr, xDPtr, xBsumsPtr, err := e.getOrQuantizeXQ8KInContext(
-			xBuf, xDT, M, K, nil, false, nil, deviceNum, stream,
+			xBuf, xDT, M, K, xQ8Cached, false, nil, deviceNum, stream,
 		)
 		if err != nil {
 			return err
@@ -899,6 +901,7 @@ func (e *Executable) execGGMLRepackedNanoGatedMMQInContext(
 	wPtr, outPtr driver.DevicePtr,
 	M, K, halfDim uint64,
 	xDT, outDT, actType uint32,
+	xQ8Cached *Buffer,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) error {
@@ -909,7 +912,7 @@ func (e *Executable) execGGMLRepackedNanoGatedMMQInContext(
 	var xQsPtr, xM0Ptr, xM1Ptr driver.DevicePtr
 	if rfmt == repackQ4K || rfmt == repackQ5K {
 		qBuf, qOwned, qs, xd, xbs, err := e.getOrQuantizeXQ8KInContext(
-			xBuf, xDT, M, K, nil, false, nil, deviceNum, stream,
+			xBuf, xDT, M, K, xQ8Cached, false, nil, deviceNum, stream,
 		)
 		if err != nil {
 			return err
@@ -920,7 +923,7 @@ func (e *Executable) execGGMLRepackedNanoGatedMMQInContext(
 		xQsPtr, xM0Ptr, xM1Ptr = qs, xd, xbs
 	} else {
 		qBuf, qOwned, qs, xm, err := e.getOrQuantizeXQ8InContext(
-			xBuf, xDT, false, M, K, nil, false, nil, deviceNum, stream,
+			xBuf, xDT, false, M, K, xQ8Cached, false, nil, deviceNum, stream,
 		)
 		if err != nil {
 			return err
@@ -959,6 +962,7 @@ func (e *Executable) execGGMLRepackedNanoMultiMMQInContext(
 	mo ptx.QuantMMVQMultiOut,
 	M, K, totalOut uint64,
 	xDT, outDT uint32,
+	xQ8Cached *Buffer,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) error {
@@ -969,7 +973,7 @@ func (e *Executable) execGGMLRepackedNanoMultiMMQInContext(
 	var xQsPtr, xM0Ptr, xM1Ptr driver.DevicePtr
 	if rfmt == repackQ4K || rfmt == repackQ5K {
 		qBuf, qOwned, qs, xd, xbs, err := e.getOrQuantizeXQ8KInContext(
-			xBuf, xDT, M, K, nil, false, nil, deviceNum, stream,
+			xBuf, xDT, M, K, xQ8Cached, false, nil, deviceNum, stream,
 		)
 		if err != nil {
 			return err
@@ -980,7 +984,7 @@ func (e *Executable) execGGMLRepackedNanoMultiMMQInContext(
 		xQsPtr, xM0Ptr, xM1Ptr = qs, xd, xbs
 	} else {
 		qBuf, qOwned, qs, xm, err := e.getOrQuantizeXQ8InContext(
-			xBuf, xDT, false, M, K, nil, false, nil, deviceNum, stream,
+			xBuf, xDT, false, M, K, xQ8Cached, false, nil, deviceNum, stream,
 		)
 		if err != nil {
 			return err

@@ -4,6 +4,7 @@ package passes
 
 import (
 	"github.com/gomlx/compute"
+	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/dtypes"
 )
 
@@ -26,12 +27,13 @@ type FusedQKVPrepSpec struct {
 	KGammaID  int // -1 when !HasKGamma
 	CosID     int
 	SinID     int
-	KCacheID  int // -1 when !HasKCache
-	VCacheID  int // -1 when !HasVCache
-	PosID     int // -1 when !HasKCache
-	QOutID      int
-	KOutID      int // kRope.ID when !HasKCache, else kDUS.ID
-	VOutID      int // -1 when !HasVCache, else vDUS.ID
+	KCacheID  int   // -1 when !HasKCache
+	VCacheID  int   // -1 when !HasVCache
+	PosID     int   // -1 when !HasKCache or len(PosIDs) > 0
+	PosIDs    []int // non-empty (len == seqLen <= 32) when scattering via absorbed FusedDUSChain
+	QOutID    int   // -1 for K-only (context KV update) prep
+	KOutID    int   // kRope.ID when !HasKCache, else kDUS.ID
+	VOutID    int   // -1 when !HasVCache, else vDUS.ID
 	SeqAxis     int // 1 (BSHD) or 2 (BHSD)
 	QInIsBHSD   bool
 	KInIsBHSD   bool
@@ -51,10 +53,17 @@ type FusedQKVPrepSpec struct {
 
 // OutIDs returns all live output node IDs produced by this fused step.
 func (s FusedQKVPrepSpec) OutIDs() []int {
-	if s.HasVCache && s.VOutID >= 0 {
-		return []int{s.QOutID, s.KOutID, s.VOutID}
+	out := make([]int, 0, 3)
+	if s.QOutID >= 0 {
+		out = append(out, s.QOutID)
 	}
-	return []int{s.QOutID, s.KOutID}
+	if s.KOutID >= 0 {
+		out = append(out, s.KOutID)
+	}
+	if s.HasVCache && s.VOutID >= 0 {
+		out = append(out, s.VOutID)
+	}
+	return out
 }
 
 // FuseAttentionQKVPrep merges paired Q/K RoPE nodes sharing (cos, sin) together with their
@@ -142,69 +151,125 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 		return false
 	}
 
-	// Index eligible 4D KV-cache DynamicUpdateSlice nodes by (seqAxis, posID) so a sibling V DUS
-	// sharing identical start indices with a K DUS can be found quickly.
+	// Index eligible 4D KV-cache DynamicUpdateSlice and FusedDUSChain nodes by
+	// (seqAxis, isChain, posIDs) so a sibling V DUS sharing identical start indices
+	// with a K DUS can be found quickly.
 	type dusKey struct {
 		seqAxis int
-		posID   int
+		isChain bool
+		numPos  int
+		posIDs  [ptx.DUSChainMaxLen]int
 	}
-	dusValidPos := func(dus *Node, seqAxis int) (posID int, ok bool) {
+	dusKeyPosSlice := func(dk dusKey) (posID int, posIDs []int) {
+		if dk.isChain {
+			out := make([]int, dk.numPos)
+			copy(out, dk.posIDs[:dk.numPos])
+			return -1, out
+		}
+		return dk.posIDs[0], nil
+	}
+	dusValidKey := func(dus *Node, seqAxis int) (dk dusKey, ok bool) {
 		if dus == nil || !state.Live[dus.ID] || dus.OpType != compute.OpTypeDynamicUpdateSlice ||
 			dus.ParentNode != nil || dus.IsCaptured || dus.IsMultiOutput || isAlreadyFusedOrSkipped(dus.ID) {
-			return -1, false
+			return dusKey{}, false
 		}
-		if len(dus.Inputs) != 6 { // operand, update, 4 scalar start indices
-			return -1, false
+		// Case A: Absorbed FusedDUSChain (e.g., ring-wrapped sliding-window KV cache scatter).
+		if chainSpec, isChain := state.FusedDUSChain[dus.ID]; isChain {
+			if chainSpec.Axis != seqAxis || chainSpec.SrcOffset != 0 ||
+				chainSpec.ChainLen < 2 || chainSpec.ChainLen > ptx.DUSChainMaxLen ||
+				len(dus.Inputs) != 2+chainSpec.ChainLen {
+				return dusKey{}, false
+			}
+			opShape := dus.Inputs[0].Shape
+			updShape := dus.Inputs[1].Shape
+			if !opShape.Ok() || !updShape.Ok() || opShape.Rank() != 4 || updShape.Rank() != 4 || opShape.DType != updShape.DType {
+				return dusKey{}, false
+			}
+			if opShape.IsZeroSize() || updShape.IsZeroSize() || updShape.Dimensions[seqAxis] != chainSpec.ChainLen {
+				return dusKey{}, false
+			}
+			headAxis := 3 - seqAxis
+			if opShape.Dimensions[headAxis] <= 0 || opShape.Dimensions[3] <= 0 ||
+				updShape.Dimensions[headAxis] <= 0 || updShape.Dimensions[3] <= 0 {
+				return dusKey{}, false
+			}
+			for ax := range 4 {
+				if ax != seqAxis && opShape.Dimensions[ax] != updShape.Dimensions[ax] {
+					return dusKey{}, false
+				}
+			}
+			dk = dusKey{seqAxis: seqAxis, isChain: true, numPos: chainSpec.ChainLen}
+			var idxDT dtypes.DType
+			for i := range chainSpec.ChainLen {
+				p := dus.Inputs[2+i]
+				if p == nil || !p.Shape.IsScalar() || !p.Shape.DType.IsInt() {
+					return dusKey{}, false
+				}
+				if i == 0 {
+					idxDT = p.Shape.DType
+				} else if p.Shape.DType != idxDT {
+					return dusKey{}, false
+				}
+				dk.posIDs[i] = p.ID
+			}
+			return dk, true
+		}
+
+		// Case B: Single contiguous DynamicUpdateSlice (4 scalar start indices).
+		if len(dus.Inputs) != 6 {
+			return dusKey{}, false
 		}
 		opShape := dus.Inputs[0].Shape
 		updShape := dus.Inputs[1].Shape
 		if !opShape.Ok() || !updShape.Ok() || opShape.Rank() != 4 || updShape.Rank() != 4 || opShape.DType != updShape.DType {
-			return -1, false
+			return dusKey{}, false
 		}
 		if opShape.IsZeroSize() || updShape.IsZeroSize() {
-			return -1, false
+			return dusKey{}, false
 		}
 		headAxis := 3 - seqAxis
 		if opShape.Dimensions[headAxis] <= 0 || opShape.Dimensions[3] <= 0 ||
 			updShape.Dimensions[headAxis] <= 0 || updShape.Dimensions[3] <= 0 {
-			return -1, false
+			return dusKey{}, false
 		}
+		var posID int
 		for ax := range 4 {
 			if ax == seqAxis {
 				if opShape.Dimensions[ax] > 0 && updShape.Dimensions[ax] > 0 &&
 					opShape.Dimensions[ax] < updShape.Dimensions[ax] {
-					return -1, false
+					return dusKey{}, false
 				}
 				p := dus.Inputs[2+ax]
 				if !p.Shape.IsScalar() || !p.Shape.DType.IsInt() {
-					return -1, false
+					return dusKey{}, false
 				}
 				posID = p.ID
 			} else {
 				if opShape.Dimensions[ax] != updShape.Dimensions[ax] {
-					return -1, false
+					return dusKey{}, false
 				}
 				if !isScalarConstZero(dus.Inputs[2+ax]) {
-					return -1, false
+					return dusKey{}, false
 				}
 			}
 		}
-		return posID, true
+		dk = dusKey{seqAxis: seqAxis, isChain: false, numPos: 1}
+		dk.posIDs[0] = posID
+		return dk, true
 	}
 
 	dusByKey := make(map[dusKey][]*Node)
 	var dusKeyOrder []dusKey
 	for step, node := range g.Nodes {
-		if !state.Live[step] || node.OpType != compute.OpTypeDynamicUpdateSlice || len(node.Inputs) != 6 {
+		if !state.Live[step] || node.OpType != compute.OpTypeDynamicUpdateSlice {
 			continue
 		}
 		for _, seqAx := range [2]int{1, 2} {
-			if posID, ok := dusValidPos(node, seqAx); ok {
-				k := dusKey{seqAxis: seqAx, posID: posID}
-				if _, exists := dusByKey[k]; !exists {
-					dusKeyOrder = append(dusKeyOrder, k)
+			if dk, ok := dusValidKey(node, seqAx); ok {
+				if _, exists := dusByKey[dk]; !exists {
+					dusKeyOrder = append(dusKeyOrder, dk)
 				}
-				dusByKey[k] = append(dusByKey[k], node)
+				dusByKey[dk] = append(dusByKey[dk], node)
 			}
 		}
 	}
@@ -450,32 +515,32 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 				continue
 			}
 
-			// Determine which of (rA, rB) is Q and which is K (prefer the one feeding a KV-cache DUS as K).
-			findKDUS := func(r *Node) (*Node, int) {
+			// Determine which of (rA, rB) is Q and which is K (prefer the one feeding a KV-cache DUS/DUSChain as K).
+			findKDUS := func(r *Node) (*Node, dusKey) {
 				if useCount[r.ID] != 1 || state.IsOutput[r.ID] || r.IsCaptured {
-					return nil, -1
+					return nil, dusKey{}
 				}
 				consID := soleConsumer[r.ID]
 				if consID < 0 || usedNode[consID] {
-					return nil, -1
+					return nil, dusKey{}
 				}
 				dus := g.Nodes[consID]
-				if dus.OpType != compute.OpTypeDynamicUpdateSlice || len(dus.Inputs) != 6 || dus.Inputs[1].ID != r.ID {
-					return nil, -1
+				if dus.OpType != compute.OpTypeDynamicUpdateSlice || len(dus.Inputs) < 2 || dus.Inputs[1].ID != r.ID {
+					return nil, dusKey{}
 				}
-				posID, ok := dusValidPos(dus, rk.seqAxis)
+				dk, ok := dusValidKey(dus, rk.seqAxis)
 				if !ok {
-					return nil, -1
+					return nil, dusKey{}
 				}
-				return dus, posID
+				return dus, dk
 			}
 
 			qRope, kRope := rA, partner
-			kDUS, posID := findKDUS(kRope)
+			kDUS, kDK := findKDUS(kRope)
 			if kDUS == nil {
-				if altDUS, altPos := findKDUS(qRope); altDUS != nil {
+				if altDUS, altDK := findKDUS(qRope); altDUS != nil {
 					qRope, kRope = partner, rA
-					kDUS, posID = altDUS, altPos
+					kDUS, kDK = altDUS, altDK
 				}
 			}
 
@@ -486,7 +551,7 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 			qChain := traceNormAndViews(qRope.Inputs[0], isBHSD, rk.batch, numQHeads, rk.seqLen, rk.headDim)
 			kChain := traceNormAndViews(kRope.Inputs[0], isBHSD, rk.batch, numKVHeads, rk.seqLen, rk.headDim)
 
-			// Check for a sibling V cache DUS sharing (seqAxis, posID) and cache/update shape with kDUS.
+			// Check for a sibling V cache DUS/DUSChain sharing identical key and shapes with kDUS.
 			var vDUS *Node
 			var vSrcID = -1
 			var vSrcIsBHSD = isBHSD
@@ -494,7 +559,7 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 			if kDUS != nil {
 				kCacheShape := kDUS.Inputs[0].Shape
 				kUpdShape := kDUS.Inputs[1].Shape
-				candidates := dusByKey[dusKey{seqAxis: rk.seqAxis, posID: posID}]
+				candidates := dusByKey[kDK]
 				for _, cand := range candidates {
 					if cand.ID == kDUS.ID || usedNode[cand.ID] {
 						continue
@@ -552,9 +617,17 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 			}
 			kCacheID := -1
 			vCacheID := -1
+			posID := -1
+			var posIDs []int
 			if kDUS != nil {
 				kCacheID = kDUS.Inputs[0].ID
-				inputIDs = append(inputIDs, kCacheID, posID)
+				inputIDs = append(inputIDs, kCacheID)
+				posID, posIDs = dusKeyPosSlice(kDK)
+				if posID >= 0 {
+					inputIDs = append(inputIDs, posID)
+				} else {
+					inputIDs = append(inputIDs, posIDs...)
+				}
 			}
 			if vDUS != nil {
 				vCacheID = vDUS.Inputs[0].ID
@@ -573,8 +646,19 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 			}
 			// Guard against cache aliasing with any other input or between K and V caches.
 			if kCacheID >= 0 {
+				for _, other := range inputIDs {
+					if other >= 0 && other == kCacheID {
+						continue
+					}
+				}
 				for _, other := range []int{qChain.srcID, kChain.srcID, rk.cosID, rk.sinID, qChain.gammaID, kChain.gammaID, posID, vSrcID, vCacheID} {
 					if other >= 0 && other == kCacheID {
+						valid = false
+						break
+					}
+				}
+				for _, pid := range posIDs {
+					if pid == kCacheID {
 						valid = false
 						break
 					}
@@ -583,6 +667,12 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 			if valid && vCacheID >= 0 {
 				for _, other := range []int{qChain.srcID, kChain.srcID, rk.cosID, rk.sinID, qChain.gammaID, kChain.gammaID, posID, vSrcID, kCacheID} {
 					if other >= 0 && other == vCacheID {
+						valid = false
+						break
+					}
+				}
+				for _, pid := range posIDs {
+					if pid == vCacheID {
 						valid = false
 						break
 					}
@@ -657,6 +747,7 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 				KCacheID:    kCacheID,
 				VCacheID:    vCacheID,
 				PosID:       posID,
+				PosIDs:      posIDs,
 				QOutID:      qOutID,
 				KOutID:      kOutID,
 				VOutID:      vOutID,
@@ -677,6 +768,12 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 				KGammaOff:   kChain.gammaOff,
 			}
 			state.FusedQKVPrep[leadID] = spec
+			if kDUS != nil {
+				delete(state.FusedDUSChain, kDUS.ID)
+			}
+			if vDUS != nil {
+				delete(state.FusedDUSChain, vDUS.ID)
+			}
 
 			// Mark non-lead output members as skipped (their buffers are produced by leadID).
 			for _, outID := range spec.OutIDs() {
@@ -880,7 +977,13 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 
 			kCacheID := kDUS.Inputs[0].ID
 			vCacheID := vDUS.Inputs[0].ID
-			inputIDs := []int{qSrc.ID, kChain.srcID, vSrc.ID, kCacheID, vCacheID, dk.posID}
+			posID, posIDs := dusKeyPosSlice(dk)
+			inputIDs := []int{qSrc.ID, kChain.srcID, vSrc.ID, kCacheID, vCacheID}
+			if posID >= 0 {
+				inputIDs = append(inputIDs, posID)
+			} else {
+				inputIDs = append(inputIDs, posIDs...)
+			}
 			if qGammaID >= 0 {
 				inputIDs = append(inputIDs, qGammaID)
 			}
@@ -898,15 +1001,27 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 			if !valid {
 				continue
 			}
-			for _, other := range []int{qSrc.ID, kChain.srcID, vSrc.ID, qGammaID, kChain.gammaID, dk.posID, vCacheID} {
+			for _, other := range []int{qSrc.ID, kChain.srcID, vSrc.ID, qGammaID, kChain.gammaID, posID, vCacheID} {
 				if other >= 0 && other == kCacheID {
 					valid = false
 					break
 				}
 			}
+			for _, pid := range posIDs {
+				if pid == kCacheID {
+					valid = false
+					break
+				}
+			}
 			if valid {
-				for _, other := range []int{qSrc.ID, kChain.srcID, vSrc.ID, qGammaID, kChain.gammaID, dk.posID, kCacheID} {
+				for _, other := range []int{qSrc.ID, kChain.srcID, vSrc.ID, qGammaID, kChain.gammaID, posID, kCacheID} {
 					if other >= 0 && other == vCacheID {
+						valid = false
+						break
+					}
+				}
+				for _, pid := range posIDs {
+					if pid == vCacheID {
 						valid = false
 						break
 					}
@@ -960,7 +1075,8 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 				SinID:     -1,
 				KCacheID:  kCacheID,
 				VCacheID:  vCacheID,
-				PosID:     dk.posID,
+				PosID:     posID,
+				PosIDs:    posIDs,
 				QOutID:    qOutID,
 				KOutID:    kOutID,
 				VOutID:    vOutID,
@@ -980,6 +1096,8 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 				KGammaOff: kChain.gammaOff,
 			}
 			state.FusedQKVPrep[leadID] = spec
+			delete(state.FusedDUSChain, kDUS.ID)
+			delete(state.FusedDUSChain, vDUS.ID)
 
 			for _, outID := range spec.OutIDs() {
 				usedNode[outID] = true
@@ -988,6 +1106,204 @@ func (*FuseAttentionQKVPrep) Apply(g *Graph, state *State) bool {
 					state.QKVPrepSkipped[outID] = leadID
 				}
 			}
+			for id := range absorbedSet {
+				usedNode[id] = true
+				g.Nodes[id].Inputs = nil
+			}
+			changed = true
+		}
+	}
+
+	// Third pass: fuse standalone K-only RoPE + K/V cache DynamicUpdateSlice / FusedDUSChain
+	// (e.g., cross-attention / DFlash2 context KV cache append where no Q shares the same RoPE).
+	for _, rk := range ropeGroupOrder {
+		ropes := ropeGroups[rk]
+		isBHSD := rk.seqAxis == 2
+		headAxis := 3 - rk.seqAxis
+		for _, kRope := range ropes {
+			if usedNode[kRope.ID] || isAlreadyFusedOrSkipped(kRope.ID) {
+				continue
+			}
+			if useCount[kRope.ID] != 1 || state.IsOutput[kRope.ID] || kRope.IsCaptured {
+				continue
+			}
+			consID := soleConsumer[kRope.ID]
+			if consID < 0 || usedNode[consID] {
+				continue
+			}
+			kDUS := g.Nodes[consID]
+			if kDUS.OpType != compute.OpTypeDynamicUpdateSlice || len(kDUS.Inputs) < 2 || kDUS.Inputs[1].ID != kRope.ID {
+				continue
+			}
+			kDK, ok := dusValidKey(kDUS, rk.seqAxis)
+			if !ok {
+				continue
+			}
+			numKVHeads := kRope.Shape.Dimensions[headAxis]
+			kChain := traceNormAndViews(kRope.Inputs[0], isBHSD, rk.batch, numKVHeads, rk.seqLen, rk.headDim)
+
+			// Find matching sibling V DUS/DUSChain.
+			var vDUS *Node
+			var vSrcID = -1
+			var vSrcIsBHSD = isBHSD
+			var vAbsorbed []int
+			kCacheShape := kDUS.Inputs[0].Shape
+			kUpdShape := kDUS.Inputs[1].Shape
+			for _, cand := range dusByKey[kDK] {
+				if cand.ID == kDUS.ID || usedNode[cand.ID] || isAlreadyFusedOrSkipped(cand.ID) {
+					continue
+				}
+				if !cand.Inputs[0].Shape.Equal(kCacheShape) || !cand.Inputs[1].Shape.Equal(kUpdShape) {
+					continue
+				}
+				if cand.ID >= minConsumer[kDUS.ID] {
+					continue
+				}
+				if cand.Inputs[0].ID == kDUS.Inputs[0].ID || cand.Inputs[1].ID == kRope.ID || cand.Inputs[1].ID == kDUS.ID {
+					continue
+				}
+				vSrc, vBHSD, vAbs := peelViews(cand.Inputs[1], isBHSD, rk.batch, numKVHeads, rk.seqLen, rk.headDim)
+				if vSrc.ID == kRope.ID || vSrc.ID == kDUS.ID {
+					continue
+				}
+				vDUS = cand
+				vSrcID = vSrc.ID
+				vSrcIsBHSD = vBHSD
+				vAbsorbed = vAbs
+				break
+			}
+			if vDUS == nil {
+				continue
+			}
+
+			kOutID := kDUS.ID
+			vOutID := vDUS.ID
+			leadID := max(kOutID, vOutID)
+			kCacheID := kDUS.Inputs[0].ID
+			vCacheID := vDUS.Inputs[0].ID
+			posID, posIDs := dusKeyPosSlice(kDK)
+			inputIDs := []int{kChain.srcID, vSrcID, rk.cosID, rk.sinID, kCacheID, vCacheID}
+			if posID >= 0 {
+				inputIDs = append(inputIDs, posID)
+			} else {
+				inputIDs = append(inputIDs, posIDs...)
+			}
+			if kChain.hasGamma {
+				inputIDs = append(inputIDs, kChain.gammaID)
+			}
+
+			valid := true
+			for _, inID := range inputIDs {
+				if inID >= leadID {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				for _, other := range []int{kChain.srcID, vSrcID, rk.cosID, rk.sinID, kChain.gammaID, posID, vCacheID} {
+					if other >= 0 && other == kCacheID {
+						valid = false
+						break
+					}
+				}
+				for _, pid := range posIDs {
+					if pid == kCacheID {
+						valid = false
+						break
+					}
+				}
+			}
+			if valid {
+				for _, other := range []int{kChain.srcID, vSrcID, rk.cosID, rk.sinID, kChain.gammaID, posID, kCacheID} {
+					if other >= 0 && other == vCacheID {
+						valid = false
+						break
+					}
+				}
+				for _, pid := range posIDs {
+					if pid == vCacheID {
+						valid = false
+						break
+					}
+				}
+			}
+			if !valid || minConsumer[kOutID] <= leadID || minConsumer[vOutID] <= leadID {
+				continue
+			}
+
+			absorbedSet := make(map[int]bool, len(kChain.absorbed)+len(vAbsorbed))
+			overlap := false
+			for _, list := range [][]int{kChain.absorbed, vAbsorbed} {
+				for _, id := range list {
+					if usedNode[id] || absorbedSet[id] {
+						overlap = true
+						break
+					}
+					absorbedSet[id] = true
+				}
+				if overlap {
+					break
+				}
+			}
+			if overlap {
+				continue
+			}
+
+			seenIn := make(map[int]bool, len(inputIDs))
+			leadInputs := make([]*Node, 0, len(inputIDs))
+			for _, inID := range inputIDs {
+				if !seenIn[inID] {
+					seenIn[inID] = true
+					leadInputs = append(leadInputs, g.Nodes[inID])
+				}
+			}
+			g.Nodes[leadID].Inputs = leadInputs
+
+			if state.FusedQKVPrep == nil {
+				state.FusedQKVPrep = make(map[int]FusedQKVPrepSpec)
+			}
+			if state.QKVPrepSkipped == nil {
+				state.QKVPrepSkipped = make(map[int]int)
+			}
+			spec := FusedQKVPrepSpec{
+				QInID:       -1,
+				KInID:       kChain.srcID,
+				VInID:       vSrcID,
+				QGammaID:    -1,
+				KGammaID:    kChain.gammaID,
+				CosID:       rk.cosID,
+				SinID:       rk.sinID,
+				KCacheID:    kCacheID,
+				VCacheID:    vCacheID,
+				PosID:       posID,
+				PosIDs:      posIDs,
+				QOutID:      -1,
+				KOutID:      kOutID,
+				VOutID:      vOutID,
+				SeqAxis:     rk.seqAxis,
+				KInIsBHSD:   kChain.srcIsBHSD,
+				VInIsBHSD:   vSrcIsBHSD,
+				Interleaved: rk.interleaved,
+				HasKNorm:    kChain.hasNorm,
+				HasKGamma:   kChain.hasGamma,
+				HasKCache:   true,
+				HasVCache:   true,
+				KEps:        kChain.eps,
+				KGammaOff:   kChain.gammaOff,
+			}
+			state.FusedQKVPrep[leadID] = spec
+			delete(state.FusedDUSChain, kDUS.ID)
+			delete(state.FusedDUSChain, vDUS.ID)
+
+			for _, outID := range spec.OutIDs() {
+				usedNode[outID] = true
+				if outID != leadID {
+					g.Nodes[outID].Inputs = nil
+					state.QKVPrepSkipped[outID] = leadID
+				}
+			}
+			usedNode[kRope.ID] = true
+			g.Nodes[kRope.ID].Inputs = nil
 			for id := range absorbedSet {
 				usedNode[id] = true
 				g.Nodes[id].Inputs = nil

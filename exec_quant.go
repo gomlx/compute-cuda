@@ -1270,7 +1270,7 @@ func (e *Executable) execFusedGatedFP4InContext(
 	if err := e.execFusedQuantizedDenseInContext(synthNode, []*Buffer{xBuf, wUpBuf, wsUpBuf}, nil, false, upBuf, nil, nil, false, nil, nil, nil, deviceNum, stream); err != nil {
 		return err
 	}
-	_, err = e.execFusedActMulInContext(gdSpec.ActType, gateBuf, upBuf, outBuf, nil, stream)
+	_, err = e.execFusedActMulInContext(gdSpec.ActType, gateBuf, upBuf, outBuf, nil, q8EmitNone, stream)
 	return err
 }
 

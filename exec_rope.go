@@ -241,6 +241,7 @@ func qkvLayoutStrides(h, s, d uint64, isBHSD bool) (batchStride, headStride, seq
 func (e *Executable) execFusedQKVPrepInContext(
 	spec fusedQKVPrepSpec,
 	qInBuf, kInBuf, vInBuf, qGammaBuf, kGammaBuf, cosBuf, sinBuf, posBuf *Buffer,
+	posBufs []*Buffer,
 	qOutBuf, kOutBuf, vOutBuf *Buffer,
 	kCacheCopySrc, vCacheCopySrc *Buffer,
 	stream driver.Stream,
@@ -255,22 +256,46 @@ func (e *Executable) execFusedQKVPrepInContext(
 			return err
 		}
 	}
-	if qOutBuf.shape.IsZeroSize() {
+	hasQ := qOutBuf != nil && qInBuf != nil
+	if hasQ && qOutBuf.shape.IsZeroSize() {
+		return nil
+	}
+	if kInBuf == nil || kInBuf.shape.IsZeroSize() {
 		return nil
 	}
 
 	outIsBHSD := spec.SeqAxis == 2
 	headAxis := 3 - spec.SeqAxis
-	batchSize := uint64(qOutBuf.shape.Dimensions[0])
-	seqLen := uint64(qOutBuf.shape.Dimensions[spec.SeqAxis])
-	numQHeads := uint64(qOutBuf.shape.Dimensions[headAxis])
-	headDim := uint64(qOutBuf.shape.Dimensions[3])
-	numKVHeads := uint64(kOutBuf.shape.Dimensions[headAxis])
-	kvCap := uint64(0)
+	var batchSize, seqLen, numQHeads, headDim, numKVHeads, kvCap uint64
+	var dt dtypes.DType
+	if hasQ {
+		dt = qOutBuf.shape.DType
+		batchSize = uint64(qOutBuf.shape.Dimensions[0])
+		seqLen = uint64(qOutBuf.shape.Dimensions[spec.SeqAxis])
+		numQHeads = uint64(qOutBuf.shape.Dimensions[headAxis])
+		headDim = uint64(qOutBuf.shape.Dimensions[3])
+		numKVHeads = uint64(kOutBuf.shape.Dimensions[headAxis])
+	} else {
+		dt = kOutBuf.shape.DType
+		batchSize = uint64(kOutBuf.shape.Dimensions[0])
+		numKVHeads = uint64(kOutBuf.shape.Dimensions[headAxis])
+		headDim = uint64(kOutBuf.shape.Dimensions[3])
+		if spec.HasKCache {
+			denom := batchSize * numKVHeads * headDim
+			if denom > 0 {
+				seqLen = uint64(kInBuf.shape.Size()) / denom
+			}
+		} else {
+			seqLen = uint64(kOutBuf.shape.Dimensions[spec.SeqAxis])
+		}
+	}
 	if spec.HasKCache {
 		kvCap = uint64(kOutBuf.shape.Dimensions[spec.SeqAxis])
-		if seqLen > kvCap {
+		if len(posBufs) == 0 && seqLen > kvCap {
 			return errors.Errorf("backend %q: FusedQKVPrep runtime seqLen %d exceeds KV cache capacity %d", BackendName, seqLen, kvCap)
+		}
+		if len(posBufs) > 0 && uint64(len(posBufs)) != seqLen {
+			return errors.Errorf("backend %q: FusedQKVPrep scatter pos count %d != seqLen %d", BackendName, len(posBufs), seqLen)
 		}
 	}
 
@@ -323,7 +348,6 @@ func (e *Executable) execFusedQKVPrepInContext(
 	if spec.HasVCache {
 		flags |= ptx.QKVPrepFlagHasVCache
 	}
-	dt := qOutBuf.shape.DType
 	if cosBuf != nil && cosBuf.shape.DType == dtypes.Float32 && (dt == dtypes.Float16 || dt == dtypes.BFloat16) {
 		flags |= ptx.QKVPrepFlagCosIsF32
 	}
@@ -338,11 +362,18 @@ func (e *Executable) execFusedQKVPrepInContext(
 	}
 
 	var posDType uint32
+	isScatter := len(posBufs) > 0
 	if spec.HasKCache {
+		var pDT dtypes.DType
+		if isScatter {
+			pDT = posBufs[0].shape.DType
+		} else {
+			pDT = posBuf.shape.DType
+		}
 		var ok bool
-		posDType, ok = ptx.DTypeCode(posBuf.shape.DType)
+		posDType, ok = ptx.DTypeCode(pDT)
 		if !ok {
-			return errors.Errorf("backend %q: FusedQKVPrep unsupported pos dtype %s", BackendName, posBuf.shape.DType)
+			return errors.Errorf("backend %q: FusedQKVPrep unsupported pos dtype %s", BackendName, pDT)
 		}
 	}
 
@@ -398,7 +429,7 @@ func (e *Executable) execFusedQKVPrepInContext(
 		}
 		return b.devicePtrLocked()
 	}
-	qInPtr, err := qInBuf.devicePtrLocked()
+	qInPtr, err := optPtr(qInBuf)
 	if err != nil {
 		return err
 	}
@@ -430,7 +461,17 @@ func (e *Executable) execFusedQKVPrepInContext(
 	if err != nil {
 		return err
 	}
-	qOutPtr, err := qOutBuf.devicePtrLocked()
+	var scatterPos ptx.QKVPrepScatterPos
+	if isScatter {
+		for i, pb := range posBufs {
+			pp, pErr := pb.devicePtrLocked()
+			if pErr != nil {
+				return pErr
+			}
+			scatterPos.Ptrs[i] = uint64(pp)
+		}
+	}
+	qOutPtr, err := optPtr(qOutBuf)
 	if err != nil {
 		return err
 	}
@@ -447,7 +488,11 @@ func (e *Executable) execFusedQKVPrepInContext(
 	if !ok {
 		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedQKVPrep unsupported dtype %s", BackendName, dt)
 	}
-	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_qkv_prep_"+suffix)
+	kname := "fused_qkv_prep_" + suffix
+	if isScatter {
+		kname = "fused_qkv_prep_scatter_" + suffix
+	}
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
 	if err != nil {
 		return err
 	}
@@ -473,7 +518,11 @@ func (e *Executable) execFusedQKVPrepInContext(
 	ka.PushUint64(uint64(kGammaPtr))
 	ka.PushUint64(uint64(cosPtr))
 	ka.PushUint64(uint64(sinPtr))
-	ka.PushUint64(uint64(posPtr))
+	if isScatter {
+		arena.PushValue(ka, scatterPos)
+	} else {
+		ka.PushUint64(uint64(posPtr))
+	}
 	ka.PushUint64(uint64(qOutPtr))
 	ka.PushUint64(uint64(kOutPtr))
 	ka.PushUint64(uint64(vOutPtr))

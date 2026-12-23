@@ -113,3 +113,8 @@ type QKVPrepSpec struct {
 	Flags           uint32
 	PosDType        uint32
 }
+
+// QKVPrepScatterPos matches struct QKVPrepScatterPos in kernels/gomlx/fused.cu (256 bytes, 8-byte aligned).
+type QKVPrepScatterPos struct {
+	Ptrs [32]uint64
+}

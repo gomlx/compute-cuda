@@ -904,13 +904,16 @@ func (e *Executable) execFuncInContextWithProf(
 			var actQ8Written bool
 			if actType, isFusedActMul := cf.fusedActMul[node.id]; isFusedActMul {
 				if lhsBuf.shape.EqualDimensions(rhsBuf.shape) {
-					if cf.lnEmitQ8SoA != nil && cf.lnEmitQ8SoA[node.id] {
-						k := uint64(outShape.Size())
-						totalBytes := ((k + 15) &^ 15) + (k/32)*8
+					var actQ8Mode uint8
+					if cf.lnEmitQ8SoA != nil {
+						actQ8Mode = cf.lnEmitQ8SoA[node.id]
+					}
+					if actQ8Mode != q8EmitNone {
+						totalBytes := q8BufferBytes(actQ8Mode, uint64(outShape.Size()))
 						actQ8Buf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Uint8, int(totalBytes)), stream)
 					}
 					if err == nil {
-						actQ8Written, err = e.execFusedActMulInContext(actType, lhsBuf, rhsBuf, outBuf, actQ8Buf, stream)
+						actQ8Written, err = e.execFusedActMulInContext(actType, lhsBuf, rhsBuf, outBuf, actQ8Buf, actQ8Mode, stream)
 					}
 				} else {
 					// Defensive fallback if unnamed dynamic axes broadcast at runtime: never drop activation.
@@ -1279,6 +1282,13 @@ func (e *Executable) execFuncInContextWithProf(
 			cosBuf := lookupBuf(qpSpec.CosID)
 			sinBuf := lookupBuf(qpSpec.SinID)
 			posBuf := lookupBuf(qpSpec.PosID)
+			var posBufs []*Buffer
+			if len(qpSpec.PosIDs) > 0 {
+				posBufs = make([]*Buffer, len(qpSpec.PosIDs))
+				for i, pid := range qpSpec.PosIDs {
+					posBufs[i] = lookupBuf(pid)
+				}
+			}
 
 			resolveQKVOutShape := func(tmpl shapes.Shape, inBuf *Buffer) shapes.Shape {
 				if !tmpl.IsDynamic() {
@@ -1298,20 +1308,25 @@ func (e *Executable) execFuncInContextWithProf(
 				}
 				return sh
 			}
-			qOutShape := resolveQKVOutShape(cf.nodes[qpSpec.QOutID].shape, qInBuf)
-			qOutBuf, aErr := b.newExecBufferOnStreamInContextLocked(deviceNum, qOutShape, stream)
-			if aErr != nil {
-				cleanupOnErr()
-				return nil, aErr
-			}
-			var kOutBuf, vOutBuf, kCacheCopySrc, vCacheCopySrc *Buffer
+			var qOutBuf, kOutBuf, vOutBuf, kCacheCopySrc, vCacheCopySrc *Buffer
 			cleanupQKV := func() {
-				_ = qOutBuf.finalizeOnStreamInContextLocked(stream)
+				if qOutBuf != nil {
+					_ = qOutBuf.finalizeOnStreamInContextLocked(stream)
+				}
 				if kOutBuf != nil {
 					_ = kOutBuf.finalizeOnStreamInContextLocked(stream)
 				}
 				if vOutBuf != nil {
 					_ = vOutBuf.finalizeOnStreamInContextLocked(stream)
+				}
+			}
+			var aErr error
+			if qpSpec.QOutID >= 0 {
+				qOutShape := resolveQKVOutShape(cf.nodes[qpSpec.QOutID].shape, qInBuf)
+				qOutBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, qOutShape, stream)
+				if aErr != nil {
+					cleanupOnErr()
+					return nil, aErr
 				}
 			}
 			if qpSpec.HasKCache {
@@ -1352,7 +1367,7 @@ func (e *Executable) execFuncInContextWithProf(
 			}
 			if err = e.execFusedQKVPrepInContext(
 				qpSpec,
-				qInBuf, kInBuf, vInBuf, qGammaBuf, kGammaBuf, cosBuf, sinBuf, posBuf,
+				qInBuf, kInBuf, vInBuf, qGammaBuf, kGammaBuf, cosBuf, sinBuf, posBuf, posBufs,
 				qOutBuf, kOutBuf, vOutBuf,
 				kCacheCopySrc, vCacheCopySrc,
 				stream,
@@ -1361,8 +1376,10 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, err
 			}
-			nodeBufs[qpSpec.QOutID] = qOutBuf
-			owned[qpSpec.QOutID] = true
+			if qpSpec.QOutID >= 0 {
+				nodeBufs[qpSpec.QOutID] = qOutBuf
+				owned[qpSpec.QOutID] = true
+			}
 			nodeBufs[qpSpec.KOutID] = kOutBuf
 			owned[qpSpec.KOutID] = true
 			if qpSpec.HasVCache {
@@ -2339,9 +2356,12 @@ func (e *Executable) execFuncInContextWithProf(
 				}
 			}
 			var q8Buf *Buffer
-			if cf.lnEmitQ8SoA != nil && cf.lnEmitQ8SoA[node.id] {
-				k := uint64(outShape.Size())
-				totalBytes := ((k + 15) &^ 15) + (k/32)*8
+			var lnQ8Mode uint8
+			if cf.lnEmitQ8SoA != nil {
+				lnQ8Mode = cf.lnEmitQ8SoA[node.id]
+			}
+			if lnQ8Mode != q8EmitNone {
+				totalBytes := q8BufferBytes(lnQ8Mode, uint64(outShape.Size()))
 				q8Buf, err = b.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Uint8, int(totalBytes)), stream)
 				if err != nil {
 					_ = outBuf.finalizeOnStreamInContextLocked(stream)
@@ -2353,7 +2373,7 @@ func (e *Executable) execFuncInContextWithProf(
 				}
 			}
 			var q8Written bool
-			if q8Written, err = e.execFusedLayerNormInContext(node, inBufs, outBuf, sumBuf, q8Buf, deviceNum, stream); err != nil {
+			if q8Written, err = e.execFusedLayerNormInContext(node, inBufs, outBuf, sumBuf, q8Buf, lnQ8Mode, deviceNum, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				if sumBuf != nil {
 					_ = sumBuf.finalizeOnStreamInContextLocked(stream)
