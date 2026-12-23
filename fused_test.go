@@ -3,6 +3,7 @@
 package cudabackend
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
 	"slices"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/dtypes/bfloat16"
+	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/compute/support/testutil"
 )
@@ -439,6 +442,403 @@ func TestFusedSiblingDenseInterleavedConstBias(t *testing.T) {
 				t.Fatalf("y1[%d,%d]=%g want=%g (diff=%g)", m, n, got1[m*N+n], want1, d)
 			}
 		}
+	}
+}
+
+func totalOrderF32Go(f float32) int32 {
+	u := math.Float32bits(f)
+	if (u & 0x80000000) != 0 {
+		u ^= 0x7fffffff
+	}
+	return int32(u)
+}
+
+func totalOrderF64Go(f float64) int64 {
+	u := math.Float64bits(f)
+	if (u & 0x8000000000000000) != 0 {
+		u ^= 0x7fffffffffffffff
+	}
+	return int64(u)
+}
+
+func totalOrderU16FloatGo(u uint16) int16 {
+	if (u & 0x8000) != 0 {
+		u ^= 0x7fff
+	}
+	return int16(u)
+}
+
+func TestFusedTopKComprehensive(t *testing.T) {
+	b, err := New("")
+	if err != nil {
+		t.Skipf("CUDA unavailable: %v", err)
+	}
+	defer b.Finalize()
+
+	checkTopKF32 := func(t *testing.T, name string, dims []int, axis, k int, smallest bool, data []float32) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			shape := shapes.Make(dtypes.Float32, dims...)
+			builder := b.Builder("topk_" + name)
+			fn := builder.Main()
+			x, err := fn.Parameter("x", shape, nil)
+			if err != nil {
+				t.Fatalf("Parameter: %+v", err)
+			}
+			v, idx, err := fn.FusedTopK(x, k, compute.FusedTopKConfig{Axis: axis, Smallest: smallest})
+			if err != nil {
+				t.Fatalf("FusedTopK: %+v", err)
+			}
+			if err := fn.Return([]compute.Value{v, idx}, nil); err != nil {
+				t.Fatalf("Return: %+v", err)
+			}
+			exec, err := builder.Compile()
+			if err != nil {
+				t.Fatalf("Compile: %+v", err)
+			}
+			defer exec.Finalize()
+
+			// Run twice so CUDA Graph capture + replay are both exercised.
+			for run := range 2 {
+				inBuf, err := b.BufferFromFlatData(0, data, shape)
+				if err != nil {
+					t.Fatalf("BufferFromFlatData: %+v", err)
+				}
+				outs, err := exec.Execute([]compute.Buffer{inBuf}, []bool{false}, 0)
+				inBuf.Finalize()
+				if err != nil {
+					t.Fatalf("Execute run %d: %+v", run, err)
+				}
+				outShape, err := outs[0].Shape()
+				if err != nil {
+					t.Fatalf("Shape: %+v", err)
+				}
+				gotVals := make([]float32, outShape.Size())
+				gotIdxs := make([]int32, outShape.Size())
+				if err := outs[0].ToFlatData(gotVals); err != nil {
+					t.Fatalf("ToFlatData vals: %+v", err)
+				}
+				if err := outs[1].ToFlatData(gotIdxs); err != nil {
+					t.Fatalf("ToFlatData idxs: %+v", err)
+				}
+				outs[0].Finalize()
+				outs[1].Finalize()
+
+				outer, inner := 1, 1
+				for i := range axis {
+					outer *= dims[i]
+				}
+				axisDim := dims[axis]
+				for i := axis + 1; i < len(dims); i++ {
+					inner *= dims[i]
+				}
+				type pair struct {
+					v float32
+					i int32
+				}
+				tmp := make([]pair, axisDim)
+				for o := range outer {
+					for in := range inner {
+						base := o*axisDim*inner + in
+						for j := range axisDim {
+							tmp[j] = pair{data[base+j*inner], int32(j)}
+						}
+						slices.SortFunc(tmp, func(a, b pair) int {
+							ka, kb := totalOrderF32Go(a.v), totalOrderF32Go(b.v)
+							if ka != kb {
+								if smallest {
+									if ka < kb {
+										return -1
+									}
+									return 1
+								}
+								if ka > kb {
+									return -1
+								}
+								return 1
+							}
+							if a.i < b.i {
+								return -1
+							}
+							if a.i > b.i {
+								return 1
+							}
+							return 0
+						})
+						outBase := o*k*inner + in
+						for p := range k {
+							gv := gotVals[outBase+p*inner]
+							gi := gotIdxs[outBase+p*inner]
+							if gi != tmp[p].i || math.Float32bits(gv) != math.Float32bits(tmp[p].v) {
+								t.Fatalf("run=%d slice=(%d,%d) pos=%d: got (%v [0x%08x], %d), want (%v [0x%08x], %d)",
+									run, o, in, p, gv, math.Float32bits(gv), gi, tmp[p].v, math.Float32bits(tmp[p].v), tmp[p].i)
+							}
+						}
+					}
+				}
+			}
+		})
+	}
+
+	rng := rand.New(rand.NewSource(42))
+
+	// 1. Single-stage shapes (small, medium, exact k, k=1, k=64).
+	randData := func(n int) []float32 {
+		d := make([]float32, n)
+		for i := range d {
+			d[i] = float32(rng.NormFloat64() * 5.0)
+		}
+		return d
+	}
+	checkTopKF32(t, "Small_k1", []int{4, 37}, 1, 1, false, randData(4*37))
+	checkTopKF32(t, "Small_k16_Exact", []int{3, 16}, 1, 16, false, randData(3*16))
+	checkTopKF32(t, "Medium_k64_Smallest", []int{2, 600}, 1, 64, true, randData(2*600))
+
+	// 2. 2-stage split path (DFlash2 vocab shape, odd axisDim, k=64, non-trailing axis).
+	checkTopKF32(t, "Split_Vocab_15x202048_k16", []int{1, 15, 202048}, 2, 16, false, randData(15*202048))
+	checkTopKF32(t, "Split_Odd_3x65537_k64_Smallest", []int{3, 65537}, 1, 64, true, randData(3*65537))
+	checkTopKF32(t, "Split_NonTrailing_2x4097x3_k16", []int{2, 4097, 3}, 1, 16, false, randData(2*4097*3))
+
+	// 3. Adversarial inputs forcing repeated mid-loop bitonic flushes (strictly ascending/descending, all-equal).
+	asc := make([]float32, 2*5000)
+	for i := range asc {
+		asc[i] = float32(i)
+	}
+	checkTopKF32(t, "Adversarial_Ascending_Largest", []int{2, 5000}, 1, 32, false, asc)
+	checkTopKF32(t, "Adversarial_Ascending_Smallest", []int{2, 5000}, 1, 32, true, asc)
+
+	eq := make([]float32, 3*4096)
+	for i := range eq {
+		eq[i] = 1.25
+	}
+	checkTopKF32(t, "Adversarial_AllEqual_LowerIdxTies", []int{3, 4096}, 1, 16, false, eq)
+
+	// 4. Special IEEE float values: -0.0 vs +0.0, +/-Inf, NaN, repeated ties.
+	special := make([]float32, 3000)
+	for i := range special {
+		special[i] = float32((i % 7) - 3)
+	}
+	special[10] = float32(math.Copysign(0, -1))
+	special[20] = 0.0
+	special[500] = float32(math.Inf(1))
+	special[1500] = float32(math.Inf(-1))
+	special[2500] = float32(math.NaN())
+	checkTopKF32(t, "Special_IEEE_TotalOrder_Largest", []int{1, 3000}, 1, 16, false, special)
+	checkTopKF32(t, "Special_IEEE_TotalOrder_Smallest", []int{1, 3000}, 1, 16, true, special)
+
+	// 5. All remaining sortable dtypes across both single-stage (n=300) and 2-stage split (n=5000).
+	for _, n := range []int{300, 5000} {
+		const k = 16
+		t.Run(fmt.Sprintf("AllDTypes_n%d", n), func(t *testing.T) {
+			runTyped := func(dt dtypes.DType, flat any, lessFn func(a, b int) bool) {
+				t.Helper()
+				shape := shapes.Make(dt, 2, n)
+				builder := b.Builder(fmt.Sprintf("topk_%s_%d", dt, n))
+				fn := builder.Main()
+				x, err := fn.Parameter("x", shape, nil)
+				if err != nil {
+					t.Fatalf("Parameter %s: %+v", dt, err)
+				}
+				v, idx, err := fn.FusedTopK(x, k, compute.FusedTopKConfig{Axis: 1})
+				if err != nil {
+					t.Fatalf("FusedTopK %s: %+v", dt, err)
+				}
+				if err := fn.Return([]compute.Value{v, idx}, nil); err != nil {
+					t.Fatalf("Return %s: %+v", dt, err)
+				}
+				exec, err := builder.Compile()
+				if err != nil {
+					t.Fatalf("Compile %s: %+v", dt, err)
+				}
+				defer exec.Finalize()
+
+				inBuf, err := b.BufferFromFlatData(0, flat, shape)
+				if err != nil {
+					t.Fatalf("BufferFromFlatData %s: %+v", dt, err)
+				}
+				defer inBuf.Finalize()
+				outs, err := exec.Execute([]compute.Buffer{inBuf}, []bool{false}, 0)
+				if err != nil {
+					t.Fatalf("Execute %s: %+v", dt, err)
+				}
+				defer outs[0].Finalize()
+				defer outs[1].Finalize()
+
+				gotIdxs := make([]int32, 2*k)
+				if err := outs[1].ToFlatData(gotIdxs); err != nil {
+					t.Fatalf("ToFlatData %s: %+v", dt, err)
+				}
+				for row := range 2 {
+					order := make([]int, n)
+					for j := range n {
+						order[j] = row*n + j
+					}
+					slices.SortFunc(order, func(a, b int) int {
+						if lessFn(a, b) {
+							return -1
+						}
+						if lessFn(b, a) {
+							return 1
+						}
+						return a - b
+					})
+					for p := range k {
+						wantIdx := int32(order[p] - row*n)
+						if gotIdxs[row*k+p] != wantIdx {
+							t.Fatalf("dtype=%s n=%d row=%d pos=%d: got idx=%d want=%d", dt, n, row, p, gotIdxs[row*k+p], wantIdx)
+						}
+					}
+				}
+			}
+
+			// Float64
+			f64 := make([]float64, 2*n)
+			for i := range f64 {
+				f64[i] = rng.NormFloat64() * 10
+			}
+			runTyped(dtypes.Float64, f64, func(a, b int) bool { return totalOrderF64Go(f64[a]) > totalOrderF64Go(f64[b]) })
+
+			// Float16
+			f16 := make([]float16.Float16, 2*n)
+			for i := range f16 {
+				f16[i] = float16.FromFloat32(float32(rng.NormFloat64() * 5))
+			}
+			runTyped(dtypes.Float16, f16, func(a, b int) bool { return totalOrderU16FloatGo(uint16(f16[a])) > totalOrderU16FloatGo(uint16(f16[b])) })
+
+			// BFloat16
+			bf16 := make([]bfloat16.BFloat16, 2*n)
+			for i := range bf16 {
+				bf16[i] = bfloat16.FromFloat32(float32(rng.NormFloat64() * 5))
+			}
+			runTyped(dtypes.BFloat16, bf16, func(a, b int) bool { return totalOrderU16FloatGo(uint16(bf16[a])) > totalOrderU16FloatGo(uint16(bf16[b])) })
+
+			// Signed & unsigned integers
+			i8 := make([]int8, 2*n)
+			i16 := make([]int16, 2*n)
+			i32 := make([]int32, 2*n)
+			i64 := make([]int64, 2*n)
+			u8 := make([]uint8, 2*n)
+			u16 := make([]uint16, 2*n)
+			u32 := make([]uint32, 2*n)
+			u64 := make([]uint64, 2*n)
+			for i := range 2 * n {
+				v := rng.Int63()
+				i8[i] = int8(v)
+				i16[i] = int16(v)
+				i32[i] = int32(v)
+				i64[i] = v - (1 << 62)
+				u8[i] = uint8(v)
+				u16[i] = uint16(v)
+				u32[i] = uint32(v)
+				u64[i] = uint64(v)
+			}
+			runTyped(dtypes.Int8, i8, func(a, b int) bool { return i8[a] > i8[b] })
+			runTyped(dtypes.Int16, i16, func(a, b int) bool { return i16[a] > i16[b] })
+			runTyped(dtypes.Int32, i32, func(a, b int) bool { return i32[a] > i32[b] })
+			runTyped(dtypes.Int64, i64, func(a, b int) bool { return i64[a] > i64[b] })
+			runTyped(dtypes.Uint8, u8, func(a, b int) bool { return u8[a] > u8[b] })
+			runTyped(dtypes.Uint16, u16, func(a, b int) bool { return u16[a] > u16[b] })
+			runTyped(dtypes.Uint32, u32, func(a, b int) bool { return u32[a] > u32[b] })
+			runTyped(dtypes.Uint64, u64, func(a, b int) bool { return u64[a] > u64[b] })
+		})
+	}
+}
+
+func BenchmarkFusedTopK(b *testing.B) {
+	be, err := New("")
+	if err != nil {
+		b.Skipf("CUDA unavailable: %v", err)
+	}
+	defer be.Finalize()
+
+	cases := []struct {
+		name  string
+		dt    dtypes.DType
+		rows  int
+		vocab int
+		k     int
+	}{
+		{"DFlash2_F32_15x202048_k16", dtypes.Float32, 15, 202048, 16},
+		{"DFlash2_BF16_15x202048_k16", dtypes.BFloat16, 15, 202048, 16},
+		{"DFlash2_F16_15x202048_k16", dtypes.Float16, 15, 202048, 16},
+		{"Vocab_F32_1x202048_k64", dtypes.Float32, 1, 202048, 64},
+		{"MoE_F32_4096x128_k8", dtypes.Float32, 4096, 128, 8},
+	}
+
+	rng := rand.New(rand.NewSource(7))
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			shape := shapes.Make(tc.dt, tc.rows, tc.vocab)
+			var flat any
+			switch tc.dt {
+			case dtypes.Float32:
+				d := make([]float32, tc.rows*tc.vocab)
+				for i := range d {
+					d[i] = float32(rng.NormFloat64())
+				}
+				flat = d
+			case dtypes.BFloat16:
+				d := make([]bfloat16.BFloat16, tc.rows*tc.vocab)
+				for i := range d {
+					d[i] = bfloat16.FromFloat32(float32(rng.NormFloat64()))
+				}
+				flat = d
+			case dtypes.Float16:
+				d := make([]float16.Float16, tc.rows*tc.vocab)
+				for i := range d {
+					d[i] = float16.FromFloat32(float32(rng.NormFloat64()))
+				}
+				flat = d
+			}
+
+			builder := be.Builder("bench_" + tc.name)
+			fn := builder.Main()
+			x, err := fn.Parameter("x", shape, nil)
+			if err != nil {
+				b.Fatalf("Parameter: %+v", err)
+			}
+			v, idx, err := fn.FusedTopK(x, tc.k, compute.FusedTopKConfig{Axis: 1})
+			if err != nil {
+				b.Fatalf("FusedTopK: %+v", err)
+			}
+			if err := fn.Return([]compute.Value{v, idx}, nil); err != nil {
+				b.Fatalf("Return: %+v", err)
+			}
+			exec, err := builder.Compile()
+			if err != nil {
+				b.Fatalf("Compile: %+v", err)
+			}
+			defer exec.Finalize()
+
+			inBuf, err := be.BufferFromFlatData(0, flat, shape)
+			if err != nil {
+				b.Fatalf("BufferFromFlatData: %+v", err)
+			}
+			defer inBuf.Finalize()
+
+			// Warmup (captures CUDA Graph).
+			for range 5 {
+				outs, err := exec.Execute([]compute.Buffer{inBuf}, []bool{false}, 0)
+				if err != nil {
+					b.Fatalf("Execute: %+v", err)
+				}
+				outs[0].Finalize()
+				outs[1].Finalize()
+			}
+
+			bytes := float64(shape.ByteSize())
+			b.ResetTimer()
+			for range b.N {
+				outs, err := exec.Execute([]compute.Buffer{inBuf}, []bool{false}, 0)
+				if err != nil {
+					b.Fatalf("Execute: %+v", err)
+				}
+				outs[0].Finalize()
+				outs[1].Finalize()
+			}
+			b.StopTimer()
+			b.ReportMetric(bytes/b.Elapsed().Seconds()*float64(b.N)/1e9, "GB/s")
+		})
 	}
 }
 

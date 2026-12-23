@@ -323,6 +323,7 @@ type State struct {
 	ElemVMSkipped       map[int]int // skipped member/reduce node ID -> lead node ID
 	FusedMultiSlice     map[int]FusedMultiSliceSpec
 	MultiSliceSkipped   map[int]int // skipped member node ID -> lead node ID
+	FusedDUSChain       map[int]FusedDUSChainSpec
 	FusedQKVPrep        map[int]FusedQKVPrepSpec
 	QKVPrepSkipped      map[int]int // skipped member node ID -> lead node ID
 	LayerNormSumSkipped map[int]int // skipped multi-consumer Add node ID -> FusedLayerNorm lead node ID
@@ -667,6 +668,9 @@ func ComputeConstExprMask(g *Graph, state *State) []bool {
 			continue
 		}
 		if _, ok := state.MultiSliceSkipped[step]; ok {
+			continue
+		}
+		if _, ok := state.FusedDUSChain[step]; ok {
 			continue
 		}
 		if _, ok := state.FusedQKVPrep[step]; ok {

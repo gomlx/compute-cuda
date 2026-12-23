@@ -619,6 +619,55 @@ func (e *Executable) execFusedMultiDenseInContext(
 		}
 	}
 
+	// Fused M >= 2 Split-K repacked Multi-Output GGML fast path: writes Split-K reduction
+	// directly into outBufs[0..count-1] (zero mergedBuf, zero fused_split_multi launch).
+	if spec.IsGGML && spec.QuantizedMatmul && M >= 2 && count <= 4 &&
+		mergedW.storage.repackFmt != repackNone &&
+		(dt == dtypes.Float32 || dt == dtypes.Float16 || dt == dtypes.BFloat16) &&
+		e.backend.devCtx.Info().SupportsInt8TensorCore() {
+		if outDT, okDT := ptx.QuantDTypeCode(dt); okDT {
+			var mo ptx.QuantMMVQMultiOut
+			mo.Count = uint32(count)
+			if spec.HasBias {
+				mo.HasBias = 1
+			}
+			offset := 0
+			allOK := true
+			for i := range count {
+				op, err := outBufs[i].devicePtrLocked()
+				if err != nil || outBufs[i].shape.DType != dt {
+					allOK = false
+					break
+				}
+				mo.OutPtrs[i] = uint64(op)
+				mo.Offsets[i] = uint64(offset)
+				mo.Dims[i] = uint64(spec.MemberDims[i])
+				if spec.HasBias && biasBufs[i] != nil {
+					bp, err := biasBufs[i].devicePtrLocked()
+					if err != nil || biasBufs[i].shape.DType != dt {
+						allOK = false
+						break
+					}
+					mo.BiasPtrs[i] = uint64(bp)
+				}
+				offset += spec.MemberDims[i]
+			}
+			if allOK {
+				handled, err := e.tryExecGGMLRepackedMultiSplitKInContext(
+					spec.GGMLType, mergedW.storage.repackFmt, xBuf, mergedW, mo,
+					uint64(M), uint64(K), uint64(spec.TotalOut), uint64(spec.WBytesPerRow),
+					outDT, deviceNum, stream,
+				)
+				if err != nil {
+					return err
+				}
+				if handled {
+					return nil
+				}
+			}
+		}
+	}
+
 	useBF16Merged := spec.IsGGML && !spec.HasBias && dt == dtypes.Float32 && M >= 32 &&
 		spec.TotalOut%8 == 0 && e.backend.cfg.tf32 && e.backend.devCtx.Info().SupportsNativeBF16()
 	if useBF16Merged {

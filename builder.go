@@ -71,6 +71,7 @@ type compiledFunc struct {
 	elemVMSkipped       map[int]int
 	fusedMultiSlice     map[int]fusedMultiSliceSpec
 	multiSliceSkipped   map[int]int
+	fusedDUSChain       map[int]fusedDUSChainSpec
 	fusedQKVPrep        map[int]fusedQKVPrepSpec
 	qkvPrepSkipped      map[int]int
 	layerNormSumSkipped map[int]int
@@ -831,6 +832,7 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		elemVMSkipped:       optState.ElemVMSkipped,
 		fusedMultiSlice:     optState.FusedMultiSlice,
 		multiSliceSkipped:   optState.MultiSliceSkipped,
+		fusedDUSChain:       optState.FusedDUSChain,
 		fusedQKVPrep:        optState.FusedQKVPrep,
 		qkvPrepSkipped:      optState.QKVPrepSkipped,
 		layerNormSumSkipped: optState.LayerNormSumSkipped,

@@ -4236,16 +4236,138 @@ __device__ __forceinline__ bool topk_better(T va, int32_t ia, T vb, int32_t ib, 
 }
 
 template <typename T, int Mode>
+__device__ __forceinline__ void topk_bitonic_sort(
+    T* s_val, int32_t* s_idx, uint32_t count, uint32_t smallest, uint32_t tid
+) {
+    uint32_t sort_n = 64U;
+    if (count > 256U) sort_n = 512U;
+    else if (count > 128U) sort_n = 256U;
+    else if (count > 64U) sort_n = 128U;
+
+    if (tid < sort_n && tid >= count) {
+        s_val[tid] = T(0);
+        s_idx[tid] = -1;
+    }
+    if (tid + 256U < sort_n && tid + 256U >= count) {
+        s_val[tid + 256U] = T(0);
+        s_idx[tid + 256U] = -1;
+    }
+    __syncthreads();
+
+    uint32_t half_n = sort_n >> 1;
+    for (uint32_t size = 2U; size <= sort_n; size <<= 1) {
+        for (uint32_t stride = size >> 1; stride > 0U; stride >>= 1) {
+            if (tid < half_n) {
+                uint32_t pos = 2U * tid - (tid & (stride - 1U));
+                uint32_t partner = pos ^ stride;
+                bool ascending = ((pos & size) == 0U);
+                T va = s_val[pos];
+                T vb = s_val[partner];
+                int32_t ia = s_idx[pos];
+                int32_t ib = s_idx[partner];
+                bool do_swap = ascending
+                    ? topk_better<T, Mode>(vb, ib, va, ia, smallest)
+                    : topk_better<T, Mode>(va, ia, vb, ib, smallest);
+                if (do_swap) {
+                    s_val[pos] = vb;
+                    s_idx[pos] = ib;
+                    s_val[partner] = va;
+                    s_idx[partner] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Single-pass threshold-pruned block TopK over [j_start, j_end) of a slice.
+// Uses 4x unrolled coalesced loads (1024 elements/iter/CTA), dynamic register threshold
+// pruning, warp-ballot compaction, and parallel SMEM bitonic sort.
+template <typename T, int Mode>
+__device__ __forceinline__ void topk_scan_range(
+    const T* __restrict__ in,
+    uint64_t in_base, uint64_t inner,
+    uint64_t j_start, uint64_t j_end,
+    uint32_t k, uint32_t smallest,
+    T* s_val, int32_t* s_idx, uint32_t* s_count_ptr,
+    uint32_t tid, uint32_t lane
+) {
+    if (tid == 0U) *s_count_ptr = 0U;
+    __syncthreads();
+
+    T thresh_v = T(0);
+    int32_t thresh_i = -1;
+    bool has_thresh = false;
+
+    for (uint64_t j_base = j_start; j_base < j_end; j_base += 1024ULL) {
+        T vals[4];
+        int32_t idxs[4];
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            uint64_t j = j_base + static_cast<uint64_t>(u * 256) + static_cast<uint64_t>(tid);
+            if (j < j_end) {
+                vals[u] = in[in_base + j * inner];
+                idxs[u] = static_cast<int32_t>(j);
+            } else {
+                vals[u] = T(0);
+                idxs[u] = -1;
+            }
+        }
+
+        bool p0 = (idxs[0] >= 0) && (!has_thresh || topk_better<T, Mode>(vals[0], idxs[0], thresh_v, thresh_i, smallest));
+        bool p1 = (idxs[1] >= 0) && (!has_thresh || topk_better<T, Mode>(vals[1], idxs[1], thresh_v, thresh_i, smallest));
+        bool p2 = (idxs[2] >= 0) && (!has_thresh || topk_better<T, Mode>(vals[2], idxs[2], thresh_v, thresh_i, smallest));
+        bool p3 = (idxs[3] >= 0) && (!has_thresh || topk_better<T, Mode>(vals[3], idxs[3], thresh_v, thresh_i, smallest));
+
+        if (__syncthreads_or(p0 || p1 || p2 || p3)) {
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                bool pu = (u == 0) ? p0 : ((u == 1) ? p1 : ((u == 2) ? p2 : p3));
+                if (pu && has_thresh) {
+                    pu = topk_better<T, Mode>(vals[u], idxs[u], thresh_v, thresh_i, smallest);
+                }
+                uint32_t mask = __ballot_sync(0xFFFFFFFFU, pu);
+                uint32_t w_end = 0U;
+                if (mask != 0U) {
+                    uint32_t w_cnt = static_cast<uint32_t>(__popc(mask));
+                    uint32_t w_base = 0U;
+                    if (lane == 0U) w_base = atomicAdd(s_count_ptr, w_cnt);
+                    w_base = __shfl_sync(0xFFFFFFFFU, w_base, 0);
+                    w_end = w_base + w_cnt;
+                    if (pu) {
+                        uint32_t pos = w_base + static_cast<uint32_t>(__popc(mask & ((1U << lane) - 1U)));
+                        s_val[pos] = vals[u];
+                        s_idx[pos] = idxs[u];
+                    }
+                }
+                if (__syncthreads_or(w_end >= 256U)) {
+                    topk_bitonic_sort<T, Mode>(s_val, s_idx, *s_count_ptr, smallest, tid);
+                    if (tid == 0U) *s_count_ptr = k;
+                    __syncthreads();
+                    thresh_v = s_val[k - 1U];
+                    thresh_i = s_idx[k - 1U];
+                    has_thresh = (thresh_i >= 0);
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    topk_bitonic_sort<T, Mode>(s_val, s_idx, *s_count_ptr, smallest, tid);
+}
+
+template <typename T, int Mode>
 __device__ void topk_impl(
-    const T* in, T* out_vals, int32_t* out_idxs,
+    const T* __restrict__ in, T* __restrict__ out_vals, int32_t* __restrict__ out_idxs,
     uint64_t outer, uint64_t axis_dim, uint64_t inner,
     uint32_t k, uint32_t smallest
 ) {
-    __shared__ T s_val[256];
-    __shared__ int32_t s_idx[256];
-    __shared__ int32_t chosen[TOPK_MAX_K];
+    __shared__ T s_val[512];
+    __shared__ int32_t s_idx[512];
+    __shared__ uint32_t s_count;
 
-    int tid = threadIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31U;
     uint64_t total_slices = outer * inner;
 
     for (uint64_t slice = blockIdx.x; slice < total_slices; slice += gridDim.x) {
@@ -4254,48 +4376,171 @@ __device__ void topk_impl(
         uint64_t in_base = o * axis_dim * inner + i;
         uint64_t out_base = o * static_cast<uint64_t>(k) * inner + i;
 
-        for (uint32_t p = 0; p < k; ++p) {
-            T best_v = T(0);
-            int32_t best_i = -1;
+        topk_scan_range<T, Mode>(
+            in, in_base, inner, 0ULL, axis_dim, k, smallest,
+            s_val, s_idx, &s_count, tid, lane
+        );
 
-            for (uint64_t j = tid; j < axis_dim; j += 256) {
-                int32_t j32 = static_cast<int32_t>(j);
-                bool skip = false;
-                for (uint32_t c = 0; c < p; ++c) {
-                    if (chosen[c] == j32) {
-                        skip = true;
-                        break;
-                    }
-                }
-                if (skip) continue;
-                T v = in[in_base + j * inner];
-                if (topk_better<T, Mode>(v, j32, best_v, best_i, smallest)) {
-                    best_v = v;
-                    best_i = j32;
-                }
-            }
-
-            s_val[tid] = best_v;
-            s_idx[tid] = best_i;
-            __syncthreads();
-
-            for (int s = 128; s > 0; s >>= 1) {
-                if (tid < s) {
-                    if (topk_better<T, Mode>(s_val[tid + s], s_idx[tid + s], s_val[tid], s_idx[tid], smallest)) {
-                        s_val[tid] = s_val[tid + s];
-                        s_idx[tid] = s_idx[tid + s];
-                    }
-                }
-                __syncthreads();
-            }
-
-            if (tid == 0) {
-                chosen[p] = s_idx[0];
-                out_vals[out_base + static_cast<uint64_t>(p) * inner] = s_val[0];
-                out_idxs[out_base + static_cast<uint64_t>(p) * inner] = s_idx[0];
-            }
-            __syncthreads();
+        if (tid < k) {
+            out_vals[out_base + static_cast<uint64_t>(tid) * inner] = s_val[tid];
+            out_idxs[out_base + static_cast<uint64_t>(tid) * inner] = s_idx[tid];
         }
+        __syncthreads();
+    }
+}
+
+template <typename T, int Mode>
+__device__ void topk_split_stage1_impl(
+    const T* __restrict__ in,
+    T* __restrict__ part_vals, int32_t* __restrict__ part_idxs,
+    uint64_t outer, uint64_t axis_dim, uint64_t inner,
+    uint32_t k, uint32_t smallest, uint32_t num_splits
+) {
+    __shared__ T s_val[512];
+    __shared__ int32_t s_idx[512];
+    __shared__ uint32_t s_count;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31U;
+    uint32_t split = blockIdx.x;
+    uint64_t slice = blockIdx.y;
+
+    uint64_t o = slice / inner;
+    uint64_t i = slice % inner;
+    uint64_t in_base = o * axis_dim * inner + i;
+
+    uint64_t chunk = (axis_dim + static_cast<uint64_t>(num_splits) - 1ULL) / static_cast<uint64_t>(num_splits);
+    uint64_t j_start = static_cast<uint64_t>(split) * chunk;
+    uint64_t j_end = j_start + chunk;
+    if (j_end > axis_dim) j_end = axis_dim;
+
+    uint64_t out_base = (slice * static_cast<uint64_t>(num_splits) + static_cast<uint64_t>(split)) * static_cast<uint64_t>(k);
+
+    if (j_start >= j_end) {
+        if (tid < k) {
+            part_vals[out_base + tid] = T(0);
+            part_idxs[out_base + tid] = -1;
+        }
+        return;
+    }
+
+    topk_scan_range<T, Mode>(
+        in, in_base, inner, j_start, j_end, k, smallest,
+        s_val, s_idx, &s_count, tid, lane
+    );
+
+    if (tid < k) {
+        part_vals[out_base + tid] = s_val[tid];
+        part_idxs[out_base + tid] = s_idx[tid];
+    }
+}
+
+template <typename T, int Mode>
+__device__ void topk_split_stage2_impl(
+    const T* __restrict__ part_vals, const int32_t* __restrict__ part_idxs,
+    T* __restrict__ out_vals, int32_t* __restrict__ out_idxs,
+    uint64_t outer, uint64_t inner,
+    uint32_t k, uint32_t smallest, uint32_t num_splits
+) {
+    __shared__ T s_val[512];
+    __shared__ int32_t s_idx[512];
+    __shared__ uint32_t s_count;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31U;
+    uint64_t total_slices = outer * inner;
+    uint64_t num_cands = static_cast<uint64_t>(num_splits) * static_cast<uint64_t>(k);
+
+    for (uint64_t slice = blockIdx.x; slice < total_slices; slice += gridDim.x) {
+        if (tid == 0U) s_count = 0U;
+        __syncthreads();
+
+        uint64_t cand_base = slice * num_cands;
+
+        if (num_cands <= 512ULL) {
+            // Fast single-load path (e.g., 32 splits * k=16 = 512 candidates).
+            uint32_t c0 = tid;
+            uint32_t c1 = tid + 256U;
+            if (c0 < num_cands) {
+                s_val[c0] = part_vals[cand_base + c0];
+                s_idx[c0] = part_idxs[cand_base + c0];
+            }
+            if (c1 < num_cands) {
+                s_val[c1] = part_vals[cand_base + c1];
+                s_idx[c1] = part_idxs[cand_base + c1];
+            }
+            __syncthreads();
+            topk_bitonic_sort<T, Mode>(s_val, s_idx, static_cast<uint32_t>(num_cands), smallest, tid);
+        } else {
+            T thresh_v = T(0);
+            int32_t thresh_i = -1;
+            bool has_thresh = false;
+
+            for (uint64_t j_base = 0ULL; j_base < num_cands; j_base += 1024ULL) {
+                T vals[4];
+                int32_t idxs[4];
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    uint64_t j = j_base + static_cast<uint64_t>(u * 256) + static_cast<uint64_t>(tid);
+                    if (j < num_cands) {
+                        vals[u] = part_vals[cand_base + j];
+                        idxs[u] = part_idxs[cand_base + j];
+                    } else {
+                        vals[u] = T(0);
+                        idxs[u] = -1;
+                    }
+                }
+
+                bool p0 = (idxs[0] >= 0) && (!has_thresh || topk_better<T, Mode>(vals[0], idxs[0], thresh_v, thresh_i, smallest));
+                bool p1 = (idxs[1] >= 0) && (!has_thresh || topk_better<T, Mode>(vals[1], idxs[1], thresh_v, thresh_i, smallest));
+                bool p2 = (idxs[2] >= 0) && (!has_thresh || topk_better<T, Mode>(vals[2], idxs[2], thresh_v, thresh_i, smallest));
+                bool p3 = (idxs[3] >= 0) && (!has_thresh || topk_better<T, Mode>(vals[3], idxs[3], thresh_v, thresh_i, smallest));
+
+                if (__syncthreads_or(p0 || p1 || p2 || p3)) {
+                    #pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        bool pu = (u == 0) ? p0 : ((u == 1) ? p1 : ((u == 2) ? p2 : p3));
+                        if (pu && has_thresh) {
+                            pu = topk_better<T, Mode>(vals[u], idxs[u], thresh_v, thresh_i, smallest);
+                        }
+                        uint32_t mask = __ballot_sync(0xFFFFFFFFU, pu);
+                        uint32_t w_end = 0U;
+                        if (mask != 0U) {
+                            uint32_t w_cnt = static_cast<uint32_t>(__popc(mask));
+                            uint32_t w_base = 0U;
+                            if (lane == 0U) w_base = atomicAdd(&s_count, w_cnt);
+                            w_base = __shfl_sync(0xFFFFFFFFU, w_base, 0);
+                            w_end = w_base + w_cnt;
+                            if (pu) {
+                                uint32_t pos = w_base + static_cast<uint32_t>(__popc(mask & ((1U << lane) - 1U)));
+                                s_val[pos] = vals[u];
+                                s_idx[pos] = idxs[u];
+                            }
+                        }
+                        if (__syncthreads_or(w_end >= 256U)) {
+                            topk_bitonic_sort<T, Mode>(s_val, s_idx, s_count, smallest, tid);
+                            if (tid == 0U) s_count = k;
+                            __syncthreads();
+                            thresh_v = s_val[k - 1U];
+                            thresh_i = s_idx[k - 1U];
+                            has_thresh = (thresh_i >= 0);
+                        }
+                    }
+                }
+            }
+
+            __syncthreads();
+            topk_bitonic_sort<T, Mode>(s_val, s_idx, s_count, smallest, tid);
+        }
+
+        uint64_t o = slice / inner;
+        uint64_t i = slice % inner;
+        uint64_t out_base = o * static_cast<uint64_t>(k) * inner + i;
+        if (tid < k) {
+            out_vals[out_base + static_cast<uint64_t>(tid) * inner] = s_val[tid];
+            out_idxs[out_base + static_cast<uint64_t>(tid) * inner] = s_idx[tid];
+        }
+        __syncthreads();
     }
 }
 
@@ -4306,6 +4551,21 @@ extern "C" __global__ void fused_topk_##SUFFIX( \
     uint32_t k, uint32_t smallest \
 ) { \
     topk_impl<CTYPE, MODE>(in, out_vals, out_idxs, outer, axis_dim, inner, k, smallest); \
+} \
+extern "C" __global__ void fused_topk_split_stage1_##SUFFIX( \
+    const CTYPE* in, CTYPE* part_vals, int32_t* part_idxs, \
+    uint64_t outer, uint64_t axis_dim, uint64_t inner, \
+    uint32_t k, uint32_t smallest, uint32_t num_splits \
+) { \
+    topk_split_stage1_impl<CTYPE, MODE>(in, part_vals, part_idxs, outer, axis_dim, inner, k, smallest, num_splits); \
+} \
+extern "C" __global__ void fused_topk_split_stage2_##SUFFIX( \
+    const CTYPE* part_vals, const int32_t* part_idxs, \
+    CTYPE* out_vals, int32_t* out_idxs, \
+    uint64_t outer, uint64_t inner, \
+    uint32_t k, uint32_t smallest, uint32_t num_splits \
+) { \
+    topk_split_stage2_impl<CTYPE, MODE>(part_vals, part_idxs, out_vals, out_idxs, outer, inner, k, smallest, num_splits); \
 }
 
 DEFINE_TOPK(f32, float, 1)

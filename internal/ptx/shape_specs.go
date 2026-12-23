@@ -101,6 +101,21 @@ type DynamicSliceSpec struct {
 	IdxDT     uint32
 }
 
+// DUSChainMaxLen matches DUS_CHAIN_MAX_LEN in kernels/gomlx/shape.cu.
+const DUSChainMaxLen = 32
+
+// DynamicUpdateSliceChainSpec matches struct DynamicUpdateSliceChainSpec in kernels/gomlx/shape.cu (304 bytes).
+type DynamicUpdateSliceChainSpec struct {
+	Outer      uint64
+	Cap        uint64
+	SrcAxisDim uint64
+	SrcOffset  uint64
+	InnerVec   uint64
+	IdxPtrs    [DUSChainMaxLen]uint64
+	ChainLen   uint32
+	IdxDT      uint32
+}
+
 // InlineI64Spec matches struct InlineI64Spec in kernels/gomlx/shape.cu.
 type InlineI64Spec struct {
 	Vals [MaxBroadcastRank]int64

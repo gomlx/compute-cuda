@@ -1502,6 +1502,50 @@ func (e *Executable) getOrQuantizeXQ8InContext(
 // chooseMMQTileAndSplitK selects the MMQ tile variant (16x64 / 64x64 / 128x128) and
 // Split-K factor so small-M prefill saturates all GPU SMs without adding overhead on
 // large-M batches that already fill the GPU.
+// chooseMMQSplitK selects the Split-K factor for INT8 Tensor-Core MMQ kernels.
+// For tiny (M <= 16, 128-thread, 4+ CTAs/SM) tiles, targets 4*sms CTAs using floor
+// rounding (bumping only if floor*baseCTAs < 3*sms) so small-N projections like
+// attn_o / ffn_down / qkvg saturate all SMs in a single full wave without wave-tail
+// stalls. For larger tiles, targets 1 full wave when baseCTAs < 75% of SMs.
+func chooseMMQSplitK(M, N uint64, baseCTAs, totalChunks, minChunksPerSplit, sms uint32, isTiny bool) uint32 {
+	if baseCTAs == 0 || totalChunks < 2*minChunksPerSplit {
+		return 1
+	}
+	const (
+		maxSplitK             uint32 = 12
+		maxSplitKScratchBytes uint64 = 16 << 20
+	)
+	var want uint32
+	if isTiny {
+		targetCTAs := sms * 4
+		if baseCTAs >= targetCTAs {
+			return 1
+		}
+		want = targetCTAs / baseCTAs
+		if want*baseCTAs < sms*3 {
+			want++
+		}
+		if want < 2 {
+			return 1
+		}
+	} else {
+		if baseCTAs*4 >= sms*3 {
+			return 1
+		}
+		want = (sms + baseCTAs - 1) / baseCTAs
+	}
+	maxByK := totalChunks / minChunksPerSplit
+	elemBytes := M * N * 4
+	maxByMem := maxSplitK
+	if elemBytes > 0 {
+		maxByMem = uint32(min(uint64(maxSplitK), maxSplitKScratchBytes/elemBytes))
+	}
+	if sk := min(want, min(maxSplitK, min(maxByK, maxByMem))); sk >= 2 {
+		return sk
+	}
+	return 1
+}
+
 func chooseMMQTileAndSplitK(M, K, N uint64, numSMs int) (tile ptx.MMQTileVariant, bm, bn, blockThreads, gridM, gridN, splitK uint32) {
 	switch {
 	case M <= 16:
@@ -1513,33 +1557,11 @@ func chooseMMQTileAndSplitK(M, K, N uint64, numSMs int) (tile ptx.MMQTileVariant
 	}
 	gridM = uint32((M + uint64(bm) - 1) / uint64(bm))
 	gridN = uint32((N + uint64(bn) - 1) / uint64(bn))
-	splitK = 1
 
 	sms := uint32(max(numSMs, 32))
 	baseCTAs := gridM * gridN
 	totalK64 := uint32((K + 63) / 64)
-	// Enable Split-K only when base CTAs fill < 75% of the GPU's SMs and K has enough
-	// 64-element tiles (at least 4 K-tiles = 256 elements per split). Target 1 full wave
-	// (sms CTAs) and cap splitK so partial-buffer write+read traffic stays small relative
-	// to compressed weight reads.
-	const (
-		minK64PerSplit        uint32 = 4
-		maxSplitK             uint32 = 8
-		maxSplitKScratchBytes uint64 = 16 << 20
-	)
-	if baseCTAs*4 < sms*3 && totalK64 >= 2*minK64PerSplit {
-		want := (sms + baseCTAs - 1) / baseCTAs
-		maxByK := totalK64 / minK64PerSplit
-		elemBytes := M * N * 4
-		var maxByMem uint32 = maxSplitK
-		if elemBytes > 0 {
-			maxByMem = uint32(min(uint64(maxSplitK), maxSplitKScratchBytes/elemBytes))
-		}
-		sk := min(want, min(maxSplitK, min(maxByK, maxByMem)))
-		if sk >= 2 {
-			splitK = sk
-		}
-	}
+	splitK = chooseMMQSplitK(M, N, baseCTAs, totalK64, 4, sms, tile == ptx.MMQTileTiny)
 	return tile, bm, bn, blockThreads, gridM, gridN, splitK
 }
 
@@ -1691,26 +1713,9 @@ func (e *Executable) execGGMLQ8KMMQInContext(
 
 	gridM := uint32((M + uint64(bm) - 1) / uint64(bm))
 	gridN := uint32((N + uint64(bn) - 1) / uint64(bn))
-	splitK := uint32(1)
 	baseCTAs := gridM * gridN
 	totalSB := uint32(K >> 8)
-	const (
-		minSBPerSplit         uint32 = 2
-		maxSplitK             uint32 = 8
-		maxSplitKScratchBytes uint64 = 16 << 20
-	)
-	if baseCTAs*4 < sms*3 && totalSB >= 2*minSBPerSplit {
-		want := (sms + baseCTAs - 1) / baseCTAs
-		maxByK := totalSB / minSBPerSplit
-		elemBytes := M * N * 4
-		maxByMem := maxSplitK
-		if elemBytes > 0 {
-			maxByMem = uint32(min(uint64(maxSplitK), maxSplitKScratchBytes/elemBytes))
-		}
-		if sk := min(want, min(maxSplitK, min(maxByK, maxByMem))); sk >= 2 {
-			splitK = sk
-		}
-	}
+	splitK := chooseMMQSplitK(M, N, baseCTAs, totalSB, 2, sms, suffix == "tiny")
 
 	qBuf, qOwned, xQsPtr, xDPtr, xBsumsPtr, err := e.getOrQuantizeXQ8KInContext(
 		xBuf, qSpec.XDT, M, K, xQ8Cached, keepXAux, xQ8Produced, deviceNum, stream,

@@ -859,6 +859,73 @@ DEFINE_DYN_UPDATE_SLICE_AXIS0(4, uint32_t)
 DEFINE_DYN_UPDATE_SLICE_AXIS0(8, uint64_t)
 DEFINE_DYN_UPDATE_SLICE_AXIS0(16, double2)
 
+// Fused DynamicUpdateSlice chain: collapses L <= 32 consecutive single-slice DynamicUpdateSlice
+// ops writing Slice(src, src_offset + step) along `axis` into `out` at dynamic indices idx_ptrs[step]
+// (clamped to [0, cap-1]) into a single 128-bit vectorized launch. Preserves exact sequential
+// last-write-wins semantics even when multiple steps resolve to the same destination slot.
+#define DUS_CHAIN_MAX_LEN 32
+
+struct DynamicUpdateSliceChainSpec {
+    uint64_t outer;
+    uint64_t cap;
+    uint64_t src_axis_dim;
+    uint64_t src_offset;
+    uint64_t inner_vec;
+    uint64_t idx_ptrs[DUS_CHAIN_MAX_LEN];
+    uint32_t chain_len;
+    uint32_t idx_dt;
+};
+
+#define DEFINE_DYN_UPDATE_SLICE_CHAIN(BYTES, T)                                                                  \
+    extern "C" __global__ void dynamic_update_slice_chain_b##BYTES(                                              \
+        T* __restrict__ out,                                                                                     \
+        const T* __restrict__ src,                                                                               \
+        uint64_t total_vec,                                                                                      \
+        DynamicUpdateSliceChainSpec spec                                                                         \
+    ) {                                                                                                          \
+        __shared__ uint64_t s_dst[DUS_CHAIN_MAX_LEN];                                                            \
+        __shared__ uint8_t s_skip[DUS_CHAIN_MAX_LEN];                                                            \
+        const uint32_t tid = threadIdx.x;                                                                        \
+        if (tid < spec.chain_len) {                                                                              \
+            const void* ptr = reinterpret_cast<const void*>(static_cast<uintptr_t>(spec.idx_ptrs[tid]));         \
+            int64_t raw = load_index_at(ptr, 0, spec.idx_dt);                                                    \
+            int64_t max_start = static_cast<int64_t>(spec.cap) - 1LL;                                            \
+            if (raw < 0LL) raw = 0LL;                                                                            \
+            if (raw > max_start) raw = max_start;                                                                \
+            s_dst[tid] = static_cast<uint64_t>(raw);                                                             \
+        }                                                                                                        \
+        __syncthreads();                                                                                         \
+        if (tid < spec.chain_len) {                                                                              \
+            uint64_t my_dst = s_dst[tid];                                                                        \
+            uint8_t skip = 0U;                                                                                   \
+            for (uint32_t b = tid + 1U; b < spec.chain_len; ++b) {                                               \
+                if (s_dst[b] == my_dst) {                                                                        \
+                    skip = 1U;                                                                                   \
+                    break;                                                                                       \
+                }                                                                                                \
+            }                                                                                                    \
+            s_skip[tid] = skip;                                                                                  \
+        }                                                                                                        \
+        __syncthreads();                                                                                         \
+        const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid;                               \
+        if (idx >= total_vec) return;                                                                            \
+        const uint64_t in_vec = idx % spec.inner_vec;                                                            \
+        const uint64_t tmp = idx / spec.inner_vec;                                                               \
+        const uint32_t step = static_cast<uint32_t>(tmp % static_cast<uint64_t>(spec.chain_len));                \
+        if (s_skip[step]) return;                                                                                \
+        const uint64_t o = tmp / static_cast<uint64_t>(spec.chain_len);                                          \
+        const uint64_t dst_slot = s_dst[step];                                                                   \
+        const uint64_t src_slot = spec.src_offset + static_cast<uint64_t>(step);                                 \
+        out[(o * spec.cap + dst_slot) * spec.inner_vec + in_vec] =                                               \
+            src[(o * spec.src_axis_dim + src_slot) * spec.inner_vec + in_vec];                                   \
+    }
+
+DEFINE_DYN_UPDATE_SLICE_CHAIN(1, uint8_t)
+DEFINE_DYN_UPDATE_SLICE_CHAIN(2, uint16_t)
+DEFINE_DYN_UPDATE_SLICE_CHAIN(4, uint32_t)
+DEFINE_DYN_UPDATE_SLICE_CHAIN(8, uint64_t)
+DEFINE_DYN_UPDATE_SLICE_CHAIN(16, double2)
+
 // ============================================================================
 // 7. Inline Int64 Write (sync-free DynamicShape / DynamicDimensionSize)
 // ============================================================================

@@ -1898,3 +1898,106 @@ extern "C" __global__ void quant_mmq_splitk_reduce(
     }
     mmq_store_float(out, idx, out_dt, sum);
 }
+
+// Matches ptx.QuantMMVQMultiOut (136 bytes).
+struct MMQMultiOut {
+    uint64_t out_ptrs[4];
+    uint64_t bias_ptrs[4];
+    uint64_t offsets[4];
+    uint64_t dims[4];
+    uint32_t count;
+    uint32_t has_bias;
+};
+static_assert(sizeof(MMQMultiOut) == 136, "MMQMultiOut size mismatch");
+
+// Fused Split-K reduction + multi-output split: reduces partials[split_k, M, total_out] directly
+// into out_ptrs[0..count-1] with optional per-member bias, eliminating mergedBuf + fused_split_multi.
+extern "C" __global__ void quant_mmq_splitk_reduce_multi(
+    const float* __restrict__ partials,
+    MMQMultiOut mo,
+    uint64_t M,
+    uint64_t total_out,
+    uint32_t split_k,
+    uint32_t out_dt,
+    uint32_t vec4_ok
+) {
+    const uint64_t total = M * total_out;
+    if (vec4_ok) {
+        const uint64_t vec_total = total >> 2;
+        const uint64_t vec_idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (vec_idx >= vec_total) return;
+
+        const float4* p4 = reinterpret_cast<const float4*>(partials);
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (uint32_t s = 0U; s < split_k; ++s) {
+            float4 v = p4[static_cast<uint64_t>(s) * vec_total + vec_idx];
+            acc.x += v.x;
+            acc.y += v.y;
+            acc.z += v.z;
+            acc.w += v.w;
+        }
+        const uint64_t base_elem = vec_idx << 2;
+        const uint64_t row = base_elem / total_out;
+        const uint64_t col = base_elem - row * total_out;
+
+        uint32_t seg = mo.count - 1U;
+        #pragma unroll
+        for (uint32_t i = 0U; i < 4U; ++i) {
+            if (i < mo.count && col < mo.offsets[i] + mo.dims[i]) {
+                seg = i;
+                break;
+            }
+        }
+        const uint64_t local_col = col - mo.offsets[seg];
+        if (mo.has_bias && mo.bias_ptrs[seg] != 0ULL) {
+            const uint8_t* bp = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(mo.bias_ptrs[seg]));
+            acc.x += mmq_load_float(bp, local_col, out_dt);
+            acc.y += mmq_load_float(bp, local_col + 1ULL, out_dt);
+            acc.z += mmq_load_float(bp, local_col + 2ULL, out_dt);
+            acc.w += mmq_load_float(bp, local_col + 3ULL, out_dt);
+        }
+        uint8_t* dst = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mo.out_ptrs[seg]));
+        const uint64_t dst_elem = row * mo.dims[seg] + local_col;
+        if (out_dt == QDT_FLOAT32 && (reinterpret_cast<uintptr_t>(dst) & 15U) == 0U) {
+            reinterpret_cast<float4*>(dst)[dst_elem >> 2] = acc;
+        } else if (out_dt == QDT_BFLOAT16 && (reinterpret_cast<uintptr_t>(dst) & 7U) == 0U) {
+            uint32_t lo = static_cast<uint32_t>(f32_to_bf16(acc.x)) | (static_cast<uint32_t>(f32_to_bf16(acc.y)) << 16);
+            uint32_t hi = static_cast<uint32_t>(f32_to_bf16(acc.z)) | (static_cast<uint32_t>(f32_to_bf16(acc.w)) << 16);
+            reinterpret_cast<uint2*>(dst)[dst_elem >> 2] = make_uint2(lo, hi);
+        } else if (out_dt == QDT_FLOAT16 && (reinterpret_cast<uintptr_t>(dst) & 7U) == 0U) {
+            uint32_t lo = static_cast<uint32_t>(f32_to_f16(acc.x)) | (static_cast<uint32_t>(f32_to_f16(acc.y)) << 16);
+            uint32_t hi = static_cast<uint32_t>(f32_to_f16(acc.z)) | (static_cast<uint32_t>(f32_to_f16(acc.w)) << 16);
+            reinterpret_cast<uint2*>(dst)[dst_elem >> 2] = make_uint2(lo, hi);
+        } else {
+            mmq_store_float(dst, dst_elem, out_dt, acc.x);
+            mmq_store_float(dst, dst_elem + 1ULL, out_dt, acc.y);
+            mmq_store_float(dst, dst_elem + 2ULL, out_dt, acc.z);
+            mmq_store_float(dst, dst_elem + 3ULL, out_dt, acc.w);
+        }
+        return;
+    }
+
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    float sum = 0.0f;
+    for (uint32_t s = 0U; s < split_k; ++s) {
+        sum += partials[static_cast<uint64_t>(s) * total + idx];
+    }
+    const uint64_t row = idx / total_out;
+    const uint64_t col = idx - row * total_out;
+    uint32_t seg = mo.count - 1U;
+    #pragma unroll
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        if (i < mo.count && col < mo.offsets[i] + mo.dims[i]) {
+            seg = i;
+            break;
+        }
+    }
+    const uint64_t local_col = col - mo.offsets[seg];
+    if (mo.has_bias && mo.bias_ptrs[seg] != 0ULL) {
+        const uint8_t* bp = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(mo.bias_ptrs[seg]));
+        sum += mmq_load_float(bp, local_col, out_dt);
+    }
+    uint8_t* dst = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mo.out_ptrs[seg]));
+    mmq_store_float(dst, row * mo.dims[seg] + local_col, out_dt, sum);
+}

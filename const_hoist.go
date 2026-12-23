@@ -27,6 +27,7 @@ type (
 	fusedMultiElemVMSpec  = passes.FusedMultiElemVMSpec
 	fusedElemVMReduceSpec = passes.FusedElemVMReduceSpec
 	fusedMultiSliceSpec   = passes.FusedMultiSliceSpec
+	fusedDUSChainSpec     = passes.FusedDUSChainSpec
 	fusedQKVPrepSpec      = passes.FusedQKVPrepSpec
 )
 
@@ -189,6 +190,9 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 			continue
 		}
 		if _, isSkipped := cf.multiSliceSkipped[step]; isSkipped {
+			continue
+		}
+		if _, isDUS := cf.fusedDUSChain[step]; isDUS {
 			continue
 		}
 		if _, isQP := cf.fusedQKVPrep[step]; isQP {

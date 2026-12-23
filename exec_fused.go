@@ -2160,59 +2160,166 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 	}
 
 	outDT := out.shape.DType
-	// Fast Ampere+ (sm_80+) Tensor-Core FlashAttention-2 prefill kernel:
-	// Direct BSHD/BHSD/3D-BHSD loads & stores (zero layout transposes), zero score VRAM traffic,
-	// exact causal upper-triangle skip, and cooperative Bool-mask tile skip (sliding window / padded KV).
-	if seqLen >= 16 && kvLen > 0 && headDim > 0 && numKVHeads > 0 && numHeads%numKVHeads == 0 &&
+	// Fast Ampere+ (sm_80+) Tensor-Core FlashAttention-2 kernels:
+	// - Direct BSHD/BHSD/3D-BHSD loads & stores (zero layout transposes), zero score VRAM traffic,
+	//   exact causal upper-triangle skip, and cooperative Bool-mask tile skip (sliding window / padded KV).
+	// - For small seqLen (speculative verification, DFlash2 drafting, chunked decode) or low-CTA
+	//   long-KV shapes where standard BM=64 per-head FA2 wastes tile rows / KV bandwidth or
+	//   under-utilizes SMs, uses GQA-packed Split-KV FA2 (packing G*seqLen into BR=64 tiles per
+	//   KV head and splitting kvLen across up to 128 CTAs with Stage-2 fused_sdpa_splitkv_reduce_*).
+	if seqLen >= 2 && kvLen > 0 && headDim > 0 && numKVHeads > 0 && numHeads%numKVHeads == 0 &&
 		numHeads <= 65535 && batchSize <= 65535 &&
 		e.backend.devCtx.Info().SupportsInt8TensorCore() {
-		var fa2KName string
+		var fa2Tag, reduceSuffix string
+		var fa2BC uint64
 		switch outDT {
 		case dtypes.Float32:
 			if e.backend.cfg.tf32 {
+				reduceSuffix = "f32"
 				if headDim <= 64 {
-					fa2KName = "sdpa_fa2_d64_f32"
+					fa2Tag, fa2BC = "d64_f32", 64
 				} else if headDim <= 128 {
-					fa2KName = "sdpa_fa2_d128_f32"
+					fa2Tag, fa2BC = "d128_f32", 32
 				}
 			}
 		case dtypes.Float16:
+			reduceSuffix = "f16"
 			if headDim <= 64 {
-				fa2KName = "sdpa_fa2_d64_f16"
+				fa2Tag, fa2BC = "d64_f16", 64
 			} else if headDim <= 128 {
-				fa2KName = "sdpa_fa2_d128_f16"
+				fa2Tag, fa2BC = "d128_f16", 64
 			} else if headDim <= 256 {
-				fa2KName = "sdpa_fa2_d256_f16"
+				fa2Tag, fa2BC = "d256_f16", 32
 			}
 		case dtypes.BFloat16:
+			reduceSuffix = "bf16"
 			if headDim <= 64 {
-				fa2KName = "sdpa_fa2_d64_bf16"
+				fa2Tag, fa2BC = "d64_bf16", 64
 			} else if headDim <= 128 {
-				fa2KName = "sdpa_fa2_d128_bf16"
+				fa2Tag, fa2BC = "d128_bf16", 64
 			} else if headDim <= 256 {
-				fa2KName = "sdpa_fa2_d256_bf16"
+				fa2Tag, fa2BC = "d256_bf16", 32
 			}
 		}
-		if fa2KName != "" {
-			fnFA2, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleSDPAFA2, fa2KName)
-			if err != nil {
+		if fa2Tag != "" {
+			numSMs := uint64(max(1, e.backend.devCtx.Info().MultiprocessorCount))
+			groupSize := numHeads / numKVHeads
+			stdCTAs := ((seqLen + 63) / 64) * numHeads * batchSize
+			qTilesGQA := (seqLen*groupSize + 63) / 64
+			totalGroupsGQA := batchSize * numKVHeads * qTilesGQA
+			totalRows := batchSize * numHeads * seqLen
+
+			// Keep seqLen <= 4 on the specialized FlashDecoding GQA vec path when eligible;
+			// use GQA-packed Split-KV FA2 for seqLen >= 5 (e.g. blockSize=16 speculative verify/draft)
+			// or small seqLen with GQA/low-CTA long KV.
+			useGQASplitKV := seqLen >= 5 && totalGroupsGQA <= 65535 &&
+				((seqLen < 64 && (groupSize > 1 || stdCTAs < numSMs)) || (stdCTAs < numSMs && kvLen >= 256))
+			if useGQASplitKV {
+				numKVTiles := (kvLen + fa2BC - 1) / fa2BC
+				numSplits := uint64(1)
+				if totalGroupsGQA < numSMs*2 && numKVTiles >= 2 {
+					want := (numSMs*2 + totalGroupsGQA - 1) / totalGroupsGQA
+					const maxSplitKVScratchBytes uint64 = 32 << 20
+					rowBytes := totalRows * headDim * 4
+					maxByMem := uint64(128)
+					if rowBytes > 0 {
+						maxByMem = min(uint64(128), maxSplitKVScratchBytes/rowBytes)
+					}
+					if sk := min(want, min(numKVTiles, maxByMem)); sk >= 2 {
+						tilesPerSplit := (numKVTiles + sk - 1) / sk
+						numSplits = (numKVTiles + tilesPerSplit - 1) / tilesPerSplit
+					}
+				}
+				fnFA2GQA, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleSDPAFA2, "sdpa_fa2_gqa_splitkv_"+fa2Tag)
+				if err != nil {
+					return err
+				}
+				if numSplits >= 2 {
+					scratchBuf, partOutPtr, partMaxPtr, partSumPtr, err := e.allocSDPASplitKVScratchInContext(totalRows, numSplits, headDim, deviceNum, stream)
+					if err != nil {
+						return err
+					}
+					defer func() { _ = scratchBuf.finalizeOnStreamInContextLocked(stream) }()
+
+					fn2, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_sdpa_splitkv_reduce_"+reduceSuffix)
+					if err != nil {
+						return err
+					}
+
+					ka := arena.GetKernelArgs()
+					defer arena.PutKernelArgs(ka)
+					ka.PushUint64(uint64(qPtr))
+					ka.PushUint64(uint64(kPtr))
+					ka.PushUint64(uint64(vPtr))
+					ka.PushUint64(uint64(maskPtr))
+					ka.PushUint64(uint64(biasPtr))
+					ka.PushUint64(uint64(qLenPtr))
+					ka.PushUint64(uint64(kvLenPtr))
+					ka.PushUint64(uint64(partOutPtr))
+					ka.PushUint64(uint64(partMaxPtr))
+					ka.PushUint64(uint64(partSumPtr))
+					ka.PushUint64(uint64(outPtr))
+					ka.PushUint32(uint32(numSplits))
+					arena.PushValue(ka, spec)
+					if err = e.backend.api.LaunchKernel(fnFA2GQA, uint32(numSplits), uint32(totalGroupsGQA), 1, 128, 1, 1, 0, stream, ka.ParamsPtr()); err != nil {
+						runtime.KeepAlive(ka)
+						return err
+					}
+					runtime.KeepAlive(ka)
+
+					ka.Reset()
+					ka.PushUint64(uint64(partOutPtr))
+					ka.PushUint64(uint64(partMaxPtr))
+					ka.PushUint64(uint64(partSumPtr))
+					ka.PushUint64(uint64(outPtr))
+					ka.PushUint32(uint32(numSplits))
+					arena.PushValue(ka, spec)
+					err = e.backend.api.LaunchKernel(fn2, uint32(totalRows), 1, 1, ptx.SDPABlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+					runtime.KeepAlive(ka)
+					return err
+				}
+				// Single-split GQA-packed FA2 (writes directly to out, zero scratch).
+				ka := arena.GetKernelArgs()
+				defer arena.PutKernelArgs(ka)
+				ka.PushUint64(uint64(qPtr))
+				ka.PushUint64(uint64(kPtr))
+				ka.PushUint64(uint64(vPtr))
+				ka.PushUint64(uint64(maskPtr))
+				ka.PushUint64(uint64(biasPtr))
+				ka.PushUint64(uint64(qLenPtr))
+				ka.PushUint64(uint64(kvLenPtr))
+				ka.PushUint64(0)
+				ka.PushUint64(0)
+				ka.PushUint64(0)
+				ka.PushUint64(uint64(outPtr))
+				ka.PushUint32(1)
+				arena.PushValue(ka, spec)
+				err = e.backend.api.LaunchKernel(fnFA2GQA, 1, uint32(totalGroupsGQA), 1, 128, 1, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
 				return err
 			}
-			ka := arena.GetKernelArgs()
-			defer arena.PutKernelArgs(ka)
-			ka.PushUint64(uint64(qPtr))
-			ka.PushUint64(uint64(kPtr))
-			ka.PushUint64(uint64(vPtr))
-			ka.PushUint64(uint64(maskPtr))
-			ka.PushUint64(uint64(biasPtr))
-			ka.PushUint64(uint64(qLenPtr))
-			ka.PushUint64(uint64(kvLenPtr))
-			ka.PushUint64(uint64(outPtr))
-			arena.PushValue(ka, spec)
-			gridX := uint32((seqLen + 63) / 64)
-			err = e.backend.api.LaunchKernel(fnFA2, gridX, uint32(numHeads), uint32(batchSize), 128, 1, 1, 0, stream, ka.ParamsPtr())
-			runtime.KeepAlive(ka)
-			return err
+
+			if seqLen >= 16 {
+				fnFA2, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleSDPAFA2, "sdpa_fa2_"+fa2Tag)
+				if err != nil {
+					return err
+				}
+				ka := arena.GetKernelArgs()
+				defer arena.PutKernelArgs(ka)
+				ka.PushUint64(uint64(qPtr))
+				ka.PushUint64(uint64(kPtr))
+				ka.PushUint64(uint64(vPtr))
+				ka.PushUint64(uint64(maskPtr))
+				ka.PushUint64(uint64(biasPtr))
+				ka.PushUint64(uint64(qLenPtr))
+				ka.PushUint64(uint64(kvLenPtr))
+				ka.PushUint64(uint64(outPtr))
+				arena.PushValue(ka, spec)
+				gridX := uint32((seqLen + 63) / 64)
+				err = e.backend.api.LaunchKernel(fnFA2, gridX, uint32(numHeads), uint32(batchSize), 128, 1, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				return err
+			}
 		}
 	}
 
@@ -3012,6 +3119,25 @@ func (e *Executable) execFusedQKVInContext(node *irNode, inBufs []*Buffer, devic
 	return outBufs, nil
 }
 
+// topKSplitCount chooses the number of axis splits for 2-stage FusedTopK when axisDim is large
+// and totalSlices alone would under-utilize GPU SMs (e.g., vocab-sized [1, 15, 202048] logits).
+func topKSplitCount(totalSlices, axisDim uint64, numSMs int) uint64 {
+	if axisDim < 2048 || totalSlices == 0 || totalSlices > 65535 {
+		return 1
+	}
+	sms := uint64(max(numSMs, 1))
+	if totalSlices >= sms*2 {
+		return 1
+	}
+	want := (sms*4 + totalSlices - 1) / totalSlices
+	maxByAxis := axisDim / 1024
+	splits := min(want, min(maxByAxis, uint64(64)))
+	if splits < 2 {
+		return 1
+	}
+	return splits
+}
+
 func (e *Executable) execFusedTopKInContext(node *irNode, inBuf *Buffer, deviceNum compute.DeviceNum, stream driver.Stream) ([]*Buffer, error) {
 	p := node.data.(fusedTopKParams)
 	dims := inBuf.shape.Dimensions
@@ -3047,7 +3173,8 @@ func (e *Executable) execFusedTopKInContext(node *irNode, inBuf *Buffer, deviceN
 		inner *= uint64(dims[i])
 	}
 
-	// Fast GPU path for k <= TopKMaxKernelK (64), covering top-k sampling, MoE routing, and common workloads.
+	// Fast GPU path for k <= TopKMaxKernelK (64), covering top-k sampling, MoE routing,
+	// DFlash2 candidate selection, and common workloads.
 	if p.k <= ptx.TopKMaxKernelK {
 		inPtr, err := inBuf.devicePtrLocked()
 		if err != nil {
@@ -3073,15 +3200,103 @@ func (e *Executable) execFusedTopKInContext(node *irNode, inBuf *Buffer, deviceN
 			_ = idxBuf.finalizeOnStreamInContextLocked(stream)
 			return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedTopK dtype %s", BackendName, inBuf.shape.DType)
 		}
+		var smallest uint32
+		if p.smallest {
+			smallest = 1
+		}
+
+		totalSlices := outer * inner
+		numSplits := topKSplitCount(totalSlices, uint64(axisDim), e.backend.devCtx.Info().MultiprocessorCount)
+		if numSplits >= 2 {
+			fn1, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_topk_split_stage1_"+suffix)
+			if err != nil {
+				_ = valBuf.finalizeOnStreamInContextLocked(stream)
+				_ = idxBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+			fn2, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_topk_split_stage2_"+suffix)
+			if err != nil {
+				_ = valBuf.finalizeOnStreamInContextLocked(stream)
+				_ = idxBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+			partValsBuf, err := e.backend.newExecBufferOnStreamInContextLocked(
+				deviceNum, shapes.Make(inBuf.shape.DType, int(totalSlices), int(numSplits), p.k), stream,
+			)
+			if err != nil {
+				_ = valBuf.finalizeOnStreamInContextLocked(stream)
+				_ = idxBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+			defer func() { _ = partValsBuf.finalizeOnStreamInContextLocked(stream) }()
+			partIdxsBuf, err := e.backend.newExecBufferOnStreamInContextLocked(
+				deviceNum, shapes.Make(dtypes.Int32, int(totalSlices), int(numSplits), p.k), stream,
+			)
+			if err != nil {
+				_ = valBuf.finalizeOnStreamInContextLocked(stream)
+				_ = idxBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+			defer func() { _ = partIdxsBuf.finalizeOnStreamInContextLocked(stream) }()
+
+			partValsPtr, err := partValsBuf.devicePtrLocked()
+			if err != nil {
+				_ = valBuf.finalizeOnStreamInContextLocked(stream)
+				_ = idxBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+			partIdxsPtr, err := partIdxsBuf.devicePtrLocked()
+			if err != nil {
+				_ = valBuf.finalizeOnStreamInContextLocked(stream)
+				_ = idxBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+
+			ka1 := arena.GetKernelArgs()
+			ka1.PushUint64(uint64(inPtr))
+			ka1.PushUint64(uint64(partValsPtr))
+			ka1.PushUint64(uint64(partIdxsPtr))
+			ka1.PushUint64(outer)
+			ka1.PushUint64(uint64(axisDim))
+			ka1.PushUint64(inner)
+			ka1.PushUint32(uint32(p.k))
+			ka1.PushUint32(smallest)
+			ka1.PushUint32(uint32(numSplits))
+			err = e.backend.api.LaunchKernel(fn1, uint32(numSplits), uint32(totalSlices), 1, 256, 1, 1, 0, stream, ka1.ParamsPtr())
+			runtime.KeepAlive(ka1)
+			arena.PutKernelArgs(ka1)
+			if err != nil {
+				_ = valBuf.finalizeOnStreamInContextLocked(stream)
+				_ = idxBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+
+			ka2 := arena.GetKernelArgs()
+			ka2.PushUint64(uint64(partValsPtr))
+			ka2.PushUint64(uint64(partIdxsPtr))
+			ka2.PushUint64(uint64(valPtr))
+			ka2.PushUint64(uint64(idxPtr))
+			ka2.PushUint64(outer)
+			ka2.PushUint64(inner)
+			ka2.PushUint32(uint32(p.k))
+			ka2.PushUint32(smallest)
+			ka2.PushUint32(uint32(numSplits))
+			err = e.backend.api.LaunchKernel(fn2, cappedGrid(totalSlices), 1, 1, 256, 1, 1, 0, stream, ka2.ParamsPtr())
+			runtime.KeepAlive(ka2)
+			arena.PutKernelArgs(ka2)
+			if err != nil {
+				_ = valBuf.finalizeOnStreamInContextLocked(stream)
+				_ = idxBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+			return []*Buffer{valBuf, idxBuf}, nil
+		}
+
 		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_topk_"+suffix)
 		if err != nil {
 			_ = valBuf.finalizeOnStreamInContextLocked(stream)
 			_ = idxBuf.finalizeOnStreamInContextLocked(stream)
 			return nil, err
-		}
-		var smallest uint32
-		if p.smallest {
-			smallest = 1
 		}
 		ka := arena.GetKernelArgs()
 		defer arena.PutKernelArgs(ka)
@@ -3093,7 +3308,7 @@ func (e *Executable) execFusedTopKInContext(node *irNode, inBuf *Buffer, deviceN
 		ka.PushUint64(inner)
 		ka.PushUint32(uint32(p.k))
 		ka.PushUint32(smallest)
-		err = e.backend.api.LaunchKernel(fn, cappedGrid(outer*inner), 1, 1, 256, 1, 1, 0, stream, ka.ParamsPtr())
+		err = e.backend.api.LaunchKernel(fn, cappedGrid(totalSlices), 1, 1, 256, 1, 1, 0, stream, ka.ParamsPtr())
 		runtime.KeepAlive(ka)
 		if err != nil {
 			_ = valBuf.finalizeOnStreamInContextLocked(stream)

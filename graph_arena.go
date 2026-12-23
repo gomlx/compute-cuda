@@ -7,6 +7,7 @@ import (
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute-cuda/internal/driver"
+	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/shapes"
 )
@@ -365,7 +366,7 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 							scratch = alignUp256(uintptr((k / 32) * 40))
 						} else {
 							scratch += alignUp256(uintptr(m*k + (m*k/32)*8))
-							scratch += min(alignUp256(sumOut*8), uintptr(16<<20))
+							scratch += min(alignUp256(sumOut*12), uintptr(16<<20))
 						}
 					} else if m >= 16 {
 						scratch += alignUp256(uintptr(uint64(spec.TotalOut)*k) * uintptr(max(node.shape.DType.Size(), 2)))
@@ -453,7 +454,7 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 						if m <= 1 {
 							scratch = alignUp256(uintptr((k / 32) * 40))
 						} else {
-							scratch = alignUp256(uintptr(m*k+(m*k/32)*8)) + min(alignUp256(nodeBytes[step]*8), uintptr(16<<20))
+							scratch = alignUp256(uintptr(m*k+(m*k/32)*8)) + min(alignUp256(nodeBytes[step]*12), uintptr(16<<20))
 						}
 					} else if m >= 16 {
 						scratch = alignUp256(uintptr(n*k)*uintptr(max(node.shape.DType.Size(), 2))) + alignUp256(resolveBytes(node.inputs[0].shape))
@@ -526,9 +527,60 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 					scratch = alignUp256((inBytes / cIn) * kSp * cOut)
 				}
 			}
+		} else if node.opType == compute.OpTypeFusedTopK {
+			if p, ok := node.data.(fusedTopKParams); ok && p.k <= ptx.TopKMaxKernelK && len(node.inputs) > 0 {
+				inShape := node.inputs[0].shape
+				if p.axis >= 0 && p.axis < inShape.Rank() {
+					axisDim := inShape.Dimensions[p.axis]
+					if axisDim < 0 && p.axis < len(inShape.AxisNames) && axisBindings != nil {
+						axisDim = axisBindings[inShape.AxisNames[p.axis]]
+					}
+					if axisDim >= 2048 {
+						totalElems := resolveElems(inShape)
+						totalSlices := totalElems / uint64(axisDim)
+						if totalSlices > 0 && totalSlices <= 65535 {
+							// Upper bound on Stage-1 partial candidates (numSplits <= 64):
+							// partVals + partIdxs.
+							maxSplits := min(uint64(axisDim)/1024, uint64(64))
+							cands := totalSlices * maxSplits * uint64(p.k)
+							scratch = alignUp256(uintptr(cands)*uintptr(inShape.DType.Size())) +
+								alignUp256(uintptr(cands)*4)
+						}
+					}
+				}
+			}
 		} else if node.opType == compute.OpTypeFusedScaledDotProductAttention {
-			// BHSD transposes + attention scores (capped at 64 MiB in hybrid SDPA).
+			// BHSD transposes / attention scores OR Split-KV partial scratch (up to 32 MiB).
 			scratch = nodeBytes[step]*4 + (4 << 20)
+			if p, ok := node.data.(fusedSDPAParams); ok && len(node.inputs) >= 2 {
+				qSh := node.inputs[0].shape
+				kSh := node.inputs[1].shape
+				if qSh.Rank() == 4 && kSh.Rank() == 4 {
+					seqAxis := p.AxesLayout.SeqAxis()
+					headsAxis := p.AxesLayout.HeadsAxis()
+					qSeq := qSh.Dimensions[seqAxis]
+					kvSeq := kSh.Dimensions[seqAxis]
+					if qSeq < 0 && seqAxis < len(qSh.AxisNames) && axisBindings != nil {
+						qSeq = axisBindings[qSh.AxisNames[seqAxis]]
+					}
+					if kvSeq < 0 && seqAxis < len(kSh.AxisNames) && axisBindings != nil {
+						kvSeq = axisBindings[kSh.AxisNames[seqAxis]]
+					}
+					if qSeq >= 5 && qSeq < 64 && kvSeq >= 64 {
+						headDim := max(qSh.Dimensions[3], 1)
+						bDim := max(qSh.Dimensions[0], 1)
+						nHeads := max(qSh.Dimensions[headsAxis], 1)
+						totalRows := uint64(bDim) * uint64(nHeads) * uint64(qSeq)
+						maxSplits := min(uint64((kvSeq+31)/32), uint64(128))
+						partOut := alignUp256(uintptr(min(totalRows*maxSplits*uint64(headDim)*4, uint64(32<<20))))
+						partStat := alignUp256(uintptr(totalRows * maxSplits * 4))
+						splitScratch := partOut + 2*partStat
+						if splitScratch > scratch {
+							scratch = splitScratch
+						}
+					}
+				}
+			}
 		} else if node.opType == compute.OpTypeFusedLinearAttention {
 			// Optional Dk > 256 temporary state workspace when ReturnFinalState == false.
 			if p, ok := node.data.(fusedLinearAttentionParams); ok && !p.returnFinalState && len(node.inputs) >= 3 {

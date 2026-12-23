@@ -300,26 +300,9 @@ func (e *Executable) execGGMLRepackedMMQInContext(
 
 	gridM := uint32((M + uint64(bm) - 1) / uint64(bm))
 	gridN := uint32((N + uint64(bn) - 1) / uint64(bn))
-	splitK := uint32(1)
 	baseCTAs := gridM * gridN
 	totalSB := uint32(K >> 8)
-	const (
-		minSBPerSplit         uint32 = 2
-		maxSplitK             uint32 = 8
-		maxSplitKScratchBytes uint64 = 16 << 20
-	)
-	if baseCTAs*4 < sms*3 && totalSB >= 2*minSBPerSplit {
-		want := (sms + baseCTAs - 1) / baseCTAs
-		maxByK := totalSB / minSBPerSplit
-		elemBytes := M * N * 4
-		maxByMem := maxSplitK
-		if elemBytes > 0 {
-			maxByMem = uint32(min(uint64(maxSplitK), maxSplitKScratchBytes/elemBytes))
-		}
-		if sk := min(want, min(maxSplitK, min(maxByK, maxByMem))); sk >= 2 {
-			splitK = sk
-		}
-	}
+	splitK := chooseMMQSplitK(M, N, baseCTAs, totalSB, 2, sms, tileSuffix == "tiny")
 
 	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuantRepack, "quant_mmq_repacked_"+fmtSuffix+"_"+tileSuffix)
 	if err != nil {
@@ -409,6 +392,160 @@ func (e *Executable) execGGMLRepackedMMQInContext(
 		return e.launchMMQSplitKReduceInContext(kernelOutPtr, biasPtr, outPtr, M, N, splitK, qSpec.OutDT, qSpec.BiasDT, qSpec.HasBias, qSpec.ActType, stream)
 	}
 	return nil
+}
+
+// tryExecGGMLRepackedMultiSplitKInContext executes M >= 2 Split-K repacked GGML FusedMultiDense
+// directly into outBufs[0..count-1] via quant_mmq_splitk_reduce_multi, eliminating the
+// intermediate [M, totalOut] mergedBuf and separate fused_split_multi launch whenever splitK >= 2.
+// Returns (true, nil) if handled, (false, nil) if splitK == 1 or ineligible.
+func (e *Executable) tryExecGGMLRepackedMultiSplitKInContext(
+	ggmlType compute.GGMLQuantType,
+	rfmt ggmlRepackFormat,
+	xBuf, mergedW *Buffer,
+	mo ptx.QuantMMVQMultiOut,
+	M, K, totalOut, wBytesPerRow uint64,
+	outDT uint32,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) (bool, error) {
+	fmtSuffix, ok := repackFormatSuffix(rfmt)
+	if !ok {
+		return false, nil
+	}
+	sms := uint32(max(e.backend.devCtx.Info().MultiprocessorCount, 32))
+	var tileSuffix string
+	var bm, bn, blockThreads uint32
+	switch {
+	case M <= 16:
+		tileSuffix, bm, bn, blockThreads = "tiny", 16, 64, 128
+	case M <= 64 || totalOut <= 64:
+		tileSuffix, bm, bn, blockThreads = "small", 64, 64, 128
+	default:
+		return false, nil
+	}
+	gridM := uint32((M + uint64(bm) - 1) / uint64(bm))
+	gridN := uint32((totalOut + uint64(bn) - 1) / uint64(bn))
+	splitK := chooseMMQSplitK(M, totalOut, gridM*gridN, uint32(K>>8), 2, sms, tileSuffix == "tiny")
+	if splitK < 2 {
+		return false, nil
+	}
+
+	xDT, err := mustQuantDTypeCode("FusedMultiDense(x)", xBuf.shape.DType)
+	if err != nil {
+		return false, err
+	}
+	wPtr, err := mergedW.devicePtrLocked()
+	if err != nil {
+		return false, err
+	}
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuantRepack, "quant_mmq_repacked_"+fmtSuffix+"_"+tileSuffix)
+	if err != nil {
+		return false, err
+	}
+	fnRed, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuantMMQ, "quant_mmq_splitk_reduce_multi")
+	if err != nil {
+		return false, err
+	}
+
+	partialBuf, err := e.backend.newExecBufferOnStreamInContextLocked(
+		deviceNum, shapes.Make(dtypes.Float32, int(splitK), int(M), int(totalOut)), stream,
+	)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = partialBuf.finalizeOnStreamInContextLocked(stream) }()
+	partialPtr, err := partialBuf.devicePtrLocked()
+	if err != nil {
+		return false, err
+	}
+
+	mmqSpec := ptx.QuantMMQSpec{
+		M:            M,
+		K:            K,
+		N:            totalOut,
+		WBytesPerRow: wBytesPerRow,
+		OutDT:        outDT,
+		GridM:        gridM,
+		GridN:        gridN,
+		GGMLType:     uint32(ggmlType),
+	}
+
+	if rfmt == repackQ4K || rfmt == repackQ5K {
+		qBuf, qOwned, xQsPtr, xDPtr, xBsumsPtr, err := e.getOrQuantizeXQ8KInContext(
+			xBuf, xDT, M, K, nil, false, nil, deviceNum, stream,
+		)
+		if err != nil {
+			return false, err
+		}
+		if qOwned {
+			defer func() { _ = qBuf.finalizeOnStreamInContextLocked(stream) }()
+		}
+		ka := arena.GetKernelArgs()
+		ka.PushUint64(uint64(xQsPtr))
+		ka.PushUint64(uint64(xDPtr))
+		ka.PushUint64(uint64(xBsumsPtr))
+		ka.PushUint64(uint64(wPtr))
+		ka.PushUint64(0)
+		ka.PushUint64(uint64(partialPtr))
+		arena.PushValue(ka, mmqSpec)
+		err = e.backend.api.LaunchKernel(fn, gridM*gridN, splitK, 1, blockThreads, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		arena.PutKernelArgs(ka)
+		if err != nil {
+			return false, err
+		}
+	} else {
+		qBuf, qOwned, xQsPtr, xMetaPtr, err := e.getOrQuantizeXQ8InContext(
+			xBuf, xDT, false, M, K, nil, false, nil, deviceNum, stream,
+		)
+		if err != nil {
+			return false, err
+		}
+		if qOwned {
+			defer func() { _ = qBuf.finalizeOnStreamInContextLocked(stream) }()
+		}
+		ka := arena.GetKernelArgs()
+		ka.PushUint64(uint64(xQsPtr))
+		ka.PushUint64(uint64(xMetaPtr))
+		ka.PushUint64(uint64(wPtr))
+		ka.PushUint64(0)
+		ka.PushUint64(uint64(partialPtr))
+		arena.PushValue(ka, mmqSpec)
+		err = e.backend.api.LaunchKernel(fn, gridM*gridN, splitK, 1, blockThreads, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		arena.PutKernelArgs(ka)
+		if err != nil {
+			return false, err
+		}
+	}
+
+	vec4OK := uint32(1)
+	if totalOut%4 != 0 {
+		vec4OK = 0
+	} else {
+		for i := range int(mo.Count) {
+			if mo.Dims[i]%4 != 0 {
+				vec4OK = 0
+				break
+			}
+		}
+	}
+	work := M * totalOut
+	if vec4OK == 1 {
+		work >>= 2
+	}
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(partialPtr))
+	arena.PushValue(ka, mo)
+	ka.PushUint64(M)
+	ka.PushUint64(totalOut)
+	ka.PushUint32(splitK)
+	ka.PushUint32(outDT)
+	ka.PushUint32(vec4OK)
+	err = e.backend.api.LaunchKernel(fnRed, ptx.Grid1D(work, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return true, err
 }
 
 // execGGMLRepackedGatedMMQInContext computes Y[M, halfDim] = act(X @ W_gate^T) * (X @ W_up^T)

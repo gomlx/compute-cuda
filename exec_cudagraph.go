@@ -194,7 +194,7 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			compute.OpTypeOptimizationBarrier:
 			continue
 		case compute.OpTypeNonZero, compute.OpTypeSort, compute.OpTypeCall,
-			compute.OpTypeIf, compute.OpTypeWhile, compute.OpTypeFusedTopK:
+			compute.OpTypeIf, compute.OpTypeWhile:
 			// Host-synchronizing or dynamic control-flow ops cannot be captured in a CUDA Graph.
 			if debugCUDAGraph {
 				fmt.Fprintf(os.Stderr, "[cudagraph] %q not capturable: op %s (step %d)\n", cf.name, node.opType, step)
@@ -206,6 +206,21 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 				buildPrefixCompiledFunc(cf, step, cf.usesCuBLAS, cf.usesCuDNN, modSet)
 			}
 			return
+		case compute.OpTypeFusedTopK:
+			// FusedTopK with k <= TopKMaxKernelK (64) runs 100% on GPU with zero host sync;
+			// only k > 64 uses the host fallback and cannot be captured.
+			if p, ok := node.data.(fusedTopKParams); !ok || p.k > ptx.TopKMaxKernelK {
+				if debugCUDAGraph {
+					fmt.Fprintf(os.Stderr, "[cudagraph] %q not capturable: op %s (k=%d, step %d)\n", cf.name, node.opType, p.k, step)
+				}
+				if cf.fn != nil && cf.fn.parent == nil && liveGPUOps >= 16 {
+					buildPrefixCompiledFunc(cf, step, cf.usesCuBLAS, cf.usesCuDNN, modSet)
+				}
+				return
+			}
+			liveGPUOps++
+			addMod(ptx.ModuleFused)
+			continue
 		}
 
 		liveGPUOps++
@@ -294,6 +309,9 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			addMod(ptx.ModuleFused)
 			addMod(ptx.ModuleShape)
 			addMod(ptx.ModuleConvert)
+			if node.opType == compute.OpTypeFusedScaledDotProductAttention {
+				addMod(ptx.ModuleSDPAFA2)
+			}
 			if node.opType == compute.OpTypeFusedDenseVJP {
 				addMod(ptx.ModuleReduce)
 			}

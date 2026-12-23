@@ -36,6 +36,9 @@ type concatParams struct {
 	axis int
 }
 
+// GetAxis returns the concatenation axis (implements passes.AxisProvider).
+func (p concatParams) GetAxis() int { return p.axis }
+
 type padParams struct {
 	axesConfig []compute.PadAxis
 }
@@ -47,6 +50,9 @@ type reverseParams struct {
 type iotaParams struct {
 	iotaAxis int
 }
+
+// GetAxis returns the iota axis (implements passes.AxisProvider).
+func (p iotaParams) GetAxis() int { return p.iotaAxis }
 
 type gatherParams struct {
 	indexVectorAxis    int
