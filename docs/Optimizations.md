@@ -2521,3 +2521,12 @@ Steady-state decode profiling (`GOMLX_OP_PROFILE=1`) showed 52 layers of `FusedS
   - **`dolly` Decode:** `126.32 tok/s` (`1.4s`) → **`145.00 tok/s` (`1.2s`, `+14.8%`, `+78.0%` cumulative; Total Wall `1.5s` matches Ollama `1.5s`)**.
   - **`swebench` Decode:** `127.89 tok/s` (`3.5s`) → **`148.40 tok/s` (`3.0s`, `+16.0%`, `+108.2%` = `2.08×` faster than baseline; Total Wall `3.8s` vs Ollama `5.7s`)**.
   - Verified with `TestFuseDynamicUpdateSliceChain` (9 subtests covering BSHD/BHSD, donated/non-donated, duplicate/clamped indices, `>32` chunking `33`/`35`, all 5 byte widths `Int8`/`Float16`/`BFloat16`/`Float32`/`Float64`/`Complex128`, and CUDA Graph capture/replay with changing indices).
+
+#### Step 5: Generalized Pure-Tensor CSE for Duplicated Per-Layer Attention Masks (`internal/passes/cse_scalar.go`, `ops_shape.go`, `compile_opt_test.go`)
+- **Root Cause:** Re-profiling Verify after Step 4 revealed `~1.8 ms` (`11%` of Verify) still spent rebuilding identical `[1, 16, 1, 1152]` boolean attention masks 52 times (39 identical sliding-window local masks + 13 identical global masks: 52 `LogicalAnd`, 52 `Where`, 52 `GreaterOrEqual`, 39 `LogicalOr`, 91 `LessThan`), plus 5 identical masks in DFlash2 Draft — because `ScalarCSE` restricted deduplication to `Size() == 1`.
+- **Fix:** Extended `ScalarCSE` to deduplicate pure static-shape tensor expressions up to `512 KiB` (`Iota`, `BroadcastInDim`, `DynamicBroadcastInDim`, `Reshape`, `Concatenate`, and all pure unary/binary/ternary elementwise/comparison ops, keying on exact `(op, dtype, rank, dims, inputs, axes)`), and implemented `passes.AxisProvider` on `concatParams` and `iotaParams`.
+  - Collapsed all 52 per-layer Verify masks into 2 (`LogicalAnd: 52 → 0`, `LogicalOr: 39 → 0`, `GreaterOrEqual: 52 → 0`, `Where: 52 → 1`, `LessThan: 91 → 2`, `Add: 69 → 17`) and all 5 Draft masks into 1, dropping eager GPU Verify time `16.52 → 14.93 ms` (`79.4%` pure quantized matmuls at `~1,320 GB/s` avg) and Draft `3.48 → 3.35 ms`.
+- **End-to-End Impact (`Muse-Glimmer-1.5-30B-GGUF` `Q4_K`, `-n=5`, 4 warm examples, RTX 5090 @ 400W):**
+  - **`dolly` Decode:** `145.00 tok/s` (`1.2s`) → **`152.76 tok/s` (`1.2s`, `+5.4%`, `+87.5%` cumulative; Total Wall `1.4s` beats Ollama `1.5s`)**.
+  - **`swebench` Decode:** `148.40 tok/s` (`3.0s`) → **`154.29 tok/s` (`2.9s`, `+4.0%`, `+116.5%` = `2.16×` faster than baseline; Total Wall `3.6s` vs Ollama `5.7s` = `1.58×` faster)**.
+  - Verified with `TestPureTensorCSE` (16-layer sliding-window mask deduplication + CUDA Graph replay).

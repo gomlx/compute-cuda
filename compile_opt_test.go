@@ -2291,3 +2291,126 @@ func TestFuseDynamicUpdateSliceChain(t *testing.T) {
 		})
 	}
 }
+
+func TestPureTensorCSE(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer b.Finalize()
+
+	// Build a graph repeating the same sliding-window attention mask subgraph 16 times
+	// (Iota -> BroadcastInDim -> Sub -> LessThan -> LogicalAnd -> Concatenate) feeding 16
+	// downstream consumers, and verify ScalarCSE collapses all 16 copies into 1.
+	const numLayers = 16
+	const S, KV = 16, 256
+
+	bld := b.Builder("pure_tensor_cse")
+	fn := bld.Main()
+	pPos, err := fn.Parameter("pos", shapes.Make(dtypes.Int32), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cWin, err := fn.Constant([]int32{64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cWin, _ = fn.Reshape(cWin)
+	cTrue, err := fn.Constant([]bool{true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cTrue, _ = fn.Reshape(cTrue)
+
+	var acc compute.Value
+	for range numLayers {
+		kSlots, err := fn.Iota(shapes.Make(dtypes.Int32, KV), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		qSlots, err := fn.Iota(shapes.Make(dtypes.Int32, S), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		posQ, _ := fn.BroadcastInDim(pPos, shapes.Make(dtypes.Int32, S), nil)
+		qPos, _ := fn.Add(qSlots, posQ)
+		qPos2D, _ := fn.BroadcastInDim(qPos, shapes.Make(dtypes.Int32, S, KV), []int{0})
+		kSlots2D, _ := fn.BroadcastInDim(kSlots, shapes.Make(dtypes.Int32, S, KV), []int{1})
+		diff, _ := fn.Sub(qPos2D, kSlots2D)
+		win2D, _ := fn.BroadcastInDim(cWin, shapes.Make(dtypes.Int32, S, KV), nil)
+		inWin, _ := fn.LessThan(diff, win2D)
+		leCausal, _ := fn.LessOrEqual(kSlots2D, qPos2D)
+		mask1, _ := fn.LogicalAnd(inWin, leCausal)
+		blockMask, _ := fn.BroadcastInDim(cTrue, shapes.Make(dtypes.Bool, S, S), nil)
+		fullMask, _ := fn.Concatenate(1, mask1, blockMask)
+		asI32, _ := fn.ConvertDType(fullMask, dtypes.Int32)
+		if acc == nil {
+			acc = asI32
+		} else {
+			acc, _ = fn.Add(acc, asI32)
+		}
+	}
+	if err := fn.Return([]compute.Value{acc}, nil); err != nil {
+		t.Fatal(err)
+	}
+	exec, err := bld.Compile()
+	if err != nil {
+		t.Fatalf("Compile: %+v", err)
+	}
+	defer exec.Finalize()
+
+	ce := exec.(*Executable)
+	liveLogicalAnd, liveConcat := 0, 0
+	for id, node := range ce.mainFn.nodes {
+		if !ce.mainFn.live[id] || node == nil {
+			continue
+		}
+		if _, skipped := ce.mainFn.elemVMSkipped[id]; skipped {
+			continue
+		}
+		switch node.opType {
+		case compute.OpTypeLogicalAnd:
+			liveLogicalAnd++
+		case compute.OpTypeConcatenate:
+			liveConcat++
+		}
+	}
+	if liveConcat != 1 {
+		t.Fatalf("expected 1 deduplicated Concatenate across %d layers, got %d", numLayers, liveConcat)
+	}
+	if liveLogicalAnd > 1 {
+		t.Fatalf("expected <=1 deduplicated LogicalAnd across %d layers, got %d", numLayers, liveLogicalAnd)
+	}
+
+	// Verify exact numerical output under CUDA Graph capture & replay with two different positions.
+	for _, posVal := range []int32{10, 100} {
+		pb, err := b.BufferFromFlatData(0, []int32{posVal}, shapes.Make(dtypes.Int32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		outs, err := exec.Execute([]compute.Buffer{pb}, []bool{false}, 0)
+		_ = pb.Finalize()
+		if err != nil {
+			t.Fatalf("Execute(pos=%d): %+v", posVal, err)
+		}
+		got := make([]int32, S*(KV+S))
+		if err := outs[0].ToFlatData(got); err != nil {
+			t.Fatal(err)
+		}
+		_ = outs[0].Finalize()
+		for s := range S {
+			q := int(posVal) + s
+			for k := range KV {
+				want := int32(0)
+				if k <= q && q-k < 64 {
+					want = numLayers
+				}
+				if got[s*(KV+S)+k] != want {
+					t.Fatalf("pos=%d (%d,%d): got %d want %d", posVal, s, k, got[s*(KV+S)+k], want)
+				}
+			}
+			for k := range S {
+				if got[s*(KV+S)+KV+k] != numLayers {
+					t.Fatalf("pos=%d block (%d,%d): got %d want %d", posVal, s, k, got[s*(KV+S)+KV+k], numLayers)
+				}
+			}
+		}
+	}
+}
