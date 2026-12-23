@@ -289,59 +289,85 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		// Estimate op-internal scratch peaks for ops that allocate temporary buffers.
 		var scratch uintptr
 		if spec, ok := cf.fusedGatedDense[step]; ok {
-			// Double-width [M, 2*halfDim] merged GEMM output (+ GGML activation/dequant scratch).
-			scratch = nodeBytes[step] * 2
-			if spec.IsGGML {
+			// Double-width [M, 2*halfDim] merged GEMM output (+ GGML/FP4 scratch).
+			if spec.IsFP4 {
 				k := uint64(max(spec.InDim, 1))
 				var m uint64
 				if len(node.inputs) > 0 {
 					m = resolveElems(node.inputs[0].shape) / k
 				}
-				if spec.QuantizedMatmul {
-					if m <= 1 {
-						scratch += alignUp256(uintptr((k / 32) * 40))
-					} else {
-						scratch += alignUp256(uintptr(m*k + (m*k/32)*8))
-						scratch += min(alignUp256(nodeBytes[step]*2*8), uintptr(16<<20))
-					}
-				} else if m >= 16 {
-					scratch += alignUp256(uintptr(2*uint64(spec.HalfDim)*k) * uintptr(max(node.shape.DType.Size(), 2)))
+				if m > 1 {
+					scratch = nodeBytes[step]*2 + alignUp256(uintptr(uint64(spec.HalfDim)*k)*uintptr(max(node.shape.DType.Size(), 2)))
+				}
+			} else {
+				scratch = nodeBytes[step] * 2
+				if spec.IsGGML {
+					k := uint64(max(spec.InDim, 1))
+					var m uint64
 					if len(node.inputs) > 0 {
-						scratch += alignUp256(resolveBytes(node.inputs[0].shape))
+						m = resolveElems(node.inputs[0].shape) / k
+					}
+					if spec.QuantizedMatmul {
+						if m <= 1 {
+							scratch += alignUp256(uintptr((k / 32) * 40))
+						} else {
+							scratch += alignUp256(uintptr(m*k + (m*k/32)*8))
+							scratch += min(alignUp256(nodeBytes[step]*2*8), uintptr(16<<20))
+						}
+					} else if m >= 16 {
+						scratch += alignUp256(uintptr(2*uint64(spec.HalfDim)*k) * uintptr(max(node.shape.DType.Size(), 2)))
+						if len(node.inputs) > 0 {
+							scratch += alignUp256(resolveBytes(node.inputs[0].shape))
+						}
 					}
 				}
 			}
 		} else if spec, ok := cf.fusedMultiDense[step]; ok {
-			// Merged [M, totalOut] GEMM output + split outputs (+ GGML activation/dequant scratch).
+			// Merged [M, totalOut] GEMM output + split outputs (+ GGML/FP4 scratch).
 			var sumOut uintptr
-			for _, id := range spec.MemberIDs {
+			var maxDim int
+			for i, id := range spec.MemberIDs {
 				b := resolveBytes(cf.nodes[id].shape)
 				nodeBytes[id] = b
 				sumOut += b
+				if spec.MemberDims[i] > maxDim {
+					maxDim = spec.MemberDims[i]
+				}
 			}
 			live += sumOut - nodeBytes[step]
-			scratch = sumOut
-			if spec.IsGGML {
+			if spec.IsFP4 {
 				k := uint64(max(spec.InDim, 1))
 				var m uint64
 				if len(node.inputs) > 0 {
 					m = resolveElems(node.inputs[0].shape) / k
 				}
-				if spec.QuantizedMatmul {
-					if m <= 1 {
-						scratch = alignUp256(uintptr((k / 32) * 40))
-					} else {
-						scratch += alignUp256(uintptr(m*k + (m*k/32)*8))
-						scratch += min(alignUp256(sumOut*8), uintptr(16<<20))
-					}
-				} else if m >= 16 {
-					scratch += alignUp256(uintptr(uint64(spec.TotalOut)*k) * uintptr(max(node.shape.DType.Size(), 2)))
-					if len(node.inputs) > 0 {
-						scratch += alignUp256(resolveBytes(node.inputs[0].shape))
-					}
+				if m >= 8 {
+					scratch = alignUp256(uintptr(uint64(maxDim)*k) * uintptr(max(node.shape.DType.Size(), 2)))
 				}
-			} else if spec.IsLinear4Bit && len(node.inputs) > 0 {
-				scratch += alignUp256(resolveBytes(node.inputs[0].shape) * 2)
+			} else {
+				scratch = sumOut
+				if spec.IsGGML {
+					k := uint64(max(spec.InDim, 1))
+					var m uint64
+					if len(node.inputs) > 0 {
+						m = resolveElems(node.inputs[0].shape) / k
+					}
+					if spec.QuantizedMatmul {
+						if m <= 1 {
+							scratch = alignUp256(uintptr((k / 32) * 40))
+						} else {
+							scratch += alignUp256(uintptr(m*k + (m*k/32)*8))
+							scratch += min(alignUp256(sumOut*8), uintptr(16<<20))
+						}
+					} else if m >= 16 {
+						scratch += alignUp256(uintptr(uint64(spec.TotalOut)*k) * uintptr(max(node.shape.DType.Size(), 2)))
+						if len(node.inputs) > 0 {
+							scratch += alignUp256(resolveBytes(node.inputs[0].shape))
+						}
+					}
+				} else if spec.IsLinear4Bit && len(node.inputs) > 0 {
+					scratch += alignUp256(resolveBytes(node.inputs[0].shape) * 2)
+				}
 			}
 		} else if spec, ok := cf.fusedElemVM[step]; ok {
 			var sumOut uintptr

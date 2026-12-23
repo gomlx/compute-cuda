@@ -212,10 +212,10 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 		if gdSpec, isGated := cf.fusedGatedDense[step]; isGated {
 			cf.usesCuBLAS = true
 			addMod(ptx.ModuleFused)
-			if gdSpec.IsGGML {
+			if gdSpec.IsGGML || gdSpec.IsFP4 {
 				addMod(ptx.ModuleQuant)
 				addMod(ptx.ModuleConvert)
-				if gdSpec.QuantizedMatmul {
+				if gdSpec.IsGGML && gdSpec.QuantizedMatmul {
 					addMod(ptx.ModuleQuantMMQ)
 				}
 			}
@@ -226,10 +226,10 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 				cf.usesCuBLAS = true
 			}
 			addMod(ptx.ModuleFused)
-			if mdSpec.IsGGML || mdSpec.IsLinear4Bit {
+			if mdSpec.IsGGML || mdSpec.IsLinear4Bit || mdSpec.IsFP4 {
 				addMod(ptx.ModuleQuant)
 				addMod(ptx.ModuleConvert)
-				if mdSpec.QuantizedMatmul {
+				if !mdSpec.IsFP4 && mdSpec.QuantizedMatmul {
 					addMod(ptx.ModuleQuantMMQ)
 				}
 			}

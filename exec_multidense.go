@@ -316,7 +316,7 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 	supportsTC := b.devCtx.Info().SupportsInt8TensorCore()
 
 	for nodeID, spec := range cf.fusedGatedDense {
-		if !cf.live[nodeID] {
+		if !cf.live[nodeID] || spec.IsFP4 {
 			continue
 		}
 		node := cf.nodes[nodeID]
@@ -352,7 +352,7 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 	}
 
 	for nodeID, spec := range cf.fusedMultiDense {
-		if !cf.live[nodeID] || spec.IsLinear4Bit {
+		if !cf.live[nodeID] || spec.IsLinear4Bit || spec.IsFP4 {
 			continue
 		}
 		node := cf.nodes[nodeID]

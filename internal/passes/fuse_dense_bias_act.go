@@ -207,6 +207,12 @@ func (*FuseDenseBiasAct) Apply(g *Graph, state *State) bool {
 		if !state.Live[step] || node.OpType != compute.OpTypeMul || len(node.Inputs) != 2 {
 			continue
 		}
+		if state.FusedActMul[node.ID] != compute.ActivationNone {
+			continue
+		}
+		if _, isGD := state.FusedGatedDense[node.ID]; isGD {
+			continue
+		}
 		if !IsFusedFloatDType(node.Shape.DType) || node.Shape.Rank() < 1 {
 			continue
 		}

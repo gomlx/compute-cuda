@@ -122,6 +122,29 @@ func (p fusedQuantizedDenseParams) Linear4BitSiblingMergeInfo() (
 		p.activation.Type, p.quantizedMatmul, true
 }
 
+// FP4SiblingMergeInfo reports whether this FusedQuantizedDense node is a packed 4-bit
+// QuantFP4 projection eligible for zero-copy sibling gated or multi-output fusion.
+func (p fusedQuantizedDenseParams) FP4SiblingMergeInfo() (
+	packedDType dtypes.DType,
+	wsRowBlk, wsColBlk, wsNumColBlks int,
+	wScaleIdx, biasIdx int,
+	act compute.ActivationType,
+	ok bool,
+) {
+	if p.wScheme != compute.QuantFP4 || p.xHasQuant || p.outHasQuant ||
+		p.colScaleIdx >= 0 || p.residualIdx >= 0 ||
+		p.weightLayout != compute.DenseLayoutOutputsInput ||
+		p.wScaleIdx < 0 || p.activation.Type == compute.ActivationSwiGLU {
+		return dtypes.InvalidDType, 0, 0, 0, -1, -1, 0, false
+	}
+	return p.wPackedDType,
+		max(1, p.info.WeightScaleLayout.RowBlockSize),
+		max(1, p.info.WeightScaleLayout.ColBlockSize),
+		max(1, p.info.WeightScaleLayout.NumColBlocks),
+		p.wScaleIdx, p.biasIdx,
+		p.activation.Type, true
+}
+
 type fusedQuantizedDenseVJPParams struct {
 	info         shapeinference.QuantizedDenseInfo
 	wScheme      compute.QuantizationScheme
