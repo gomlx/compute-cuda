@@ -296,8 +296,13 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 				if len(node.inputs) > 0 {
 					m = resolveElems(node.inputs[0].shape) / k
 				}
+				dt := node.shape.DType
 				if m > 1 {
-					scratch = nodeBytes[step]*2 + alignUp256(uintptr(uint64(spec.HalfDim)*k)*uintptr(max(node.shape.DType.Size(), 2)))
+					if k >= 128 && k%128 == 0 && (dt == dtypes.BFloat16 || dt == dtypes.Float16 || dt == dtypes.Float32) {
+						scratch = alignUp256(uintptr(m*k + m*(k/128)*4))
+					} else if !(m <= 512 && k >= 64 && k%64 == 0 && (dt == dtypes.BFloat16 || dt == dtypes.Float16)) {
+						scratch = nodeBytes[step]*2 + alignUp256(uintptr(uint64(spec.HalfDim)*k)*uintptr(max(dt.Size(), 2)))
+					}
 				}
 			} else {
 				scratch = nodeBytes[step] * 2
@@ -341,8 +346,11 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 				if len(node.inputs) > 0 {
 					m = resolveElems(node.inputs[0].shape) / k
 				}
-				if m >= 8 {
-					scratch = alignUp256(uintptr(uint64(maxDim)*k) * uintptr(max(node.shape.DType.Size(), 2)))
+				dt := node.shape.DType
+				if m >= 2 && k >= 128 && k%128 == 0 && (dt == dtypes.BFloat16 || dt == dtypes.Float16 || dt == dtypes.Float32) {
+					scratch = alignUp256(uintptr(m*k+m*(k/128)*4)) + min(alignUp256(uintptr(m*uint64(maxDim)*4*8)), uintptr(64<<20))
+				} else if m >= 8 && !(m <= 512 && k >= 64 && k%64 == 0 && (dt == dtypes.BFloat16 || dt == dtypes.Float16)) {
+					scratch = alignUp256(uintptr(uint64(maxDim)*k) * uintptr(max(dt.Size(), 2)))
 				}
 			} else {
 				scratch = sumOut
@@ -456,6 +464,10 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 						// Ampere+ Linear MMQ path: SoA Q8_1 + Split-K partial.
 						needsDequant = false
 						scratch = alignUp256(uintptr(m*k+(m*k/32)*8)) + min(alignUp256(nodeBytes[step]*8), uintptr(16<<20))
+					} else if qp.wScheme == compute.QuantFP4 && !qp.xHasQuant && qp.colScaleIdx < 0 && qp.residualIdx < 0 && m >= 2 && ((k >= 128 && k%128 == 0) || (m <= 512 && k >= 64 && k%64 == 0)) {
+						// Direct FP4 Tensor-Core path (FP8 sm_89+ / BF16 sm_80+): SoA FP8 X + optional Split-K partial, zero wDeq.
+						needsDequant = false
+						scratch = alignUp256(uintptr(m*k+m*(k/128)*4)) + min(alignUp256(uintptr(m*n*4*8)), uintptr(64<<20))
 					}
 					if needsDequant {
 						workElemBytes := uintptr(max(node.shape.DType.Size(), 2))

@@ -218,6 +218,10 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 				if gdSpec.IsGGML && gdSpec.QuantizedMatmul {
 					addMod(ptx.ModuleQuantMMQ)
 				}
+				if gdSpec.IsFP4 {
+					addMod(ptx.ModuleQuantFP4TC)
+					addMod(ptx.ModuleQuantFP4FP8)
+				}
 			}
 			continue
 		}
@@ -231,6 +235,10 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 				addMod(ptx.ModuleConvert)
 				if !mdSpec.IsFP4 && mdSpec.QuantizedMatmul {
 					addMod(ptx.ModuleQuantMMQ)
+				}
+				if mdSpec.IsFP4 {
+					addMod(ptx.ModuleQuantFP4TC)
+					addMod(ptx.ModuleQuantFP4FP8)
 				}
 			}
 			continue
@@ -295,8 +303,14 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			addMod(ptx.ModuleFused)
 			addMod(ptx.ModuleConvert)
 			if node.opType == compute.OpTypeFusedQuantizedDense {
-				if p, ok := node.data.(fusedQuantizedDenseParams); ok && p.quantizedMatmul {
-					addMod(ptx.ModuleQuantMMQ)
+				if p, ok := node.data.(fusedQuantizedDenseParams); ok {
+					if p.quantizedMatmul {
+						addMod(ptx.ModuleQuantMMQ)
+					}
+					if p.wScheme == compute.QuantFP4 {
+						addMod(ptx.ModuleQuantFP4TC)
+						addMod(ptx.ModuleQuantFP4FP8)
+					}
 				}
 			}
 		case compute.OpTypeFusedActivation, compute.OpTypeFusedActivationVJP,

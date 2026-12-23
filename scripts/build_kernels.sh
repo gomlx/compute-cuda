@@ -29,7 +29,7 @@ mkdir -p "${OUT_DIR}"
 
 MODULES=(bootstrap unary binary convert shape reduce dot conv_pool_bn fused linear_attn quant elem_vm elem_vm_reduce)
 # Ampere+ (sm_80) modules lazy-loaded only when DeviceInfo.SupportsInt8TensorCore() is true.
-MODULES_SM80=(quant_mmq quant_repack conv1d_tc sdpa_fa2)
+MODULES_SM80=(quant_mmq quant_repack quant_fp4_tc conv1d_tc sdpa_fa2)
 
 for mod in "${MODULES[@]}"; do
     src="${ROOT_DIR}/kernels/gomlx/${mod}.cu"
@@ -48,4 +48,16 @@ for mod in "${MODULES_SM80[@]}"; do
         -I"${ROOT_DIR}/kernels/gomlx" \
         "${src}" -o "${dst}"
     echo "Generated ${dst} (${ARCH_SM80}, $(wc -c < "${dst}") bytes)"
+done
+
+# Ada/Hopper/Blackwell (sm_89+) modules lazy-loaded only when DeviceInfo.SupportsFP8TensorCore() is true.
+MODULES_SM89=(quant_fp4_fp8)
+ARCH_SM89="${CUDA_PTX_ARCH_SM89:-compute_89}"
+for mod in "${MODULES_SM89[@]}"; do
+    src="${ROOT_DIR}/kernels/gomlx/${mod}.cu"
+    dst="${OUT_DIR}/gen_${mod}.ptx"
+    "${NVCC_BIN}" --ptx -arch="${ARCH_SM89}" -O3 \
+        -I"${ROOT_DIR}/kernels/gomlx" \
+        "${src}" -o "${dst}"
+    echo "Generated ${dst} (${ARCH_SM89}, $(wc -c < "${dst}") bytes)"
 done

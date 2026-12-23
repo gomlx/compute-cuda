@@ -525,6 +525,17 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 			return err
 		}
 	}
+	if !hasScaleOrRes && p.wScheme == compute.QuantFP4 && !p.outHasQuant && spec.BiasIsI32 == 0 && M >= 2 &&
+		K >= 64 && K%64 == 0 && spec.WeightLayout == 1 &&
+		(logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4) &&
+		p.activation.Type != compute.ActivationSwiGLU {
+		if handled, err := e.tryExecFP4FP8TensorCoreInContext(xBuf, inBufs, p, spec, xPtr, wPtr, wScalePtr, biasPtr, outPtr, out, M, K, N, deviceNum, stream); handled || err != nil {
+			return err
+		}
+		if handled, err := e.tryExecFP4TensorCoreInContext(xBuf, inBufs, p, spec, xPtr, wPtr, wScalePtr, biasPtr, outPtr, out, M, K, N, deviceNum, stream); handled || err != nil {
+			return err
+		}
+	}
 	if !hasScaleOrRes && p.wScheme == compute.QuantLinear && !p.outHasQuant && M == 1 &&
 		K >= 32 && K%32 == 0 && spec.WeightLayout == 1 &&
 		(logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4) &&
@@ -1041,6 +1052,7 @@ func (e *Executable) execFusedMultiLinear4BitInContext(
 			_ = ownedQ8.finalizeOnStreamInContextLocked(stream)
 		}
 	}()
+
 	memInBufs := make([]*Buffer, 1+perMember)
 	memInBufs[0] = xBuf
 	for i, memID := range mdSpec.MemberIDs {
@@ -1195,6 +1207,16 @@ func (e *Executable) execFusedGatedFP4InContext(
 					return err
 				}
 			}
+		}
+	}
+
+	// Single-kernel M >= 2 fused Gated FP4 Tensor-Core GEMM fast path (sm_89+ FP8 / sm_80+ BF16/F16).
+	if M >= 2 {
+		if handled, err := e.tryExecFP4FP8TensorCoreGatedInContext(gdSpec, xBuf, wGateBuf, wsGateBuf, wUpBuf, wsUpBuf, outBuf, M, K, halfDim, deviceNum, stream); handled || err != nil {
+			return err
+		}
+		if handled, err := e.tryExecFP4TensorCoreGatedInContext(gdSpec, xBuf, wGateBuf, wsGateBuf, wUpBuf, wsUpBuf, outBuf, M, K, halfDim, stream); handled || err != nil {
+			return err
 		}
 	}
 
@@ -1378,6 +1400,12 @@ func (e *Executable) execFusedMultiFP4InContext(
 				runtime.KeepAlive(ka)
 				return err
 			}
+		}
+	}
+
+	if M >= 2 {
+		if handled, err := e.tryExecFP4FP8TensorCoreMultiInContext(leadNode, mdSpec, inBufs, outBufs, M, K, deviceNum, stream); handled || err != nil {
+			return err
 		}
 	}
 

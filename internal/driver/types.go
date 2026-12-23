@@ -198,6 +198,11 @@ func (d DeviceInfo) SupportsInt8TensorCore() bool {
 	return d.ComputeCapability() >= 80
 }
 
+// SupportsFP8TensorCore reports whether the GPU supports Ada/Hopper/Blackwell mma.sync.m16n8k32 FP8 E4M3 Tensor Core instructions (sm_89+).
+func (d DeviceInfo) SupportsFP8TensorCore() bool {
+	return d.ComputeCapability() >= 89
+}
+
 // String returns a concise human-readable description of the device.
 func (d DeviceInfo) String() string {
 	return fmt.Sprintf("%s (sm_%d%d, %s, %d SMs)",

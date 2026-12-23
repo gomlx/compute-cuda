@@ -77,6 +77,26 @@ type QuantMMQSpec struct {
 	_            uint32
 }
 
+// QuantFP4TCSpec matches struct QuantFP4TCSpec in kernels/gomlx/quant_fp4_tc.cu (80 bytes, 8-byte aligned).
+type QuantFP4TCSpec struct {
+	M            uint64
+	K            uint64
+	N            uint64
+	WSNumColBlks uint64
+	WSMode       uint32 // 0=per-tensor, 1=per-row, 2=per-block
+	WSBlkShift   uint32 // log2(block_size / 16) when WSMode == 2
+	WSDT         uint32
+	OutDT        uint32
+	BiasDT       uint32
+	HasBias      uint32
+	ActType      uint32
+	GridM        uint32
+	GridN        uint32
+	SplitK       uint32
+	_            uint32
+	_            uint32
+}
+
 // QuantLinear4BitM1Spec matches struct QuantLinear4BitM1Spec in kernels/gomlx/quant.cu (80 bytes, 8-byte aligned).
 type QuantLinear4BitM1Spec struct {
 	K            uint64
