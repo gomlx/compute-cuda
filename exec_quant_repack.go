@@ -300,26 +300,9 @@ func (e *Executable) execGGMLRepackedMMQInContext(
 
 	gridM := uint32((M + uint64(bm) - 1) / uint64(bm))
 	gridN := uint32((N + uint64(bn) - 1) / uint64(bn))
-	splitK := uint32(1)
 	baseCTAs := gridM * gridN
 	totalSB := uint32(K >> 8)
-	const (
-		minSBPerSplit         uint32 = 2
-		maxSplitK             uint32 = 8
-		maxSplitKScratchBytes uint64 = 16 << 20
-	)
-	if baseCTAs*4 < sms*3 && totalSB >= 2*minSBPerSplit {
-		want := (sms + baseCTAs - 1) / baseCTAs
-		maxByK := totalSB / minSBPerSplit
-		elemBytes := M * N * 4
-		maxByMem := maxSplitK
-		if elemBytes > 0 {
-			maxByMem = uint32(min(uint64(maxSplitK), maxSplitKScratchBytes/elemBytes))
-		}
-		if sk := min(want, min(maxSplitK, min(maxByK, maxByMem))); sk >= 2 {
-			splitK = sk
-		}
-	}
+	splitK := chooseMMQSplitK(M, N, baseCTAs, totalSB, 2, sms, tileSuffix == "tiny")
 
 	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuantRepack, "quant_mmq_repacked_"+fmtSuffix+"_"+tileSuffix)
 	if err != nil {

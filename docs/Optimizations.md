@@ -2495,3 +2495,19 @@ Steady-state decode profiling (`GOMLX_OP_PROFILE=1`) showed 52 layers of `FusedS
   - **`swebench` Decode:** `84.03 tok/s` (`5.3s`) → **`110.10 tok/s` (`4.0s`, `+31.0%`, `+54.5%` cumulative; Total Wall `4.8s` already beats Ollama's `5.7s`)**.
   - **`dolly` Decode:** `98.69 tok/s` (`1.8s`) → **`105.17 tok/s` (`1.7s`, `+6.6%`, `+29.1%` cumulative)**.
   - Verified with `TestSDPAFA2GQASplitKVComprehensive` (12 subtests covering `F32`/`F16`/`BF16`, `D=48/64/96/128/256`, `GQA=1/2/4/8/16`, `BSHD`/`BHSD`, single-split & multi-split, head-varying Bool masks, additive masks, bias, `SeqLens`, causal, and CUDA Graph replay).
+
+#### Step 3: High-Occupancy 1-Wave `Split-K` for `M <= 16` (`tiny`) Quantized MMQ (`exec_quant.go`, `exec_quant_repack.go`, `graph_arena.go`, `quant_repack_test.go`)
+- **Root Cause (`BenchmarkGGMLRepackedM16ColdDRAM`):**
+  - Cold-DRAM `M=16` benchmarking revealed that `quant_mmq_repacked_q4_k_tiny` (`128` threads, `79` regs, `8.6 KiB` SMEM, 4 CTAs/SM residency) already ran at `1,558 GB/s` on `lm_head` (`3,157` CTAs) and `1,449 GB/s` on `ffn_gated` (`624` CTAs), but collapsed on `qkvg` (`534.4 GB/s`, `136` CTAs, `splitK=1`!), `attn_o` (`654.2 GB/s`, `208` CTAs = `1.22` waves), and `ffn_down` (`820.8 GB/s`, `208` CTAs = `1.22` waves) because all 3 MMQ Split-K selectors only triggered when `baseCTAs < 0.75 * sms` and targeted just `1 * sms` CTAs!
+- **Fix (`chooseMMQSplitK` across repacked GGML, Q8_K MMQ, and general GGML/QuantLinear MMQ):**
+  - For `tiny` (`M <= 16`, 4-CTA/SM) tiles, targeted **`4 * sms` CTAs** (`maxSplitK = 12`) using floor rounding (`targetCTAs / baseCTAs`, bumping only if `< 3 * sms`) so small-`N` projections fill all 4 CTA slots per SM in a single wave with zero wave-tail stalls (`qkvg`: `splitK=5 -> 680` CTAs; `attn_o`/`ffn_down`/`fc`: `splitK=6 -> 624` CTAs).
+  - **Negative Experiment Documented:** Also tested `targetCTAs = 6 * sms` (`1,020` CTAs, `splitK = 7..9`): regressed every shape (`ffn_down 1,326 → 1,121 GB/s`, `qkvg 1,023 → 934 GB/s`, `Q5_K 1,309 → 1,172 GB/s`, `Q8_0 1,406 → 1,299 GB/s`, `Q4_0 1,299 → 1,098 GB/s`) because `__launch_bounds__(128, 4)` caps residency at 4 CTAs/SM, so `> 4 * sms` spills into a partial second wave. Retained `4 * sms`.
+- **Cold-DRAM `M=16` Microbenchmark (`BenchmarkGGMLRepackedM16ColdDRAM`, RTX 5090 @ 400W):**
+  - `Q4_K_M16_qkvg_8704x6656`: `534.4 GB/s` (`60.98 µs`) → **`1,023 GB/s` (`31.84 µs`, `+91.5%`)**.
+  - `Q4_K_M16_attn_o_6656x4096`: `654.2 GB/s` (`23.44 µs`) → **`887.8 GB/s` (`17.27 µs`, `+35.7%`)**.
+  - `Q4_K_M16_ffn_down_6656x19968`: `820.8 GB/s` (`91.08 µs`) → **`1,326 GB/s` (`56.39 µs`, `+61.6%`)**.
+  - `Q5_K_M16_ffn_down`: `916.5` → **`1,309 GB/s` (`+42.8%`)**; `Q8_0_M16_ffn_down`: `1,163` → **`1,406 GB/s` (`+20.9%`)**; `Q4_0_M16_ffn_down`: `765.4` → **`1,299 GB/s` (`+69.7%`)**.
+- **End-to-End Impact (`Muse-Glimmer-1.5-30B-GGUF` `Q4_K`, `-n=5`, 4 warm examples, RTX 5090 @ 400W):**
+  - **`dolly` Decode:** `105.17 tok/s` (`1.7s`) → **`126.32 tok/s` (`1.4s`, `+20.1%`, `+55.1%` cumulative; `99.04%` match `207/209`)**.
+  - **`swebench` Decode:** `110.10 tok/s` (`4.0s`) → **`127.89 tok/s` (`3.5s`, `+16.2%`, `+79.4%` cumulative; Total Wall `4.2s` vs Ollama `5.7s`)**.
+  - Verified with `TestGGMLRepackedM16SplitK` across `Q4_K`/`Q5_K`/`Q8_0`/`Q4_0` and `F32`/`F16`/`BF16`.

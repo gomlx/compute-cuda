@@ -366,7 +366,7 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 							scratch = alignUp256(uintptr((k / 32) * 40))
 						} else {
 							scratch += alignUp256(uintptr(m*k + (m*k/32)*8))
-							scratch += min(alignUp256(sumOut*8), uintptr(16<<20))
+							scratch += min(alignUp256(sumOut*12), uintptr(16<<20))
 						}
 					} else if m >= 16 {
 						scratch += alignUp256(uintptr(uint64(spec.TotalOut)*k) * uintptr(max(node.shape.DType.Size(), 2)))
@@ -454,7 +454,7 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 						if m <= 1 {
 							scratch = alignUp256(uintptr((k / 32) * 40))
 						} else {
-							scratch = alignUp256(uintptr(m*k+(m*k/32)*8)) + min(alignUp256(nodeBytes[step]*8), uintptr(16<<20))
+							scratch = alignUp256(uintptr(m*k+(m*k/32)*8)) + min(alignUp256(nodeBytes[step]*12), uintptr(16<<20))
 						}
 					} else if m >= 16 {
 						scratch = alignUp256(uintptr(n*k)*uintptr(max(node.shape.DType.Size(), 2))) + alignUp256(resolveBytes(node.inputs[0].shape))
