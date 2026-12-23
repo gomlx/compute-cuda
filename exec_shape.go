@@ -1838,3 +1838,95 @@ func (e *Executable) execDynamicUpdateSliceInContext(operand, update *Buffer, st
 	runtime.KeepAlive(ka)
 	return err
 }
+
+func (e *Executable) execFusedDUSChainInContext(
+	dusSpec fusedDUSChainSpec,
+	operand, src *Buffer,
+	idxBufs []*Buffer,
+	out *Buffer,
+	stream driver.Stream,
+) error {
+	if err := e.execCopyBytesInContext(operand, out, stream); err != nil {
+		return err
+	}
+	if dusSpec.ChainLen <= 0 || src.shape.IsZeroSize() || out.shape.IsZeroSize() {
+		return nil
+	}
+	if len(idxBufs) != dusSpec.ChainLen || dusSpec.ChainLen > ptx.DUSChainMaxLen {
+		return errors.Errorf("backend %q: FusedDUSChain invalid chain length %d (idxBufs=%d)", BackendName, dusSpec.ChainLen, len(idxBufs))
+	}
+	outPtr, err := out.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	srcPtr, err := src.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+
+	idxDT, ok := ptx.DTypeCode(idxBufs[0].shape.DType)
+	if !ok {
+		return errors.Errorf("backend %q: FusedDUSChain unsupported index dtype %s", BackendName, idxBufs[0].shape.DType)
+	}
+
+	dims := out.shape.Dimensions
+	outer := uint64(1)
+	for d := range dusSpec.Axis {
+		outer *= uint64(dims[d])
+	}
+	capDim := uint64(dims[dusSpec.Axis])
+	innerElems := uint64(1)
+	for d := dusSpec.Axis + 1; d < len(dims); d++ {
+		innerElems *= uint64(dims[d])
+	}
+	elemBytes := out.shape.DType.Size()
+
+	vecBytes := elemBytes
+	for _, targetBytes := range [4]int{16, 8, 4, 2} {
+		if targetBytes <= elemBytes || targetBytes%elemBytes != 0 {
+			continue
+		}
+		vec := uint64(targetBytes / elemBytes)
+		if uint64(outPtr)%uint64(targetBytes) == 0 && uint64(srcPtr)%uint64(targetBytes) == 0 &&
+			innerElems%vec == 0 {
+			vecBytes = targetBytes
+			break
+		}
+	}
+	vec := uint64(vecBytes / elemBytes)
+	innerVec := innerElems / vec
+	totalVec := outer * uint64(dusSpec.ChainLen) * innerVec
+
+	spec := ptx.DynamicUpdateSliceChainSpec{
+		Outer:      outer,
+		Cap:        capDim,
+		SrcAxisDim: uint64(src.shape.Dimensions[dusSpec.Axis]),
+		SrcOffset:  uint64(dusSpec.SrcOffset),
+		InnerVec:   innerVec,
+		ChainLen:   uint32(dusSpec.ChainLen),
+		IdxDT:      idxDT,
+	}
+	for i, ib := range idxBufs {
+		p, err := ib.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+		spec.IdxPtrs[i] = uint64(p)
+	}
+
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleShape, fmt.Sprintf("dynamic_update_slice_chain_b%d", vecBytes))
+	if err != nil {
+		return err
+	}
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(uint64(srcPtr))
+	ka.PushUint64(totalVec)
+	arena.PushValue(ka, spec)
+
+	grid := ptx.Grid1D(totalVec, ptx.DefaultBlockSize)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}

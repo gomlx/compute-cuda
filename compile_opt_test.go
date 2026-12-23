@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
+	"unsafe"
 
 	"github.com/gomlx/compute"
 	"github.com/gomlx/compute-cuda/internal/driver"
@@ -2009,6 +2011,281 @@ func TestFuseDecomposedSDPAAndDecodeVec(t *testing.T) {
 							t.Fatalf("mismatch at bh=%d s=%d d=%d: got=%v want=%v (diff=%v)", bh, s, d, got[idx], acc, diff)
 						}
 					}
+				}
+			}
+		})
+	}
+}
+
+func TestFuseDynamicUpdateSliceChain(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer b.Finalize()
+
+	// Verify ring-buffer BSHD (axis=1) & BHSD (axis=2), donated & non-donated, duplicate/clamped
+	// indices (last-write-wins), chunking > 32 (L=33 -> 31+2, L=35 -> 32+3), and all 5 byte
+	// widths (Int8/BFloat16/Float32/Float64/Complex128) under CUDA Graph capture & replay.
+	type tcSpec struct {
+		name      string
+		dt        dtypes.DType
+		cacheDims []int
+		axis      int
+		chainLen  int
+		donate    bool
+		indices   []int32
+		wantFused int
+	}
+
+	makeRange := func(n, start, capDim int) []int32 {
+		out := make([]int32, n)
+		for i := range n {
+			out[i] = int32((start + i) % capDim)
+		}
+		return out
+	}
+
+	cases := []tcSpec{
+		// BSHD [1, 32, 2, 16] F32 wrapping across end of ring buffer (16 tokens).
+		{"BSHD_F32_Wrap16_Donated", dtypes.Float32, []int{1, 32, 2, 16}, 1, 16, true, makeRange(16, 25, 32), 1},
+		// BHSD [2, 4, 24, 8] BF16 non-donated copy-out.
+		{"BHSD_BF16_Wrap8_NonDonated", dtypes.BFloat16, []int{2, 4, 24, 8}, 2, 8, false, makeRange(8, 20, 24), 1},
+		// Duplicate & out-of-bounds indices (negative clamps to 0, >=cap clamps to cap-1; later step wins).
+		{"DupAndClamp_F32", dtypes.Float32, []int{1, 10, 2, 4}, 1, 8, true, []int32{-5, 0, 3, 3, 15, 9, 3, -1}, 1},
+		// Chain length > 32 (33 -> 31 + 2 chunks, 35 -> 32 + 3 chunks).
+		{"Chunk33_F32", dtypes.Float32, []int{1, 40, 1, 8}, 1, 33, true, makeRange(33, 10, 40), 2},
+		{"Chunk35_F32", dtypes.Float32, []int{1, 40, 1, 8}, 1, 35, true, makeRange(35, 30, 40), 2},
+		// All byte widths: 1B (Int8), 2B (Float16), 8B (Float64), 16B (Complex128) + odd inner (unvectorized).
+		{"Width1B_Int8_OddInner", dtypes.Int8, []int{2, 12, 3}, 1, 6, true, []int32{10, 11, 0, 1, 2, 3}, 1},
+		{"Width2B_Float16", dtypes.Float16, []int{1, 16, 2, 8}, 1, 8, true, makeRange(8, 12, 16), 1},
+		{"Width8B_Float64", dtypes.Float64, []int{1, 16, 2, 4}, 1, 6, true, makeRange(6, 13, 16), 1},
+		{"Width16B_Complex128", dtypes.Complex128, []int{1, 12, 2, 2}, 1, 5, true, makeRange(5, 9, 12), 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srcDims := slices.Clone(tc.cacheDims)
+			srcDims[tc.axis] = tc.chainLen
+			cacheShape := shapes.Make(tc.dt, tc.cacheDims...)
+			srcShape := shapes.Make(tc.dt, srcDims...)
+
+			bld := b.Builder("dus_chain_" + tc.name)
+			fn := bld.Main()
+			pCache, err := fn.Parameter("cache", cacheShape, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pSrc, err := fn.Parameter("src", srcShape, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pIdxs := make([]compute.Value, tc.chainLen)
+			for i := range tc.chainLen {
+				pIdxs[i], err = fn.Parameter(fmt.Sprintf("idx_%d", i), shapes.Make(dtypes.Int32), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			zeroI32, err := fn.Constant([]int32{0})
+			if err != nil {
+				t.Fatal(err)
+			}
+			zeroI32, err = fn.Reshape(zeroI32)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			rank := len(tc.cacheDims)
+			strides := make([]int, rank)
+			for d := range rank {
+				strides[d] = 1
+			}
+			cur := pCache
+			for i := range tc.chainLen {
+				starts := make([]int, rank)
+				limits := slices.Clone(srcDims)
+				starts[tc.axis] = i
+				limits[tc.axis] = i + 1
+				sl, err := fn.Slice(pSrc, starts, limits, strides)
+				if err != nil {
+					t.Fatal(err)
+				}
+				idxArgs := make([]compute.Value, rank)
+				for d := range rank {
+					idxArgs[d] = zeroI32
+				}
+				idxArgs[tc.axis] = pIdxs[i]
+				cur, err = fn.DynamicUpdateSlice(cur, sl, idxArgs)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := fn.Return([]compute.Value{cur}, nil); err != nil {
+				t.Fatal(err)
+			}
+			exec, err := bld.Compile()
+			if err != nil {
+				t.Fatalf("Compile: %+v", err)
+			}
+			defer exec.Finalize()
+
+			ce := exec.(*Executable)
+			if got := len(ce.mainFn.fusedDUSChain); got != tc.wantFused {
+				t.Fatalf("fusedDUSChain count = %d, want %d", got, tc.wantFused)
+			}
+
+			// Prepare deterministic raw bytes for cache and src so we can validate bit-exact across all dtypes.
+			elemBytes := tc.dt.Size()
+			cacheBytes := make([]byte, cacheShape.ByteSize())
+			srcBytes := make([]byte, srcShape.ByteSize())
+			for i := range cacheBytes {
+				cacheBytes[i] = byte((i*13 + 7) & 0xFF)
+			}
+			for i := range srcBytes {
+				srcBytes[i] = byte((i*29 + 113) & 0xFF)
+			}
+
+			makeRawBuf := func(raw []byte, sh shapes.Shape) compute.Buffer {
+				var flat any
+				switch sh.DType {
+				case dtypes.Int8:
+					s := make([]int8, sh.Size())
+					for i := range s {
+						s[i] = int8(raw[i])
+					}
+					flat = s
+				case dtypes.Float16:
+					s := make([]float16.Float16, sh.Size())
+					for i := range s {
+						s[i] = float16.Float16(uint16(raw[2*i]) | uint16(raw[2*i+1])<<8)
+					}
+					flat = s
+				case dtypes.BFloat16:
+					s := make([]bfloat16.BFloat16, sh.Size())
+					for i := range s {
+						s[i] = bfloat16.BFloat16(uint16(raw[2*i]) | uint16(raw[2*i+1])<<8)
+					}
+					flat = s
+				case dtypes.Float32:
+					s := make([]float32, sh.Size())
+					for i := range s {
+						s[i] = float32(i%1000) + 0.25
+					}
+					flat = s
+				case dtypes.Float64:
+					s := make([]float64, sh.Size())
+					for i := range s {
+						s[i] = float64(i%1000) + 0.125
+					}
+					flat = s
+				case dtypes.Complex128:
+					s := make([]complex128, sh.Size())
+					for i := range s {
+						s[i] = complex(float64(i%500)+0.5, float64(i%300)-0.25)
+					}
+					flat = s
+				}
+				buf, err := b.BufferFromFlatData(0, flat, sh)
+				if err != nil {
+					t.Fatalf("BufferFromFlatData: %+v", err)
+				}
+				return buf
+			}
+
+			// Compute outer, cap, inner elements.
+			outer, inner := 1, 1
+			for d := range tc.axis {
+				outer *= tc.cacheDims[d]
+			}
+			capDim := tc.cacheDims[tc.axis]
+			for d := tc.axis + 1; d < rank; d++ {
+				inner *= tc.cacheDims[d]
+			}
+
+			// Execute twice to exercise CUDA Graph capture + replay.
+			for run := range 2 {
+				cBuf := makeRawBuf(cacheBytes, cacheShape)
+				sBuf := makeRawBuf(srcBytes, srcShape)
+				idxBufs := make([]compute.Buffer, tc.chainLen)
+				// Shift indices on run 1 to verify CUDA Graph picks up updated dynamic indices!
+				curIdxs := make([]int32, tc.chainLen)
+				for i := range tc.chainLen {
+					curIdxs[i] = tc.indices[i]
+					if run == 1 && tc.indices[i] >= 0 && int(tc.indices[i]) < capDim {
+						curIdxs[i] = int32((int(tc.indices[i]) + 1) % capDim)
+					}
+					ib, err := b.BufferFromFlatData(0, []int32{curIdxs[i]}, shapes.Make(dtypes.Int32))
+					if err != nil {
+						t.Fatal(err)
+					}
+					idxBufs[i] = ib
+				}
+
+				// Snapshot raw input bytes via ToFlatData for exact reference comparison.
+				origCache := make([]byte, cacheShape.ByteSize())
+				origSrc := make([]byte, srcShape.ByteSize())
+				cBufT := cBuf.(*Buffer)
+				sBufT := sBuf.(*Buffer)
+				copyBufBytes := func(buf *Buffer, dst []byte) {
+					err := b.devCtx.WithContext(func() error {
+						ptr, err := buf.devicePtrLocked()
+						if err != nil {
+							return err
+						}
+						if err := b.api.MemcpyDtoHAsync(unsafe.Pointer(&dst[0]), ptr, uintptr(len(dst)), b.devCtx.ComputeStream()); err != nil {
+							return err
+						}
+						return b.api.StreamSynchronize(b.devCtx.ComputeStream())
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				copyBufBytes(cBufT, origCache)
+				copyBufBytes(sBufT, origSrc)
+
+				params := make([]compute.Buffer, 2+tc.chainLen)
+				donate := make([]bool, 2+tc.chainLen)
+				params[0] = cBuf
+				params[1] = sBuf
+				donate[0] = tc.donate
+				for i := range tc.chainLen {
+					params[2+i] = idxBufs[i]
+				}
+
+				outs, err := exec.Execute(params, donate, 0)
+				if !tc.donate {
+					_ = cBuf.Finalize()
+				}
+				_ = sBuf.Finalize()
+				for _, ib := range idxBufs {
+					_ = ib.Finalize()
+				}
+				if err != nil {
+					t.Fatalf("run %d Execute: %+v", run, err)
+				}
+
+				gotBytes := make([]byte, cacheShape.ByteSize())
+				copyBufBytes(outs[0].(*Buffer), gotBytes)
+				_ = outs[0].Finalize()
+
+				// Sequential reference.
+				wantBytes := slices.Clone(origCache)
+				rowBytes := inner * elemBytes
+				for step := range tc.chainLen {
+					dstSlot := int(curIdxs[step])
+					if dstSlot < 0 {
+						dstSlot = 0
+					}
+					if dstSlot >= capDim {
+						dstSlot = capDim - 1
+					}
+					for o := range outer {
+						dstOff := (o*capDim + dstSlot) * rowBytes
+						srcOff := (o*tc.chainLen + step) * rowBytes
+						copy(wantBytes[dstOff:dstOff+rowBytes], origSrc[srcOff:srcOff+rowBytes])
+					}
+				}
+				if !slices.Equal(gotBytes, wantBytes) {
+					t.Fatalf("run %d output bytes mismatch", run)
 				}
 			}
 		})

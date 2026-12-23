@@ -1742,7 +1742,13 @@ func (e *Executable) execFuncInContextWithProf(
 			if opBuf == nil {
 				opBuf = outBuf
 			}
-			if err = e.execDynamicUpdateSliceInContext(opBuf, updBuf, startBufs, outBuf, stream); err != nil {
+			if dusSpec, isChain := cf.fusedDUSChain[step]; isChain {
+				if err = e.execFusedDUSChainInContext(dusSpec, opBuf, updBuf, startBufs, outBuf, stream); err != nil {
+					_ = outBuf.finalizeOnStreamInContextLocked(stream)
+					cleanupOnErr()
+					return nil, err
+				}
+			} else if err = e.execDynamicUpdateSliceInContext(opBuf, updBuf, startBufs, outBuf, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err

@@ -95,6 +95,8 @@ func buildCUDAExecHandle(sess *profile.Session, execName string, cf *compiledFun
 			m.Label = "CUDA.FusedMultiDense"
 		} else if _, ok := cf.fusedMultiSlice[i]; ok {
 			m.Label = "CUDA.FusedMultiSlice"
+		} else if _, ok := cf.fusedDUSChain[i]; ok {
+			m.Label = "CUDA.FusedDUSChain"
 		} else if _, ok := cf.fusedQKVPrep[i]; ok {
 			m.Label = "CUDA.FusedQKVPrep"
 		}
