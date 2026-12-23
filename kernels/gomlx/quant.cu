@@ -3020,12 +3020,444 @@ extern "C" __global__ void quant_dense_ggml_q8(
 
 // ============================================================================
 // 5c. Fast M=1 Vectorized FP4 E2M1 (NVFP4 / MXFP4 / power-of-2 / per-row / per-tensor) GEMV Kernels
-//     2 lanes per 16-element sub-block: each lane loads 4 packed bytes (8 FP4 nibbles)
-//     and 8 x values (L1-cached), multiplies by the block's FP32/FP16/BF16 scale.
-//     Supports group_size=16 (ws_blk_shift=0), group_size=32 (ws_blk_shift=1),
-//     arbitrary power-of-two group sizes >= 16, per-row (ws_mode=1, shift=63),
-//     and per-tensor (ws_mode=0, shift=63) with zero inner-loop branches.
+//     - Scalar-scale fallback (K % 16 == 0, wPtr % 4 == 0): 2 lanes per 16-element sub-block.
+//     - High-bandwidth vec16 path (K % 32 == 0, wPtr % 16 == 0, wScalePtr % 8 == 0):
+//       128-bit uint4 (LDG.128, 32 FP4 nibbles = two 16-element blocks) weight loads,
+//       coalesced pair scale loads (LDG.32 for BF16/F16, LDG.64 for F32, zero duplicates),
+//       1-instruction warp-shuffle 16-entry FP4 LUT decode, and 2-rows-per-warp x reuse
+//       for standalone, fused gated (act(gate)*up), and zero-copy multi-output projections.
 // ============================================================================
+
+__device__ __forceinline__ float fp4_dot8_shfl(uint32_t q, const float xv[8], float lut) {
+    float d0 = __shfl_sync(0xFFFFFFFFU, lut,  q        & 0x0FU) * xv[0];
+    float d1 = __shfl_sync(0xFFFFFFFFU, lut, (q >>  4) & 0x0FU) * xv[1];
+    d0 = fmaf(__shfl_sync(0xFFFFFFFFU, lut, (q >>  8) & 0x0FU), xv[2], d0);
+    d1 = fmaf(__shfl_sync(0xFFFFFFFFU, lut, (q >> 12) & 0x0FU), xv[3], d1);
+    d0 = fmaf(__shfl_sync(0xFFFFFFFFU, lut, (q >> 16) & 0x0FU), xv[4], d0);
+    d1 = fmaf(__shfl_sync(0xFFFFFFFFU, lut, (q >> 20) & 0x0FU), xv[5], d1);
+    d0 = fmaf(__shfl_sync(0xFFFFFFFFU, lut, (q >> 24) & 0x0FU), xv[6], d0);
+    d1 = fmaf(__shfl_sync(0xFFFFFFFFU, lut, (q >> 28) & 0x0FU), xv[7], d1);
+    return d0 + d1;
+}
+
+template <uint32_t WSDT>
+__device__ __forceinline__ void load_fp4_scale_pair(
+    const uint8_t* __restrict__ ptr, uint64_t idx, float& s_lo, float& s_hi
+);
+
+template <>
+__device__ __forceinline__ void load_fp4_scale_pair<QDT_BFLOAT16>(
+    const uint8_t* __restrict__ ptr, uint64_t idx, float& s_lo, float& s_hi
+) {
+    uint32_t s2 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint16_t*>(ptr) + idx);
+    s_lo = bf16_to_f32(static_cast<uint16_t>(s2 & 0xFFFFU));
+    s_hi = bf16_to_f32(static_cast<uint16_t>(s2 >> 16));
+}
+
+template <>
+__device__ __forceinline__ void load_fp4_scale_pair<QDT_FLOAT16>(
+    const uint8_t* __restrict__ ptr, uint64_t idx, float& s_lo, float& s_hi
+) {
+    uint32_t s2 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint16_t*>(ptr) + idx);
+    float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&s2));
+    s_lo = f2.x;
+    s_hi = f2.y;
+}
+
+template <>
+__device__ __forceinline__ void load_fp4_scale_pair<QDT_FLOAT32>(
+    const uint8_t* __restrict__ ptr, uint64_t idx, float& s_lo, float& s_hi
+) {
+    float2 f2 = *reinterpret_cast<const float2*>(reinterpret_cast<const float*>(ptr) + idx);
+    s_lo = f2.x;
+    s_hi = f2.y;
+}
+
+// Fast 1-row 128-bit FP4 dot product for NVFP4 group_size=16 (ws_mode=2, ws_blk_shift=0).
+template <uint32_t XDT, uint32_t WSDT>
+__device__ __forceinline__ float fp4_dot_1row_vec16_g16(
+    const uint8_t* __restrict__ x,
+    const uint8_t* __restrict__ w_row,
+    const uint8_t* __restrict__ w_scale,
+    uint64_t ws_row_off,
+    uint64_t num_blk32,
+    uint32_t lane,
+    uint32_t wid,
+    uint32_t row_warps,
+    float lut
+) {
+    const uint64_t stride = static_cast<uint64_t>(row_warps) * 32ULL;
+    float acc = 0.0f;
+    uint64_t base = static_cast<uint64_t>(wid) * 32ULL;
+    #pragma unroll 2
+    for (; base + 32ULL <= num_blk32; base += stride) {
+        const uint64_t blk32 = base + lane;
+        const uint4 wq = *reinterpret_cast<const uint4*>(w_row + (blk32 << 4));
+        float s_lo, s_hi;
+        load_fp4_scale_pair<WSDT>(w_scale, ws_row_off + (blk32 << 1), s_lo, s_hi);
+        const uint64_t k_base = blk32 << 5;
+        float xv[8];
+        load_x8_f32<XDT>(x, k_base, xv);
+        float d_lo = fp4_dot8_shfl(wq.x, xv, lut);
+        load_x8_f32<XDT>(x, k_base + 8ULL, xv);
+        d_lo += fp4_dot8_shfl(wq.y, xv, lut);
+        acc = fmaf(d_lo, s_lo, acc);
+
+        load_x8_f32<XDT>(x, k_base + 16ULL, xv);
+        float d_hi = fp4_dot8_shfl(wq.z, xv, lut);
+        load_x8_f32<XDT>(x, k_base + 24ULL, xv);
+        d_hi += fp4_dot8_shfl(wq.w, xv, lut);
+        acc = fmaf(d_hi, s_hi, acc);
+    }
+    if (base < num_blk32) {
+        const uint64_t blk32 = base + lane;
+        const bool valid = (blk32 < num_blk32);
+        const uint4 wq = valid ? *reinterpret_cast<const uint4*>(w_row + (blk32 << 4)) : make_uint4(0U, 0U, 0U, 0U);
+        float s_lo = 0.0f, s_hi = 0.0f;
+        if (valid) {
+            load_fp4_scale_pair<WSDT>(w_scale, ws_row_off + (blk32 << 1), s_lo, s_hi);
+        }
+        const uint64_t k_base = blk32 << 5;
+        float xv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (valid) load_x8_f32<XDT>(x, k_base, xv);
+        float d_lo = fp4_dot8_shfl(wq.x, xv, lut);
+        if (valid) load_x8_f32<XDT>(x, k_base + 8ULL, xv);
+        d_lo += fp4_dot8_shfl(wq.y, xv, lut);
+        if (valid) acc = fmaf(d_lo, s_lo, acc);
+
+        if (valid) load_x8_f32<XDT>(x, k_base + 16ULL, xv);
+        float d_hi = fp4_dot8_shfl(wq.z, xv, lut);
+        if (valid) load_x8_f32<XDT>(x, k_base + 24ULL, xv);
+        d_hi += fp4_dot8_shfl(wq.w, xv, lut);
+        if (valid) acc = fmaf(d_hi, s_hi, acc);
+    }
+    return warp_sum_f32(acc);
+}
+
+// Fast 2-row 128-bit FP4 dot product for NVFP4 group_size=16 (ws_mode=2, ws_blk_shift=0).
+// Shares x in registers across both rows and issues both LDG.128 weight loads in parallel.
+template <uint32_t XDT, uint32_t WSDT, int UNROLL = 2>
+__device__ __forceinline__ void fp4_dot_2rows_vec16_g16(
+    const uint8_t* __restrict__ x,
+    const uint8_t* __restrict__ w_row0,
+    const uint8_t* __restrict__ w_scale0,
+    uint64_t ws_row_off0,
+    const uint8_t* __restrict__ w_row1,
+    const uint8_t* __restrict__ w_scale1,
+    uint64_t ws_row_off1,
+    uint64_t num_blk32,
+    uint32_t lane,
+    uint32_t wid,
+    uint32_t row_warps,
+    float lut,
+    float& out0,
+    float& out1
+) {
+    const uint64_t stride = static_cast<uint64_t>(row_warps) * 32ULL;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    uint64_t base = static_cast<uint64_t>(wid) * 32ULL;
+    #pragma unroll UNROLL
+    for (; base + 32ULL <= num_blk32; base += stride) {
+        const uint64_t blk32 = base + lane;
+        const uint4 wq0 = *reinterpret_cast<const uint4*>(w_row0 + (blk32 << 4));
+        const uint4 wq1 = *reinterpret_cast<const uint4*>(w_row1 + (blk32 << 4));
+        float s0_lo, s0_hi, s1_lo, s1_hi;
+        load_fp4_scale_pair<WSDT>(w_scale0, ws_row_off0 + (blk32 << 1), s0_lo, s0_hi);
+        load_fp4_scale_pair<WSDT>(w_scale1, ws_row_off1 + (blk32 << 1), s1_lo, s1_hi);
+        const uint64_t k_base = blk32 << 5;
+        float xv[8];
+        load_x8_f32<XDT>(x, k_base, xv);
+        float d0_lo = fp4_dot8_shfl(wq0.x, xv, lut);
+        float d1_lo = fp4_dot8_shfl(wq1.x, xv, lut);
+        load_x8_f32<XDT>(x, k_base + 8ULL, xv);
+        d0_lo += fp4_dot8_shfl(wq0.y, xv, lut);
+        d1_lo += fp4_dot8_shfl(wq1.y, xv, lut);
+        acc0 = fmaf(d0_lo, s0_lo, acc0);
+        acc1 = fmaf(d1_lo, s1_lo, acc1);
+
+        load_x8_f32<XDT>(x, k_base + 16ULL, xv);
+        float d0_hi = fp4_dot8_shfl(wq0.z, xv, lut);
+        float d1_hi = fp4_dot8_shfl(wq1.z, xv, lut);
+        load_x8_f32<XDT>(x, k_base + 24ULL, xv);
+        d0_hi += fp4_dot8_shfl(wq0.w, xv, lut);
+        d1_hi += fp4_dot8_shfl(wq1.w, xv, lut);
+        acc0 = fmaf(d0_hi, s0_hi, acc0);
+        acc1 = fmaf(d1_hi, s1_hi, acc1);
+    }
+    if (base < num_blk32) {
+        const uint64_t blk32 = base + lane;
+        const bool valid = (blk32 < num_blk32);
+        const uint4 wq0 = valid ? *reinterpret_cast<const uint4*>(w_row0 + (blk32 << 4)) : make_uint4(0U, 0U, 0U, 0U);
+        const uint4 wq1 = valid ? *reinterpret_cast<const uint4*>(w_row1 + (blk32 << 4)) : make_uint4(0U, 0U, 0U, 0U);
+        float s0_lo = 0.0f, s0_hi = 0.0f, s1_lo = 0.0f, s1_hi = 0.0f;
+        if (valid) {
+            load_fp4_scale_pair<WSDT>(w_scale0, ws_row_off0 + (blk32 << 1), s0_lo, s0_hi);
+            load_fp4_scale_pair<WSDT>(w_scale1, ws_row_off1 + (blk32 << 1), s1_lo, s1_hi);
+        }
+        const uint64_t k_base = blk32 << 5;
+        float xv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (valid) load_x8_f32<XDT>(x, k_base, xv);
+        float d0_lo = fp4_dot8_shfl(wq0.x, xv, lut);
+        float d1_lo = fp4_dot8_shfl(wq1.x, xv, lut);
+        if (valid) load_x8_f32<XDT>(x, k_base + 8ULL, xv);
+        d0_lo += fp4_dot8_shfl(wq0.y, xv, lut);
+        d1_lo += fp4_dot8_shfl(wq1.y, xv, lut);
+        if (valid) {
+            acc0 = fmaf(d0_lo, s0_lo, acc0);
+            acc1 = fmaf(d1_lo, s1_lo, acc1);
+        }
+        if (valid) load_x8_f32<XDT>(x, k_base + 16ULL, xv);
+        float d0_hi = fp4_dot8_shfl(wq0.z, xv, lut);
+        float d1_hi = fp4_dot8_shfl(wq1.z, xv, lut);
+        if (valid) load_x8_f32<XDT>(x, k_base + 24ULL, xv);
+        d0_hi += fp4_dot8_shfl(wq0.w, xv, lut);
+        d1_hi += fp4_dot8_shfl(wq1.w, xv, lut);
+        if (valid) {
+            acc0 = fmaf(d0_hi, s0_hi, acc0);
+            acc1 = fmaf(d1_hi, s1_hi, acc1);
+        }
+    }
+    out0 = warp_sum_f32(acc0);
+    out1 = warp_sum_f32(acc1);
+}
+
+// General 1-row 128-bit FP4 dot product for group_size >= 32 (ws_mode=2, ws_blk_shift>=1),
+// per-row (ws_mode=1), or per-tensor (ws_mode=0).
+template <uint32_t XDT>
+__device__ __forceinline__ float fp4_dot_1row_vec16_gen(
+    const uint8_t* __restrict__ x,
+    const uint8_t* __restrict__ w_row,
+    const uint8_t* __restrict__ w_scale,
+    uint64_t ws_row_off,
+    uint64_t num_blk32,
+    uint32_t ws_mode,
+    uint32_t ws_blk_shift,
+    uint32_t ws_dt,
+    uint32_t lane,
+    uint32_t wid,
+    uint32_t row_warps,
+    float lut
+) {
+    const bool block_ws = (ws_mode == 2U);
+    const uint32_t shift32 = block_ws ? (ws_blk_shift - 1U) : 0U;
+    float row_ws = 1.0f;
+    if (!block_ws) {
+        row_ws = load_float_scale_fast(w_scale, ws_row_off, ws_dt);
+    }
+    const uint64_t stride = static_cast<uint64_t>(row_warps) * 32ULL;
+    float acc = 0.0f;
+    uint64_t base = static_cast<uint64_t>(wid) * 32ULL;
+    #pragma unroll 2
+    for (; base + 32ULL <= num_blk32; base += stride) {
+        const uint64_t blk32 = base + lane;
+        const uint4 wq = *reinterpret_cast<const uint4*>(w_row + (blk32 << 4));
+        const uint64_t k_base = blk32 << 5;
+        float xv[8];
+        load_x8_f32<XDT>(x, k_base, xv);
+        float d = fp4_dot8_shfl(wq.x, xv, lut);
+        load_x8_f32<XDT>(x, k_base + 8ULL, xv);
+        d += fp4_dot8_shfl(wq.y, xv, lut);
+        load_x8_f32<XDT>(x, k_base + 16ULL, xv);
+        d += fp4_dot8_shfl(wq.z, xv, lut);
+        load_x8_f32<XDT>(x, k_base + 24ULL, xv);
+        d += fp4_dot8_shfl(wq.w, xv, lut);
+        if (block_ws) {
+            float ws = load_float_scale_fast(w_scale, ws_row_off + (blk32 >> shift32), ws_dt);
+            acc = fmaf(d, ws, acc);
+        } else {
+            acc += d;
+        }
+    }
+    if (base < num_blk32) {
+        const uint64_t blk32 = base + lane;
+        const bool valid = (blk32 < num_blk32);
+        const uint4 wq = valid ? *reinterpret_cast<const uint4*>(w_row + (blk32 << 4)) : make_uint4(0U, 0U, 0U, 0U);
+        const uint64_t k_base = blk32 << 5;
+        float xv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (valid) load_x8_f32<XDT>(x, k_base, xv);
+        float d = fp4_dot8_shfl(wq.x, xv, lut);
+        if (valid) load_x8_f32<XDT>(x, k_base + 8ULL, xv);
+        d += fp4_dot8_shfl(wq.y, xv, lut);
+        if (valid) load_x8_f32<XDT>(x, k_base + 16ULL, xv);
+        d += fp4_dot8_shfl(wq.z, xv, lut);
+        if (valid) load_x8_f32<XDT>(x, k_base + 24ULL, xv);
+        d += fp4_dot8_shfl(wq.w, xv, lut);
+        if (valid) {
+            if (block_ws) {
+                float ws = load_float_scale_fast(w_scale, ws_row_off + (blk32 >> shift32), ws_dt);
+                acc = fmaf(d, ws, acc);
+            } else {
+                acc += d;
+            }
+        }
+    }
+    if (!block_ws) acc *= row_ws;
+    return warp_sum_f32(acc);
+}
+
+// General 2-row 128-bit FP4 dot product for group_size >= 32, per-row, or per-tensor.
+template <uint32_t XDT, int UNROLL = 2>
+__device__ __forceinline__ void fp4_dot_2rows_vec16_gen(
+    const uint8_t* __restrict__ x,
+    const uint8_t* __restrict__ w_row0,
+    const uint8_t* __restrict__ w_scale0,
+    uint64_t ws_row_off0,
+    const uint8_t* __restrict__ w_row1,
+    const uint8_t* __restrict__ w_scale1,
+    uint64_t ws_row_off1,
+    uint64_t num_blk32,
+    uint32_t ws_mode,
+    uint32_t ws_blk_shift,
+    uint32_t ws_dt,
+    uint32_t lane,
+    uint32_t wid,
+    uint32_t row_warps,
+    float lut,
+    float& out0,
+    float& out1
+) {
+    const bool block_ws = (ws_mode == 2U);
+    const uint32_t shift32 = block_ws ? (ws_blk_shift - 1U) : 0U;
+    float row_ws0 = 1.0f, row_ws1 = 1.0f;
+    if (!block_ws) {
+        row_ws0 = load_float_scale_fast(w_scale0, ws_row_off0, ws_dt);
+        row_ws1 = load_float_scale_fast(w_scale1, ws_row_off1, ws_dt);
+    }
+    const uint64_t stride = static_cast<uint64_t>(row_warps) * 32ULL;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    uint64_t base = static_cast<uint64_t>(wid) * 32ULL;
+    #pragma unroll UNROLL
+    for (; base + 32ULL <= num_blk32; base += stride) {
+        const uint64_t blk32 = base + lane;
+        const uint4 wq0 = *reinterpret_cast<const uint4*>(w_row0 + (blk32 << 4));
+        const uint4 wq1 = *reinterpret_cast<const uint4*>(w_row1 + (blk32 << 4));
+        const uint64_t k_base = blk32 << 5;
+        float xv[8];
+        load_x8_f32<XDT>(x, k_base, xv);
+        float d0 = fp4_dot8_shfl(wq0.x, xv, lut);
+        float d1 = fp4_dot8_shfl(wq1.x, xv, lut);
+        load_x8_f32<XDT>(x, k_base + 8ULL, xv);
+        d0 += fp4_dot8_shfl(wq0.y, xv, lut);
+        d1 += fp4_dot8_shfl(wq1.y, xv, lut);
+        load_x8_f32<XDT>(x, k_base + 16ULL, xv);
+        d0 += fp4_dot8_shfl(wq0.z, xv, lut);
+        d1 += fp4_dot8_shfl(wq1.z, xv, lut);
+        load_x8_f32<XDT>(x, k_base + 24ULL, xv);
+        d0 += fp4_dot8_shfl(wq0.w, xv, lut);
+        d1 += fp4_dot8_shfl(wq1.w, xv, lut);
+        if (block_ws) {
+            const uint64_t s_off = blk32 >> shift32;
+            float ws0 = load_float_scale_fast(w_scale0, ws_row_off0 + s_off, ws_dt);
+            float ws1 = load_float_scale_fast(w_scale1, ws_row_off1 + s_off, ws_dt);
+            acc0 = fmaf(d0, ws0, acc0);
+            acc1 = fmaf(d1, ws1, acc1);
+        } else {
+            acc0 += d0;
+            acc1 += d1;
+        }
+    }
+    if (base < num_blk32) {
+        const uint64_t blk32 = base + lane;
+        const bool valid = (blk32 < num_blk32);
+        const uint4 wq0 = valid ? *reinterpret_cast<const uint4*>(w_row0 + (blk32 << 4)) : make_uint4(0U, 0U, 0U, 0U);
+        const uint4 wq1 = valid ? *reinterpret_cast<const uint4*>(w_row1 + (blk32 << 4)) : make_uint4(0U, 0U, 0U, 0U);
+        const uint64_t k_base = blk32 << 5;
+        float xv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (valid) load_x8_f32<XDT>(x, k_base, xv);
+        float d0 = fp4_dot8_shfl(wq0.x, xv, lut);
+        float d1 = fp4_dot8_shfl(wq1.x, xv, lut);
+        if (valid) load_x8_f32<XDT>(x, k_base + 8ULL, xv);
+        d0 += fp4_dot8_shfl(wq0.y, xv, lut);
+        d1 += fp4_dot8_shfl(wq1.y, xv, lut);
+        if (valid) load_x8_f32<XDT>(x, k_base + 16ULL, xv);
+        d0 += fp4_dot8_shfl(wq0.z, xv, lut);
+        d1 += fp4_dot8_shfl(wq1.z, xv, lut);
+        if (valid) load_x8_f32<XDT>(x, k_base + 24ULL, xv);
+        d0 += fp4_dot8_shfl(wq0.w, xv, lut);
+        d1 += fp4_dot8_shfl(wq1.w, xv, lut);
+        if (valid) {
+            if (block_ws) {
+                const uint64_t s_off = blk32 >> shift32;
+                float ws0 = load_float_scale_fast(w_scale0, ws_row_off0 + s_off, ws_dt);
+                float ws1 = load_float_scale_fast(w_scale1, ws_row_off1 + s_off, ws_dt);
+                acc0 = fmaf(d0, ws0, acc0);
+                acc1 = fmaf(d1, ws1, acc1);
+            } else {
+                acc0 += d0;
+                acc1 += d1;
+            }
+        }
+    }
+    if (!block_ws) {
+        acc0 *= row_ws0;
+        acc1 *= row_ws1;
+    }
+    out0 = warp_sum_f32(acc0);
+    out1 = warp_sum_f32(acc1);
+}
+
+template <uint32_t XDT>
+__device__ __forceinline__ float fp4_dot_1row_vec16_dispatch(
+    const uint8_t* __restrict__ x,
+    const uint8_t* __restrict__ w_row,
+    const uint8_t* __restrict__ w_scale,
+    uint64_t ws_row_off,
+    uint64_t num_blk32,
+    uint32_t ws_mode,
+    uint32_t ws_blk_shift,
+    uint32_t ws_dt,
+    uint32_t lane,
+    uint32_t wid,
+    uint32_t row_warps,
+    float lut
+) {
+    if (ws_mode == 2U && ws_blk_shift == 0U) {
+        if (ws_dt == QDT_BFLOAT16) {
+            return fp4_dot_1row_vec16_g16<XDT, QDT_BFLOAT16>(x, w_row, w_scale, ws_row_off, num_blk32, lane, wid, row_warps, lut);
+        }
+        if (ws_dt == QDT_FLOAT16) {
+            return fp4_dot_1row_vec16_g16<XDT, QDT_FLOAT16>(x, w_row, w_scale, ws_row_off, num_blk32, lane, wid, row_warps, lut);
+        }
+        return fp4_dot_1row_vec16_g16<XDT, QDT_FLOAT32>(x, w_row, w_scale, ws_row_off, num_blk32, lane, wid, row_warps, lut);
+    }
+    return fp4_dot_1row_vec16_gen<XDT>(x, w_row, w_scale, ws_row_off, num_blk32, ws_mode, ws_blk_shift, ws_dt, lane, wid, row_warps, lut);
+}
+
+template <uint32_t XDT, int UNROLL = 2>
+__device__ __forceinline__ void fp4_dot_2rows_vec16_dispatch(
+    const uint8_t* __restrict__ x,
+    const uint8_t* __restrict__ w_row0,
+    const uint8_t* __restrict__ w_scale0,
+    uint64_t ws_row_off0,
+    const uint8_t* __restrict__ w_row1,
+    const uint8_t* __restrict__ w_scale1,
+    uint64_t ws_row_off1,
+    uint64_t num_blk32,
+    uint32_t ws_mode,
+    uint32_t ws_blk_shift,
+    uint32_t ws_dt,
+    uint32_t lane,
+    uint32_t wid,
+    uint32_t row_warps,
+    float lut,
+    float& out0,
+    float& out1
+) {
+    if (ws_mode == 2U && ws_blk_shift == 0U) {
+        if (ws_dt == QDT_BFLOAT16) {
+            fp4_dot_2rows_vec16_g16<XDT, QDT_BFLOAT16, UNROLL>(x, w_row0, w_scale0, ws_row_off0, w_row1, w_scale1, ws_row_off1, num_blk32, lane, wid, row_warps, lut, out0, out1);
+            return;
+        }
+        if (ws_dt == QDT_FLOAT16) {
+            fp4_dot_2rows_vec16_g16<XDT, QDT_FLOAT16, UNROLL>(x, w_row0, w_scale0, ws_row_off0, w_row1, w_scale1, ws_row_off1, num_blk32, lane, wid, row_warps, lut, out0, out1);
+            return;
+        }
+        fp4_dot_2rows_vec16_g16<XDT, QDT_FLOAT32, UNROLL>(x, w_row0, w_scale0, ws_row_off0, w_row1, w_scale1, ws_row_off1, num_blk32, lane, wid, row_warps, lut, out0, out1);
+        return;
+    }
+    fp4_dot_2rows_vec16_gen<XDT, UNROLL>(x, w_row0, w_scale0, ws_row_off0, w_row1, w_scale1, ws_row_off1, num_blk32, ws_mode, ws_blk_shift, ws_dt, lane, wid, row_warps, lut, out0, out1);
+}
 
 template <uint32_t XDT>
 __device__ __forceinline__ float fp4_dot_row(
@@ -3064,6 +3496,55 @@ __device__ __forceinline__ float fp4_dot_row(
         acc = fmaf(dot, ws, acc);
     }
     return warp_sum_f32(acc);
+}
+
+__device__ __forceinline__ void fp4_resolve_multi_w(
+    uint64_t n,
+    const QuantLinear4BitM1MultiSpec& ms,
+    uint64_t& w_base,
+    uint64_t& ws_base,
+    uint64_t& local_n
+) {
+    w_base = ms.w_ptrs[0];
+    ws_base = ms.ws_ptrs[0];
+    local_n = n;
+    #pragma unroll
+    for (uint32_t s = 1U; s < 4U; ++s) {
+        if (s < ms.count) {
+            uint64_t off = ms.offsets[s];
+            if (n >= off && n < off + ms.dims[s]) {
+                w_base = ms.w_ptrs[s];
+                ws_base = ms.ws_ptrs[s];
+                local_n = n - off;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void fp4_store_multi_elem(
+    uint64_t n, float acc, const QuantLinear4BitM1MultiSpec& ms
+) {
+    uint64_t bias_base = ms.bias_ptrs[0];
+    uint64_t out_base = ms.out_ptrs[0];
+    uint64_t ln = n;
+    #pragma unroll
+    for (uint32_t s = 1U; s < 4U; ++s) {
+        if (s < ms.count) {
+            uint64_t off = ms.offsets[s];
+            if (n >= off && n < off + ms.dims[s]) {
+                bias_base = ms.bias_ptrs[s];
+                out_base = ms.out_ptrs[s];
+                ln = n - off;
+            }
+        }
+    }
+    if (ms.has_bias && bias_base != 0ULL) {
+        acc += load_any_f32(reinterpret_cast<const uint8_t*>(bias_base), ln, ms.bias_dt);
+    }
+    if (ms.act_type != ACT_NONE) {
+        acc = q_apply_act(acc, ms.act_type);
+    }
+    store_float_elem(reinterpret_cast<uint8_t*>(out_base), ln, ms.out_dt, acc);
 }
 
 #define DEFINE_QUANT_FP4_M1(SUFFIX, XDT_CONST)                                                              \
@@ -3117,6 +3598,188 @@ extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_row4_##SUFFIX(
             store_float_elem(out, n, spec.out_dt, total);                                                   \
         }                                                                                                   \
         if (n + gridDim.x < spec.N) __syncthreads();                                                        \
+    }                                                                                                       \
+}                                                                                                           \
+extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_vec16_r2_##SUFFIX(                        \
+    const uint8_t* __restrict__ x,                                                                          \
+    const uint8_t* __restrict__ w,                                                                          \
+    const uint8_t* __restrict__ w_scale,                                                                    \
+    const uint8_t* __restrict__ bias,                                                                       \
+    uint8_t* __restrict__ out,                                                                              \
+    QuantLinear4BitM1Spec spec                                                                              \
+) {                                                                                                         \
+    const uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;           \
+    const uint32_t lane = threadIdx.x & 31U;                                                                \
+    const uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;                        \
+    const uint64_t num_blk32 = spec.K >> 5;                                                                 \
+    const uint64_t w_row_bytes = spec.K >> 1;                                                               \
+    const uint64_t ws_row_stride = (spec.ws_mode == 0U) ? 0ULL : spec.ws_num_col_blks;                      \
+    const float lut = kFP4E2M1LUT[lane & 15U];                                                              \
+    for (uint64_t n0 = warp_id << 1; n0 < spec.N; n0 += (num_warps << 1)) {                                 \
+        const uint64_t n1 = n0 + 1ULL;                                                                      \
+        if (n1 < spec.N) {                                                                                  \
+            float acc0, acc1;                                                                               \
+            fp4_dot_2rows_vec16_dispatch<XDT_CONST>(                                                        \
+                x, w + n0 * w_row_bytes, w_scale, n0 * ws_row_stride,                                       \
+                w + n1 * w_row_bytes, w_scale, n1 * ws_row_stride,                                          \
+                num_blk32, spec.ws_mode, spec.ws_blk_shift, spec.ws_dt, lane, 0U, 1U, lut, acc0, acc1);     \
+            if (lane == 0U) {                                                                               \
+                if (spec.has_bias) {                                                                        \
+                    acc0 += load_any_f32(bias, n0, spec.bias_dt);                                           \
+                    acc1 += load_any_f32(bias, n1, spec.bias_dt);                                           \
+                }                                                                                           \
+                if (spec.act_type != ACT_NONE) {                                                            \
+                    acc0 = q_apply_act(acc0, spec.act_type);                                                \
+                    acc1 = q_apply_act(acc1, spec.act_type);                                                \
+                }                                                                                           \
+                store_float_elem(out, n0, spec.out_dt, acc0);                                               \
+                store_float_elem(out, n1, spec.out_dt, acc1);                                               \
+            }                                                                                               \
+        } else {                                                                                            \
+            float acc = fp4_dot_1row_vec16_dispatch<XDT_CONST>(                                             \
+                x, w + n0 * w_row_bytes, w_scale, n0 * ws_row_stride,                                       \
+                num_blk32, spec.ws_mode, spec.ws_blk_shift, spec.ws_dt, lane, 0U, 1U, lut);                 \
+            if (lane == 0U) {                                                                               \
+                if (spec.has_bias) acc += load_any_f32(bias, n0, spec.bias_dt);                             \
+                if (spec.act_type != ACT_NONE) acc = q_apply_act(acc, spec.act_type);                       \
+                store_float_elem(out, n0, spec.out_dt, acc);                                                \
+            }                                                                                               \
+        }                                                                                                   \
+    }                                                                                                       \
+}                                                                                                           \
+extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_vec16_row4_##SUFFIX(                      \
+    const uint8_t* __restrict__ x,                                                                          \
+    const uint8_t* __restrict__ w,                                                                          \
+    const uint8_t* __restrict__ w_scale,                                                                    \
+    const uint8_t* __restrict__ bias,                                                                       \
+    uint8_t* __restrict__ out,                                                                              \
+    QuantLinear4BitM1Spec spec                                                                              \
+) {                                                                                                         \
+    __shared__ float s_warp[4];                                                                             \
+    const uint32_t wid = threadIdx.x >> 5;                                                                  \
+    const uint32_t lane = threadIdx.x & 31U;                                                                \
+    const uint64_t num_blk32 = spec.K >> 5;                                                                 \
+    const uint64_t w_row_bytes = spec.K >> 1;                                                               \
+    const uint64_t ws_row_stride = (spec.ws_mode == 0U) ? 0ULL : spec.ws_num_col_blks;                      \
+    const float lut = kFP4E2M1LUT[lane & 15U];                                                              \
+    for (uint64_t n = blockIdx.x; n < spec.N; n += gridDim.x) {                                             \
+        float acc = fp4_dot_1row_vec16_dispatch<XDT_CONST>(                                                 \
+            x, w + n * w_row_bytes, w_scale, n * ws_row_stride,                                             \
+            num_blk32, spec.ws_mode, spec.ws_blk_shift, spec.ws_dt, lane, wid, 4U, lut);                    \
+        if (lane == 0U) s_warp[wid] = acc;                                                                  \
+        __syncthreads();                                                                                    \
+        if (threadIdx.x == 0U) {                                                                            \
+            float total = (s_warp[0] + s_warp[1]) + (s_warp[2] + s_warp[3]);                                \
+            if (spec.has_bias) total += load_any_f32(bias, n, spec.bias_dt);                                \
+            if (spec.act_type != ACT_NONE) total = q_apply_act(total, spec.act_type);                       \
+            store_float_elem(out, n, spec.out_dt, total);                                                   \
+        }                                                                                                   \
+        if (n + gridDim.x < spec.N) __syncthreads();                                                        \
+    }                                                                                                       \
+}                                                                                                           \
+extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_gated_##SUFFIX(                           \
+    const uint8_t* __restrict__ x,                                                                          \
+    const uint8_t* __restrict__ w_gate,                                                                     \
+    const uint8_t* __restrict__ ws_gate,                                                                    \
+    const uint8_t* __restrict__ w_up,                                                                       \
+    const uint8_t* __restrict__ ws_up,                                                                      \
+    uint8_t* __restrict__ out,                                                                              \
+    QuantLinear4BitM1Spec spec                                                                              \
+) {                                                                                                         \
+    const uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;           \
+    const uint32_t lane = threadIdx.x & 31U;                                                                \
+    const uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;                        \
+    const uint64_t num_blk32 = spec.K >> 5;                                                                 \
+    const uint64_t w_row_bytes = spec.K >> 1;                                                               \
+    const uint64_t ws_row_stride = (spec.ws_mode == 0U) ? 0ULL : spec.ws_num_col_blks;                      \
+    const float lut = kFP4E2M1LUT[lane & 15U];                                                              \
+    for (uint64_t n = warp_id; n < spec.N; n += num_warps) {                                                \
+        float g_acc, u_acc;                                                                                 \
+        fp4_dot_2rows_vec16_dispatch<XDT_CONST>(                                                            \
+            x, w_gate + n * w_row_bytes, ws_gate, n * ws_row_stride,                                        \
+            w_up + n * w_row_bytes, ws_up, n * ws_row_stride,                                               \
+            num_blk32, spec.ws_mode, spec.ws_blk_shift, spec.ws_dt, lane, 0U, 1U, lut, g_acc, u_acc);       \
+        if (lane == 0U) {                                                                                   \
+            float val = q_apply_act(g_acc, spec.act_type) * u_acc;                                          \
+            store_float_elem(out, n, spec.out_dt, val);                                                     \
+        }                                                                                                   \
+    }                                                                                                       \
+}                                                                                                           \
+extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_gated_row4_##SUFFIX(                      \
+    const uint8_t* __restrict__ x,                                                                          \
+    const uint8_t* __restrict__ w_gate,                                                                     \
+    const uint8_t* __restrict__ ws_gate,                                                                    \
+    const uint8_t* __restrict__ w_up,                                                                       \
+    const uint8_t* __restrict__ ws_up,                                                                      \
+    uint8_t* __restrict__ out,                                                                              \
+    QuantLinear4BitM1Spec spec                                                                              \
+) {                                                                                                         \
+    __shared__ float s_gate[4];                                                                             \
+    __shared__ float s_up[4];                                                                               \
+    const uint32_t wid = threadIdx.x >> 5;                                                                  \
+    const uint32_t lane = threadIdx.x & 31U;                                                                \
+    const uint64_t num_blk32 = spec.K >> 5;                                                                 \
+    const uint64_t w_row_bytes = spec.K >> 1;                                                               \
+    const uint64_t ws_row_stride = (spec.ws_mode == 0U) ? 0ULL : spec.ws_num_col_blks;                      \
+    const float lut = kFP4E2M1LUT[lane & 15U];                                                              \
+    for (uint64_t n = blockIdx.x; n < spec.N; n += gridDim.x) {                                             \
+        float g_acc, u_acc;                                                                                 \
+        fp4_dot_2rows_vec16_dispatch<XDT_CONST>(                                                            \
+            x, w_gate + n * w_row_bytes, ws_gate, n * ws_row_stride,                                        \
+            w_up + n * w_row_bytes, ws_up, n * ws_row_stride,                                               \
+            num_blk32, spec.ws_mode, spec.ws_blk_shift, spec.ws_dt, lane, wid, 4U, lut, g_acc, u_acc);      \
+        if (lane == 0U) {                                                                                   \
+            s_gate[wid] = g_acc;                                                                            \
+            s_up[wid] = u_acc;                                                                              \
+        }                                                                                                   \
+        __syncthreads();                                                                                    \
+        if (threadIdx.x == 0U) {                                                                            \
+            float g = (s_gate[0] + s_gate[1]) + (s_gate[2] + s_gate[3]);                                    \
+            float u = (s_up[0] + s_up[1]) + (s_up[2] + s_up[3]);                                            \
+            float val = q_apply_act(g, spec.act_type) * u;                                                  \
+            store_float_elem(out, n, spec.out_dt, val);                                                     \
+        }                                                                                                   \
+        if (n + gridDim.x < spec.N) __syncthreads();                                                        \
+    }                                                                                                       \
+}                                                                                                           \
+extern "C" __global__ __launch_bounds__(128, 8) void quant_fp4_m1_multi_##SUFFIX(                           \
+    const uint8_t* __restrict__ x,                                                                          \
+    QuantLinear4BitM1MultiSpec ms                                                                           \
+) {                                                                                                         \
+    const uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;           \
+    const uint32_t lane = threadIdx.x & 31U;                                                                \
+    const uint64_t num_warps = (static_cast<uint64_t>(gridDim.x) * blockDim.x) >> 5;                        \
+    const uint64_t num_blk32 = ms.K >> 5;                                                                   \
+    const uint64_t w_row_bytes = ms.K >> 1;                                                                 \
+    const uint64_t ws_row_stride = (ms.ws_mode == 0U) ? 0ULL : ms.ws_num_col_blks;                          \
+    const float lut = kFP4E2M1LUT[lane & 15U];                                                              \
+    for (uint64_t n0 = warp_id << 1; n0 < ms.total_out; n0 += (num_warps << 1)) {                           \
+        uint64_t wb0, wsb0, ln0;                                                                            \
+        fp4_resolve_multi_w(n0, ms, wb0, wsb0, ln0);                                                        \
+        const uint8_t* w0 = reinterpret_cast<const uint8_t*>(wb0) + ln0 * w_row_bytes;                      \
+        const uint8_t* ws0 = reinterpret_cast<const uint8_t*>(wsb0);                                        \
+        const uint64_t n1 = n0 + 1ULL;                                                                      \
+        if (n1 < ms.total_out) {                                                                            \
+            uint64_t wb1, wsb1, ln1;                                                                        \
+            fp4_resolve_multi_w(n1, ms, wb1, wsb1, ln1);                                                    \
+            const uint8_t* w1 = reinterpret_cast<const uint8_t*>(wb1) + ln1 * w_row_bytes;                  \
+            const uint8_t* ws1 = reinterpret_cast<const uint8_t*>(wsb1);                                    \
+            float acc0, acc1;                                                                               \
+            fp4_dot_2rows_vec16_dispatch<XDT_CONST, 1>(                                                     \
+                x, w0, ws0, ln0 * ws_row_stride, w1, ws1, ln1 * ws_row_stride,                              \
+                num_blk32, ms.ws_mode, ms.ws_blk_shift, ms.ws_dt, lane, 0U, 1U, lut, acc0, acc1);           \
+            if (lane == 0U) {                                                                               \
+                fp4_store_multi_elem(n0, acc0, ms);                                                         \
+                fp4_store_multi_elem(n1, acc1, ms);                                                         \
+            }                                                                                               \
+        } else {                                                                                            \
+            float acc = fp4_dot_1row_vec16_dispatch<XDT_CONST>(                                             \
+                x, w0, ws0, ln0 * ws_row_stride,                                                            \
+                num_blk32, ms.ws_mode, ms.ws_blk_shift, ms.ws_dt, lane, 0U, 1U, lut);                       \
+            if (lane == 0U) {                                                                               \
+                fp4_store_multi_elem(n0, acc, ms);                                                          \
+            }                                                                                               \
+        }                                                                                                   \
     }                                                                                                       \
 }
 

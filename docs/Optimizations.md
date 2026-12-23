@@ -2341,3 +2341,116 @@ Steady-state decode profiling (`GOMLX_OP_PROFILE=1`) showed 52 layers of `FusedS
 | **`swebench`** (`6,212` gen tok, `93.75%` match) | **Decode** | `91.08 tok/s` (`1m7s`) | **`92.48 tok/s` (`1m6s`, `+1.54%`)** | `85.86 tok/s` (`1m12s`) | **`+7.7%` faster** |
 
 *(Verified with `TestSDPADecodeGQAComprehensive` + full `CGO_ENABLED=0`, `-race`, and `GOWORK=off` suites.)*
+
+---
+
+### Follow-Up 37 — High-Bandwidth `QuantFP4` (NVFP4 / MXFP4) `M=1` Decode & Zero-Copy Sibling Fusion (`quant_fp4_m1_vec16_*`, `FusedGatedDense`, `FusedMultiDense`)
+
+**Goal:** Optimize `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (and general `QuantFP4` models) `M=1` decoding on RTX 5090 @ 400W, where baseline `FusedQuantizedDense` (417 ops = `13.07 ms/tok`, `84.8%` of decode) only achieved `~1,240 GB/s` (`65.97 tok/s` vs Ollama `70.11 tok/s`) due to 32-bit `LDG.32` weight loads, duplicate per-lane `LDG.16` scale loads, `I2F` nibble decoding, 1-row/warp `x` re-reads for `N > 4096`, and zero sibling fusion (`Q+K+V+Gate` unfused; `ffn_gate+ffn_up+SiLU` unfused).
+
+#### 1. Investigation & Architecture
+- **128-Bit `uint4` (`LDG.128`) + Warp-Shuffle FP4 LUT + 2-Rows-Per-Warp (`kernels/gomlx/quant.cu`, `exec_quant.go`):**
+  - Added vectorized `K % 32 == 0` (`wPtr % 16 == 0`, `wScalePtr % 8 == 0`) FP4 `M=1` kernels (`quant_fp4_m1_vec16_r2_*`, `quant_fp4_m1_vec16_row4_*`, `quant_fp4_m1_gated[_row4]_*`, `quant_fp4_m1_multi_*`) across `BFloat16`, `Float16`, and `Float32`:
+    - Each lane loads `uint4` (`16` bytes = `32` FP4 nibbles = two NVFP4 `group_size=16` blocks) per `LDG.128` (`512 B/warp/iter`).
+    - Coalesced pair scale loads (`load_fp4_scale_pair`: `LDG.32` for `BF16`/`F16`, `LDG.64` for `F32`, templated outside the K-loop) eliminate duplicate scale loads across lanes and inner-loop dtype branches; `group_size >= 32` loads 1 scale per 32 elements, and per-row/per-tensor scales are hoisted completely outside the K-loop.
+    - Replaced 8-instruction `I2F`-based `fp4_e2m1_to_f32_2x` in the inner loop with a 1-instruction warp-shuffle 16-entry register LUT (`__shfl_sync(0xFFFFFFFFU, lut, nib)`), using a branch-free full-warp main loop (`base + 32 <= num_blk32`) + safe masked tail so non-multiple-of-1024 `K` (e.g. `K = 6656`) stays deadlock-free.
+    - Processing **2 rows per warp** (`fp4_dot_2rows_vec16_dispatch`) shares `x` in registers across both rows (2× fewer `x` loads/unpacks) and doubles memory-level parallelism with both `LDG.128` weight loads in flight.
+  - **Measured Occupancy/Unroll Trade-offs (`BenchmarkQuantFP4M1ColdDRAM`):**
+    - Tested `r1` (1 row/warp: `ffn_down 1,190 GB/s`, `attn_o 1,104 GB/s`) and `r2w2` (2 warps/2 rows: `1,362` / `1,157 GB/s`) — both lost to `r2` (`1,510` / `1,249 GB/s`) because `x`-reuse and contiguous K-streaming dominate.
+    - For `quant_fp4_m1_multi`, resolving output/bias segment pointers only inside `if (lane == 0)` + `UNROLL = 1` with `__launch_bounds__(128, 8)` eliminated register spills (`0` stack, `0` spills, `64` regs -> 8 CTAs/SM) AND eliminated the `0.4` CTA/SM tail wave on `qkvg` (`8704/8 = 1,088` CTAs / `170` SMs = `6.4 <= 8`), jumping `qkvg` from `1,036` → **`1,236 GB/s`**.
+    - Retained `UNROLL = 2` (`80` regs, `0` spills) on `vec16_r2` and `gated`, hitting `1,559 GB/s` on `ffn_gated`, `1,510 GB/s` on `ffn_down`, and `1,630 GB/s` on `lm_head` (~99% of RTX 5090 400W DRAM ceiling).
+- **Zero-Copy `QuantFP4` Sibling Fusion (`internal/passes/{passes,fuse_sibling_dense}.go`, `ops_quant.go`, `exec_quant.go`, `exec_multidense.go`, `executable.go`, `exec_cudagraph.go`, `graph_arena.go`):**
+  - Added `QuantizedDenseFP4Info` and extended `FuseSiblingDense` to fuse sibling packed 4-bit `QuantFP4` projections into zero-copy **`FusedGatedDense`** (`IsFP4: true`, keeping `[x, wGate, wsGate, wUp, wsUp]` in place -> 1 single `quant_fp4_m1_gated[_row4]_*` kernel computing `act(gate)*up` in registers, eliminating 52 `ffn_up` + 52 `Mul` launches) and zero-copy **`FusedMultiDense`** (`IsFP4: true`, fusing 2..4 siblings such as `Q+K+V+Gate` into 1 `quant_fp4_m1_multi_*` kernel, halving total decode GEMV ops from `417 → 209` with **0 extra VRAM** for both `Constant` and `Parameter` weights).
+  - **Bug Fix (`internal/passes/fuse_dense_bias_act.go`):** Guarded step 2 (channel-scale `Mul` fusion) against clobbering `Mul` nodes already fused into `state.FusedActMul` or `state.FusedGatedDense` (previously, static `M=1` `[1, N]` gated MLPs not merged by `FuseSiblingDense` could be mistakenly rewritten as `colScale` `FusedQuantizedDense`, dropping the activation and bypassing `M=1` kernels).
+
+#### 2. Results (RTX 5090 @ 400W)
+
+**Cold-DRAM `M=1` Microbenchmark (`BenchmarkQuantFP4M1ColdDRAM`, CUDA Graph):**
+
+| Shape (Cold DRAM, >200 MB/call) | Baseline | **New (Follow-Up 37)** | Speedup |
+|---|---:|---:|---:|
+| `NVFP4_bf16_qkvg_8704x6656` (4 sibs) | `910.4 GB/s` (`39.77 µs`) | **`1,236 GB/s` (`29.30 µs`)** | **`+35.8%`** |
+| `NVFP4_bf16_attn_o_6656x4096` | `1,199 GB/s` (`14.21 µs`) | **`1,249 GB/s` (`13.64 µs`)** | **`+4.2%`** |
+| `NVFP4_bf16_ffn_gated_19968x6656` (gated) | `~1,250 GB/s`* (`~133 µs`) | **`1,559 GB/s` (`106.6 µs`)** | **`~+24.7%`** |
+| `NVFP4_bf16_ffn_down_6656x19968` | `1,252 GB/s` (`66.32 µs`) | **`1,510 GB/s` (`55.03 µs`)** | **`+20.6%`** |
+| `NVFP4_bf16_lm_head_202048x6656` | `1,482 GB/s` (`567.3 µs`) | **`1,630 GB/s` (`515.6 µs`)** | **`+10.0%`** |
+| `NVFP4_f16_ffn_down_6656x19968` | `1,443 GB/s` (`57.56 µs`) | **`1,507 GB/s` (`55.10 µs`)** | **`+4.4%`** |
+| `NVFP4_f32_ffn_down_6656x19968` | `1,375 GB/s` (`72.50 µs`) | **`1,419 GB/s` (`70.22 µs`)** | **`+3.2%`** |
+| `MXFP4_bf16_ffn_down_6656x19968` (`g=32`) | `1,259 GB/s` (`59.40 µs`) | **`1,418 GB/s` (`52.73 µs`)** | **`+12.6%`** |
+
+*\*Baseline static `M=1` `ffn_gated` measured `393.2 GB/s` (`422.6 µs`) before fixing the `FuseDenseBiasAct` `FusedActMul` clobber bug.*
+
+**End-to-End `Muse-Glimmer-1.5-30B-NVFP4` (`-n=10`, 9 warm examples, RTX 5090 @ 400W):**
+
+| Dataset (`-n=10`, 400W) | Metric | Baseline (NVFP4) | **Step 1 (Follow-Up 37)** | Ollama (`llama.cpp`, 400W ref) | GoMLX vs Ollama |
+|---|---|---:|---:|---:|---:|
+| **`dolly`** (`-prompt_tokens=1024`) | **Decode** | `65.97 tok/s` (`11.0s`) | **`77.59 tok/s` (`9.4s`, `+17.6%`)** | `70.11 tok/s` (`10.4s`) | **`+10.7%` faster** |
+| **`dolly`** (`98.82%` match, `5/10` exact) | **Prefill / Wall** | `2,345 tok/s` / `12.1s` | **`2,356 tok/s` / `10.5s`** | `322 tok/s` / `20.1s` | **`1.91×` wall** |
+| **`swebench`** (`-prompt_tokens=1024`) | **Decode** | `64.98 tok/s` (`17.6s`) | **`75.75 tok/s` (`15.1s`, `+16.6%`)** | `61.20 tok/s` (`18.8s`) | **`+23.8%` faster** |
+| **`swebench`** (`87.81%` match) | **Prefill / Wall** | `3,336 tok/s` / `20.1s` | **`3,358 tok/s` / `17.6s`** | `2,420 tok/s` / `27s` | **`1.53×` wall** |
+
+*(Verified with `TestQuantFP4M1GatedAndMulti` (14 subtests) + full `CGO_ENABLED=0`, `-race`, and `GOWORK=off` suites; `MaxRSS = 1.7 GiB`, zero extra VRAM.)*
+
+---
+
+### Follow-Up 38 — Direct Tensor-Core `QuantFP4` (NVFP4 / MXFP4) Prefill (`compute_89` FP8 E4M3 & `compute_80` BF16/F16, Single-Kernel Fused Gated & Shared-X Multi-Dense)
+
+**Goal:** Eliminate the `wDeq` (`2×–4×` weight expansion) VRAM allocation, DRAM write/read round-trip, and `gate`/`up` intermediate buffers in `QuantFP4` prefill (`M >= 2`) for `meta-models/Muse-Glimmer-1.5-30B-NVFP4` and general NVFP4/MXFP4 models, while beating `dequant + cuBLASLt` across both short/medium prompts (`dolly`, avg `M ≈ 166`) and long prompts (`swebench`, `M = 1024`).
+
+*(Profiling `Muse-Glimmer-1.5-30B-NVFP4` prefill with `GOMLX_OP_PROFILE=1` also confirmed that Follow-Up 33's dynamic `FuseAttentionQKVPrep` already fuses all 52/52 attention layers in BF16 prefill — `FusedRoPE: 0`, `DynamicUpdateSlice: 52` in `0.38 ms` — leaving `~96%` of prefill GPU time inside `QuantFP4` projections.)*
+
+#### 1. Discarded Experiments & Architecture (`kernels/gomlx/{quant_fp4_fp8,quant_fp4_tc}.cu`, `exec_quant_fp4_tc.go`, `exec_quant.go`, `exec_cudagraph.go`, `graph_arena.go`, `internal/driver/types.go`, `internal/ptx/{quant_specs,registry}.go`, `scripts/build_kernels.sh`)
+
+**Discarded / Bounded Experiments (Documented):**
+1. *Direct `QuantFP4 → BF16/F16` (`compute_80` `mma.sync.m16n8k16`) at `M = 1024` on RTX 5090:*
+   - On consumer Ada/Blackwell (`sm_89`/`sm_120`), BF16 `m16n8k16` runs at half the rate of FP8 `m16n8k32`; in-register BF16 decoding capped `M=1024` at `~189 TFLOPS` (vs `205 TFLOPS` `dequant + cuBLASLt`), regressing `swebench -n=10` prefill `3,358 → 2,770 tok/s`, while beating `dequant + cuBLASLt` hugely at `M <= 320` (`7×` at `M=16`, `+50%` at `M=166`, `+20%` at `M=288`).
+   - Also tested pure-ALU IEEE bit-shift BF16 decode vs `__shfl_sync` BF16 LUT: pure-ALU was `-25%` slower (`151 vs 189 TFLOPS`).
+   - **Resolution:** Retained `ptx.ModuleQuantFP4TC` (`compute_80`) gated to `M <= 512` as the Ampere (`sm_80..sm_86`) / `notf32` fast path, and built a dedicated **`compute_89` FP8 E4M3** module (`ptx.ModuleQuantFP4FP8`) for Ada/Hopper/Blackwell (`sm_89+`, `DeviceInfo.SupportsFP8TensorCore()`).
+2. *`BK = 64` 3-stage `128×128` 16-warp FP8 kernel (`40.5 KiB` static SMEM):*
+   - Although `BK = 64` enabled a 3-stage single-barrier pipeline in `40.5 KiB` SMEM, halving `BK` doubled the frequency of accumulator rescaling (`c += tmp * xs * rs`), `65024 / rmax` reciprocal normalization, and half-width 8-byte `Sraw` loads — regressing every benchmark (`M16: 85.2 → 66.6`, `M166_ffn_down: 185.5 → 114.1`, `M1024_ffn_down: 222.2 → 209.8`, `M1024_ffn_gated: 239.9 → 229.6 TFLOPS`). Kept **`BK = 128`**.
+3. *Uniform `WX=2, WY=4` (256 threads) vs `WX=1, WY=4` (128 threads) on `BK=128` `xl`:*
+   - `WX=1, WY=4` (`MTILES=8, NTILES=2`) halves B-decode ALU per MMA and jumped `M1024_ffn_down` (`Split-K=2`) to **`252.2 TFLOPS`** (vs `228.1 TFLOPS` for `WX=2, WY=4`), whereas `WX=2, WY=4` won on `M1024_ffn_gated` (`245.9` vs `239.9 TFLOPS`) due to 2× parallel SMEM-staged GLU epilogue stores. Kept `WX=1, WY=4` for `quant_fp4_fp8_xl` and `WX=2, WY=4` for `quant_fp4_fp8_gated_xl`.
+
+**Winning Architecture (`ptx.ModuleQuantFP4FP8`, `compute_89`, zero spills across all 11 kernels):**
+- **Dynamic SoA FP8 E4M3 Activation Quantization (`quant_x_to_fp8_soa_{bf16,f16,f32}`):** Quantizes `X[M, K]` to 1-byte/elem `x_fp8` + per-128-element `x_scale` (`25` regs, `0` spills), and **shares a single `x_fp8` buffer** across all 2..4 siblings in `FusedMultiDense` (`tryExecFP4FP8TensorCoreMultiInContext`, eliminating `156` redundant quantizations per 52-layer prefill) as well as across `gate` and `up` inside single-kernel `FusedGatedDense`.
+- **Zero-`SHFL` Single-`HMUL2` IEEE FP16-Subnormal FP4→FP8 Decode (`fp4_2bytes_to_e4m3x4_f16`):** Streams `A_fp8` (`128B/row`), `W_fp4` (`64B/row = 2 DRAM sectors`), raw 16-bit `Sraw` (`16B/row` via `cp.async.cg`, plus fast 8-byte `uint2` + `__byte_perm` expansion for `MXFP4` `group_size=32`), and `XS` (`cp.async.ca` 4B) asynchronously into XOR-swizzled bank-conflict-free SMEM (`BK = 128`). Normalizes per-row scales by `65024.0f / rmax` (folding `2^14` into `FP16x2` so `((nib & 8) << 12) | ((nib & 7) << 9)` multiplied by a single `mul.rn.f16x2` yields exact `fp4 * s_norm` across arbitrary scale magnitudes, converted via `cvt.rn.satfinite.e4m3x2.f16x2` into double-rate `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`).
+- **Adaptive Tiles, Wave-Tail `Split-K=2` & Tight Arena Sizing:** Uses `tiny` (`16×64`, 3-stage), `small` (`32×128`), `med` (`64×64`), and `xl` (`128×64`: `WX=1, WY=4` standard / `WX=2, WY=4` gated) with small-`M` `Split-K` up to 8×, wave-tail `Split-K=2` for large-`M` sparse final waves (`rem < 65%` of `2*numSMs`, jumping `M1024_ffn_down` `222.2 → 252.2 TFLOPS` and `MXFP4 M1024_ffn_down` `201.7 → 237.9 TFLOPS`), and updated `graph_arena.go` scratch estimates (eliminating unused `wDeq` arena reservations).
+
+#### 2. Results (RTX 5090 @ 400W)
+
+**Prefill Microbenchmark (`BenchmarkQuantFP4Prefill`, CUDA Graph, RTX 5090 @ 400W):**
+
+| Shape | Baseline (`dequant + cuBLASLt`) | **New (`compute_89` FP8 E4M3)** | Speedup |
+|---|---:|---:|---:|
+| `NVFP4_bf16_M16_ffn_down` | `10.79 TFLOPS` (`394.3 µs`) | **`85.16 TFLOPS` (`49.94 µs`)** | **`7.90×`** |
+| `NVFP4_bf16_M166_attn_q` | `116.9 TFLOPS` (`77.44 µs`) | **`153.1 TFLOPS` (`59.13 µs`)** | **`+31.0%`** |
+| `NVFP4_bf16_M166_ffn_down` | `99.65 TFLOPS` (`442.8 µs`) | **`185.5 TFLOPS` (`237.8 µs`)** | **`+86.2%`** |
+| `NVFP4_bf16_M166_ffn_gated` | `97.70 TFLOPS` (`903.3 µs`) | **`189.8 TFLOPS` (`465.0 µs`)** | **`+94.3%`** |
+| `NVFP4_bf16_M288_ffn_down` | `137.5 TFLOPS` (`556.9 µs`) | **`181.8 TFLOPS` (`421.0 µs`)** | **`+32.3%`** |
+| `NVFP4_bf16_M288_ffn_gated` | `134.1 TFLOPS` (`1,142 µs`) | **`205.6 TFLOPS` (`744.8 µs`)** | **`+53.3%`** |
+| `NVFP4_bf16_M1024_ffn_down` | `205.1 TFLOPS` (`1,327 µs`) | **`252.2 TFLOPS` (`1,079 µs`)** | **`+23.0%`** |
+| `NVFP4_bf16_M1024_ffn_gated` | `199.3 TFLOPS` (`2,731 µs`) | **`245.9 TFLOPS` (`2,214 µs`)** | **`+23.4%`** |
+| `NVFP4_f16_M1024_ffn_down` | `205.5 TFLOPS` (`1,324 µs`) | **`251.4 TFLOPS` (`1,083 µs`)** | **`+22.3%`** |
+| `MXFP4_bf16_M1024_ffn_down` | `206.0 TFLOPS` (`1,322 µs`) | **`237.9 TFLOPS` (`1,144 µs`)** | **`+15.5%`** |
+
+**End-to-End `Muse-Glimmer-1.5-30B-NVFP4` (`-n=10`, 9 warm examples, RTX 5090 @ 400W):**
+
+| Dataset (`-n=10`, 400W) | Metric | Baseline (NVFP4) | Step 1 (Decode) | **Step 2 (+ FP8 Prefill)** | Ollama (`llama.cpp`, 400W) | GoMLX vs Ollama |
+|---|---|---:|---:|---:|---:|---:|
+| **`dolly`** (`-prompt_tokens=1024`) | **Prefill** | `2,345 tok/s` | `2,356 tok/s` | **`3,256.80 tok/s` (`804.5ms`, `+38.2%`)** | `322.29 tok/s` (`8.1s`) | **`10.1×` faster** |
+| **`dolly`** (`97.63%` match) | **Decode / Wall** | `65.97 tok/s` / `12.1s` | `77.59 tok/s` / `10.5s` | **`77.52 tok/s` / `10.2s`** | `70.11 tok/s` / `20.1s` | **`+10.6%` / `1.97×`** |
+| **`swebench`** (`-prompt_tokens=1024`) | **Prefill** | `3,336 tok/s` | `3,358 tok/s` | **`3,767.26 tok/s` (`2.2s`, `+12.2%`)** | `2,419.92 tok/s` (`7.5s`) | **`+55.7%` faster** |
+| **`swebench`** (`87.03%` match) | **Decode / Wall** | `64.98 tok/s` / `20.1s` | `75.75 tok/s` / `17.6s` | **`76.02 tok/s` / `17.3s`** | `61.20 tok/s` / `27s` | **`+24.2%` / `1.56×`** |
+
+**Final Authoritative `-n=50` Verification (`Muse-Glimmer-1.5-30B-NVFP4`, 49 warm examples, RTX 5090 @ 400W):**
+
+| Dataset (`-n=50`, 400W) | Metric | **GoMLX (`cuda`, Follow-Up 38)** | Ollama (`llama.cpp`, no draft) | GoMLX vs Ollama |
+|---|---|---:|---:|---:|
+| **`dolly`** (`12,594` prompt tok) | **Prefill** | **`3,152.39 tok/s` (`4.0s`)** | `1,026.30 tok/s` (`12.4s`) | **`3.07×` faster (`+207%`)** |
+| **`dolly`** (`4,534` gen tok) | **Decode** | **`77.54 tok/s` (`57.8s`)** | `63.77 tok/s` (`1m10s`) | **`+21.6%` faster** |
+| **`dolly`** (`98.00%` match, `15/50` exact) | **Total Wall** | **`1m1s`** | `1m25s` | **`1.39×` faster (`-24s`)** |
+| **`swebench`** (`34,645` prompt tok) | **Prefill** | **`3,544.41 tok/s` (`9.8s`)** | `2,485.73 tok/s` (`20.8s`) | **`+42.6%` faster** |
+| **`swebench`** (`6,263` gen tok) | **Decode** | **`75.93 tok/s` (`1m21s`)** | `61.22 tok/s` (`1m42s`) | **`+24.0%` faster** |
+| **`swebench`** (`93.43%` match, `2/50` exact) | **Total Wall** | **`1m31s`** | `2m5s` | **`1.37×` faster (`-34s`)** |
+
+*(Verified with `TestQuantFP4PrefillTensorCore` (16 subtests covering `sm_89+` FP8 & `sm_80+` BF16/F16 paths, all tile sizes, Split-K, gated, shared-X multi-dense, NVFP4/MXFP4/g64/per-row/per-tensor/negative scales, and CUDA Graph replay) + full `CGO_ENABLED=0`, `-race`, and `GOWORK=off` suites; `MaxRSS = 1.7 GiB`, `JIT Compile = 40–44 ms`, zero extra VRAM.)*

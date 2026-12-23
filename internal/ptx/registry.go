@@ -33,6 +33,8 @@ const (
 	ModuleQuant        = "quant"
 	ModuleQuantMMQ     = "quant_mmq"
 	ModuleQuantRepack  = "quant_repack"
+	ModuleQuantFP4TC   = "quant_fp4_tc"
+	ModuleQuantFP4FP8  = "quant_fp4_fp8"
 	ModuleElemVM       = "elem_vm"
 	ModuleElemVMReduce = "elem_vm_reduce"
 )
@@ -82,6 +84,12 @@ var quantMMQPTX []byte
 //go:embed gen_quant_repack.ptx
 var quantRepackPTX []byte
 
+//go:embed gen_quant_fp4_tc.ptx
+var quantFP4TCPTX []byte
+
+//go:embed gen_quant_fp4_fp8.ptx
+var quantFP4FP8PTX []byte
+
 //go:embed gen_elem_vm.ptx
 var elemVMPTX []byte
 
@@ -104,6 +112,8 @@ var embeddedModules = map[string][]byte{
 	ModuleQuant:        quantPTX,
 	ModuleQuantMMQ:     quantMMQPTX,
 	ModuleQuantRepack:  quantRepackPTX,
+	ModuleQuantFP4TC:   quantFP4TCPTX,
+	ModuleQuantFP4FP8:  quantFP4FP8PTX,
 	ModuleElemVM:       elemVMPTX,
 	ModuleElemVMReduce: elemVMReducePTX,
 }
@@ -307,7 +317,10 @@ func (r *Registry) PreloadModulesInContext(moduleNames []string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, moduleName := range moduleNames {
-		if (moduleName == ModuleQuantMMQ || moduleName == ModuleConv1DTC) && !r.devCtx.Info().SupportsInt8TensorCore() {
+		if (moduleName == ModuleQuantMMQ || moduleName == ModuleQuantRepack || moduleName == ModuleQuantFP4TC || moduleName == ModuleConv1DTC || moduleName == ModuleSDPAFA2) && !r.devCtx.Info().SupportsInt8TensorCore() {
+			continue
+		}
+		if moduleName == ModuleQuantFP4FP8 && !r.devCtx.Info().SupportsFP8TensorCore() {
 			continue
 		}
 		if _, ok := r.modules[moduleName]; ok {

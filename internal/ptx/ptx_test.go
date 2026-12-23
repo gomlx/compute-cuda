@@ -222,6 +222,9 @@ func TestShapeMultiSpecSizes(t *testing.T) {
 	if sz := unsafe.Sizeof(ptx.QuantMMQSpec{}); sz != 64 {
 		t.Fatalf("sizeof(QuantMMQSpec) = %d, want 64", sz)
 	}
+	if sz := unsafe.Sizeof(ptx.QuantFP4TCSpec{}); sz != 80 {
+		t.Fatalf("sizeof(QuantFP4TCSpec) = %d, want 80", sz)
+	}
 	if sz := unsafe.Sizeof(ptx.QuantMMQLinearSpec{}); sz != 120 {
 		t.Fatalf("sizeof(QuantMMQLinearSpec) = %d, want 120", sz)
 	}

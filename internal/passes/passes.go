@@ -179,6 +179,19 @@ type QuantizedDenseLinear4BitInfo interface {
 	)
 }
 
+// QuantizedDenseFP4Info is implemented by cudabackend's fusedQuantizedDenseParams so
+// FuseSiblingDense can fuse sibling packed 4-bit QuantFP4 projections into zero-copy
+// FusedGatedDense (gate+up+act) or FusedMultiDense (e.g. Q+K+V+Gate) launches.
+type QuantizedDenseFP4Info interface {
+	FP4SiblingMergeInfo() (
+		packedDType dtypes.DType,
+		wsRowBlk, wsColBlk, wsNumColBlks int,
+		wScaleIdx, biasIdx int,
+		act compute.ActivationType,
+		ok bool,
+	)
+}
+
 // DotGeneralAxesInfo is implemented by cudabackend's dotGeneralParams so FuseDecomposedSDPA
 // can inspect batch/contracting axes and accumulator/output dtypes.
 type DotGeneralAxesInfo interface {

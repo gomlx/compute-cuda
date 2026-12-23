@@ -289,59 +289,93 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		// Estimate op-internal scratch peaks for ops that allocate temporary buffers.
 		var scratch uintptr
 		if spec, ok := cf.fusedGatedDense[step]; ok {
-			// Double-width [M, 2*halfDim] merged GEMM output (+ GGML activation/dequant scratch).
-			scratch = nodeBytes[step] * 2
-			if spec.IsGGML {
+			// Double-width [M, 2*halfDim] merged GEMM output (+ GGML/FP4 scratch).
+			if spec.IsFP4 {
 				k := uint64(max(spec.InDim, 1))
 				var m uint64
 				if len(node.inputs) > 0 {
 					m = resolveElems(node.inputs[0].shape) / k
 				}
-				if spec.QuantizedMatmul {
-					if m <= 1 {
-						scratch += alignUp256(uintptr((k / 32) * 40))
-					} else {
-						scratch += alignUp256(uintptr(m*k + (m*k/32)*8))
-						scratch += min(alignUp256(nodeBytes[step]*2*8), uintptr(16<<20))
+				dt := node.shape.DType
+				if m > 1 {
+					if k >= 128 && k%128 == 0 && (dt == dtypes.BFloat16 || dt == dtypes.Float16 || dt == dtypes.Float32) {
+						scratch = alignUp256(uintptr(m*k + m*(k/128)*4))
+					} else if !(m <= 512 && k >= 64 && k%64 == 0 && (dt == dtypes.BFloat16 || dt == dtypes.Float16)) {
+						scratch = nodeBytes[step]*2 + alignUp256(uintptr(uint64(spec.HalfDim)*k)*uintptr(max(dt.Size(), 2)))
 					}
-				} else if m >= 16 {
-					scratch += alignUp256(uintptr(2*uint64(spec.HalfDim)*k) * uintptr(max(node.shape.DType.Size(), 2)))
+				}
+			} else {
+				scratch = nodeBytes[step] * 2
+				if spec.IsGGML {
+					k := uint64(max(spec.InDim, 1))
+					var m uint64
 					if len(node.inputs) > 0 {
-						scratch += alignUp256(resolveBytes(node.inputs[0].shape))
+						m = resolveElems(node.inputs[0].shape) / k
+					}
+					if spec.QuantizedMatmul {
+						if m <= 1 {
+							scratch += alignUp256(uintptr((k / 32) * 40))
+						} else {
+							scratch += alignUp256(uintptr(m*k + (m*k/32)*8))
+							scratch += min(alignUp256(nodeBytes[step]*2*8), uintptr(16<<20))
+						}
+					} else if m >= 16 {
+						scratch += alignUp256(uintptr(2*uint64(spec.HalfDim)*k) * uintptr(max(node.shape.DType.Size(), 2)))
+						if len(node.inputs) > 0 {
+							scratch += alignUp256(resolveBytes(node.inputs[0].shape))
+						}
 					}
 				}
 			}
 		} else if spec, ok := cf.fusedMultiDense[step]; ok {
-			// Merged [M, totalOut] GEMM output + split outputs (+ GGML activation/dequant scratch).
+			// Merged [M, totalOut] GEMM output + split outputs (+ GGML/FP4 scratch).
 			var sumOut uintptr
-			for _, id := range spec.MemberIDs {
+			var maxDim int
+			for i, id := range spec.MemberIDs {
 				b := resolveBytes(cf.nodes[id].shape)
 				nodeBytes[id] = b
 				sumOut += b
+				if spec.MemberDims[i] > maxDim {
+					maxDim = spec.MemberDims[i]
+				}
 			}
 			live += sumOut - nodeBytes[step]
-			scratch = sumOut
-			if spec.IsGGML {
+			if spec.IsFP4 {
 				k := uint64(max(spec.InDim, 1))
 				var m uint64
 				if len(node.inputs) > 0 {
 					m = resolveElems(node.inputs[0].shape) / k
 				}
-				if spec.QuantizedMatmul {
-					if m <= 1 {
-						scratch = alignUp256(uintptr((k / 32) * 40))
-					} else {
-						scratch += alignUp256(uintptr(m*k + (m*k/32)*8))
-						scratch += min(alignUp256(sumOut*8), uintptr(16<<20))
-					}
-				} else if m >= 16 {
-					scratch += alignUp256(uintptr(uint64(spec.TotalOut)*k) * uintptr(max(node.shape.DType.Size(), 2)))
-					if len(node.inputs) > 0 {
-						scratch += alignUp256(resolveBytes(node.inputs[0].shape))
-					}
+				dt := node.shape.DType
+				if m >= 2 && k >= 128 && k%128 == 0 && (dt == dtypes.BFloat16 || dt == dtypes.Float16 || dt == dtypes.Float32) {
+					scratch = alignUp256(uintptr(m*k+m*(k/128)*4)) + min(alignUp256(uintptr(m*uint64(maxDim)*4*8)), uintptr(64<<20))
+				} else if m >= 8 && !(m <= 512 && k >= 64 && k%64 == 0 && (dt == dtypes.BFloat16 || dt == dtypes.Float16)) {
+					scratch = alignUp256(uintptr(uint64(maxDim)*k) * uintptr(max(dt.Size(), 2)))
 				}
-			} else if spec.IsLinear4Bit && len(node.inputs) > 0 {
-				scratch += alignUp256(resolveBytes(node.inputs[0].shape) * 2)
+			} else {
+				scratch = sumOut
+				if spec.IsGGML {
+					k := uint64(max(spec.InDim, 1))
+					var m uint64
+					if len(node.inputs) > 0 {
+						m = resolveElems(node.inputs[0].shape) / k
+					}
+					if spec.QuantizedMatmul {
+						if m <= 1 {
+							scratch = alignUp256(uintptr((k / 32) * 40))
+						} else {
+							scratch += alignUp256(uintptr(m*k + (m*k/32)*8))
+							scratch += min(alignUp256(sumOut*8), uintptr(16<<20))
+						}
+					} else if m >= 16 {
+						scratch += alignUp256(uintptr(uint64(spec.TotalOut)*k) * uintptr(max(node.shape.DType.Size(), 2)))
+						if len(node.inputs) > 0 {
+							scratch += alignUp256(resolveBytes(node.inputs[0].shape))
+						}
+					}
+				} else if spec.IsLinear4Bit && len(node.inputs) > 0 {
+					scratch += alignUp256(resolveBytes(node.inputs[0].shape) * 2)
+				}
 			}
 		} else if spec, ok := cf.fusedElemVM[step]; ok {
 			var sumOut uintptr
@@ -430,6 +464,10 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 						// Ampere+ Linear MMQ path: SoA Q8_1 + Split-K partial.
 						needsDequant = false
 						scratch = alignUp256(uintptr(m*k+(m*k/32)*8)) + min(alignUp256(nodeBytes[step]*8), uintptr(16<<20))
+					} else if qp.wScheme == compute.QuantFP4 && !qp.xHasQuant && qp.colScaleIdx < 0 && qp.residualIdx < 0 && m >= 2 && ((k >= 128 && k%128 == 0) || (m <= 512 && k >= 64 && k%64 == 0)) {
+						// Direct FP4 Tensor-Core path (FP8 sm_89+ / BF16 sm_80+): SoA FP8 X + optional Split-K partial, zero wDeq.
+						needsDequant = false
+						scratch = alignUp256(uintptr(m*k+m*(k/128)*4)) + min(alignUp256(uintptr(m*n*4*8)), uintptr(64<<20))
 					}
 					if needsDequant {
 						workElemBytes := uintptr(max(node.shape.DType.Size(), 2))

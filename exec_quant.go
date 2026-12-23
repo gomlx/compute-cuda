@@ -12,6 +12,7 @@ import (
 	"github.com/gomlx/compute-cuda/internal/driver"
 	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/shapeinference"
 	"github.com/gomlx/compute/shapes"
 	"github.com/pkg/errors"
 )
@@ -524,6 +525,17 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 			return err
 		}
 	}
+	if !hasScaleOrRes && p.wScheme == compute.QuantFP4 && !p.outHasQuant && spec.BiasIsI32 == 0 && M >= 2 &&
+		K >= 64 && K%64 == 0 && spec.WeightLayout == 1 &&
+		(logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4) &&
+		p.activation.Type != compute.ActivationSwiGLU {
+		if handled, err := e.tryExecFP4FP8TensorCoreInContext(xBuf, inBufs, p, spec, xPtr, wPtr, wScalePtr, biasPtr, outPtr, out, M, K, N, deviceNum, stream); handled || err != nil {
+			return err
+		}
+		if handled, err := e.tryExecFP4TensorCoreInContext(xBuf, inBufs, p, spec, xPtr, wPtr, wScalePtr, biasPtr, outPtr, out, M, K, N, deviceNum, stream); handled || err != nil {
+			return err
+		}
+	}
 	if !hasScaleOrRes && p.wScheme == compute.QuantLinear && !p.outHasQuant && M == 1 &&
 		K >= 32 && K%32 == 0 && spec.WeightLayout == 1 &&
 		(logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4) &&
@@ -672,11 +684,24 @@ func (e *Executable) tryExecFP4M1InContext(
 		ActType:      spec.ActType,
 	}
 
-	kname := "quant_fp4_m1_" + suffix
-	grid := warpGridForOutputs(N)
-	if N <= 4096 && K >= 1024 {
-		kname = "quant_fp4_m1_row4_" + suffix
-		grid = cappedGrid(N)
+	var kname string
+	var grid uint32
+	blockDim := uint32(ptx.QuantWarpBlockSize)
+	if K >= 32 && K%32 == 0 && uint64(wPtr)%16 == 0 && uint64(wScalePtr)%8 == 0 {
+		if N <= 1024 && K >= 1024 {
+			kname = "quant_fp4_m1_vec16_row4_" + suffix
+			grid = cappedGrid(N)
+		} else {
+			kname = "quant_fp4_m1_vec16_r2_" + suffix
+			grid = warpGridForOutputs((N + 1) / 2)
+		}
+	} else {
+		kname = "quant_fp4_m1_" + suffix
+		grid = warpGridForOutputs(N)
+		if N <= 4096 && K >= 1024 {
+			kname = "quant_fp4_m1_row4_" + suffix
+			grid = cappedGrid(N)
+		}
 	}
 	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, kname)
 	if err != nil {
@@ -690,7 +715,7 @@ func (e *Executable) tryExecFP4M1InContext(
 	ka.PushUint64(uint64(biasPtr))
 	ka.PushUint64(uint64(outPtr))
 	arena.PushValue(ka, m1Spec)
-	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, blockDim, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return true, err
 }
@@ -1027,6 +1052,7 @@ func (e *Executable) execFusedMultiLinear4BitInContext(
 			_ = ownedQ8.finalizeOnStreamInContextLocked(stream)
 		}
 	}()
+
 	memInBufs := make([]*Buffer, 1+perMember)
 	memInBufs[0] = xBuf
 	for i, memID := range mdSpec.MemberIDs {
@@ -1057,6 +1083,338 @@ func (e *Executable) execFusedMultiLinear4BitInContext(
 			} else {
 				ownedQ8 = prodQ8
 			}
+		}
+	}
+	return nil
+}
+
+// execFusedGatedFP4InContext executes a zero-copy gated QuantFP4 MLP projection:
+// out = act(x @ W_gate^T) * (x @ W_up^T).
+// For M == 1 decode with K % 32 == 0 and aligned weights/scales, launches a single
+// quant_fp4_m1_gated[_row4]_<dtype> kernel sharing x in registers across gate & up.
+// For M >= 2 prefill (or unaligned fallback), runs gate and up via execFusedQuantizedDenseInContext
+// and fuses the gated activation via execFusedActMulInContext.
+func (e *Executable) execFusedGatedFP4InContext(
+	gdSpec fusedGatedDenseSpec,
+	inBufs []*Buffer,
+	outBuf *Buffer,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
+	if outBuf.shape.IsZeroSize() {
+		return nil
+	}
+	// inBufs = [x, wGate, wsGate, wUp, wsUp]
+	xBuf, wGateBuf, wsGateBuf, wUpBuf, wsUpBuf := inBufs[0], inBufs[1], inBufs[2], inBufs[3], inBufs[4]
+	K := uint64(gdSpec.InDim)
+	halfDim := uint64(gdSpec.HalfDim)
+	M := uint64(xBuf.shape.Size()) / K
+
+	if M == 1 && K >= 32 && K%32 == 0 && gdSpec.ActType != compute.ActivationSwiGLU {
+		var suffix string
+		switch xBuf.shape.DType {
+		case dtypes.Float16:
+			suffix = "f16"
+		case dtypes.BFloat16:
+			suffix = "bf16"
+		case dtypes.Float32:
+			suffix = "f32"
+		}
+		if suffix != "" {
+			xPtr, err := xBuf.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			wgPtr, err := wGateBuf.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			wsgPtr, err := wsGateBuf.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			wuPtr, err := wUpBuf.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			wsuPtr, err := wsUpBuf.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			outPtr, err := outBuf.devicePtrLocked()
+			if err != nil {
+				return err
+			}
+			if uint64(xPtr)%16 == 0 && uint64(wgPtr)%16 == 0 && uint64(wuPtr)%16 == 0 &&
+				uint64(wsgPtr)%8 == 0 && uint64(wsuPtr)%8 == 0 {
+				wsRowBlk := uint64(max(1, gdSpec.FP4WSRowBlk))
+				wsColBlk := uint64(max(1, gdSpec.FP4WSColBlk))
+				var wsMode, wsBlkShift uint32
+				okLayout := true
+				switch {
+				case wsRowBlk >= halfDim && wsColBlk >= K:
+					wsMode = 0
+					wsBlkShift = 63
+				case wsRowBlk == 1 && wsColBlk >= K:
+					wsMode = 1
+					wsBlkShift = 63
+				case wsRowBlk == 1 && wsColBlk >= 16 && (wsColBlk&(wsColBlk-1)) == 0:
+					wsMode = 2
+					wsBlkShift = uint32(bits.TrailingZeros64(wsColBlk >> 4))
+				default:
+					okLayout = false
+				}
+				if okLayout {
+					wsDT, err := mustQuantDTypeCode("FusedGatedFP4(wScale)", wsGateBuf.shape.DType)
+					if err != nil {
+						return err
+					}
+					outDT, err := mustQuantDTypeCode("FusedGatedFP4(out)", outBuf.shape.DType)
+					if err != nil {
+						return err
+					}
+					m1Spec := ptx.QuantLinear4BitM1Spec{
+						K:            K,
+						N:            halfDim,
+						WSNumColBlks: uint64(max(1, gdSpec.FP4WSNumColBlks)),
+						WSBlkShift:   wsBlkShift,
+						WSMode:       wsMode,
+						WSDT:         wsDT,
+						OutDT:        outDT,
+						ActType:      uint32(gdSpec.ActType),
+					}
+					kname := "quant_fp4_m1_gated_" + suffix
+					grid := warpGridForOutputs(halfDim)
+					if halfDim <= 1024 && K >= 1024 {
+						kname = "quant_fp4_m1_gated_row4_" + suffix
+						grid = cappedGrid(halfDim)
+					}
+					fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, kname)
+					if err != nil {
+						return err
+					}
+					ka := arena.GetKernelArgs()
+					defer arena.PutKernelArgs(ka)
+					ka.PushUint64(uint64(xPtr))
+					ka.PushUint64(uint64(wgPtr))
+					ka.PushUint64(uint64(wsgPtr))
+					ka.PushUint64(uint64(wuPtr))
+					ka.PushUint64(uint64(wsuPtr))
+					ka.PushUint64(uint64(outPtr))
+					arena.PushValue(ka, m1Spec)
+					err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+					runtime.KeepAlive(ka)
+					return err
+				}
+			}
+		}
+	}
+
+	// Single-kernel M >= 2 fused Gated FP4 Tensor-Core GEMM fast path (sm_89+ FP8 / sm_80+ BF16/F16).
+	if M >= 2 {
+		if handled, err := e.tryExecFP4FP8TensorCoreGatedInContext(gdSpec, xBuf, wGateBuf, wsGateBuf, wUpBuf, wsUpBuf, outBuf, M, K, halfDim, deviceNum, stream); handled || err != nil {
+			return err
+		}
+		if handled, err := e.tryExecFP4TensorCoreGatedInContext(gdSpec, xBuf, wGateBuf, wsGateBuf, wUpBuf, wsUpBuf, outBuf, M, K, halfDim, stream); handled || err != nil {
+			return err
+		}
+	}
+
+	// M >= 2 prefill (or unaligned / non-multiple-of-32 K fallback).
+	gateBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, outBuf.shape, stream)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = gateBuf.finalizeOnStreamInContextLocked(stream) }()
+	upBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, outBuf.shape, stream)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = upBuf.finalizeOnStreamInContextLocked(stream) }()
+
+	synthParams := fusedQuantizedDenseParams{
+		info: shapeinference.QuantizedDenseInfo{
+			K: gdSpec.InDim,
+			N: gdSpec.HalfDim,
+			WeightScaleLayout: shapeinference.BlockParamLayout{
+				RowBlockSize: gdSpec.FP4WSRowBlk,
+				ColBlockSize: gdSpec.FP4WSColBlk,
+				NumColBlocks: gdSpec.FP4WSNumColBlks,
+			},
+		},
+		wScheme:      compute.QuantFP4,
+		wPackedDType: gdSpec.FP4PackedDType,
+		weightLayout: compute.DenseLayoutOutputsInput,
+		wScaleIdx:    2,
+		wZPIdx:       -1,
+		xScaleIdx:    -1,
+		xZPIdx:       -1,
+		biasIdx:      -1,
+		colScaleIdx:  -1,
+		residualIdx:  -1,
+		outScaleIdx:  -1,
+		outZPIdx:     -1,
+	}
+	synthNode := &irNode{
+		opType: compute.OpTypeFusedQuantizedDense,
+		shape:  outBuf.shape,
+		data:   synthParams,
+	}
+	if err := e.execFusedQuantizedDenseInContext(synthNode, []*Buffer{xBuf, wGateBuf, wsGateBuf}, nil, false, gateBuf, nil, nil, false, nil, nil, nil, deviceNum, stream); err != nil {
+		return err
+	}
+	if err := e.execFusedQuantizedDenseInContext(synthNode, []*Buffer{xBuf, wUpBuf, wsUpBuf}, nil, false, upBuf, nil, nil, false, nil, nil, nil, deviceNum, stream); err != nil {
+		return err
+	}
+	_, err = e.execFusedActMulInContext(gdSpec.ActType, gateBuf, upBuf, outBuf, nil, stream)
+	return err
+}
+
+// execFusedMultiFP4InContext executes 2..4 sibling packed QuantFP4 projections sharing input x
+// without copying or expanding weights in VRAM.
+// For M == 1 decode with K % 32 == 0 and aligned weights/scales, launches a single multi-pointer
+// quant_fp4_m1_multi_<dtype> kernel writing each sibling directly to its output buffer.
+// For M >= 2 prefill (or unaligned fallback), delegates to execFusedQuantizedDenseInContext per member.
+func (e *Executable) execFusedMultiFP4InContext(
+	cf *compiledFunc,
+	leadNode *irNode,
+	mdSpec fusedMultiDenseSpec,
+	inBufs []*Buffer,
+	outBufs []*Buffer,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
+	xBuf := inBufs[0]
+	K := uint64(mdSpec.InDim)
+	if xBuf.shape.IsZeroSize() || K == 0 {
+		return nil
+	}
+	M := uint64(xBuf.shape.Size()) / K
+	count := len(mdSpec.MemberIDs)
+	perMember := mdSpec.FP4PerMemberArgs
+
+	if M == 1 && count >= 2 && count <= 4 && K >= 32 && K%32 == 0 {
+		xPtr, err := xBuf.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+		var suffix string
+		switch xBuf.shape.DType {
+		case dtypes.Float16:
+			suffix = "f16"
+		case dtypes.BFloat16:
+			suffix = "bf16"
+		case dtypes.Float32:
+			suffix = "f32"
+		}
+		if suffix != "" && uint64(xPtr)%16 == 0 {
+			p0 := leadNode.data.(fusedQuantizedDenseParams)
+			ms := ptx.QuantLinear4BitM1MultiSpec{
+				K:            K,
+				TotalOut:     uint64(mdSpec.TotalOut),
+				WSNumColBlks: uint64(max(1, p0.info.WeightScaleLayout.NumColBlocks)),
+				Count:        uint32(count),
+				ActType:      uint32(p0.activation.Type),
+			}
+			outDT, err := mustQuantDTypeCode("FusedMultiFP4(out)", outBufs[0].shape.DType)
+			if err != nil {
+				return err
+			}
+			ms.OutDT = outDT
+			wsDT, err := mustQuantDTypeCode("FusedMultiFP4(wScale)", inBufs[p0.wScaleIdx].shape.DType)
+			if err != nil {
+				return err
+			}
+			ms.WSDT = wsDT
+			n0 := uint64(mdSpec.MemberDims[0])
+			wsRowBlk := uint64(max(1, p0.info.WeightScaleLayout.RowBlockSize))
+			wsColBlk := uint64(max(1, p0.info.WeightScaleLayout.ColBlockSize))
+			okLayout := true
+			switch {
+			case wsRowBlk >= n0 && wsColBlk >= K:
+				ms.WSMode = 0
+				ms.WSBlkShift = 63
+			case wsRowBlk == 1 && wsColBlk >= K:
+				ms.WSMode = 1
+				ms.WSBlkShift = 63
+			case wsRowBlk == 1 && wsColBlk >= 16 && (wsColBlk&(wsColBlk-1)) == 0:
+				ms.WSMode = 2
+				ms.WSBlkShift = uint32(bits.TrailingZeros64(wsColBlk >> 4))
+			default:
+				okLayout = false
+			}
+			if p0.biasIdx >= 0 {
+				biasDT, err := mustQuantDTypeCode("FusedMultiFP4(bias)", inBufs[p0.biasIdx].shape.DType)
+				if err != nil {
+					return err
+				}
+				ms.BiasDT = biasDT
+				ms.HasBias = 1
+			}
+			var off uint64
+			for i := range count {
+				base := 1 + i*perMember
+				wPtr, err := inBufs[base].devicePtrLocked()
+				if err != nil {
+					return err
+				}
+				wsPtr, err := inBufs[base+p0.wScaleIdx-1].devicePtrLocked()
+				if err != nil {
+					return err
+				}
+				if uint64(wPtr)%16 != 0 || uint64(wsPtr)%8 != 0 {
+					okLayout = false
+					break
+				}
+				var biasPtr driver.DevicePtr
+				if p0.biasIdx >= 0 {
+					biasPtr, err = inBufs[base+p0.biasIdx-1].devicePtrLocked()
+					if err != nil {
+						return err
+					}
+				}
+				outPtr, err := outBufs[i].devicePtrLocked()
+				if err != nil {
+					return err
+				}
+				dim := uint64(mdSpec.MemberDims[i])
+				ms.WPtrs[i] = uint64(wPtr)
+				ms.WSPtrs[i] = uint64(wsPtr)
+				ms.BiasPtrs[i] = uint64(biasPtr)
+				ms.OutPtrs[i] = uint64(outPtr)
+				ms.Offsets[i] = off
+				ms.Dims[i] = dim
+				off += dim
+			}
+			if okLayout {
+				kname := "quant_fp4_m1_multi_" + suffix
+				fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuant, kname)
+				if err != nil {
+					return err
+				}
+				ka := arena.GetKernelArgs()
+				defer arena.PutKernelArgs(ka)
+				ka.PushUint64(uint64(xPtr))
+				arena.PushValue(ka, ms)
+				err = e.backend.api.LaunchKernel(fn, warpGridForOutputs((ms.TotalOut+1)/2), 1, 1, ptx.QuantWarpBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				return err
+			}
+		}
+	}
+
+	if M >= 2 {
+		if handled, err := e.tryExecFP4FP8TensorCoreMultiInContext(leadNode, mdSpec, inBufs, outBufs, M, K, deviceNum, stream); handled || err != nil {
+			return err
+		}
+	}
+
+	memInBufs := make([]*Buffer, 1+perMember)
+	memInBufs[0] = xBuf
+	for i, memID := range mdSpec.MemberIDs {
+		copy(memInBufs[1:], inBufs[1+i*perMember:1+(i+1)*perMember])
+		if err := e.execFusedQuantizedDenseInContext(cf.nodes[memID], memInBufs, nil, false, outBufs[i], nil, nil, false, nil, nil, nil, deviceNum, stream); err != nil {
+			return err
 		}
 	}
 	return nil

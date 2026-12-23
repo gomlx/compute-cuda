@@ -776,18 +776,36 @@ func (e *Executable) execFuncInContextWithProf(
 					cleanupOnErr()
 					return nil, err
 				}
-				var xQ8Cached *Buffer
-				if q8QuantCache != nil {
-					q8Key := xNodeID
-					if cf.q8RootID != nil {
-						q8Key = cf.q8RootID[xNodeID]
+				if gdSpec.IsFP4 {
+					inBufs := make([]*Buffer, len(node.inputs))
+					for i, in := range node.inputs {
+						if buf := nodeBufs[in.id]; buf != nil {
+							inBufs[i] = buf
+						} else if cb, ok := cf.constBufs[in.id]; ok && cb != nil {
+							inBufs[i] = cb
+						} else if in.opType == compute.OpTypeParameter {
+							inBufs[i] = paramBufs[in.paramIdx]
+						}
 					}
-					xQ8Cached = q8QuantCache[q8Key]
-				}
-				if err = e.execFusedGatedDenseInContext(gdSpec, xBuf, cf.mergedWeights[node.id], outBuf, xQ8Cached, deviceNum, stream); err != nil {
-					_ = outBuf.finalizeOnStreamInContextLocked(stream)
-					cleanupOnErr()
-					return nil, err
+					if err = e.execFusedGatedFP4InContext(gdSpec, inBufs, outBuf, deviceNum, stream); err != nil {
+						_ = outBuf.finalizeOnStreamInContextLocked(stream)
+						cleanupOnErr()
+						return nil, err
+					}
+				} else {
+					var xQ8Cached *Buffer
+					if q8QuantCache != nil {
+						q8Key := xNodeID
+						if cf.q8RootID != nil {
+							q8Key = cf.q8RootID[xNodeID]
+						}
+						xQ8Cached = q8QuantCache[q8Key]
+					}
+					if err = e.execFusedGatedDenseInContext(gdSpec, xBuf, cf.mergedWeights[node.id], outBuf, xQ8Cached, deviceNum, stream); err != nil {
+						_ = outBuf.finalizeOnStreamInContextLocked(stream)
+						cleanupOnErr()
+						return nil, err
+					}
 				}
 				nodeBufs[node.id] = outBuf
 				owned[node.id] = true
@@ -2590,6 +2608,24 @@ func (e *Executable) execFuncInContextWithProf(
 							q8QuantCache = make(map[int]*Buffer)
 						}
 						q8QuantCache[xNodeID] = xQ8Produced
+					}
+				} else if mdSpec.IsFP4 {
+					inBufs := make([]*Buffer, len(node.inputs))
+					for i, in := range node.inputs {
+						if buf := nodeBufs[in.id]; buf != nil {
+							inBufs[i] = buf
+						} else if cb, ok := cf.constBufs[in.id]; ok && cb != nil {
+							inBufs[i] = cb
+						} else if in.opType == compute.OpTypeParameter {
+							inBufs[i] = paramBufs[in.paramIdx]
+						}
+					}
+					if err = e.execFusedMultiFP4InContext(cf, node, mdSpec, inBufs, outBufs, deviceNum, stream); err != nil {
+						for _, ob := range outBufs {
+							_ = ob.finalizeOnStreamInContextLocked(stream)
+						}
+						cleanupOnErr()
+						return nil, err
 					}
 				} else {
 					var xQ8Cached *Buffer
