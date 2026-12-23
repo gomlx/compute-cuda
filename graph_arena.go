@@ -550,8 +550,37 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 				}
 			}
 		} else if node.opType == compute.OpTypeFusedScaledDotProductAttention {
-			// BHSD transposes + attention scores (capped at 64 MiB in hybrid SDPA).
+			// BHSD transposes / attention scores OR Split-KV partial scratch (up to 32 MiB).
 			scratch = nodeBytes[step]*4 + (4 << 20)
+			if p, ok := node.data.(fusedSDPAParams); ok && len(node.inputs) >= 2 {
+				qSh := node.inputs[0].shape
+				kSh := node.inputs[1].shape
+				if qSh.Rank() == 4 && kSh.Rank() == 4 {
+					seqAxis := p.AxesLayout.SeqAxis()
+					headsAxis := p.AxesLayout.HeadsAxis()
+					qSeq := qSh.Dimensions[seqAxis]
+					kvSeq := kSh.Dimensions[seqAxis]
+					if qSeq < 0 && seqAxis < len(qSh.AxisNames) && axisBindings != nil {
+						qSeq = axisBindings[qSh.AxisNames[seqAxis]]
+					}
+					if kvSeq < 0 && seqAxis < len(kSh.AxisNames) && axisBindings != nil {
+						kvSeq = axisBindings[kSh.AxisNames[seqAxis]]
+					}
+					if qSeq >= 5 && qSeq < 64 && kvSeq >= 64 {
+						headDim := max(qSh.Dimensions[3], 1)
+						bDim := max(qSh.Dimensions[0], 1)
+						nHeads := max(qSh.Dimensions[headsAxis], 1)
+						totalRows := uint64(bDim) * uint64(nHeads) * uint64(qSeq)
+						maxSplits := min(uint64((kvSeq+31)/32), uint64(128))
+						partOut := alignUp256(uintptr(min(totalRows*maxSplits*uint64(headDim)*4, uint64(32<<20))))
+						partStat := alignUp256(uintptr(totalRows * maxSplits * 4))
+						splitScratch := partOut + 2*partStat
+						if splitScratch > scratch {
+							scratch = splitScratch
+						}
+					}
+				}
+			}
 		} else if node.opType == compute.OpTypeFusedLinearAttention {
 			// Optional Dk > 256 temporary state workspace when ReturnFinalState == false.
 			if p, ok := node.data.(fusedLinearAttentionParams); ok && !p.returnFinalState && len(node.inputs) >= 3 {

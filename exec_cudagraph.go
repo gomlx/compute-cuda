@@ -309,6 +309,9 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			addMod(ptx.ModuleFused)
 			addMod(ptx.ModuleShape)
 			addMod(ptx.ModuleConvert)
+			if node.opType == compute.OpTypeFusedScaledDotProductAttention {
+				addMod(ptx.ModuleSDPAFA2)
+			}
 			if node.opType == compute.OpTypeFusedDenseVJP {
 				addMod(ptx.ModuleReduce)
 			}

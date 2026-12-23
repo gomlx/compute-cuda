@@ -2480,3 +2480,18 @@ Steady-state decode profiling (`GOMLX_OP_PROFILE=1`) showed 52 layers of `FusedS
   - **`dolly` Decode:** `81.46 tok/s` (`2.2s`) → **`98.69 tok/s` (`1.8s`, `+21.2%`)** — identical `2.79 tok/step` (`122/1020` accepted) and `98.09%` match (`205/209`).
   - **`swebench` Decode:** `71.27 tok/s` (`6.2s`) → **`84.03 tok/s` (`5.3s`, `+17.9%`)** — identical `3.29 tok/step` (`389/2550` accepted) and `85.27%` match (`492/577`).
   - Verified with `TestFusedTopKComprehensive` (13 subtests across all 12 sortable dtypes, single-stage & 2-stage split, non-trailing axes, adversarial ascending/all-equal, IEEE NaN/`-0.0`/`+0.0` total order, and CUDA Graph replay).
+
+#### Step 2: GQA-Packed Split-KV Tensor-Core FlashAttention-2 (`kernels/gomlx/sdpa_fa2.cu`, `exec_fused.go`, `exec_cudagraph.go`, `graph_arena.go`, `sdpa_fa2_test.go`)
+- **Kernel Design (`sdpa_fa2_gqa_splitkv_d{64,128}_f32`, `sdpa_fa2_gqa_splitkv_d{64,128,256}_{f16,bf16}`):**
+  - For small `seqLen` (`seqLen >= 5` with `seqLen < 64` or low-CTA long-KV shapes where per-head `BM=64` FA2 wastes tile rows, re-reads KV `G×` times, and under-fills SMs), packs `(q_pos, head_in_group)` (`seqLen * G`) per KV head into `BR=64` Tensor-Core FA2 tiles (`100%` tile utilization and `16×` less KV DRAM traffic on Muse Verify `GQA=16:1`, `4×` less on DFlash2 Draft `GQA=4:1`).
+  - Splits `kvLen` across `gridDim.x = numSplits` CTAs (aligned to `BC`-tile boundaries, up to 128 splits, `targetCTAs = 2 * numSMs`, shrinking trailing empty splits), writing directly to `out` with zero scratch when `numSplits == 1` and reusing the existing 4-warp `float4` `fused_sdpa_splitkv_reduce_{f32,f16,bf16}` Stage-2 reduction when `numSplits >= 2`.
+  - Uses `fa2_gqa_bool_mask_tile_classify` scanning only the `<= 4..16` distinct `q_pos` rows per packed tile (0 spills on all `d64`/`d128` kernels across `F32`/`F16`/`BF16`), preloads `ptx.ModuleSDPAFA2` in `exec_cudagraph.go`, and sizes Split-KV scratch in `graph_arena.go`.
+- **Microbenchmark (`BenchmarkSDPAFA2GQASplitKV`, Multi-Layer CUDA Graph, RTX 5090 @ 400W):**
+  - `MuseVerify_F32_GQA16_S16_KV1152_Act1024` (52L): `149.4 µs/layer` (`7.77 ms`) → **`16.33 µs/layer` (`0.849 ms`, `9.15×` faster)**.
+  - `MuseVerify_F32_GQA16_S16_KV1152_Act320` (52L): `57.7 µs/layer` (`3.00 ms`) → **`14.21 µs/layer` (`0.739 ms`, `4.06×` faster)**.
+  - `MuseDraft_F32_GQA4_S16_KV2064_Act1024` (5L): `140.0 µs/layer` (`0.70 ms`) → **`20.89 µs/layer` (`0.104 ms`, `6.70×` faster)**.
+  - `Verify_BF16_GQA16_S16_KV1152_Act1024` (52L): **`12.96 µs/layer` (`0.674 ms`)**; `Verify_F16_GQA8_S16_KV2048_Act1024` (32L): **`13.94 µs/layer` (`0.446 ms`)**.
+- **End-to-End Impact (`Muse-Glimmer-1.5-30B-GGUF` `Q4_K`, `-n=5`, 4 warm examples, RTX 5090 @ 400W):**
+  - **`swebench` Decode:** `84.03 tok/s` (`5.3s`) → **`110.10 tok/s` (`4.0s`, `+31.0%`, `+54.5%` cumulative; Total Wall `4.8s` already beats Ollama's `5.7s`)**.
+  - **`dolly` Decode:** `98.69 tok/s` (`1.8s`) → **`105.17 tok/s` (`1.7s`, `+6.6%`, `+29.1%` cumulative)**.
+  - Verified with `TestSDPAFA2GQASplitKVComprehensive` (12 subtests covering `F32`/`F16`/`BF16`, `D=48/64/96/128/256`, `GQA=1/2/4/8/16`, `BSHD`/`BHSD`, single-split & multi-split, head-varying Bool masks, additive masks, bias, `SeqLens`, causal, and CUDA Graph replay).
