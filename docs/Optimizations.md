@@ -2442,4 +2442,15 @@ Steady-state decode profiling (`GOMLX_OP_PROFILE=1`) showed 52 layers of `FusedS
 | **`swebench`** (`-prompt_tokens=1024`) | **Prefill** | `3,336 tok/s` | `3,358 tok/s` | **`3,767.26 tok/s` (`2.2s`, `+12.2%`)** | `2,419.92 tok/s` (`7.5s`) | **`+55.7%` faster** |
 | **`swebench`** (`87.03%` match) | **Decode / Wall** | `64.98 tok/s` / `20.1s` | `75.75 tok/s` / `17.6s` | **`76.02 tok/s` / `17.3s`** | `61.20 tok/s` / `27s` | **`+24.2%` / `1.56×`** |
 
-*(Verified with `TestQuantFP4PrefillTensorCore` (16 subtests covering `sm_89+` FP8 & `sm_80+` BF16/F16 paths, all tile sizes, Split-K, gated, shared-X multi-dense, NVFP4/MXFP4/g64/per-row/per-tensor/negative scales, and CUDA Graph replay) + full `CGO_ENABLED=0`, `-race`, and `GOWORK=off` suites.)*
+**Final Authoritative `-n=50` Verification (`Muse-Glimmer-1.5-30B-NVFP4`, 49 warm examples, RTX 5090 @ 400W):**
+
+| Dataset (`-n=50`, 400W) | Metric | **GoMLX (`cuda`, Follow-Up 38)** | Ollama (`llama.cpp`, no draft) | GoMLX vs Ollama |
+|---|---|---:|---:|---:|
+| **`dolly`** (`12,594` prompt tok) | **Prefill** | **`3,152.39 tok/s` (`4.0s`)** | `1,026.30 tok/s` (`12.4s`) | **`3.07×` faster (`+207%`)** |
+| **`dolly`** (`4,534` gen tok) | **Decode** | **`77.54 tok/s` (`57.8s`)** | `63.77 tok/s` (`1m10s`) | **`+21.6%` faster** |
+| **`dolly`** (`98.00%` match, `15/50` exact) | **Total Wall** | **`1m1s`** | `1m25s` | **`1.39×` faster (`-24s`)** |
+| **`swebench`** (`34,645` prompt tok) | **Prefill** | **`3,544.41 tok/s` (`9.8s`)** | `2,485.73 tok/s` (`20.8s`) | **`+42.6%` faster** |
+| **`swebench`** (`6,263` gen tok) | **Decode** | **`75.93 tok/s` (`1m21s`)** | `61.22 tok/s` (`1m42s`) | **`+24.0%` faster** |
+| **`swebench`** (`93.43%` match, `2/50` exact) | **Total Wall** | **`1m31s`** | `2m5s` | **`1.37×` faster (`-34s`)** |
+
+*(Verified with `TestQuantFP4PrefillTensorCore` (16 subtests covering `sm_89+` FP8 & `sm_80+` BF16/F16 paths, all tile sizes, Split-K, gated, shared-X multi-dense, NVFP4/MXFP4/g64/per-row/per-tensor/negative scales, and CUDA Graph replay) + full `CGO_ENABLED=0`, `-race`, and `GOWORK=off` suites; `MaxRSS = 1.7 GiB`, `JIT Compile = 40–44 ms`, zero extra VRAM.)*
