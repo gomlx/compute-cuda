@@ -2530,3 +2530,39 @@ Steady-state decode profiling (`GOMLX_OP_PROFILE=1`) showed 52 layers of `FusedS
   - **`dolly` Decode:** `145.00 tok/s` (`1.2s`) → **`152.76 tok/s` (`1.2s`, `+5.4%`, `+87.5%` cumulative; Total Wall `1.4s` beats Ollama `1.5s`)**.
   - **`swebench` Decode:** `148.40 tok/s` (`3.0s`) → **`154.29 tok/s` (`2.9s`, `+4.0%`, `+116.5%` = `2.16×` faster than baseline; Total Wall `3.6s` vs Ollama `5.7s` = `1.58×` faster)**.
   - Verified with `TestPureTensorCSE` (16-layer sliding-window mask deduplication + CUDA Graph replay).
+
+#### Step 6: Fused `Split-K` Reduction + Multi-Output Split (`quant_mmq_splitk_reduce_multi`) (`kernels/gomlx/quant_mmq.cu`, `exec_quant_repack.go`, `exec_multidense.go`, `quant_repack_test.go`)
+- **Motivation:** After Step 3 enabled `Split-K` (`splitK = 5`) for `M <= 16` `FusedMultiDense` (`Q+K+V+Gate` projections across 52 Verify + 5 Draft layers = 57 ops/step), each `FusedMultiDense` still ran `quant_mmq_splitk_reduce` into a `[M, totalOut]` `mergedBuf` (`557 KiB`) followed by a separate `fused_split_multi` kernel to scatter into `outBufs[0..count-1]`.
+- **Fix (Generic Across `Q4_K`/`Q5_K`/`Q8_0`/`Q4_0`, `F32`/`F16`/`BF16`, `M <= 64`, `count <= 4`, Optional Per-Member Bias):**
+  - Added `quant_mmq_splitk_reduce_multi` in `kernels/gomlx/quant_mmq.cu` (128-bit `float4` fast path when all `memberDims % 4 == 0` + scalar fallback for odd dimensions, supporting optional per-member bias across `F32`/`F16`/`BF16`) and `tryExecGGMLRepackedMultiSplitKInContext` in `exec_quant_repack.go` wired into `execFusedMultiDenseInContext`.
+  - Eliminated 57 `[16, 8704]` `mergedBuf` allocations/round-trips and 57 `fused_split_multi` kernel launches per speculative step (`BenchmarkGGMLRepackedM16ColdDRAM/Q4_K_M16_qkvg_8704x6656`: `31.84 µs` / `1,023 GB/s` → **`30.90 µs` / `1,055 GB/s`, `+3.1%`**; eager Verify GPU `14.93 → 14.82 ms`).
+  - Verified with `TestGGMLRepackedMultiSplitK` (7 subtests covering all 4 repacked GGML formats, `F32`/`F16`/`BF16`, `M=15/16/32`, 3- and 4-output groups, full/partial/no bias, and odd non-multiple-of-4 dimensions).
+
+#### Full Follow-Up 39 Progression (`Muse-Glimmer-1.5-30B-GGUF` `Q4_K` + DFlash2, RTX 5090 @ 400W)
+
+**Step-by-Step Progression (`-n=5`, 4 warm examples):**
+
+| Stage | `dolly` Decode (`-n=5`) | `dolly` Wall | `swebench` Decode (`-n=5`) | `swebench` Wall | Key Change |
+|---|---:|---:|---:|---:|---|
+| Baseline | `81.46 tok/s` (`2.2s`) | `2.4s` | `71.27 tok/s` (`6.2s`) | `7.0s` | Multi-pass `FusedTopK` (eager), per-head FA2, `splitK=1`, 1,664 `DUS`, 52 masks |
+| + Step 1 (`FusedTopK` + Graph) | `98.69 tok/s` (`+21.2%`) | `2.0s` | `84.03 tok/s` (`+17.9%`) | `6.0s` | 2-stage split `FusedTopK` (`>100×`), 100% Draft CUDA Graph capture |
+| + Step 2 (GQA Split-KV FA2) | `105.17 tok/s` (`+6.6%`) | `1.9s` | `110.10 tok/s` (`+31.0%`) | `4.8s` | `sdpa_fa2_gqa_splitkv_*` (`4.1–9.2×` Verify/Draft SDPA) |
+| + Step 3 (`M<=16` 1-Wave Split-K) | `126.32 tok/s` (`+20.1%`) | `1.6s` | `127.89 tok/s` (`+16.2%`) | `4.2s` | `chooseMMQSplitK` `4*SMs` (`+36–92%` `M=16` MMQ bandwidth) |
+| + Step 4 (`FuseDUSChain`) | `145.00 tok/s` (`+14.8%`) | `1.5s` | `148.40 tok/s` (`+16.0%`) | `3.8s` | `dynamic_update_slice_chain_b*` (`1,664 → 104` launches) |
+| + Step 5 (Pure-Tensor CSE) | `152.76 tok/s` (`+5.4%`) | `1.4s` | `154.29 tok/s` (`+4.0%`) | `3.6s` | `ScalarCSE <= 512 KiB` (`52 → 2` masks) |
+| **+ Step 6 (`Split-K` Multi-Reduce)** | **`154.06 tok/s` (`+89.1%`)** | **`1.4s`** | **`154.01 tok/s` (`+116.1%`)** | **`3.6s`** | `quant_mmq_splitk_reduce_multi` (`-57` `mergedBuf` + split launches) |
+
+**Final Authoritative `-n=50` Verification (`Muse-Glimmer-1.5-30B-GGUF` `Q4_K` + DFlash2, 49 warm examples, RTX 5090 @ 400W):**
+
+*(On `-n=50`, the dynamic `ctx_len` Draft CUDA Graph cache warms over 1,464–2,042 steps (>99% hit rate), lifting steady-state Decode from `~154` to **`~178 tok/s`** — **~2.2–2.5×** faster than baseline.)*
+
+| Dataset (`-n=50`, 400W) | Metric | **GoMLX (`cuda`, Follow-Up 39)** | Ollama (`llama.cpp`, DFlash2 ref) | GoMLX vs Ollama |
+|---|---|---:|---:|---:|
+| **`dolly`** (`12,594` prompt tok) | **Prefill** | **`4,188.04 tok/s` (`3.0s`)** | `3,235.88 tok/s` (`3.9s`) | **`+29.4%` faster** |
+| **`dolly`** (`4,434` gen tok, `3.11 tok/step`) | **Decode** | **`177.95 tok/s` (`24.6s`)** | `182.27 tok/s` (`24.3s`) | `97.6%` (`+0.3s`) |
+| **`dolly`** (`97.85%` match, `19/50` exact) | **Total Wall** | **`27.6s`** | `28.5s` | **`3.3%` faster (`-0.9s`)** |
+| **`swebench`** (`34,645` prompt tok) | **Prefill** | **`4,965.30 tok/s` (`7.0s`)** | `3,930.59 tok/s` (`13.2s`) | **`+26.3%` faster** |
+| **`swebench`** (`6,149` gen tok, `3.23 tok/step`) | **Decode** | **`177.17 tok/s` (`34.4s`)** | `189.28 tok/s` (`32.5s`) | `93.6%` (`+1.9s`) |
+| **`swebench`** (`93.88%` match, `7/50` exact) | **Total Wall** | **`41.4s`** | `46.4s` | **`12.1%` faster (`-5.0s`)** |
+
+*(Verified with `CGO_ENABLED=0 go test ./...`, `go test -race ./...`, and `GOWORK=off CGO_ENABLED=0 go test ./...`; `MaxRSS = 1.7 GiB`, `JIT Compile = 76–80 ms`.)*

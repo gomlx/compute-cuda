@@ -1494,3 +1494,129 @@ func TestGGMLRepackedM16SplitK(t *testing.T) {
 		})
 	}
 }
+
+func TestGGMLRepackedMultiSplitK(t *testing.T) {
+	bk := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer bk.Finalize()
+	if !bk.devCtx.Info().SupportsInt8TensorCore() {
+		t.Skip("GPU does not support sm_80+ INT8 Tensor Cores")
+	}
+
+	cases := []struct {
+		name    string
+		qt      compute.GGMLQuantType
+		dt      dtypes.DType
+		M, K    int
+		dims    []int
+		hasBias []bool
+	}{
+		{"Q4K_F32_M16_4out_nobias_vec4", compute.GGMLQ4_K, dtypes.Float32, 16, 3072, []int{256, 128, 128, 256}, nil},
+		{"Q4K_F32_M16_4out_partialbias_vec4", compute.GGMLQ4_K, dtypes.Float32, 16, 3072, []int{256, 128, 128, 256}, []bool{true, false, true, true}},
+		{"Q4K_BF16_M15_3out_bias_vec4", compute.GGMLQ4_K, dtypes.BFloat16, 15, 3072, []int{256, 128, 128}, []bool{true, true, true}},
+		{"Q4K_F16_M16_3out_odd_scalar", compute.GGMLQ4_K, dtypes.Float16, 16, 3072, []int{129, 63, 130}, []bool{true, false, true}},
+		{"Q5K_F32_M32_small_3out_bias", compute.GGMLQ5_K, dtypes.Float32, 32, 3072, []int{192, 64, 192}, []bool{true, true, false}},
+		{"Q80_F32_M16_3out_nobias", compute.GGMLQ8_0, dtypes.Float32, 16, 3072, []int{256, 128, 256}, nil},
+		{"Q40_BF16_M16_3out_bias", compute.GGMLQ4_0, dtypes.BFloat16, 16, 3072, []int{256, 128, 256}, []bool{true, true, true}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bpr := (tc.K / tc.qt.ValuesPerBlock()) * tc.qt.BytesPerBlock()
+			wList := make([][]uint8, len(tc.dims))
+			biasList := make([][]float64, len(tc.dims))
+			for i, d := range tc.dims {
+				wb := makeDeterministicGGMLWeights(tc.qt, d, tc.K)
+				// Perturb each member slightly so outputs differ.
+				for j := range wb {
+					wb[j] ^= byte((i + 1) * 17)
+				}
+				wList[i] = wb
+				if tc.hasBias != nil && tc.hasBias[i] {
+					bv := make([]float64, d)
+					for j := range bv {
+						bv[j] = float64(((j*5+i*11)%23)-11) * 0.05
+					}
+					biasList[i] = bv
+				}
+			}
+			xVals := make([]float64, tc.M*tc.K)
+			for i := range xVals {
+				xVals[i] = float64((i*7+3)%19-9) * 0.03
+			}
+
+			run := func(donate bool) [][]float32 {
+				bld := bk.Builder("multisk_" + tc.name)
+				fn := bld.Main()
+				px, err := fn.Parameter("x", shapes.Make(tc.dt, tc.M, tc.K), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				outs := make([]compute.Value, len(tc.dims))
+				for i, d := range tc.dims {
+					wb, err := bk.BufferFromFlatData(0, wList[i], shapes.Make(dtypes.Uint8, d, bpr))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !donate {
+						defer wb.Finalize()
+					}
+					cw, err := fn.ConstantFromBuffer(wb, donate)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var cb compute.Value
+					if biasList[i] != nil {
+						bb := mmqBufFromFloat64s(t, bk, tc.dt, biasList[i], d)
+						defer bb.Finalize()
+						cb, err = fn.ConstantFromBuffer(bb, false)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					y, err := fn.FusedQuantizedDense(px, cw, cb, compute.FusedQuantizedDenseConfig{
+						WeightLayout:       compute.DenseLayoutOutputsInput,
+						WeightQuantization: &compute.Quantization{Scheme: compute.QuantGGML, GGMLType: tc.qt},
+						QuantizedMatmul:    donate,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					outs[i] = y
+				}
+				if err := fn.Return(outs, nil); err != nil {
+					t.Fatal(err)
+				}
+				exec, err := bld.Compile()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer exec.Finalize()
+
+				bx := mmqBufFromFloat64s(t, bk, tc.dt, xVals, tc.M, tc.K)
+				defer bx.Finalize()
+				res := make([][]float32, len(tc.dims))
+				for range 2 {
+					obufs, err := exec.Execute([]compute.Buffer{bx}, nil, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for i, ob := range obufs {
+						res[i] = repackReadFloat32s(t, bk, ob)
+						_ = ob.Finalize()
+					}
+				}
+				return res
+			}
+
+			got := run(true)
+			want := run(false)
+			relTol, absTol := 0.03, 0.08
+			if tc.dt != dtypes.Float32 {
+				relTol, absTol = 0.05, 0.15
+			}
+			for i := range tc.dims {
+				assertRelCloseF32(t, fmt.Sprintf("%s_out%d", tc.name, i), got[i], want[i], relTol, absTol)
+			}
+		})
+	}
+}
