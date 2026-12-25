@@ -182,6 +182,9 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 		if _, skipped := cf.qkvPrepSkipped[step]; skipped {
 			continue
 		}
+		if _, skipped := cf.conv1DStepSkipped[step]; skipped {
+			continue
+		}
 		if _, skipped := cf.layerNormSumSkipped[step]; skipped {
 			continue
 		}
@@ -285,6 +288,10 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			addMod(ptx.ModuleFused)
 			continue
 		}
+		if _, isC1D := cf.fusedConv1DStep[step]; isC1D {
+			addMod(ptx.ModuleFused)
+			continue
+		}
 
 		switch node.opType {
 		case compute.OpTypeDotGeneral:
@@ -337,6 +344,7 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			addMod(ptx.ModuleFused)
 			addMod(ptx.ModuleShape)
 		case compute.OpTypeFusedLinearAttention:
+			cf.usesCuBLAS = true
 			addMod(ptx.ModuleLinearAttn)
 			addMod(ptx.ModuleConvert)
 		case compute.OpTypeConvertDType:
@@ -409,6 +417,7 @@ func buildPrefixCompiledFunc(cf *compiledFunc, splitStep int, usesCuBLAS, usesCu
 		!checkSkippedMap(cf.elemVMSkipped) ||
 		!checkSkippedMap(cf.multiSliceSkipped) ||
 		!checkSkippedMap(cf.qkvPrepSkipped) ||
+		!checkSkippedMap(cf.conv1DStepSkipped) ||
 		!checkSkippedMap(cf.layerNormSumSkipped) {
 		return
 	}
@@ -491,6 +500,8 @@ func buildPrefixCompiledFunc(cf *compiledFunc, splitStep int, usesCuBLAS, usesCu
 		multiSliceSkipped:   cf.multiSliceSkipped,
 		fusedQKVPrep:        cf.fusedQKVPrep,
 		qkvPrepSkipped:      cf.qkvPrepSkipped,
+		fusedConv1DStep:     cf.fusedConv1DStep,
+		conv1DStepSkipped:   cf.conv1DStepSkipped,
 		layerNormSumSkipped: cf.layerNormSumSkipped,
 		mergedWeights:       cf.mergedWeights,
 		scaledDenseWeights:  cf.scaledDenseWeights,

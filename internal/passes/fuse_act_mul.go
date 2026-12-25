@@ -50,6 +50,13 @@ func (*FuseActMul) Apply(g *Graph, state *State) bool {
 		if !ShapesMatchForBinaryFusion(gate.Shape, other.Shape) {
 			return compute.ActivationNone, false
 		}
+		// Leave Softplus(ElemwiseOp(...)) * other for FuseElementwiseSubgraphs so the entire
+		// chain (e.g. Gated DeltaNet's negExpA * softplus(a + dt_bias)) fuses into one ElemVM.
+		if actType == compute.ActivationSoftplus && useCount[gate.ID] == 1 && !state.IsOutput[gate.ID] &&
+			(IsBinaryElementwiseOp(gate.OpType) || IsUnaryElementwiseOp(gate.OpType)) &&
+			ShapesMatchForBinaryFusion(gate.Shape, cand.Shape) {
+			return compute.ActivationNone, false
+		}
 		return actType, true
 	}
 

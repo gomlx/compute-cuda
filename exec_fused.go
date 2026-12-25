@@ -1001,14 +1001,15 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 				block = ptx.QuantWarpBlockSize
 			} else {
 				kname = "fused_layernorm_block_" + suffix
-				if q8Out != nil && isTrailing && q8Mode == q8EmitQ8_1 && outer == 1 && normSize%32 == 0 {
+				if q8Out != nil && isTrailing && q8Mode == q8EmitQ8_1 && normSize%32 == 0 {
 					ptr, ptrErr := q8Out.devicePtrLocked()
 					if ptrErr != nil {
 						return false, ptrErr
 					}
 					if uint64(ptr)%16 == 0 {
+						totalElems := outer * normSize
 						q8QsPtr = ptr
-						q8DsPtr = q8QsPtr + driver.DevicePtr((normSize+15)&^15)
+						q8DsPtr = q8QsPtr + driver.DevicePtr((totalElems+15)&^15)
 						kname = "fused_layernorm_block_q8_" + suffix
 					}
 				} else if q8Out != nil && isTrailing && q8Mode == q8EmitQ8_K && normSize%256 == 0 {
@@ -2459,11 +2460,13 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 		(outDT == dtypes.Float32 || outDT == dtypes.Float16 || outDT == dtypes.BFloat16) {
 		numSMs := uint64(max(1, e.backend.devCtx.Info().MultiprocessorCount))
 		vecElems := uint64(8)
+		maxVecs := uint64(32)
 		if outDT == dtypes.Float32 {
 			vecElems = 4
+			maxVecs = 64
 		}
 		canGQAVec := numKVHeads > 0 && numHeads%numKVHeads == 0 &&
-			headDim%vecElems == 0 && headDim/vecElems <= 32 &&
+			headDim%vecElems == 0 && headDim/vecElems <= maxVecs &&
 			spec.HasBias == 0 &&
 			(spec.MaskMode == 0 || (spec.MaskMode == 1 && spec.MaskHeadStride == 0)) &&
 			(uint64(qPtr)|uint64(kPtr)|uint64(vPtr))%16 == 0
@@ -2471,16 +2474,24 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 			groupSize := numHeads / numKVHeads
 			gTiles := (groupSize + 3) / 4
 			totalGroups := batchSize * numKVHeads * gTiles * seqLen
+			nVecs := headDim / vecElems
 			subTag := "vec32_"
-			if headDim/vecElems <= 16 {
+			if nVecs <= 16 {
 				subTag = "vec16_"
+			} else if nVecs > 32 {
+				subTag = "vec64_"
 			}
 			if totalRows <= 64 && kvLen >= 256 {
-				// Target up to 4 CTAs/SM (64-reg vec*_f32 fits 4 CTAs/SM in 1 wave) and up to 128
-				// splits, rounding chunk up to a multiple of 16 for 128-bit uint4 Bool-mask scans
-				// and shrinking numSplits to eliminate empty tail splits.
-				numSplits := (numSMs*4 + totalGroups - 1) / totalGroups
+				// Target up to 4 CTAs/SM for vec16/vec32 (2 CTAs/SM for higher-register vec64_f32
+				// so chunks remain large enough to amortize warp-reduction and Stage-2 overhead),
+				// rounding chunk up to a multiple of 16 for 128-bit uint4 Bool-mask scans.
+				targetWaves := uint64(4)
 				maxByKV := kvLen / 16
+				if subTag == "vec64_" {
+					targetWaves = 1
+					maxByKV = kvLen / 32
+				}
+				numSplits := (numSMs*targetWaves + totalGroups - 1) / totalGroups
 				if numSplits > maxByKV {
 					numSplits = maxByKV
 				}
@@ -2559,6 +2570,106 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 	arena.PushValue(ka, spec)
 
 	err = e.backend.api.LaunchKernel(fn, cappedGrid(totalRows), 1, 1, ptx.SDPABlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
+func (e *Executable) execFusedConv1DStepInContext(
+	spec fusedConv1DStepSpec,
+	convStateBuf, xBuf, wBuf, outBuf, newStateBuf *Buffer,
+	stream driver.Stream,
+) error {
+	if outBuf.shape.IsZeroSize() {
+		return nil
+	}
+	stPtr, err := convStateBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	xPtr, err := xBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	wPtr, err := wBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	outPtr, err := outBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	var newStPtr driver.DevicePtr
+	if newStateBuf != nil {
+		newStPtr, err = newStateBuf.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+	}
+
+	dt := xBuf.shape.DType
+	B := uint64(spec.B)
+	K := uint32(spec.K)
+	C := uint64(spec.C)
+	actCode := uint32(spec.ActType)
+
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+
+	// Fast 128-bit float4 path for Float32 when C % 4 == 0 and all pointers are 16B aligned.
+	if dt == dtypes.Float32 && wBuf.shape.DType == dtypes.Float32 && C%4 == 0 &&
+		(uint64(stPtr)|uint64(xPtr)|uint64(wPtr)|uint64(outPtr)|uint64(newStPtr))%16 == 0 {
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_conv1d_step_vec4_f32")
+		if err != nil {
+			return err
+		}
+		c4 := C / 4
+		ka.PushUint64(uint64(stPtr))
+		ka.PushUint64(uint64(xPtr))
+		ka.PushUint64(uint64(wPtr))
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(uint64(newStPtr))
+		ka.PushUint64(B)
+		ka.PushUint32(K)
+		ka.PushUint64(c4)
+		ka.PushUint32(actCode)
+		grid := ptx.Grid1D(B*c4, 128)
+		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 128, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
+
+	suffix, ok := ptx.DTypeSuffix(dt)
+	if !ok {
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedConv1DStep dtype %s", BackendName, dt)
+	}
+	var wDT uint32
+	switch wBuf.shape.DType {
+	case dtypes.Float32:
+		wDT = 0
+	case dtypes.Float16:
+		wDT = 1
+	case dtypes.BFloat16:
+		wDT = 2
+	default:
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedConv1DStep weight dtype %s", BackendName, wBuf.shape.DType)
+	}
+
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_conv1d_step_"+suffix)
+	if err != nil {
+		return err
+	}
+	ka.PushUint64(uint64(stPtr))
+	ka.PushUint64(uint64(xPtr))
+	ka.PushUint64(uint64(wPtr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(uint64(newStPtr))
+	ka.PushUint64(B)
+	ka.PushUint32(K)
+	ka.PushUint64(C)
+	ka.PushUint32(wDT)
+	ka.PushUint32(actCode)
+	grid := ptx.Grid1D(B*C, 128)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 128, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
 	return err
 }

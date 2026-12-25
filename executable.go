@@ -491,6 +491,9 @@ func (e *Executable) execFuncInContextWithProf(
 		if _, skipped := cf.qkvPrepSkipped[node.id]; skipped {
 			continue
 		}
+		if _, skipped := cf.conv1DStepSkipped[node.id]; skipped {
+			continue
+		}
 		if _, skipped := cf.layerNormSumSkipped[node.id]; skipped {
 			continue
 		}
@@ -536,6 +539,55 @@ func (e *Executable) execFuncInContextWithProf(
 		case isConst:
 			nodeBufs[node.id] = cf.constBufs[node.id]
 			owned[node.id] = false
+
+		case cf.fusedConv1DStep != nil && cf.fusedConv1DStep[node.id].K >= 2:
+			c1dSpec := cf.fusedConv1DStep[node.id]
+			convStateBuf := nodeBufs[node.inputs[0].id]
+			xBuf := nodeBufs[node.inputs[1].id]
+			wBuf := nodeBufs[node.inputs[2].id]
+			var newStateBuf *Buffer
+			if c1dSpec.NewStateOutID >= 0 {
+				newStateShape := cf.nodes[c1dSpec.NewStateOutID].shape
+				newStateBuf = tryReuseInputLocked(step, newStateShape, node.inputs[0])
+				if newStateBuf != nil {
+					convStateBuf = newStateBuf
+				} else {
+					var aErr error
+					newStateBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, newStateShape, stream)
+					if aErr != nil {
+						cleanupOnErr()
+						return nil, aErr
+					}
+				}
+			}
+			outBuf := tryReuseInputLocked(step, node.shape, node.inputs[1])
+			if outBuf != nil {
+				xBuf = outBuf
+			} else {
+				var aErr error
+				outBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, node.shape, stream)
+				if aErr != nil {
+					if newStateBuf != nil {
+						_ = newStateBuf.finalizeOnStreamInContextLocked(stream)
+					}
+					cleanupOnErr()
+					return nil, aErr
+				}
+			}
+			if err := e.execFusedConv1DStepInContext(c1dSpec, convStateBuf, xBuf, wBuf, outBuf, newStateBuf, stream); err != nil {
+				_ = outBuf.finalizeOnStreamInContextLocked(stream)
+				if newStateBuf != nil {
+					_ = newStateBuf.finalizeOnStreamInContextLocked(stream)
+				}
+				cleanupOnErr()
+				return nil, err
+			}
+			nodeBufs[node.id] = outBuf
+			owned[node.id] = true
+			if c1dSpec.NewStateOutID >= 0 {
+				nodeBufs[c1dSpec.NewStateOutID] = newStateBuf
+				owned[c1dSpec.NewStateOutID] = true
+			}
 
 		case cf.fusedElemVM != nil && cf.fusedElemVM[node.id].Prog.NumInsts > 0:
 			spec := cf.fusedElemVM[node.id]
@@ -801,10 +853,39 @@ func (e *Executable) execFuncInContextWithProf(
 						}
 						xQ8Cached = q8QuantCache[q8Key]
 					}
-					if err = e.execFusedGatedDenseInContext(gdSpec, xBuf, cf.mergedWeights[node.id], outBuf, xQ8Cached, deviceNum, stream); err != nil {
+					var gdQ8Buf *Buffer
+					var gdQ8Mode uint8
+					if cf.lnEmitQ8SoA != nil {
+						gdQ8Mode = cf.lnEmitQ8SoA[node.id]
+					}
+					if gdQ8Mode == q8EmitQ8_1 && !outBuf.shape.IsZeroSize() {
+						totalBytes := q8BufferBytes(gdQ8Mode, uint64(outBuf.shape.Size()))
+						var qErr error
+						gdQ8Buf, qErr = b.newExecBufferOnStreamInContextLocked(deviceNum, shapes.Make(dtypes.Uint8, int(totalBytes)), stream)
+						if qErr != nil {
+							_ = outBuf.finalizeOnStreamInContextLocked(stream)
+							cleanupOnErr()
+							return nil, qErr
+						}
+					}
+					var gdQ8Written bool
+					if gdQ8Written, err = e.execFusedGatedDenseInContext(gdSpec, xBuf, cf.mergedWeights[node.id], outBuf, xQ8Cached, gdQ8Buf, deviceNum, stream); err != nil {
+						if gdQ8Buf != nil {
+							_ = gdQ8Buf.finalizeOnStreamInContextLocked(stream)
+						}
 						_ = outBuf.finalizeOnStreamInContextLocked(stream)
 						cleanupOnErr()
 						return nil, err
+					}
+					if gdQ8Buf != nil {
+						if gdQ8Written {
+							if q8QuantCache == nil {
+								q8QuantCache = make(map[int]*Buffer)
+							}
+							q8QuantCache[node.id] = gdQ8Buf
+						} else {
+							_ = gdQ8Buf.finalizeOnStreamInContextLocked(stream)
+						}
 					}
 				}
 				nodeBufs[node.id] = outBuf
@@ -2533,7 +2614,27 @@ func (e *Executable) execFuncInContextWithProf(
 			e.assignMultiOutputs(cf, node, outs, nodeBufs, owned, stream)
 
 		case node.opType == compute.OpTypeFusedLinearAttention:
-			outs, err := e.execFusedLinearAttentionInContext(node, gatherInputs(node), deviceNum, stream)
+			inBufs := gatherInputs(node)
+			var reusedStateBuf *Buffer
+			if p, ok := node.data.(fusedLinearAttentionParams); ok && p.returnFinalState && p.initStateIdx >= 0 && p.initStateIdx < len(node.inputs) {
+				qBuf, vBuf := inBufs[0], inBufs[2]
+				stateDType := dtypes.Float32
+				if qBuf.shape.DType == dtypes.Float64 {
+					stateDType = dtypes.Float64
+				}
+				stateShape := shapes.Make(
+					stateDType,
+					qBuf.shape.Dimensions[0],
+					vBuf.shape.Dimensions[p.axesLayout.HeadsAxis()],
+					qBuf.shape.Dimensions[3],
+					vBuf.shape.Dimensions[3],
+				)
+				reusedStateBuf = tryReuseInputLocked(step, stateShape, node.inputs[p.initStateIdx])
+				if reusedStateBuf != nil {
+					inBufs[p.initStateIdx] = reusedStateBuf
+				}
+			}
+			outs, err := e.execFusedLinearAttentionInContext(node, inBufs, reusedStateBuf, deviceNum, stream)
 			if err != nil {
 				cleanupOnErr()
 				return nil, err

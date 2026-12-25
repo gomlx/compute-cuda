@@ -67,6 +67,9 @@ func (*FuseSiblingSlices) Apply(g *Graph, state *State) bool {
 		if _, ok := state.ElemVMSkipped[step]; ok {
 			continue
 		}
+		if _, ok := state.Conv1DStepSkipped[step]; ok {
+			continue
+		}
 		src := node.Inputs[0]
 		if !src.Shape.Ok() || !node.Shape.Ok() || src.Shape.IsDynamic() || node.Shape.IsDynamic() {
 			continue

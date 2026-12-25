@@ -429,7 +429,8 @@ func compileClusterToElemVM(
 	fullShapeSlot := -1
 	if targetShape.IsDynamic() {
 		for slot := range inputIDs {
-			if prog.InModes[slot] == ptx.ElemVMModeFull {
+			if prog.InModes[slot] == ptx.ElemVMModeFull &&
+				slices.Equal(g.Nodes[inputIDs[slot]].Shape.Dimensions, targetShape.Dimensions) {
 				fullShapeSlot = slot
 				break
 			}
@@ -581,6 +582,15 @@ func (*FuseElementwiseSubgraphs) Apply(g *Graph, state *State) bool {
 			continue
 		}
 		if _, ok := state.MultiDenseSkipped[step]; ok {
+			continue
+		}
+		if _, ok := state.QKVPrepSkipped[step]; ok {
+			continue
+		}
+		if _, ok := state.FusedConv1DStep[step]; ok {
+			continue
+		}
+		if _, ok := state.Conv1DStepSkipped[step]; ok {
 			continue
 		}
 		if _, ok := state.LayerNormSumSkipped[step]; ok {
@@ -737,6 +747,62 @@ func (*FuseElementwiseSubgraphs) Apply(g *Graph, state *State) bool {
 					continue
 				}
 				if tryMerge(lead, other, false) {
+					changed = true
+				}
+			}
+		}
+		// Also merge small same-shape sibling clusters feeding the exact same downstream consumer
+		// (e.g. Gated DeltaNet's beta=Sigmoid(b) and logDecay=negExpA*Softplus(a+dt_bias) feeding
+		// FusedLinearAttention) into one multi-output ElemVM kernel launch.
+		type consKey struct {
+			dimKey string
+			consID int
+		}
+		byConsumer := make(map[consKey][]*vmCluster)
+		var consOrder []consKey
+		for _, c := range clusters {
+			if c.dead {
+				continue
+			}
+			// Allow static tiny/small tensors (<= 4096 elems) or dynamic tensors with tiny trailing dim (<= 256).
+			dk := c.dimKey
+			if c.shape.IsDynamic() {
+				if c.shape.Rank() < 2 || c.shape.Dimensions[c.shape.Rank()-1] <= 0 || c.shape.Dimensions[c.shape.Rank()-1] > 256 {
+					continue
+				}
+				if dk == "" {
+					dk = c.shape.String()
+				}
+			} else if dk == "" || c.shape.Size() > 4096 {
+				continue
+			}
+			seenCons := make(map[int]bool)
+			for _, mID := range c.members {
+				for _, cid := range consumers[mID] {
+					if nodeToCluster[cid] == c || seenCons[cid] {
+						continue
+					}
+					seenCons[cid] = true
+					ck := consKey{dimKey: dk, consID: cid}
+					if _, exists := byConsumer[ck]; !exists {
+						consOrder = append(consOrder, ck)
+					}
+					byConsumer[ck] = append(byConsumer[ck], c)
+				}
+			}
+		}
+		for _, ck := range consOrder {
+			list := byConsumer[ck]
+			if len(list) < 2 {
+				continue
+			}
+			lead := list[0]
+			for _, other := range list[1:] {
+				if lead.dead {
+					lead = other
+					continue
+				}
+				if tryMerge(lead, other, lead.dimKey == "") {
 					changed = true
 				}
 			}

@@ -1993,6 +1993,99 @@ __device__ void mmvq_m1_repacked_gated_impl(
     }
 }
 
+// Gated MLP + fused SoA Q8_1 epilogue: processes 2 consecutive 16-row macro-tiles (32 outputs =
+// 1 exact Q8_1 block) IN PARALLEL across the CTA's warps (first half of warps computes tile 0
+// gate+up, second half computes tile 1 gate+up), with ONE __syncthreads() per tile pair and
+// direct warp-0 register quantization into SoA Q8_1.
+template <int Fmt, int NWARPS>
+__device__ void mmvq_m1_repacked_gated_q8_impl(
+    const uint32_t* __restrict__ x_qs_u32,
+    const float4* __restrict__ x_ds4,
+    const uint8_t* __restrict__ w_repacked,
+    uint8_t* __restrict__ out,
+    uint32_t* __restrict__ out_q8_qs,
+    float2* __restrict__ out_q8_ds,
+    uint64_t K, uint64_t half_dim,
+    uint32_t out_dt, uint32_t act_type
+) {
+    constexpr uint64_t TILE_BYTES = (Fmt == 0) ? REPACK_TILE_Q4K_BYTES :
+                                    (Fmt == 1) ? REPACK_TILE_Q5K_BYTES :
+                                    (Fmt == 2) ? REPACK_TILE_Q80_BYTES : REPACK_TILE_Q40_BYTES;
+    // Quarter of warps per (tile, gate/up): NWARPS=8 -> 2 warps each; NWARPS=16 -> 4 warps each.
+    constexpr uint32_t QW = NWARPS >> 2;
+    __shared__ float s_part[NWARPS][16];
+    const uint32_t wid = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31U;
+    const uint32_t gid = lane >> 2;
+    const uint32_t tid_g = lane & 3U;
+    const uint32_t local_wid = wid & (QW - 1U);
+    const uint32_t sub = wid / QW;          // 0=t0_gate, 1=t0_up, 2=t1_gate, 3=t1_up
+    const uint32_t is_up = sub & 1U;
+    const uint32_t tile_sub = sub >> 1;     // 0 or 1
+    const uint64_t num_sb = K >> 8;
+    const uint64_t num_nt = half_dim >> 4;
+    const uint64_t num_pairs = half_dim >> 5;
+    const uint8_t* w_half_base = is_up ? (w_repacked + num_nt * num_sb * TILE_BYTES) : w_repacked;
+
+    for (uint64_t tp = blockIdx.x; tp < num_pairs; tp += gridDim.x) {
+        const uint64_t nt = tp * 2ULL + static_cast<uint64_t>(tile_sub);
+        const uint8_t* tb = w_half_base + nt * num_sb * TILE_BYTES;
+        float r0, r8;
+        mmvq_repacked_dispatch_tile<Fmt>(x_qs_u32, x_ds4, tb, num_sb, local_wid, QW, lane, r0, r8);
+        if (tid_g == 0U) {
+            s_part[wid][gid] = r0;
+            s_part[wid][gid + 8U] = r8;
+        }
+        __syncthreads();
+        if (wid == 0U) {
+            const uint32_t l_tile = lane >> 4;   // 0 for lanes 0..15, 1 for lanes 16..31
+            const uint32_t l_row = lane & 15U;
+            const uint32_t g_base = l_tile * (2U * QW);
+            const uint32_t u_base = g_base + QW;
+            float g = s_part[g_base][l_row];
+            float u = s_part[u_base][l_row];
+            if constexpr (QW >= 2) {
+                g += s_part[g_base + 1U][l_row];
+                u += s_part[u_base + 1U][l_row];
+            }
+            if constexpr (QW >= 4) {
+                g += s_part[g_base + 2U][l_row] + s_part[g_base + 3U][l_row];
+                u += s_part[u_base + 2U][l_row] + s_part[u_base + 3U][l_row];
+            }
+            float val = r_apply_act(g, act_type) * u;
+            r_store_f32(out, tp * 32ULL + lane, out_dt, val);
+
+            float amax = fabsf(val);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float o = __shfl_xor_sync(0xFFFFFFFFU, amax, off);
+                if (o > amax) amax = o;
+            }
+            float d = amax * (1.0f / 127.0f);
+            float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int32_t q = __float2int_rn(val * inv_d);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            int32_t sum_q = q;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sum_q += __shfl_xor_sync(0xFFFFFFFFU, sum_q, off);
+            }
+            uint32_t b0 = static_cast<uint32_t>(q) & 0xFFU;
+            uint32_t b1 = static_cast<uint32_t>(__shfl_xor_sync(0xFFFFFFFFU, q, 1)) & 0xFFU;
+            uint32_t b2 = static_cast<uint32_t>(__shfl_xor_sync(0xFFFFFFFFU, q, 2)) & 0xFFU;
+            uint32_t b3 = static_cast<uint32_t>(__shfl_xor_sync(0xFFFFFFFFU, q, 3)) & 0xFFU;
+            if ((lane & 3U) == 0U) {
+                out_q8_qs[tp * 8ULL + static_cast<uint64_t>(lane >> 2)] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            }
+            if (lane == 0U) {
+                out_q8_ds[tp] = make_float2(d, d * static_cast<float>(sum_q));
+            }
+        }
+        if (tp + gridDim.x < num_pairs) __syncthreads();
+    }
+}
+
 template <int Fmt, int NWARPS>
 __device__ void mmvq_m1_repacked_multi_impl(
     const uint32_t* __restrict__ x_qs_u32,
@@ -2082,6 +2175,24 @@ extern "C" __global__ __launch_bounds__(512, 2) void quant_mmvq_m1_repacked_gate
     const uint32_t* __restrict__ x_qs, const float4* __restrict__ x_ds4, const uint8_t* __restrict__ w, \
     uint8_t* __restrict__ out, uint64_t K, uint64_t half_dim, uint32_t out_dt, uint32_t act_type) { \
     mmvq_m1_repacked_gated_impl<FMT, 16>(x_qs, x_ds4, w, out, K, half_dim, out_dt, act_type); \
+} \
+extern "C" __global__ __launch_bounds__(128, 8) void quant_mmvq_m1_repacked_gated_q8_##NAME( \
+    const uint32_t* __restrict__ x_qs, const float4* __restrict__ x_ds4, const uint8_t* __restrict__ w, \
+    uint8_t* __restrict__ out, uint32_t* __restrict__ out_q8_qs, float2* __restrict__ out_q8_ds, \
+    uint64_t K, uint64_t half_dim, uint32_t out_dt, uint32_t act_type) { \
+    mmvq_m1_repacked_gated_q8_impl<FMT, 4>(x_qs, x_ds4, w, out, out_q8_qs, out_q8_ds, K, half_dim, out_dt, act_type); \
+} \
+extern "C" __global__ __launch_bounds__(256, 4) void quant_mmvq_m1_repacked_gated_q8_w8_##NAME( \
+    const uint32_t* __restrict__ x_qs, const float4* __restrict__ x_ds4, const uint8_t* __restrict__ w, \
+    uint8_t* __restrict__ out, uint32_t* __restrict__ out_q8_qs, float2* __restrict__ out_q8_ds, \
+    uint64_t K, uint64_t half_dim, uint32_t out_dt, uint32_t act_type) { \
+    mmvq_m1_repacked_gated_q8_impl<FMT, 8>(x_qs, x_ds4, w, out, out_q8_qs, out_q8_ds, K, half_dim, out_dt, act_type); \
+} \
+extern "C" __global__ __launch_bounds__(512, 2) void quant_mmvq_m1_repacked_gated_q8_w16_##NAME( \
+    const uint32_t* __restrict__ x_qs, const float4* __restrict__ x_ds4, const uint8_t* __restrict__ w, \
+    uint8_t* __restrict__ out, uint32_t* __restrict__ out_q8_qs, float2* __restrict__ out_q8_ds, \
+    uint64_t K, uint64_t half_dim, uint32_t out_dt, uint32_t act_type) { \
+    mmvq_m1_repacked_gated_q8_impl<FMT, 16>(x_qs, x_ds4, w, out, out_q8_qs, out_q8_ds, K, half_dim, out_dt, act_type); \
 } \
 extern "C" __global__ __launch_bounds__(128, 8) void quant_mmvq_m1_repacked_multi_##NAME( \
     const uint32_t* __restrict__ x_qs, const float4* __restrict__ x_ds4, const uint8_t* __restrict__ w, \

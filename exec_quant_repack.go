@@ -720,7 +720,8 @@ func (e *Executable) execGGMLRepackedMMVQM1InContext(
 		defer func() { _ = q8Buf.finalizeOnStreamInContextLocked(stream) }()
 	}
 	numNT := N >> 4
-	wTag, blockThreads := e.selectRepackedMMVQWarps(K >> 8)
+	numSB := K >> 8
+	wTag, blockThreads := e.selectRepackedMMVQWarps(numSB)
 	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuantRepack, "quant_mmvq_m1_repacked"+wTag+"_"+suffix)
 	if err != nil {
 		return err
@@ -776,6 +777,58 @@ func (e *Executable) execGGMLRepackedMMVQM1GatedInContext(
 	ka.PushUint64(uint64(dsPtr))
 	ka.PushUint64(uint64(wPtr))
 	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(K)
+	ka.PushUint64(halfDim)
+	ka.PushUint32(outDT)
+	ka.PushUint32(actType)
+	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, blockThreads, 1, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
+}
+
+func (e *Executable) execGGMLRepackedMMVQM1GatedQ8InContext(
+	rfmt ggmlRepackFormat,
+	xPtr, wPtr, outPtr, outQ8Ptr driver.DevicePtr,
+	K, halfDim uint64,
+	xDT, outDT, actType uint32,
+	xQ8Cached *Buffer,
+	deviceNum compute.DeviceNum,
+	stream driver.Stream,
+) error {
+	suffix, ok := repackFormatSuffix(rfmt)
+	if !ok {
+		return errors.Errorf("backend %q: unsupported repacked gated q8 M=1 format %d", BackendName, rfmt)
+	}
+	qsPtr, dsPtr, q8Buf, qOwned, err := e.getOrQuantizeXQ8_1SoAM1InContext(xPtr, K, xDT, xQ8Cached, false, nil, deviceNum, stream)
+	if err != nil {
+		return err
+	}
+	if qOwned {
+		defer func() { _ = q8Buf.finalizeOnStreamInContextLocked(stream) }()
+	}
+	outQ8QsPtr := outQ8Ptr
+	outQ8DsPtr := outQ8Ptr + driver.DevicePtr((halfDim+15)&^15)
+	// Each CTA splits warps across 4 quarters (tile0 gate/up + tile1 gate/up in parallel).
+	numSB := K >> 8
+	wTag, blockThreads := "", uint32(128)
+	if numSB >= 4 {
+		wTag, blockThreads = "_w16", 512
+	} else if numSB >= 2 {
+		wTag, blockThreads = "_w8", 256
+	}
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleQuantRepack, "quant_mmvq_m1_repacked_gated_q8"+wTag+"_"+suffix)
+	if err != nil {
+		return err
+	}
+	grid := cappedGrid(halfDim >> 5)
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(qsPtr))
+	ka.PushUint64(uint64(dsPtr))
+	ka.PushUint64(uint64(wPtr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(uint64(outQ8QsPtr))
+	ka.PushUint64(uint64(outQ8DsPtr))
 	ka.PushUint64(K)
 	ka.PushUint64(halfDim)
 	ka.PushUint32(outDT)
