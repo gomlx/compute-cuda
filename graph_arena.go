@@ -261,6 +261,9 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		if _, skipped := cf.qkvPrepSkipped[step]; skipped {
 			continue
 		}
+		if _, skipped := cf.conv1DStepSkipped[step]; skipped {
+			continue
+		}
 		if _, skipped := cf.layerNormSumSkipped[step]; skipped {
 			continue
 		}
@@ -426,6 +429,14 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		} else if qpSpec, ok := cf.fusedQKVPrep[step]; ok {
 			var sumOut uintptr
 			for _, id := range qpSpec.OutIDs() {
+				b := resolveBytes(cf.nodes[id].shape)
+				nodeBytes[id] = b
+				sumOut += b
+			}
+			live += sumOut - nodeBytes[step]
+		} else if c1dSpec, ok := cf.fusedConv1DStep[step]; ok {
+			var sumOut uintptr
+			for _, id := range c1dSpec.OutIDs() {
 				b := resolveBytes(cf.nodes[id].shape)
 				nodeBytes[id] = b
 				sumOut += b

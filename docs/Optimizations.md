@@ -2662,3 +2662,73 @@ After merging `compute` PR #128 and adopting the new apples-to-apples `-dtype=f1
 | **`swebench`** | **Total Wall** | **`7.2s`** | `10.7s` | **`48.6%` faster (`-3.5s`)** |
 
 *(Both Verify and Draft execute 100% inside captured CUDA Graphs: Verify `874` ops, Draft `~105` ops, `~13.6 ms/step` combined.)*
+
+---
+
+### Follow-Up 42: Qwen3.5 4B Hybrid Gated DeltaNet + Full-Attention Optimization (In-Place State Donation, Coalesced Decode & Chunkwise Prefill, Float32 `D=256` GQA FlashDecoding, `FuseConv1DStep`, `ElemVM` Consumer-Sibling Merging & `Q8_1` Epilogues)
+
+#### Motivation & Profiling Findings
+Benchmarking `ggml-org/Qwen3.5-4B-GGUF:Q4_K_M` (`32` layers = `24` Gated DeltaNet linear-attention layers + `8` full GQA attention layers with `D=256`, `Float32` compute & KV cache; `1,556 MiB Q4_K` + `1,321 MiB Q8_0` weights) in `../ollame` on GSM8K (`--limit 100`, RTX 5090) showed Ollame trailing Ollama (`llama.cpp` CUDA) on decode (`301.0` vs `313.9 tok/s`, `61.8 s` vs `53.2 s` inference wall) while tying on prefill (`13,858.7` vs `13,836.5 tok/s`).
+
+Capturing per-op Perfetto/Chrome traces (`-profile=ops`) and `GOMLX_CUDA_GRAPH_DEBUG=1` on `swebench` (`S=1024`, `kv~1024`) identified **five** distinct bottlenecks:
+
+1. **Unnecessary CUDA Graph Staging & Uncoalesced State Access in `FusedLinearAttention`:**
+   - `execFusedLinearAttentionInContext` always allocated a fresh `2.0 MiB` `stateBuf` (`48 MiB` across 24 layers) instead of reusing donated `initState` in-place. Because `recurrentState` (and `convState`) were classified as `outSourceArena` instead of `outSourceDonatedInput`, changing pointers between prompts promoted **all 48 linear state buffers (`50.25 MiB`) to `stagedInputs`** (`staged=50 direct=16 highWater=102 MiB`), triggering `~100.5 MiB/tok` of redundant `cuMemcpyDtoDAsync` (in + out) and `48` `cuMemAllocAsync` calls on every decode step.
+   - `fused_linear_attn_reg_d128` loaded/stored `S[row, col]` with `lane_in_col = lane & 7` striding by `4 * Dv * 4B = 2,048 bytes` between adjacent lanes (`12.5%` coalescing efficiency = `8×` wasted cache-line traffic).
+2. **`Float32` `D = 256` Missed Vectorized GQA FlashDecoding (`326 µs/step`, `40.8 µs/layer`):**
+   - `exec_fused.go` gated `canGQAVec` on `headDim / vecElems <= 32`. For `Float32` (`vecElems = 4`) and Qwen3.5's `headDim = 256`, `256 / 4 = 64 > 32` fell back to scalar per-head `fused_sdpa_splitkv_f32` (`4×` redundant K/V reads across GQA=4 heads and scalar `LDG.32`).
+3. **Unfused `S == 1` Causal Depthwise Conv1D & DeltaNet Gating Micro-Ops (`~550 µs/step` eager, `24` layers):**
+   - Each linear-attention decode layer executed `Concatenate` (`[1, 3, 8192]` + `[1, 1, 8192]`) → `Slice` (`newConvState`) → `FusedElemVMReduce` (`ReduceSum(Mul(padded, w), 1)`) → `FusedActivation(SiLU)` as 4 separate ops (and kept `convState` non-donated).
+   - `FuseActMul` (priority 90) prematurely fused `Mul(negExpA, Softplus(Add(aProj, dt_bias)))` on static `[1, 1, 32]`, blocking `FuseElementwiseSubgraphs` (priority 60) from fusing `Add → Softplus → Mul` and from combining `beta = Sigmoid(bProj)` and `logDecay` into a single launch (`3 × 24 = 72` sequential tiny launches/step).
+4. **Missing `Q8_1` Producer Epilogues for Multi-Head `RMSNormGated` & `FusedGatedDense` (`56` `quant_x_to_q8_1_soa_m1` launches/step):**
+   - `planLayerNormQ8Fusion` required `normSize == K && normSize % 256 == 0`, missing `RMSNormGated` (`[1, 1, 32, 128]` → `ssm_out` `K = 4096`, `24` layers).
+   - `FusedGatedDense` did not emit SoA `Q8_1`, forcing `32` standalone `quant_x_to_q8_1_soa_m1` launches before `ffn_down` (`K = 9216`).
+5. **Sequential Scalar FP32 Recurrence in Prefill `FusedLinearAttention` (`19.9 ms` = `35.2%` of `S=1024` prefill):**
+   - Running `fused_linear_attn_reg_d128` sequentially over `t = 0..1023` took `829.2 µs/layer` (`19.90 ms` across 24 layers) on CUDA cores with four serial warp-shuffle reductions per token.
+
+#### Optimizations Implemented
+
+1. **Step 1 — In-Place `FusedLinearAttention` State Donation & 128-Bit Coalesced Decode Kernel (`executable.go`, `exec_linear_attn.go`, `kernels/gomlx/linear_attn.cu`, `linear_attn_test.go`):**
+   - Wired `tryReuseInputLocked` in `executable.go` for `OpTypeFusedLinearAttention` so uniquely-owned/donated `InitialState` buffers are updated **in-place** (`stateBuf = reusedStateBuf`), converting all 24 `recurrentState` buffers (`48 MiB`) to `outSourceDonatedInput` (`staged: 50 → 26`, arena `highWater: 102 → 6 MiB`).
+   - Added `fused_linear_attn_decode_d{32,64,128,256}` (`S <= 4`, `decayMode == 1 && hasBeta == 1`, `Dv % 4 == 0`, F32 state): `128` threads (`4` warps, `32` row-groups × `4` `float4`s = `16` contiguous `Dv` columns/block, `grid = (Hv, B, ceil(Dv/16))`), issuing 100%-coalesced 64B `LDG.128`/`STG.128` transactions with SMEM-cached normalized Q/K and safe in-place state update.
+2. **Step 2 — `Float32` `D = 256` Vectorized GQA Split-KV & Direct FlashDecoding (`kernels/gomlx/fused.cu`, `exec_fused.go`):**
+   - Generalized `sdpa_splitkv_gqa_vec_impl` with `int Chunks = 1` and instantiated `fused_sdpa_{splitkv,decode}_gqa_vec64_f32` (`SubLanes=32, Chunks=2`, `8` floats/lane = `MAX_D=256`, `MIN_BLOCKS=2`), sharing 128-bit K/V loads across up to 4 GQA heads.
+   - Tuned `vec64_f32` split targeting to `targetWaves = 1` (`maxByKV = kvLen/32`), cutting 8-layer decode SDPA from **`326.1 µs` (`40.8 µs/layer`) → `~131 µs` (`16.4 µs/layer`)**.
+3. **Step 3 — `FuseConv1DStep` Pass (Priority 65) & `ElemVM` Consumer-Sibling Merging (`internal/passes/{fuse_conv1d_step,fuse_act_mul,fuse_elem_vm,passes,fuse_elem_vm_reduce,fuse_sibling_slices}.go`, `kernels/gomlx/fused.cu`, `exec_fused.go`, `executable.go`, `builder.go`, `const_hoist.go`, `exec_cudagraph.go`, `exec_graph_fork.go`, `exec_while_graph.go`, `graph_arena.go`, `profile.go`):**
+   - Added compile-time `FuseConv1DStep` matching `S == 1` `Concatenate([convState, x], axis=1)` → optional `Slice(1:K)` + `ReduceSum(Mul(padded, w), 1)` + optional `ConvertDType`/`Reshape`/`FusedActivation` (`K = 2..8`, `F32`/`F16`/`BF16`), executed by `fused_conv1d_step_vec4_f32` and `fused_conv1d_step_{f32,f16,bf16}` with **in-place `convState` and `x` donation** (dropping CUDA Graph `staged: 26 → 2`, `direct: 40 → 64`, `highWater: 6 → <1 MiB`!).
+   - Guarded `FuseActMul` from absorbing `Softplus(ElemwiseOp(...))` and added a `byConsumer` sibling merge in `FuseElementwiseSubgraphs` (same-shape small static `<= 4096` or dynamic trailing `<= 256` clusters feeding the same consumer), collapsing `Sigmoid(bProj)` + `Add` + `Softplus` + `Mul` into **1 multi-output `FusedElemVM`** per layer (dropping decode graph from **`744 → 600` ops/step**).
+4. **Step 4 — Multi-Row `RMSNormGated` & Parallel-Tile `FusedGatedDense` → SoA `Q8_1` Epilogues (`builder.go`, `exec_fused.go`, `executable.go`, `exec_multidense.go`, `exec_quant_repack.go`, `kernels/gomlx/quant_repack.cu`):**
+   - Generalized `planLayerNormQ8Fusion` and `execFusedLayerNormInContext` (`fused_layernorm_block_q8_*`) to support multi-row `outer >= 1 && normSize % 32 == 0` when `totalElems == K`, fusing `Q8_1` emission into all 24 `RMSNormGated` layers (`ssm_out` avg `12.56 → 10.64 µs`).
+   - Added `quant_mmvq_m1_repacked_gated_q8[_w8|_w16]_{q4_k,q5_k,q8_0,q4_0}` (`mmvq_m1_repacked_gated_q8_impl`) processing 2 consecutive 16-row macro-tiles (`32` outputs = 1 exact `Q8_1` block) **in parallel across 4 warp quarters** with a single `__syncthreads()` and direct warp-0 register `Q8_1` quantization, eliminating all 32 `quant_x_to_q8_1_soa_m1` launches before `ffn_down` (`ffn_down` avg `14.05 → 12.10 µs`).
+5. **Step 5 — Chunkwise Parallel WY-Representation Gated DeltaNet Prefill (`kernels/gomlx/linear_attn.cu`, `exec_linear_attn.go`, `exec_cudagraph.go`, `linear_attn_test.go`):**
+   - Added `execFusedLinearAttentionChunkwiseInContext` (`C = 64`, `S >= 256`, mega-segmented at `<= 16` chunks = `1024` tokens to cap scratch VRAM) combining `cuBLAS` TF32/FP32 Tensor-Core `GemmStridedBatchedEx` with 5 compact PTX kernels: register-cached `linear_attn_chunk_prep`, single-16.6-KiB-SMEM-matrix triangular inversion `linear_attn_chunk_solve_t_mask` (packing `L^T` in the upper triangle and `T = L^{-1}` in the lower triangle), `linear_attn_chunk_scale_qk_zero_o`, fused `[2C, Dk] @ S` inter-chunk recurrence (`D_c = U_c - W_c @ S` and `O_c = Q_g_c @ S` in **one GEMM reading `S` once**, skipping chunk-0 `W@S`/`Q_g@S`/`scale_state` when `!hasInitState`), `linear_attn_scale_state_f32`, and `linear_attn_chunk_store_out`.
+   - Slashed 24-layer `S = 1024` `FusedLinearAttention` prefill from **`19.90 ms` (`829.2 µs/layer`) → `9.02 ms` (`375.7 µs/layer`, `2.21×` faster)**, lifting `swebench` prefill from `17,681 → 20,000 tok/s`.
+
+#### Negative Experiments Documented & Reverted
+1. **Sequential 2-Tile Loop in `mmvq_m1_repacked_gated_q8_impl`:** Computing macro-tiles `nt0` and `nt1` sequentially with 2 `__syncthreads()` per tile pair regressed `FusedGatedDense` by **`+62 µs/step`** (`641 → 703 µs`), canceling out the `ffn_down` `quant_x_to_q8_1_soa_m1` savings. Replaced with parallel 4-quarter warp execution (1 `__syncthreads()`), recovering the full gain (`swebench` decode `357.8 → 366.1 tok/s`, `dolly` `363.9 → 371.9 tok/s`).
+2. **1024-Thread (`_w32`) Small-`N` (`N = 2560`, `160` CTAs) Repacked MMVQ:** Splitting `Q8_0` superblocks across 32 warps/CTA (`quant_mmvq_m1_repacked_w32_q8_0`) was completely neutral on `attn_output` (`11.11 → 11.11 µs`), and striding `Q4_K` `ffn_down` (`numSB = 36`) across 32 warps suffered `1.78×` intra-CTA tail imbalance (`4` warps doing 2 superblocks while `28` did 1). Reverted and removed unused `_w32` PTX kernels.
+3. **Lowering Chunkwise Prefill Threshold Below `S = 256` (`S >= 64` / `S >= 192`):** On short `dolly` prompts (`~107–200` tokens), `2–3` chunks incurred more cuBLAS/workspace overhead than the zero-scratch `fused_linear_attn_reg_d128` kernel (`11,355 → 10,374–10,635 tok/s`). Gated strictly to `S >= 256`.
+
+#### Step-by-Step Progression (`ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, `benchmarks/generate`, RTX 5090)
+
+| Stage | `swebench` Prefill | `swebench` Decode | `dolly` Decode | CUDA Graph (`decode`) | Key Change |
+|---|---:|---:|---:|---|---|
+| Baseline | `17,681 tok/s` | `301.20 tok/s` | `320.63 tok/s` | `staged=50, HW=102 MiB` | Uncoalesced state, scalar `D=256` SDPA, unfused conv1d/g/beta, seq prefill |
+| + Step 1 (`LinearAttn` donate + decode) | `18,851 tok/s` | `312.25 tok/s` (`+3.7%`) | `332.69 tok/s` (`+3.8%`) | `staged=26, HW=6 MiB` | In-place `recurrentState` + 128-bit coalesced `fused_linear_attn_decode_d*` |
+| + Step 2 (`vec64_f32` GQA SDPA) | `18,858 tok/s` | `327.16 tok/s` (`+8.6%`) | `337.55 tok/s` (`+5.3%`) | `staged=26, HW=6 MiB` | `fused_sdpa_{splitkv,decode}_gqa_vec64_f32` (`D=256` `F32` GQA) |
+| + Step 3 (`FuseConv1DStep` + `ElemVM`) | `18,934 tok/s` | `352.13 tok/s` (`+16.9%`) | `363.53 tok/s` (`+13.4%`) | `staged=2, HW=<1 MiB` | In-place `convState` + 4-op conv1d+SiLU fusion + `beta`/`g` `ElemVM` merge (`744 → 600` ops) |
+| + Step 4 (`Q8_1` epilogues + SDPA splits) | `18,914 tok/s` | `366.12 tok/s` (`+21.6%`) | `371.87 tok/s` (`+16.0%`) | `staged=2, HW=<1 MiB` | `RMSNormGated` + parallel-tile `FusedGatedDense` → `Q8_1` (`-56` launches) + `vec64` `targetWaves=1` |
+| **+ Step 5 (Chunkwise `C=64` Prefill)** | **`20,000 tok/s` (`+13.1%`)** | **`364.63–366.26 tok/s`** | **`371.77 tok/s`** | **`staged=2, HW=<1 MiB`** | `C=64` WY Tensor-Core chunkwise prefill (`19.90 → 9.02 ms`, `2.21×` faster) |
+
+#### Authoritative End-to-End Verification (`ollame` vs `Ollama`, GSM8K `--limit 100`, `ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`, RTX 5090)
+
+| Metric (`gsm8k`, 5-shot, `--limit 100`, `num_ctx=4096`) | Ollama (`0.40.25`, `llama.cpp` CUDA) | Ollame (`cuda`, Before) | **Ollame (`cuda`, Follow-Up 42)** | **vs Before** | **vs Ollama** |
+|---|---:|---:|---:|---:|---:|
+| **GSM8K Strict / Flexible** | `75.0% / 76.0%` | `83.0% / 82.0%` | **`83.0% / 83.0%`** | `+0.0 / +1.0 pp` | **`+8.0 / +7.0 pp`** |
+| **Prefill (`102,942` prompt tok)** | `13,836.5 tok/s` (`7.44 s`) | `13,858.7 tok/s` (`7.43 s`) | **`16,285.0 tok/s` (`6.32 s`)** | **`+17.5%` faster** | **`+17.7%` faster** |
+| **Decode** | `313.9 tok/s` (`44.05 s`) | `301.0 tok/s` (`49.76 s`) | **`368.0 tok/s` (`39.38 s`)** | **`+22.3%` faster** | **`+17.2%` faster** |
+| **End-to-End Gen (tok/s)** | `259.9 tok/s` | `242.4 tok/s` | **`293.3 tok/s`** | **`+21.0%` faster** | **`+12.9%` faster** |
+| **Inference Wall (100 Q)** | `53.2 s` (`13,829` tok) | `61.8 s` (`14,977` tok) | **`49.4 s` (`14,493` tok)** | **`-12.4 s` (`-20.1%`)** | **`-3.8 s` (`-7.1%` faster)** |
+| **Latency (mean / p50 / p95)** | `0.53 s / 0.48 s / 0.95 s` | `0.62 s / 0.57 s / 1.15 s` | **`0.49 s / 0.48 s / 0.80 s`** | **`-20% / -16% / -30%`** | **`-7% / -1% / -16%`** |
+
+*(Verified with `CGO_ENABLED=0 go test ./...` and `go test -race ./...`, including `TestFusedLinearAttentionAllDimsAndCUDAGraph` decode/chunkwise parity tests and `TestFuseConv1DStepAndGatedDeltaNetFusions`.)*

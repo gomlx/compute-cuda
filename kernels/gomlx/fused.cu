@@ -3877,7 +3877,7 @@ __device__ __forceinline__ void store_sdpa_out_val(void* out_raw, uint64_t idx, 
     }
 }
 
-template <int Mode, int SubLanes, int GTile, bool DirectOut>
+template <int Mode, int SubLanes, int GTile, bool DirectOut, int Chunks = 1>
 __device__ void sdpa_splitkv_gqa_vec_impl(
     const uint4* __restrict__ q_vec,
     const uint4* __restrict__ k_vec,
@@ -3894,9 +3894,10 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
 ) {
     constexpr int BLOCK_SIZE = 256;
     constexpr int VEC = (Mode == 0) ? 4 : 8;
+    constexpr int ELEMS = VEC * Chunks;
     constexpr int NUM_SUB = BLOCK_SIZE / SubLanes;
     constexpr int NUM_WARPS = BLOCK_SIZE / 32;
-    constexpr int MAX_D = SubLanes * VEC;
+    constexpr int MAX_D = SubLanes * ELEMS;
     // Reduce up to 4 heads in parallel per barrier (16 KiB SMEM for MAX_D=128; 2 heads = 16 KiB for MAX_D=256).
     constexpr int WOUT_HEADS = (MAX_D <= 128) ? 4 : 2;
 
@@ -4020,21 +4021,28 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
     // Collaboratively load Q[0..g_cnt-1] into bank-conflict-free transposed shared memory.
     // Reuse the same shared memory buffer for the post-loop parallel multi-head warp reduction.
     __shared__ union {
-        float q[GTile][VEC][SubLanes];
+        float q[GTile][ELEMS][SubLanes];
         float wout[WOUT_HEADS * NUM_WARPS * MAX_D];
     } smem;
-    if (sub_id < static_cast<int>(g_cnt) && static_cast<uint64_t>(sub_lane) < n_vecs) {
+    if (sub_id < static_cast<int>(g_cnt)) {
         const uint64_t q_base = b * spec.q_batch_stride + (h_base + static_cast<uint64_t>(sub_id)) * spec.q_head_stride + q_pos * spec.q_seq_stride;
-        float qv[8];
-        ln_load_vec<Mode>(q_vec, q_base / static_cast<uint64_t>(VEC) + static_cast<uint64_t>(sub_lane), qv);
+        const uint64_t q_base_vec = q_base / static_cast<uint64_t>(VEC);
         #pragma unroll
-        for (int j = 0; j < VEC; ++j) {
-            smem.q[sub_id][j][sub_lane] = qv[j];
+        for (int ch = 0; ch < Chunks; ++ch) {
+            const uint64_t vec_idx = static_cast<uint64_t>(ch * SubLanes + sub_lane);
+            if (vec_idx < n_vecs) {
+                float qv[8];
+                ln_load_vec<Mode>(q_vec, q_base_vec + vec_idx, qv);
+                #pragma unroll
+                for (int j = 0; j < VEC; ++j) {
+                    smem.q[sub_id][ch * VEC + j][sub_lane] = qv[j];
+                }
+            }
         }
     }
     __syncthreads();
 
-    float o_reg[GTile][VEC];
+    float o_reg[GTile][ELEMS];
     float w_max[GTile];
     float w_sum[GTile];
     #pragma unroll
@@ -4042,7 +4050,7 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
         w_max[g] = -INFINITY;
         w_sum[g] = 0.0f;
         #pragma unroll
-        for (int j = 0; j < VEC; ++j) {
+        for (int j = 0; j < ELEMS; ++j) {
             o_reg[g][j] = 0.0f;
         }
     }
@@ -4050,6 +4058,7 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
     const uint64_t kv_base_vec = (b * spec.kv_batch_stride + kv_h * spec.kv_head_stride) / static_cast<uint64_t>(VEC);
     const uint64_t kv_seq_stride_vec = spec.kv_seq_stride / static_cast<uint64_t>(VEC);
     const bool lane_active = (static_cast<uint64_t>(sub_lane) < n_vecs);
+    const bool lane_active1 = (Chunks > 1) && (static_cast<uint64_t>(SubLanes + sub_lane) < n_vecs);
 
     for (uint64_t k_pos = start + static_cast<uint64_t>(sub_id); k_pos < end; k_pos += static_cast<uint64_t>(NUM_SUB)) {
         if (!split_all_valid) {
@@ -4058,18 +4067,34 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
             }
         }
         const uint64_t kv_off_vec = kv_base_vec + k_pos * kv_seq_stride_vec;
-        uint4 k_raw = make_uint4(0, 0, 0, 0);
-        uint4 v_raw = make_uint4(0, 0, 0, 0);
+        uint4 k_raw0 = make_uint4(0, 0, 0, 0);
+        uint4 v_raw0 = make_uint4(0, 0, 0, 0);
         if (lane_active) {
-            k_raw = k_vec[kv_off_vec + static_cast<uint64_t>(sub_lane)];
-            v_raw = v_vec[kv_off_vec + static_cast<uint64_t>(sub_lane)];
+            k_raw0 = k_vec[kv_off_vec + static_cast<uint64_t>(sub_lane)];
+            v_raw0 = v_vec[kv_off_vec + static_cast<uint64_t>(sub_lane)];
         }
-        float kv[8];
+        uint4 k_raw1 = make_uint4(0, 0, 0, 0);
+        uint4 v_raw1 = make_uint4(0, 0, 0, 0);
+        if constexpr (Chunks == 2) {
+            if (lane_active1) {
+                k_raw1 = k_vec[kv_off_vec + static_cast<uint64_t>(SubLanes + sub_lane)];
+                v_raw1 = v_vec[kv_off_vec + static_cast<uint64_t>(SubLanes + sub_lane)];
+            }
+        }
+        float kv[ELEMS];
         if (lane_active) {
-            ln_unpack_vec<Mode>(k_raw, kv);
+            ln_unpack_vec<Mode>(k_raw0, kv);
         } else {
             #pragma unroll
             for (int j = 0; j < VEC; ++j) kv[j] = 0.0f;
+        }
+        if constexpr (Chunks == 2) {
+            if (lane_active1) {
+                ln_unpack_vec<Mode>(k_raw1, kv + VEC);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < VEC; ++j) kv[VEC + j] = 0.0f;
+            }
         }
 
         float dots[GTile];
@@ -4083,6 +4108,14 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
                     d = __fmaf_rn(smem.q[g][j][sub_lane], kv[j], d);
                 }
             }
+            if constexpr (Chunks == 2) {
+                if (lane_active1) {
+                    #pragma unroll
+                    for (int j = 0; j < VEC; ++j) {
+                        d = __fmaf_rn(smem.q[g][VEC + j][sub_lane], kv[VEC + j], d);
+                    }
+                }
+            }
             #pragma unroll
             for (int off = SubLanes >> 1; off > 0; off >>= 1) {
                 d += __shfl_xor_sync(sub_mask, d, off, SubLanes);
@@ -4091,7 +4124,12 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
         }
 
         if (lane_active) {
-            ln_unpack_vec<Mode>(v_raw, kv);
+            ln_unpack_vec<Mode>(v_raw0, kv);
+        }
+        if constexpr (Chunks == 2) {
+            if (lane_active1) {
+                ln_unpack_vec<Mode>(v_raw1, kv + VEC);
+            }
         }
 
         #pragma unroll
@@ -4104,14 +4142,14 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
                 w_sum[g] = w_sum[g] * alpha + 1.0f;
                 w_max[g] = score;
                 #pragma unroll
-                for (int j = 0; j < VEC; ++j) {
+                for (int j = 0; j < ELEMS; ++j) {
                     o_reg[g][j] = __fmaf_rn(alpha, o_reg[g][j], kv[j]);
                 }
             } else {
                 float p = __expf(score - w_max[g]);
                 w_sum[g] += p;
                 #pragma unroll
-                for (int j = 0; j < VEC; ++j) {
+                for (int j = 0; j < ELEMS; ++j) {
                     o_reg[g][j] = __fmaf_rn(p, kv[j], o_reg[g][j]);
                 }
             }
@@ -4170,6 +4208,15 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
                     #pragma unroll
                     for (int j = 0; j < VEC; ++j) {
                         smem.wout[wout_off + j] = o_reg[g_off + bg][j];
+                    }
+                }
+                if constexpr (Chunks == 2) {
+                    if (lane_active1) {
+                        const int wout_off1 = (bg * NUM_WARPS + warp_id) * MAX_D + static_cast<int>(base_d) + SubLanes * VEC;
+                        #pragma unroll
+                        for (int j = 0; j < VEC; ++j) {
+                            smem.wout[wout_off1 + j] = o_reg[g_off + bg][VEC + j];
+                        }
                     }
                 }
             }
@@ -4251,14 +4298,14 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
     }
 }
 
-#define DEFINE_SDPA_SPLITKV_GQA_VEC(NAME, MODE, SUBLANES, MIN_BLOCKS)                               \
+#define DEFINE_SDPA_SPLITKV_GQA_VEC_CHUNKS(NAME, MODE, SUBLANES, CHUNKS, MIN_BLOCKS)                \
 extern "C" __global__ __launch_bounds__(256, MIN_BLOCKS) void fused_sdpa_splitkv_gqa_##NAME(        \
     const uint4* q_vec, const uint4* k_vec, const uint4* v_vec,                                     \
     const uint8_t* mask_raw, const int32_t* q_lens, const int32_t* kv_lens,                         \
     float* part_out, float* part_max, float* part_sum,                                              \
     uint32_t num_splits, SDPASpec spec                                                              \
 ) {                                                                                                 \
-    sdpa_splitkv_gqa_vec_impl<MODE, SUBLANES, 4, false>(                                            \
+    sdpa_splitkv_gqa_vec_impl<MODE, SUBLANES, 4, false, CHUNKS>(                                    \
         q_vec, k_vec, v_vec, mask_raw, q_lens, kv_lens,                                             \
         nullptr, part_out, part_max, part_sum, num_splits, spec);                                   \
 }                                                                                                   \
@@ -4267,17 +4314,18 @@ extern "C" __global__ __launch_bounds__(256, MIN_BLOCKS) void fused_sdpa_decode_
     const uint8_t* mask_raw, const int32_t* q_lens, const int32_t* kv_lens,                         \
     void* out_raw, SDPASpec spec                                                                    \
 ) {                                                                                                 \
-    sdpa_splitkv_gqa_vec_impl<MODE, SUBLANES, 4, true>(                                             \
+    sdpa_splitkv_gqa_vec_impl<MODE, SUBLANES, 4, true, CHUNKS>(                                     \
         q_vec, k_vec, v_vec, mask_raw, q_lens, kv_lens,                                             \
         out_raw, nullptr, nullptr, nullptr, 1U, spec);                                              \
 }
 
-DEFINE_SDPA_SPLITKV_GQA_VEC(vec16_f32,  0, 16, 4)
-DEFINE_SDPA_SPLITKV_GQA_VEC(vec16_f16,  1, 16, 2)
-DEFINE_SDPA_SPLITKV_GQA_VEC(vec16_bf16, 2, 16, 2)
-DEFINE_SDPA_SPLITKV_GQA_VEC(vec32_f32,  0, 32, 4)
-DEFINE_SDPA_SPLITKV_GQA_VEC(vec32_f16,  1, 32, 2)
-DEFINE_SDPA_SPLITKV_GQA_VEC(vec32_bf16, 2, 32, 2)
+DEFINE_SDPA_SPLITKV_GQA_VEC_CHUNKS(vec16_f32,  0, 16, 1, 4)
+DEFINE_SDPA_SPLITKV_GQA_VEC_CHUNKS(vec16_f16,  1, 16, 1, 2)
+DEFINE_SDPA_SPLITKV_GQA_VEC_CHUNKS(vec16_bf16, 2, 16, 1, 2)
+DEFINE_SDPA_SPLITKV_GQA_VEC_CHUNKS(vec32_f32,  0, 32, 1, 4)
+DEFINE_SDPA_SPLITKV_GQA_VEC_CHUNKS(vec32_f16,  1, 32, 1, 2)
+DEFINE_SDPA_SPLITKV_GQA_VEC_CHUNKS(vec32_bf16, 2, 32, 1, 2)
+DEFINE_SDPA_SPLITKV_GQA_VEC_CHUNKS(vec64_f32,  0, 32, 2, 2)
 
 // Fast coalesced [B, S, H, D] <-> [B, H, S, D] layout transpose (1 thread per element).
 // dir == 0: BSHD -> BHSD; dir == 1: BHSD -> BSHD.
@@ -5764,4 +5812,144 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_qkv_prep_scatter_bf16
     QKVPrepSpec spec
 ) {
     qkv_prep_impl<uint16_t, false, true, true>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, nullptr, q_out, k_out, v_out, spec, &scatter_pos);
+}
+
+// ============================================================================
+// Fused S == 1 Causal Depthwise Conv1D State-Update + K-Tap Reduction + Act
+// ============================================================================
+// Safe for in-place state update (new_conv_state == conv_state): each thread loads
+// all K-1 state taps for its disjoint (b, c) channels into registers before writing.
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_vec4_f32(
+    const float4* __restrict__ conv_state,
+    const float4* __restrict__ x,
+    const float4* __restrict__ weight,
+    float4* __restrict__ out,
+    float4* __restrict__ new_conv_state,
+    uint64_t B, uint32_t K, uint64_t C4, uint32_t act
+) {
+    const uint64_t total = B * C4;
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const uint64_t b = idx / C4;
+    const uint64_t c4 = idx % C4;
+    const uint32_t km1 = K - 1U;
+    const uint64_t st_base = b * static_cast<uint64_t>(km1) * C4 + c4;
+
+    float4 taps[7];
+    #pragma unroll
+    for (uint32_t t = 0U; t < 7U; ++t) {
+        if (t < km1) {
+            taps[t] = conv_state[st_base + static_cast<uint64_t>(t) * C4];
+        }
+    }
+    const float4 xv = x[idx];
+
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    #pragma unroll
+    for (uint32_t t = 0U; t < 7U; ++t) {
+        if (t < km1) {
+            const float4 wt = weight[static_cast<uint64_t>(t) * C4 + c4];
+            acc.x = fmaf(taps[t].x, wt.x, acc.x);
+            acc.y = fmaf(taps[t].y, wt.y, acc.y);
+            acc.z = fmaf(taps[t].z, wt.z, acc.z);
+            acc.w = fmaf(taps[t].w, wt.w, acc.w);
+        }
+    }
+    const float4 wk = weight[static_cast<uint64_t>(km1) * C4 + c4];
+    acc.x = fmaf(xv.x, wk.x, acc.x);
+    acc.y = fmaf(xv.y, wk.y, acc.y);
+    acc.z = fmaf(xv.z, wk.z, acc.z);
+    acc.w = fmaf(xv.w, wk.w, acc.w);
+
+    if (act != ACT_NONE) {
+        acc.x = apply_act_f32(acc.x, act);
+        acc.y = apply_act_f32(acc.y, act);
+        acc.z = apply_act_f32(acc.z, act);
+        acc.w = apply_act_f32(acc.w, act);
+    }
+    out[idx] = acc;
+
+    if (new_conv_state != nullptr) {
+        #pragma unroll
+        for (uint32_t t = 0U; t < 6U; ++t) {
+            if (t + 1U < km1) {
+                new_conv_state[st_base + static_cast<uint64_t>(t) * C4] = taps[t + 1U];
+            }
+        }
+        new_conv_state[st_base + static_cast<uint64_t>(km1 - 1U) * C4] = xv;
+    }
+}
+
+template <typename T, bool IsF16, bool IsBF16>
+__device__ __forceinline__ void conv1d_step_scalar_impl(
+    const T* __restrict__ conv_state,
+    const T* __restrict__ x,
+    const void* __restrict__ weight_raw,
+    T* __restrict__ out,
+    T* __restrict__ new_conv_state,
+    uint64_t B, uint32_t K, uint64_t C, uint32_t w_dt, uint32_t act
+) {
+    const uint64_t total = B * C;
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const uint64_t b = idx / C;
+    const uint64_t c = idx % C;
+    const uint32_t km1 = K - 1U;
+    const uint64_t st_base = b * static_cast<uint64_t>(km1) * C + c;
+
+    auto load_w = [&](uint64_t w_idx) -> float {
+        if (w_dt == 0U) return static_cast<const float*>(weight_raw)[w_idx];
+        if (w_dt == 1U) return f16_to_f32(static_cast<const uint16_t*>(weight_raw)[w_idx]);
+        return bf16_to_f32(static_cast<const uint16_t*>(weight_raw)[w_idx]);
+    };
+
+    T raw_taps[7];
+    float acc = 0.0f;
+    for (uint32_t t = 0U; t < km1; ++t) {
+        T tv = conv_state[st_base + static_cast<uint64_t>(t) * C];
+        raw_taps[t] = tv;
+        float fv = load_norm_val<T, float, IsF16, IsBF16>(&tv, 0ULL);
+        acc = fmaf(fv, load_w(static_cast<uint64_t>(t) * C + c), acc);
+    }
+    T raw_x = x[idx];
+    float fx = load_norm_val<T, float, IsF16, IsBF16>(&raw_x, 0ULL);
+    acc = fmaf(fx, load_w(static_cast<uint64_t>(km1) * C + c), acc);
+    if (act != ACT_NONE) {
+        acc = apply_act_f32(acc, act);
+    }
+    store_norm_val<T, float, IsF16, IsBF16>(out, idx, acc);
+
+    if (new_conv_state != nullptr) {
+        for (uint32_t t = 0U; t + 1U < km1; ++t) {
+            new_conv_state[st_base + static_cast<uint64_t>(t) * C] = raw_taps[t + 1U];
+        }
+        new_conv_state[st_base + static_cast<uint64_t>(km1 - 1U) * C] = raw_x;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_f32(
+    const float* conv_state, const float* x, const void* weight_raw,
+    float* out, float* new_conv_state,
+    uint64_t B, uint32_t K, uint64_t C, uint32_t w_dt, uint32_t act
+) {
+    conv1d_step_scalar_impl<float, false, false>(conv_state, x, weight_raw, out, new_conv_state, B, K, C, w_dt, act);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_f16(
+    const uint16_t* conv_state, const uint16_t* x, const void* weight_raw,
+    uint16_t* out, uint16_t* new_conv_state,
+    uint64_t B, uint32_t K, uint64_t C, uint32_t w_dt, uint32_t act
+) {
+    conv1d_step_scalar_impl<uint16_t, true, false>(conv_state, x, weight_raw, out, new_conv_state, B, K, C, w_dt, act);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_bf16(
+    const uint16_t* conv_state, const uint16_t* x, const void* weight_raw,
+    uint16_t* out, uint16_t* new_conv_state,
+    uint64_t B, uint32_t K, uint64_t C, uint32_t w_dt, uint32_t act
+) {
+    conv1d_step_scalar_impl<uint16_t, false, true>(conv_state, x, weight_raw, out, new_conv_state, B, K, C, w_dt, act);
 }

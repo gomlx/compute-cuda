@@ -90,6 +90,8 @@ type compiledFunc struct {
 	fusedDUSChain       map[int]fusedDUSChainSpec
 	fusedQKVPrep        map[int]fusedQKVPrepSpec
 	qkvPrepSkipped      map[int]int
+	fusedConv1DStep     map[int]fusedConv1DStepSpec
+	conv1DStepSkipped   map[int]int
 	layerNormSumSkipped map[int]int
 	mergedWeights       map[int]*Buffer
 	scaledDenseWeights  map[int]*Buffer
@@ -851,6 +853,8 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		fusedDUSChain:       optState.FusedDUSChain,
 		fusedQKVPrep:        optState.FusedQKVPrep,
 		qkvPrepSkipped:      optState.QKVPrepSkipped,
+		fusedConv1DStep:     optState.FusedConv1DStep,
+		conv1DStepSkipped:   optState.Conv1DStepSkipped,
 		layerNormSumSkipped: optState.LayerNormSumSkipped,
 		cachedWeightNodes:   cachedWeightNodes,
 		constHoisted:        make([]bool, len(fn.nodes)),
@@ -1403,8 +1407,20 @@ func planLayerNormQ8Fusion(cf *compiledFunc) {
 				if root.shape.DType != dtypes.Float32 {
 					maxVecs = 2048
 				}
-				eligible = normSize == K && normSize%256 == 0 && normSize/vecElems <= maxVecs
+				if mode == q8EmitQ8_1 {
+					// M == 1 Q8_1 supports both single-row (normSize == K) and multi-head norms
+					// (e.g. Qwen3.5 RMSNormGated [1,1,32,128] -> K=4096) whenever normSize % 32 == 0.
+					eligible = normSize > 0 && normSize%32 == 0 && normSize/vecElems <= maxVecs
+				} else {
+					eligible = normSize == K && normSize%256 == 0 && normSize/vecElems <= maxVecs
+				}
 			}
+		case cf.fusedGatedDense != nil && cf.fusedGatedDense[rid].IsGGML:
+			gd := cf.fusedGatedDense[rid]
+			mb := cf.mergedWeights[rid]
+			isRepacked := mb != nil && mb.storage != nil && mb.storage.repackFmt != repackNone
+			eligible = mode == q8EmitQ8_1 && isRepacked && gd.QuantizedMatmul &&
+				gd.ActType != compute.ActivationSwiGLU && gd.HalfDim == K && K%32 == 0
 		case cf.fusedActMul != nil && cf.fusedActMul[rid] != compute.ActivationNone:
 			// FusedActMul requires total elements to be a multiple of 256 (guaranteed when last dim is static K % 256 == 0).
 			eligible = root.shape.Rank() >= 1 && root.shape.Dimensions[root.shape.Rank()-1] == K && K%256 == 0

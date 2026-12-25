@@ -397,12 +397,12 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 
 func (e *Executable) execFusedGatedDenseInContext(
 	spec fusedGatedDenseSpec,
-	xBuf, mergedW, outBuf, xQ8Cached *Buffer,
+	xBuf, mergedW, outBuf, xQ8Cached, outQ8Buf *Buffer,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
-) error {
+) (bool, error) {
 	if outBuf.shape.IsZeroSize() {
-		return nil
+		return false, nil
 	}
 	K := spec.InDim
 	halfDim := spec.HalfDim
@@ -410,13 +410,13 @@ func (e *Executable) execFusedGatedDenseInContext(
 
 	outPtr, err := outBuf.devicePtrLocked()
 	if err != nil {
-		return err
+		return false, err
 	}
 	dt := outBuf.shape.DType
 
 	// Single-kernel M=1 fused Gated GGML MMVQ fast path: computes gate and up simultaneously
 	// sharing x_row in registers and writes act(gate)*up directly to outBuf (zero mergedBuf,
-	// zero fused_glu_act launch).
+	// zero fused_glu_act launch), optionally also emitting SoA Q8_1 directly from warp 0 registers.
 	if spec.IsGGML && spec.QuantizedMatmul && M == 1 &&
 		spec.ActType != compute.ActivationSwiGLU &&
 		(dt == dtypes.Float32 || dt == dtypes.Float16 || dt == dtypes.BFloat16) &&
@@ -427,7 +427,18 @@ func (e *Executable) execFusedGatedDenseInContext(
 		if wErr == nil && xErr == nil {
 			if mergedW.storage.repackFmt != repackNone && halfDim%16 == 0 {
 				if xDT, okX := ptx.QuantDTypeCode(dt); okX {
-					return e.execGGMLRepackedMMVQM1GatedInContext(
+					if outQ8Buf != nil && halfDim%32 == 0 {
+						outQ8Ptr, qErr := outQ8Buf.devicePtrLocked()
+						if qErr == nil && uint64(outQ8Ptr)%16 == 0 {
+							err := e.execGGMLRepackedMMVQM1GatedQ8InContext(
+								mergedW.storage.repackFmt, xPtr, wPtr, outPtr, outQ8Ptr,
+								uint64(K), uint64(halfDim),
+								xDT, xDT, uint32(spec.ActType), xQ8Cached, deviceNum, stream,
+							)
+							return err == nil, err
+						}
+					}
+					return false, e.execGGMLRepackedMMVQM1GatedInContext(
 						mergedW.storage.repackFmt, xPtr, wPtr, outPtr,
 						uint64(K), uint64(halfDim),
 						xDT, xDT, uint32(spec.ActType), xQ8Cached, deviceNum, stream,
@@ -436,7 +447,7 @@ func (e *Executable) execFusedGatedDenseInContext(
 			}
 			if mmvqSuffix, ok := ggmlMMVQM1Suffix(spec.GGMLType, wPtr, uint64(K)); ok {
 				if xDT, okX := ptx.QuantDTypeCode(dt); okX {
-					return e.execGGMLMMVQM1GatedInContext(
+					return false, e.execGGMLMMVQM1GatedInContext(
 						mmvqSuffix, xPtr, wPtr, outPtr,
 						uint64(K), uint64(halfDim), uint64(spec.WBytesPerRow),
 						xDT, xDT, uint32(spec.ActType), xQ8Cached, deviceNum, stream,
@@ -460,7 +471,7 @@ func (e *Executable) execFusedGatedDenseInContext(
 			xDT, okX := ptx.QuantDTypeCode(xBuf.shape.DType)
 			outDT, okOut := ptx.QuantDTypeCode(dt)
 			if okX && okOut {
-				return e.execGGMLRepackedNanoGatedMMQInContext(
+				return false, e.execGGMLRepackedNanoGatedMMQInContext(
 					mergedW.storage.repackFmt, xBuf, wPtr, outPtr,
 					uint64(M), uint64(K), uint64(halfDim),
 					xDT, outDT, uint32(spec.ActType), xQ8Cached, deviceNum, stream,
@@ -477,7 +488,7 @@ func (e *Executable) execFusedGatedDenseInContext(
 		spec.ActType != compute.ActivationSwiGLU &&
 		(dt == dtypes.Float32 || dt == dtypes.Float16 || dt == dtypes.BFloat16) &&
 		(xBuf.shape.DType == dtypes.Float32 || xBuf.shape.DType == dtypes.Float16 || xBuf.shape.DType == dtypes.BFloat16) {
-		return e.execGGMLRepackedGatedMMQInContext(
+		return false, e.execGGMLRepackedGatedMMQInContext(
 			spec.GGMLType, mergedW.storage.repackFmt,
 			xBuf, mergedW, outBuf,
 			uint64(M), uint64(K), uint64(halfDim), uint64(spec.WBytesPerRow),
@@ -495,24 +506,24 @@ func (e *Executable) execFusedGatedDenseInContext(
 	mergedShape := shapes.Make(mergedDT, M, 2*halfDim)
 	mergedBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, mergedShape, stream)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = mergedBuf.finalizeOnStreamInContextLocked(stream) }()
 
 	// mergedW is always DenseLayoutOutputsInput ([2*halfDim, K] or GGML [2*halfDim, wBytesPerRow]).
 	if spec.IsGGML {
 		if err := e.execMergedGGMLGemmInContext(spec.GGMLType, spec.QuantizedMatmul, xBuf, mergedW, mergedBuf, K, 2*halfDim, deviceNum, stream); err != nil {
-			return err
+			return false, err
 		}
 	} else {
 		if err := e.execFloatGemmInContext(xBuf, mergedW, mergedBuf, M, 2*halfDim, K, false, true, deviceNum, stream); err != nil {
-			return err
+			return false, err
 		}
 	}
 
 	inPtr, err := mergedBuf.devicePtrLocked()
 	if err != nil {
-		return err
+		return false, err
 	}
 	ka := arena.GetKernelArgs()
 	defer arena.PutKernelArgs(ka)
@@ -545,7 +556,7 @@ func (e *Executable) execFusedGatedDenseInContext(
 	if kname == "" {
 		suffix, ok := ptx.DTypeSuffix(dt)
 		if !ok {
-			return errors.Wrapf(compute.ErrNotImplemented, "backend %q: fused_glu_act dtype %s", BackendName, dt)
+			return false, errors.Wrapf(compute.ErrNotImplemented, "backend %q: fused_glu_act dtype %s", BackendName, dt)
 		}
 		kname = "fused_glu_act_" + suffix
 		totalWork = uint64(M) * uint64(halfDim)
@@ -553,7 +564,7 @@ func (e *Executable) execFusedGatedDenseInContext(
 
 	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
 	if err != nil {
-		return err
+		return false, err
 	}
 	ka.PushUint64(uint64(inPtr))
 	ka.PushUint64(uint64(outPtr))
@@ -563,7 +574,7 @@ func (e *Executable) execFusedGatedDenseInContext(
 	grid := ptx.Grid1D(totalWork, ptx.DefaultBlockSize)
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
-	return err
+	return false, err
 }
 
 func (e *Executable) execFusedMultiDenseInContext(

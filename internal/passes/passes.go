@@ -326,6 +326,8 @@ type State struct {
 	FusedDUSChain       map[int]FusedDUSChainSpec
 	FusedQKVPrep        map[int]FusedQKVPrepSpec
 	QKVPrepSkipped      map[int]int // skipped member node ID -> lead node ID
+	FusedConv1DStep     map[int]FusedConv1DStepSpec
+	Conv1DStepSkipped   map[int]int // skipped newConvState Slice node ID -> lead node ID
 	LayerNormSumSkipped map[int]int // skipped multi-consumer Add node ID -> FusedLayerNorm lead node ID
 }
 
@@ -387,6 +389,9 @@ func (s *State) PruneDead(g *Graph) {
 			mark(leadID)
 		}
 		if leadID, ok := s.QKVPrepSkipped[id]; ok {
+			mark(leadID)
+		}
+		if leadID, ok := s.Conv1DStepSkipped[id]; ok {
 			mark(leadID)
 		}
 		if leadID, ok := s.LayerNormSumSkipped[id]; ok {
@@ -677,6 +682,12 @@ func ComputeConstExprMask(g *Graph, state *State) []bool {
 			continue
 		}
 		if _, ok := state.QKVPrepSkipped[step]; ok {
+			continue
+		}
+		if _, ok := state.FusedConv1DStep[step]; ok {
+			continue
+		}
+		if _, ok := state.Conv1DStepSkipped[step]; ok {
 			continue
 		}
 		if _, ok := state.LayerNormSumSkipped[step]; ok {

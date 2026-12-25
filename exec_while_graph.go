@@ -218,6 +218,10 @@ func analyzeClosureHostEval(cf *compiledFunc) {
 			mark(leadID)
 			continue
 		}
+		if leadID, ok := cf.conv1DStepSkipped[id]; ok {
+			mark(leadID)
+			continue
+		}
 		for _, in := range node.inputs {
 			mark(in.id)
 		}
