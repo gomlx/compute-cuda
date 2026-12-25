@@ -2732,3 +2732,81 @@ Capturing per-op Perfetto/Chrome traces (`-profile=ops`) and `GOMLX_CUDA_GRAPH_D
 | **Latency (mean / p50 / p95)** | `0.53 s / 0.48 s / 0.95 s` | `0.62 s / 0.57 s / 1.15 s` | **`0.49 s / 0.48 s / 0.80 s`** | **`-20% / -16% / -30%`** | **`-7% / -1% / -16%`** |
 
 *(Verified with `CGO_ENABLED=0 go test ./...` and `go test -race ./...`, including `TestFusedLinearAttentionAllDimsAndCUDAGraph` decode/chunkwise parity tests and `TestFuseConv1DStepAndGatedDeltaNetFusions`.)*
+
+---
+
+### Follow-Up 43: Gemma 4 E2B (BF16) Correctness, `D=512` FlashDecoding, Pure-PTX Half GEMV, Scaled Sandwich/MulGate/QKVPrep Fusions, Zero-Copy Tied/Merged VRAM & $O(N \log N)$ BPE Tokenization (2026-12-25)
+
+#### Baseline & Root-Cause Profiling (`google/gemma-4-E2B-it`, BF16 SafeTensors, RTX 5090, GSM8K `--limit 100`)
+Comparing `ollame` (`GOMLX_BACKEND=cuda`) against Ollama (`0.40.25`, `gemma4:e2b-it-bf16`) on GSM8K 5-shot (`--limit 100`, `num_ctx=4096`, `raw=true`, greedy):
+- **Ollama baseline**: GSM8K **`47.0% / 50.0%`** (6 truncated), Prefill **`27,764.8 tok/s`** (`3.69 s`), Decode **`245.2 tok/s`** (`53.31 s`), E2E Gen **`227.3 tok/s`**, Inference Wall **`57.5 s`**, Peak VRAM `6,829 MiB` (Ollama keeps the `4.48 GiB` PLE embedding table in CPU RAM).
+- **Ollame initial baseline**: GSM8K **`15.0% / 17.0%`** (22 truncated), Prefill **`24,646.4 tok/s`** (`4.16 s`), Decode **`44.5 tok/s`** (`368.84 s`), E2E Gen **`42.4 tok/s`**, Inference Wall **`386.8 s`**, Peak VRAM `13,075 MiB` fresh load (`31,699 MiB` in dirty multi-model server run).
+
+Profiling traced the correctness, decode, prefill, VRAM, and wall-time gaps to **six distinct root causes** across `ollame`, `gomlx`, `go-huggingface`, and `compute-cuda`:
+1. **Missing BOS token on `raw=true` (`ollame`)**: `google/gemma-4-E2B-it`'s `tokenizer.json` `TemplateProcessing` post-processor does not insert `<bos>` (ID `2`), whereas Ollama prepends BOS on raw completions.
+2. **Sliding-window ring-buffer overwrite & 24,576-op prefill DUS loop (`gomlx`)**: When `promptLen > slidingWindow` (`~1,025 > 512`), `KVCache.Update` overwrote slots `0..511` *before* attention ran (corrupting queries in the same chunk and KV-shared layers `15..34`), emitted 1,024 per-token `DynamicUpdateSlice` ops (`768 FusedDUSChain`, `4.1 ms` + `685 ms` JIT compile), and forced `nextPrefillChunkEnd` to split 1,025-token prompts into 3 prefill chunks (`512 + 512 + 1`).
+3. **Global `headDim = 512` SDPA scalar fallback (`compute-cuda`, 74.4% of decode)**: Gemma 4's 7 global attention layers (`layers 4, 9, 14, 19, 24, 29, 34`) use `headDim = 512`, exceeding the `headDim <= 256` cap in `exec_fused.go`, falling back to scalar 8-CTA `fused_sdpa_bf16` (**`2,190 µs/layer × 7 = 15.33 ms / 21.05 ms`**).
+4. **BF16 `M=1` GEMV small-N overhead & per-layer launch count (`compute-cuda`, 862 ops/step)**: BF16 decode projections ran through `cuBLASLt` + separate `fused_glu_act` / `fused_split_multi` kernels, while `layer_scalar` broke sandwich-norm fusion (`35 Mul + 35 FusedLayerNorm`), `ple_gate * perLayerInput` emitted 35 extra `Mul` ops, and `FusedQKVPrep` missed `D=512` global layers, scaleless `v_norm` (`15` layers), and Q-only KV-shared layers (`20` layers).
+5. **Duplicated VRAM (`+3.55 GiB`) & slow CPU transpose on load (`go-huggingface`, `gomlx`, `compute-cuda`)**: `tieEmbeddings` CPU-transposed and duplicated `/token_embed/embeddings` into `/output/dense/weights` (`+768 MiB` VRAM, `+1.5 s` load); unused `layers.15..34.self_attn.{k_proj,v_proj,k_norm}` tensors were loaded (`+40 MiB`); and `FuseSiblingDense` duplicated BF16 `gate+up` and `Q+K+V` weights into `mergedWeights` (`+2.74 GiB` VRAM).
+6. **$O(N^2)$ BPE tokenization (`go-huggingface`, `259 ms/prompt` = `+13.7 s` across 100 Q)**: Gemma 4 runs BPE on the entire prompt without a whitespace pre-tokenizer (`~4,464` runes), so `bpeTokenizeWithSpans` executed ~7M `a + " " + b` string allocations and slice copies per prompt.
+
+#### Optimizations Implemented
+1. **Step 1 — Raw-Mode BOS & Single-Pass Sliding-Window Prefill (`ollame/internal/engine/llm_runner.go`, `gomlx/ml/layers/attention/kvcache/kvcache.go`, `gomlx/ml/zoo/transformer/{transformer,gated_deltanet}.go`, `gomlx/ml/zoo/transformer/generate/{options,generate}.go`):**
+   - Prepended `BOSPrefix`'s token ID in `LLMRunner.encodePrompt` when `raw && r.template.BOSPrefix != ""` and absent at `ids[0]`.
+   - Added `KVCache.updateRingBufferGather` (single exact `GatherAxis` ring-buffer update for any `position >= 0` and static/dynamic `S >= 1` when `SinkPositions == 0`), `ConvertToCacheLayout`, and `BuildConcatAttentionMask`.
+   - Updated `buildCachedAttention` to attend directly on unwrapped `keyProjected/valueProjected` at `position == 0` (sharing the `[B, S, S]` causal+sliding mask in `forwardPassCache` across all 28 local layers and folding `options.SeqLen` into it) or on `Concatenate([prevK, nextK])` at `position > 0` before updating the ring buffer, populated `sharedKVs` for KV-shared layers even when `cache != nil`, and removed `localCap` chunking/dynamic-shape restrictions when `SinkPositions == 0`.
+   - Lifted 20Q GSM8K accuracy **`0% → 45.0% / 55.0%`** and prefill **`18,625 → 31,164 tok/s`** (single dynamic pass).
+2. **Step 2 — `headDim = 512` FP16/BF16 FlashDecoding (`kernels/gomlx/fused.cu`, `exec_fused.go`, `sdpa_decode_test.go`):**
+   - Instantiated `fused_sdpa_{splitkv,decode}_gqa_vec64_{f16,bf16}` (`SubLanes=32, Chunks=2, VEC=8, MAX_D=512`, `WOUT_HEADS=1`, 16,448 B SMEM, 0 spills, 128 regs), widened `sdpa_splitkv_reduce_impl` `s_wpart[4][512]`, and raised the half-precision FlashDecoding cap to `headDim <= 512`.
+   - Cut global `D=512` SDPA **`2,190 → 20.2 µs/layer`** (**`108.4×` faster**, `15.33 → 0.141 ms`), lifting 20Q decode **`49.6 → 227.7 tok/s`**.
+3. **Step 3A & 3D — Pure-PTX 128-Bit FP16/BF16 `M=1` GEMV Kernels (`kernels/gomlx/fused.cu`, `exec_fused.go`, `exec_multidense.go`):**
+   - Added zero-spill 128-bit `uint4` (8-element) `M=1` GEMV kernels (`fused_half_gemv_m1_{r1,r2,k2_r1,k4_r1,k4_r2,k8_r1,gated,gated_r1,multi,multi_k2}_{f16,bf16}` with 2× K-unrolling, matching `k8_r1` to wide-K `down_proj`/`global o_proj`, `k4_r1` to `local o_proj`/`ple_gate`, `k2_r1`/`multi_k2` to `K=1536` `K_vec=192=3*64` zero-tail-waste `q_proj`/`QKV`, `gated_r1` to `halfDim <= 8192`, and `gated` to `halfDim > 8192`), saturating RTX 5090 GDDR7 at **`~1,685 GB/s`** with zero `mergedBuf` / `fused_glu_act` / `fused_split_multi` overhead.
+   - Lifted 20Q decode **`227.7 → 248.0 tok/s`**.
+4. **Step 3B — Scaled Sandwich-Norm (`layer_scalar`) & `FusedDense` `HasMulGate` (`ple_gate * perLayerInput`) Fusions (`internal/passes/{passes,fuse_layernorm_residual,fuse_dense_bias_act}.go`, `kernels/gomlx/fused.cu`, `exec_fused.go`, `executable.go`):**
+   - Added Step 4b in `FuseLayerNormResidual` (`HasResScale`) fusing `post_per_layer_input_norm + residual + Mul(layer_scalar) + next_input_norm` into `layernorm_sandwich_block_vec_impl` (`-70` launches/step), and Step 5 in `FuseDenseBiasAct` (`HasMulGate`) folding `Mul(FusedDense, gate)` / `FusedActMul(act, FusedDense, gate)` directly into `fused_half_gemv_m1*` (`-35` launches/step; total `862 → 757` ops/step, 20Q decode **`248.0 → 254.4 tok/s`**).
+5. **Step 3C — `FusedQKVPrep` `D=512`, Scaleless `HasVNorm` & Q-Only KV-Shared Pass (`internal/ptx/fused_specs.go`, `kernels/gomlx/fused.cu`, `internal/passes/fuse_qkv_prep.go`, `exec_rope.go`, `executable.go`):**
+   - Templated `qkv_prep_impl<..., MaxHalfK>` (`fused_qkv_prep[_scatter]_d512_{f32,f16,bf16}`, `headDim <= 512`, 0 spills), added scaleless V RMSNorm (`QKVPrepFlagHasVNorm`), and added Pass 4 (ordered after Pass 3 K-only DUS) fusing standalone Q-only `q_norm + RoPE(Q)` for KV-shared layers `15..34`.
+   - Fused **`35 / 35`** layers into `FusedQKVPrep` (`0` remaining `FusedRoPE`, `DynamicUpdateSlice`, or `q/k/v_norm` ops; `757 → 666` ops/step; eager trace `5.543 → 5.355 ms`).
+6. **Step 4 — Zero-Copy Tied Embeddings, Unused KV-Shared Weight Skipping & Zero-Copy FP16/BF16 `FusedGatedDense`/`FusedMultiDense` (`gomlx/ml/zoo/transformer/transformer.go`, `go-huggingface/models/transformer/{model,transformer}.go`, `compute-cuda/{internal/ptx/fused_specs.go,kernels/gomlx/fused.cu,exec_multidense.go,executable.go}`):**
+   - Added `transformer.Model.WithTieWordEmbeddings(true)` so `LogitsFromEmbeddings` reuses `/token_embed/embeddings` directly (`DenseLayoutOutputsInput`) with zero duplication and zero CPU transpose (`-768 MiB` VRAM, `-1.5 s` host RAM & load time; `lm_head` holds **`478.0 µs` = `1,685 GB/s`** via `fused_half_gemv_m1_r2_bf16`).
+   - Skipped loading unused `layers.{N}.self_attn.{k_proj,v_proj,k_norm}` tensors for KV-shared layers (`-40 MiB`).
+   - Made FP16/BF16 `DenseLayoutOutputsInput` `FusedGatedDense` and `FusedMultiDense` zero-copy (`wg_vec`/`wu_vec` separate pointers and `HalfMultiDenseArgs.WPtrs[4]` for `M=1`; separate `cuBLASLt` GEMMs + `FusedActMul` for `M > 1`), eliminating `mergedWeights` duplication (`-2.74 GiB` VRAM).
+   - Cut fresh `nvidia-smi` VRAM **`13,075 → 10,163 MiB` (`-2,912 MiB`)** and cold server load **`3.69 s → 1.73 s` (`2.13×` faster; `4.56×` vs initial `7.89 s`)**.
+7. **Step 5 — $O(N \log N)$ Heap + Doubly-Linked-List BPE Tokenization (`go-huggingface/tokenizers/hftokenizer/{types,hftokenizer,tokenize}.go`):**
+   - Replaced `map[string]int` (`a + " " + b`) and $O(N^2)$ slice reallocation in `bpeTokenizeWithSpans` with `map[bpePair]int`, zero-allocation substring merges (`text[startByte:endByte]`), an in-place fast path for `<= 16` runes, and a versioned doubly-linked-list + typed binary min-heap (tie-breaking on `left` index for exact merge parity) for long strings.
+   - Slashed 4,464-char Gemma 4 prompt encoding **`259 ms → 1.17 ms` (`221×` faster)**, removing **`12.7 s`** of pure CPU overhead from the 100-question GSM8K wall time (`66.2 s → 53.5 s`).
+
+#### Negative Experiments Documented & Reverted
+1. **Single-Stage Direct-Out SDPA for `kvLen <= 512` (`exec_fused.go`):** Raising the `SplitKV` threshold from `kvLen >= 256` to `kvLen > 512` eliminated 28 Stage-2 reduce launches on Gemma 4's local sliding-window layers, but regressed local `D=256, kvLen=512` SDPA **`6.4×`** (`10.9 → 69.8 µs/layer`, total SDPA `0.448 → 2.111 ms`) because `totalGroups = 2` (`8` Q heads / `4` per group) only occupied 2 of 170 SMs. Reverted to `kvLen >= 256`.
+2. **Using `gated_r1` (1 row/warp) for `halfDim = 12288` (`exec_multidense.go`):** Switching `halfDim = 12288` from 2 rows/warp (`gated`, 6,144 warps) to 1 row/warp (`gated_r1`, 12,288 warps) doubled `x` reads without adding SM occupancy past 36–48 warps/SM, slightly regressing `FusedGatedDense` (`1.365 → 1.374 ms`). Capped `gated_r1` to `halfDim <= 8192` (giving `1.359 ms`).
+
+#### Step-by-Step Progression (`google/gemma-4-E2B-it`, BF16, `ollame` GSM8K, RTX 5090)
+
+| Stage | GSM8K Strict / Flex | Prefill (tok/s) | Decode (tok/s) | Peak VRAM | Cold Load | Key Change |
+|---|---:|---:|---:|---:|---:|---|
+| Baseline (100Q) | `15.0% / 17.0%` | `24,646.4` | `44.5` | `13,075 MiB`* | `7.89 s` | Missing raw BOS, ring overwrite, scalar `D=512` SDPA |
+| + Step 1 (20Q, BOS + Ring Gather) | `45.0% / 55.0%` | `31,164` | `49.6` | `13,075 MiB` | `3.67 s` | Raw BOS + single-pass unwrapped/gather local prefill |
+| + Step 2 (20Q, `D=512` FlashDecode) | `45.0% / 50.0%` | `31,448` | `227.7` | `13,075 MiB` | `3.67 s` | `vec64_{f16,bf16}` (`D=512` SDPA `2,190 → 20.2 µs`, `108×`) |
+| + Step 3A (20Q, Pure-PTX Half GEMV) | `45.0% / 50.0%` | `31,304` | `248.0` | `13,075 MiB` | `3.67 s` | `fused_half_gemv_m1_{r1,r2,k4,gated,multi}` |
+| + Step 3B (20Q, Sandwich+MulGate) | `45.0% / 55.0%` | `31,475` | `254.4` | `13,075 MiB` | `3.67 s` | `HasResScale` + `HasMulGate` (`862 → 757` ops/step) |
+| + Step 3C/3D (20Q, QKVPrep + `k8`/`k2`) | `50.0% / 55.0%` | `31,543` | `256.2` | `13,075 MiB` | `3.69 s` | 35/35 `FusedQKVPrep` (`757 → 666` ops) + `k8_r1`/`k2_r1`/`multi_k2` |
+| + Step 4 (20Q, Zero-Copy Tied+Merged) | `45.0% / 50.0%` | `30,773` | `256.1` | **`10,163 MiB`** | **`1.95 s`** | Tied `lm_head` + skip unused KV + zero-copy gated/multi (`-2.84 GiB`) |
+| **+ Step 5 (100Q, $O(N\log N)$ BPE)** | **`49.0% / 52.0%`** | **`33,379.7`** | **`255.8`** | **`10,163 MiB`** | **`1.73 s`** | Heap+DLL BPE (`259 → 1.17 ms`, `infer_wall` `66.2 → 53.5 s`) |
+
+*\*Initial multi-model server run reported `31,699 MiB` due to mempool residue from Muse Glimmer 30B; isolated fresh Gemma 4 load was `13,075 MiB`.*
+
+#### Authoritative End-to-End Verification (`ollame` vs `Ollama`, GSM8K `--limit 100`, `google/gemma-4-E2B-it` BF16, RTX 5090)
+
+| Metric (`gsm8k`, 5-shot, `--limit 100`, `num_ctx=4096`) | Ollama (`0.40.25`, `gemma4:e2b-it-bf16`) | Ollame (`cuda`, Before) | **Ollame (`cuda`, Follow-Up 43)** | **vs Before** | **vs Ollama** |
+|---|---:|---:|---:|---:|---:|
+| **GSM8K Strict / Flexible** | `47.0% / 50.0%` | `15.0% / 17.0%` | **`49.0% / 52.0%`** | **`+34.0 / +35.0 pp`** | **`+2.0 / +2.0 pp`** |
+| **Truncated at `max_gen_toks=512`** | `6 / 100` | `22 / 100` | **`6 / 100`** | `-16` | parity |
+| **Prefill (`102,569` prompt tok)** | `27,764.8 tok/s` (`3.69 s`) | `24,646.4 tok/s` (`4.16 s`) | **`33,379.7 tok/s` (`3.07 s`)** | **`+35.4%` faster** | **`+20.2%` faster** |
+| **Decode** | `245.2 tok/s` (`53.31 s`) | `44.5 tok/s` (`368.84 s`) | **`255.8 tok/s` (`49.41 s`)** | **`5.75×` faster** | **`+4.3%` faster** |
+| **End-to-End Gen (tok/s)** | `227.3 tok/s` | `42.4 tok/s` | **`236.3 tok/s`** | **`5.57×` faster** | **`+4.0%` faster** |
+| **Inference Wall (100 Q)** | `57.5 s` | `386.8 s` | **`53.5 s`** | **`7.23×` faster** | **`-4.0 s` (`-7.0%` faster)** |
+| **Latency (mean / p50 / p95)** | — | `3.87 s / 1.51 s / 13.24 s` | **`0.53 s / 0.43 s / 2.06 s`** | **`7.23×` faster** | — |
+| **Cold Warmup / Load** | — | `8.27 s / 7.89 s` | **`2.30 s / 1.73 s`** | **`4.56×` faster load** | — |
+| **Peak GPU VRAM** | `6,829 MiB` (CPU PLE) | `13,075 MiB` fresh | **`10,163 MiB`** (`8.62 GiB` weights) | **`-2,912 MiB`** | All weights resident on GPU |
+
+*(Verified with `CGO_ENABLED=0 go test ./...` and `go test -race ./...` in `compute-cuda`, plus unit tests in `gomlx`, `go-huggingface`, and `ollame`.)*

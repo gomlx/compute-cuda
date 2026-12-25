@@ -328,6 +328,14 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 			cleanup()
 			return errors.Errorf("backend %q: missing constant weight for fusedGatedDense node %d", BackendName, nodeID)
 		}
+		if !spec.IsGGML && spec.Layout == compute.DenseLayoutOutputsInput &&
+			(wGate.shape.DType == dtypes.Float16 || wGate.shape.DType == dtypes.BFloat16) &&
+			wUp.shape.DType == wGate.shape.DType {
+			// Zero-copy FP16/BF16 gated dense: M=1 GEMV reads wGate and wUp directly and
+			// M>1 runs two separate cuBLAS GEMMs + FusedActMul, avoiding duplicating multi-GiB
+			// gate+up weight matrices in VRAM.
+			continue
+		}
 		var mb *Buffer
 		var err error
 		donatedBoth := wGateNode.sharedConst != nil && wGateNode.sharedConst.donated &&
@@ -371,6 +379,22 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 			}
 			wBufs[i] = wb
 		}
+		if !spec.IsGGML && spec.Layout == compute.DenseLayoutOutputsInput && count <= 4 &&
+			(wBufs[0].shape.DType == dtypes.Float16 || wBufs[0].shape.DType == dtypes.BFloat16) {
+			sameDT := true
+			for i := 1; i < count; i++ {
+				if wBufs[i].shape.DType != wBufs[0].shape.DType {
+					sameDT = false
+					break
+				}
+			}
+			if sameDT {
+				// Zero-copy FP16/BF16 multi-dense: M=1 GEMV reads per-member weights directly
+				// via HalfMultiDenseArgs.WPtrs and M>1 runs per-member cuBLAS GEMMs directly into
+				// outBufs[i] (zero merged weight copy, zero mergedBuf/split_multi launch).
+				continue
+			}
+		}
 		var mb *Buffer
 		var err error
 		if spec.IsGGML && spec.QuantizedMatmul && supportsTC && allDonated &&
@@ -397,7 +421,7 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 
 func (e *Executable) execFusedGatedDenseInContext(
 	spec fusedGatedDenseSpec,
-	xBuf, mergedW, outBuf, xQ8Cached, outQ8Buf *Buffer,
+	xBuf, mergedW, wGate, wUp, outBuf, xQ8Cached, outQ8Buf *Buffer,
 	deviceNum compute.DeviceNum,
 	stream driver.Stream,
 ) (bool, error) {
@@ -413,6 +437,95 @@ func (e *Executable) execFusedGatedDenseInContext(
 		return false, err
 	}
 	dt := outBuf.shape.DType
+
+	// Single-kernel M=1 fused Gated Half/BF16 GEMV fast path: computes gate and up simultaneously
+	// sharing x_vec loads and writes act(gate)*up directly to outBuf (zero mergedBuf allocation,
+	// zero fused_glu_act kernel launch, and zero merged weight copy when wGate/wUp are separate).
+	if !spec.IsGGML && !spec.IsFP4 && M == 1 &&
+		spec.ActType != compute.ActivationSwiGLU &&
+		(dt == dtypes.Float16 || dt == dtypes.BFloat16) &&
+		xBuf.shape.DType == dt && K%8 == 0 && halfDim > 0 {
+		var wgPtr, wuPtr driver.DevicePtr
+		var wOK bool
+		if mergedW != nil && mergedW.shape.DType == dt {
+			if wp, wErr := mergedW.devicePtrLocked(); wErr == nil {
+				wgPtr = wp
+				wuPtr = wp + driver.DevicePtr(uintptr(halfDim*K*dt.Size()))
+				wOK = true
+			}
+		} else if wGate != nil && wUp != nil && wGate.shape.DType == dt && wUp.shape.DType == dt {
+			gp, gErr := wGate.devicePtrLocked()
+			up, uErr := wUp.devicePtrLocked()
+			if gErr == nil && uErr == nil {
+				wgPtr = gp
+				wuPtr = up
+				wOK = true
+			}
+		}
+		xPtr, xErr := xBuf.devicePtrLocked()
+		if wOK && xErr == nil && (uint64(xPtr)|uint64(wgPtr)|uint64(wuPtr))%16 == 0 {
+			suffix := "bf16"
+			if dt == dtypes.Float16 {
+				suffix = "f16"
+			}
+			var kname string
+			var warpsNeeded uint64
+			if halfDim <= 8192 {
+				kname = "fused_half_gemv_m1_gated_r1_" + suffix
+				warpsNeeded = uint64(halfDim)
+			} else {
+				kname = "fused_half_gemv_m1_gated_" + suffix
+				warpsNeeded = (uint64(halfDim) + 1) / 2
+			}
+			fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
+			if err != nil {
+				return false, err
+			}
+			warpsPerBlock := uint32(4)
+			if warpsNeeded < 512 {
+				warpsPerBlock = 2
+			}
+			gridX := uint32((warpsNeeded + uint64(warpsPerBlock) - 1) / uint64(warpsPerBlock))
+			ka := arena.GetKernelArgs()
+			defer arena.PutKernelArgs(ka)
+			ka.PushUint64(uint64(xPtr))
+			ka.PushUint64(uint64(wgPtr))
+			ka.PushUint64(uint64(wuPtr))
+			ka.PushUint64(uint64(outPtr))
+			ka.PushUint64(uint64(halfDim))
+			ka.PushUint64(uint64(K / 8))
+			ka.PushUint32(uint32(spec.ActType))
+			err = e.backend.api.LaunchKernel(fn, gridX, 1, 1, warpsPerBlock*32, 1, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return false, err
+		}
+	}
+
+	// Zero-copy M > 1 (or fallback) FP16/BF16 gated dense: two separate cuBLAS GEMMs + FusedActMul.
+	if mergedW == nil {
+		if wGate == nil || wUp == nil {
+			return false, errors.Errorf("backend %q: FusedGatedDense missing weights", BackendName)
+		}
+		gateShape := shapes.Make(dt, M, halfDim)
+		gateBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, gateShape, stream)
+		if err != nil {
+			return false, err
+		}
+		defer func() { _ = gateBuf.finalizeOnStreamInContextLocked(stream) }()
+		upBuf, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, gateShape, stream)
+		if err != nil {
+			return false, err
+		}
+		defer func() { _ = upBuf.finalizeOnStreamInContextLocked(stream) }()
+		if err := e.execFloatGemmInContext(xBuf, wGate, gateBuf, M, halfDim, K, false, true, deviceNum, stream); err != nil {
+			return false, err
+		}
+		if err := e.execFloatGemmInContext(xBuf, wUp, upBuf, M, halfDim, K, false, true, deviceNum, stream); err != nil {
+			return false, err
+		}
+		_, err = e.execFusedActMulInContext(spec.ActType, gateBuf, upBuf, outBuf, nil, q8EmitNone, stream)
+		return false, err
+	}
 
 	// Single-kernel M=1 fused Gated GGML MMVQ fast path: computes gate and up simultaneously
 	// sharing x_row in registers and writes act(gate)*up directly to outBuf (zero mergedBuf,
@@ -580,6 +693,7 @@ func (e *Executable) execFusedGatedDenseInContext(
 func (e *Executable) execFusedMultiDenseInContext(
 	spec fusedMultiDenseSpec,
 	xBuf, mergedW *Buffer,
+	wBufs []*Buffer,
 	biasBufs []*Buffer,
 	outBufs []*Buffer,
 	xQ8Cached *Buffer,
@@ -594,6 +708,145 @@ func (e *Executable) execFusedMultiDenseInContext(
 	}
 
 	dt := xBuf.shape.DType
+
+	// Single-kernel M=1 fused Multi-Output Half/BF16 GEMV fast path: writes directly into
+	// outBufs[0..count-1] with zero mergedBuf allocation, zero fused_split_multi launch,
+	// and zero merged weight copy when per-member weights are passed directly.
+	if !spec.IsGGML && !spec.IsFP4 && !spec.IsLinear4Bit && M == 1 && count <= 4 &&
+		(dt == dtypes.Float16 || dt == dtypes.BFloat16) &&
+		K%8 == 0 && spec.TotalOut > 0 {
+		xPtr, xErr := xBuf.devicePtrLocked()
+		if xErr == nil && uint64(xPtr)%16 == 0 {
+			var mo ptx.HalfMultiDenseArgs
+			mo.Count = uint32(count)
+			if spec.HasBias {
+				mo.HasBias = 1
+			}
+			offset := 0
+			allOK := true
+			var mergedBase driver.DevicePtr
+			if mergedW != nil {
+				if mergedW.shape.DType != dt {
+					allOK = false
+				} else if mp, err := mergedW.devicePtrLocked(); err == nil && uint64(mp)%16 == 0 {
+					mergedBase = mp
+				} else {
+					allOK = false
+				}
+			} else if len(wBufs) != count {
+				allOK = false
+			}
+			for i := 0; i < count && allOK; i++ {
+				if mergedW != nil {
+					mo.WPtrs[i] = uint64(mergedBase) + uint64(offset*K*dt.Size())
+				} else {
+					if wBufs[i] == nil || wBufs[i].shape.DType != dt {
+						allOK = false
+						break
+					}
+					wp, wErr := wBufs[i].devicePtrLocked()
+					if wErr != nil || uint64(wp)%16 != 0 {
+						allOK = false
+						break
+					}
+					mo.WPtrs[i] = uint64(wp)
+				}
+				op, err := outBufs[i].devicePtrLocked()
+				if err != nil || outBufs[i].shape.DType != dt {
+					allOK = false
+					break
+				}
+				mo.OutPtrs[i] = uint64(op)
+				mo.Offsets[i] = uint64(offset)
+				mo.Dims[i] = uint64(spec.MemberDims[i])
+				if spec.HasBias && biasBufs[i] != nil {
+					bp, bErr := biasBufs[i].devicePtrLocked()
+					if bErr != nil || biasBufs[i].shape.DType != dt {
+						allOK = false
+						break
+					}
+					mo.BiasPtrs[i] = uint64(bp)
+				}
+				offset += spec.MemberDims[i]
+			}
+			if allOK {
+				suffix := "bf16"
+				if dt == dtypes.Float16 {
+					suffix = "f16"
+				}
+				kVec := uint64(K / 8)
+				var kname string
+				var gridX, blockDim uint32
+				if kVec >= 128 && spec.TotalOut <= 8192 {
+					kname = "fused_half_gemv_m1_multi_k2_" + suffix
+					gridX = uint32(spec.TotalOut)
+					blockDim = 64
+				} else {
+					kname = "fused_half_gemv_m1_multi_" + suffix
+					warpsNeeded := (uint64(spec.TotalOut) + 1) / 2
+					warpsPerBlock := uint32(4)
+					if warpsNeeded < 512 {
+						warpsPerBlock = 2
+					}
+					gridX = uint32((warpsNeeded + uint64(warpsPerBlock) - 1) / uint64(warpsPerBlock))
+					blockDim = warpsPerBlock * 32
+				}
+				fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
+				if err != nil {
+					return err
+				}
+				ka := arena.GetKernelArgs()
+				defer arena.PutKernelArgs(ka)
+				ka.PushUint64(uint64(xPtr))
+				arena.PushValue(ka, mo)
+				ka.PushUint64(uint64(spec.TotalOut))
+				ka.PushUint64(kVec)
+				err = e.backend.api.LaunchKernel(fn, gridX, 1, 1, blockDim, 1, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				return err
+			}
+		}
+	}
+
+	// Zero-copy M > 1 (or fallback) FP16/BF16 multi-dense: run per-member cuBLAS/cuBLASLt GEMMs
+	// directly into outBufs[i] without allocating mergedW or mergedBuf/fused_split_multi.
+	if mergedW == nil {
+		if len(wBufs) != count {
+			return errors.Errorf("backend %q: FusedMultiDense missing weights", BackendName)
+		}
+		for i := range count {
+			nOut := spec.MemberDims[i]
+			var biasBuf *Buffer
+			if spec.HasBias && i < len(biasBufs) {
+				biasBuf = biasBufs[i]
+			}
+			if biasBuf != nil {
+				accDT := xBuf.shape.DType
+				if accDT == dtypes.Float16 || accDT == dtypes.BFloat16 {
+					accDT = dtypes.Float32
+				}
+				handled, err := e.tryExecCuBLASLtGemmEpilogueInContext(
+					xBuf, wBufs[i], outBufs[i], biasBuf, nil,
+					M, nOut, K, false, true, accDT, compute.ActivationNone, stream,
+				)
+				if err != nil {
+					return err
+				}
+				if handled {
+					continue
+				}
+			}
+			if err := e.execFloatGemmInContext(xBuf, wBufs[i], outBufs[i], M, nOut, K, false, true, deviceNum, stream); err != nil {
+				return err
+			}
+			if biasBuf != nil {
+				if err := e.launchConvBiasActInContext(outBufs[i], biasBuf, nil, M, nOut, compute.ActivationNone, 0.3, stream); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
 
 	// Single-kernel M=1 fused Multi-Output GGML MMVQ fast path: writes directly into outBufs[0..count-1]
 	// with zero mergedBuf allocation and zero separate quant_x / fused_split_multi launches.

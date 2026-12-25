@@ -869,7 +869,19 @@ func (e *Executable) execFuncInContextWithProf(
 						}
 					}
 					var gdQ8Written bool
-					if gdQ8Written, err = e.execFusedGatedDenseInContext(gdSpec, xBuf, cf.mergedWeights[node.id], outBuf, xQ8Cached, gdQ8Buf, deviceNum, stream); err != nil {
+					mergedW := cf.mergedWeights[node.id]
+					var wGateBuf, wUpBuf *Buffer
+					if mergedW == nil {
+						wGateBuf = cf.constBufs[node.inputs[1].id]
+						if wGateBuf == nil {
+							wGateBuf = nodeBufs[node.inputs[1].id]
+						}
+						wUpBuf = cf.constBufs[node.inputs[2].id]
+						if wUpBuf == nil {
+							wUpBuf = nodeBufs[node.inputs[2].id]
+						}
+					}
+					if gdQ8Written, err = e.execFusedGatedDenseInContext(gdSpec, xBuf, mergedW, wGateBuf, wUpBuf, outBuf, xQ8Cached, gdQ8Buf, deviceNum, stream); err != nil {
 						if gdQ8Buf != nil {
 							_ = gdQ8Buf.finalizeOnStreamInContextLocked(stream)
 						}
@@ -1423,7 +1435,7 @@ func (e *Executable) execFuncInContextWithProf(
 					}
 					kCacheCopySrc = kCacheOrig
 				}
-			} else {
+			} else if qpSpec.KOutID >= 0 {
 				kOutShape := resolveQKVOutShape(cf.nodes[qpSpec.KOutID].shape, kInBuf)
 				kOutBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, kOutShape, stream)
 				if aErr != nil {
@@ -1461,8 +1473,10 @@ func (e *Executable) execFuncInContextWithProf(
 				nodeBufs[qpSpec.QOutID] = qOutBuf
 				owned[qpSpec.QOutID] = true
 			}
-			nodeBufs[qpSpec.KOutID] = kOutBuf
-			owned[qpSpec.KOutID] = true
+			if qpSpec.KOutID >= 0 {
+				nodeBufs[qpSpec.KOutID] = kOutBuf
+				owned[qpSpec.KOutID] = true
+			}
 			if qpSpec.HasVCache {
 				nodeBufs[qpSpec.VOutID] = vOutBuf
 				owned[qpSpec.VOutID] = true
@@ -2385,29 +2399,36 @@ func (e *Executable) execFuncInContextWithProf(
 			var outBuf, sumBuf *Buffer
 			if lnParams.ResidualMode != layerNormResidualNone {
 				resIdx := len(node.inputs) - 1
-				outBuf = tryReuseInputLocked(step, outShape, node.inputs[0], node.inputs[resIdx])
-				if nodeBufs[node.inputs[0].id] == nil {
-					inBufs[0] = outBuf
-				} else {
-					inBufs[0] = nodeBufs[node.inputs[0].id]
+				if lnParams.HasResScale {
+					resIdx = len(node.inputs) - 2
 				}
-				if nodeBufs[node.inputs[resIdx].id] == nil {
+				had0 := nodeBufs[node.inputs[0].id] != nil
+				hadRes := nodeBufs[node.inputs[resIdx].id] != nil
+				outBuf = tryReuseInputLocked(step, outShape, node.inputs[0], node.inputs[resIdx])
+				if nb := nodeBufs[node.inputs[0].id]; nb != nil {
+					inBufs[0] = nb
+				} else if had0 {
+					inBufs[0] = outBuf
+				}
+				if nb := nodeBufs[node.inputs[resIdx].id]; nb != nil {
+					inBufs[resIdx] = nb
+				} else if hadRes {
 					inBufs[resIdx] = outBuf
-				} else {
-					inBufs[resIdx] = nodeBufs[node.inputs[resIdx].id]
 				}
 				if isLayerNormWriteSum(lnParams.ResidualMode) {
+					had0After := nodeBufs[node.inputs[0].id] != nil
+					hadResAfter := nodeBufs[node.inputs[resIdx].id] != nil
 					sumBuf = tryReuseInputLocked(step, outShape, node.inputs[0], node.inputs[resIdx])
 					if sumBuf != nil {
-						if nodeBufs[node.inputs[0].id] == nil && inBufs[0] != outBuf {
+						if nb := nodeBufs[node.inputs[0].id]; nb != nil {
+							inBufs[0] = nb
+						} else if had0After {
 							inBufs[0] = sumBuf
-						} else if nodeBufs[node.inputs[0].id] != nil {
-							inBufs[0] = nodeBufs[node.inputs[0].id]
 						}
-						if nodeBufs[node.inputs[resIdx].id] == nil && inBufs[resIdx] != outBuf {
+						if nb := nodeBufs[node.inputs[resIdx].id]; nb != nil {
+							inBufs[resIdx] = nb
+						} else if hadResAfter {
 							inBufs[resIdx] = sumBuf
-						} else if nodeBufs[node.inputs[resIdx].id] != nil {
-							inBufs[resIdx] = nodeBufs[node.inputs[resIdx].id]
 						}
 					}
 				}
@@ -2545,7 +2566,19 @@ func (e *Executable) execFuncInContextWithProf(
 					}
 					outBufs[i] = ob
 				}
-				if err = e.execFusedMultiDenseInContext(mdSpec, xBuf, cf.mergedWeights[node.id], biasBufs, outBufs, nil, deviceNum, stream); err != nil {
+				mergedW := cf.mergedWeights[node.id]
+				var wBufs []*Buffer
+				if mergedW == nil {
+					wBufs = make([]*Buffer, count)
+					for i := range count {
+						wID := node.inputs[1+i].id
+						wBufs[i] = cf.constBufs[wID]
+						if wBufs[i] == nil {
+							wBufs[i] = nodeBufs[wID]
+						}
+					}
+				}
+				if err = e.execFusedMultiDenseInContext(mdSpec, xBuf, mergedW, wBufs, biasBufs, outBufs, nil, deviceNum, stream); err != nil {
 					for _, ob := range outBufs {
 						_ = ob.finalizeOnStreamInContextLocked(stream)
 					}
@@ -2763,7 +2796,7 @@ func (e *Executable) execFuncInContextWithProf(
 						}
 						xQ8Cached = q8QuantCache[q8Key]
 					}
-					if err = e.execFusedMultiDenseInContext(mdSpec, xBuf, cf.mergedWeights[node.id], nil, outBufs, xQ8Cached, deviceNum, stream); err != nil {
+					if err = e.execFusedMultiDenseInContext(mdSpec, xBuf, cf.mergedWeights[node.id], nil, nil, outBufs, xQ8Cached, deviceNum, stream); err != nil {
 						for _, ob := range outBufs {
 							_ = ob.finalizeOnStreamInContextLocked(stream)
 						}

@@ -567,7 +567,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 		return false, errors.Errorf("backend %q: FusedLayerNorm WriteSum requires non-nil sumOut", BackendName)
 	}
 	xBuf := inBufs[0]
-	var gammaBuf, betaBuf, postGammaBuf, resBuf *Buffer
+	var gammaBuf, betaBuf, postGammaBuf, resBuf, resScaleBuf *Buffer
 	idx := 1
 	if p.HasGamma {
 		gammaBuf = inBufs[idx]
@@ -583,9 +583,14 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	}
 	if p.ResidualMode != layerNormResidualNone {
 		resBuf = inBufs[idx]
+		idx++
 		if !xBuf.shape.Equal(resBuf.shape) {
 			return false, errors.Errorf("backend %q: FusedLayerNorm residual shape mismatch: %s vs %s", BackendName, xBuf.shape, resBuf.shape)
 		}
+	}
+	if p.HasResScale {
+		resScaleBuf = inBufs[idx]
+		idx++
 	}
 
 	// Fast path for fused sandwich-norm: sum = RMSNorm(x, postGamma, eps1, off1) + residual;
@@ -610,7 +615,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 		if err != nil {
 			return false, err
 		}
-		var g1Ptr, g2Ptr, sumOutPtr driver.DevicePtr
+		var g1Ptr, g2Ptr, resScalePtr, sumOutPtr driver.DevicePtr
 		var hasG1, hasG2 uint32
 		if postGammaBuf != nil {
 			g1Ptr, err = postGammaBuf.devicePtrLocked()
@@ -630,6 +635,12 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 			hasG2 = 1
 			if gammaBuf.shape.DType == dtypes.Float32 && out.shape.DType != dtypes.Float32 {
 				hasG2 |= 4
+			}
+		}
+		if resScaleBuf != nil {
+			resScalePtr, err = resScaleBuf.devicePtrLocked()
+			if err != nil {
+				return false, err
 			}
 		}
 		if sumOut != nil {
@@ -703,6 +714,7 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 		ka.PushUint64(uint64(g1Ptr))
 		ka.PushUint64(uint64(g2Ptr))
 		ka.PushUint64(uint64(resPtr))
+		ka.PushUint64(uint64(resScalePtr))
 		ka.PushUint64(uint64(outPtr))
 		ka.PushUint64(uint64(sumOutPtr))
 		if q8QsPtr != 0 {
@@ -1678,7 +1690,7 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, sca
 	xBuf := inBufs[0]
 	wBuf := inBufs[1]
 	inIdx := 2
-	var biasBuf, colScaleBuf, resBuf *Buffer
+	var biasBuf, colScaleBuf, resBuf, mulGateBuf *Buffer
 	if p.HasBias {
 		biasBuf = inBufs[inIdx]
 		inIdx++
@@ -1689,6 +1701,10 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, sca
 	}
 	if p.HasResidual {
 		resBuf = inBufs[inIdx]
+		inIdx++
+	}
+	if p.HasMulGate {
+		mulGateBuf = inBufs[inIdx]
 		inIdx++
 	}
 
@@ -1741,6 +1757,128 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, sca
 		gemmResBuf = nil
 	}
 
+	// Fast Pure-PTX 128-bit M=1 GEMV path for half-precision (FP16/BF16) row-major [N, K] weights:
+	// saturates HBM bandwidth (~1.6 TB/s on RTX 5090) and eliminates cuBLASLt small-N launch overhead
+	// while fusing bias, colScale, residual, and activation in lane 0 with zero extra kernels.
+	dt := xBuf.shape.DType
+	customSoftplus := p.Options.Activation.Type == compute.ActivationSoftplus && p.Options.Activation.EffectiveBeta() != 1.0
+	if M == 1 && rhsTrans && (dt == dtypes.Float16 || dt == dtypes.BFloat16) &&
+		wBuf.shape.DType == dt && out.shape.DType == dt &&
+		K%8 == 0 && N > 0 &&
+		p.Options.Activation.Type != compute.ActivationSwiGLU && !customSoftplus {
+		xPtr, xErr := xBuf.devicePtrLocked()
+		wPtr, wErr := wBuf.devicePtrLocked()
+		outPtr, oErr := out.devicePtrLocked()
+		if xErr == nil && wErr == nil && oErr == nil && (uint64(xPtr)|uint64(wPtr))%16 == 0 {
+			var biasPtr, scalePtr, resPtr, mulGatePtr driver.DevicePtr
+			epOK := true
+			if biasBuf != nil {
+				if biasBuf.shape.DType != dt {
+					epOK = false
+				} else if bp, err := biasBuf.devicePtrLocked(); err == nil {
+					biasPtr = bp
+				} else {
+					epOK = false
+				}
+			}
+			if pendingColScale != nil {
+				if pendingColScale.shape.DType != dt {
+					epOK = false
+				} else if sp, err := pendingColScale.devicePtrLocked(); err == nil {
+					scalePtr = sp
+				} else {
+					epOK = false
+				}
+			}
+			if resBuf != nil {
+				if resBuf.shape.DType != dt {
+					epOK = false
+				} else if rp, err := resBuf.devicePtrLocked(); err == nil {
+					resPtr = rp
+				} else {
+					epOK = false
+				}
+			}
+			if mulGateBuf != nil {
+				if mulGateBuf.shape.DType != dt {
+					epOK = false
+				} else if mp, err := mulGateBuf.devicePtrLocked(); err == nil {
+					mulGatePtr = mp
+				} else {
+					epOK = false
+				}
+			}
+			if epOK {
+				suffix := "bf16"
+				if dt == dtypes.Float16 {
+					suffix = "f16"
+				}
+				kVec := uint64(K / 8)
+				var kname string
+				var gridX, blockDim uint32
+				if kVec >= 512 && N <= 2048 {
+					// 8-warp (256-thread) cooperative K-split, 1 row/CTA: hits 100% SM warp
+					// occupancy on wide-K projections (down_proj K=6144..12288, global o_proj K=4096).
+					blockDim = 256
+					kname = "fused_half_gemv_m1_k8_r1_" + suffix
+					gridX = uint32(N)
+				} else if (kVec >= 256 && N <= 2048) || (kVec >= 128 && N <= 512) {
+					// 4-warp (128-thread) cooperative K-split, 1 row/CTA: high occupancy on
+					// medium-K / small-N projections (local o_proj K=2048, ple_gate N=256).
+					blockDim = 128
+					kname = "fused_half_gemv_m1_k4_r1_" + suffix
+					gridX = uint32(N)
+				} else if kVec >= 128 && N <= 4096 {
+					// 2-warp (64-thread) cooperative K-split, 1 row/CTA: matches K=1536 (kVec=192=3*64)
+					// with zero tail waste and 4096..8192 active warps (q_proj).
+					blockDim = 64
+					kname = "fused_half_gemv_m1_k2_r1_" + suffix
+					gridX = uint32(N)
+				} else {
+					rowsPerWarp := uint64(2)
+					kname = "fused_half_gemv_m1_r2_" + suffix
+					if N < 1024 {
+						rowsPerWarp = 1
+						kname = "fused_half_gemv_m1_r1_" + suffix
+					}
+					warpsNeeded := (uint64(N) + rowsPerWarp - 1) / rowsPerWarp
+					warpsPerBlock := uint32(2)
+					if warpsNeeded >= 1024 {
+						warpsPerBlock = 4
+					}
+					blockDim = warpsPerBlock * 32
+					gridX = uint32((warpsNeeded + uint64(warpsPerBlock) - 1) / uint64(warpsPerBlock))
+				}
+				fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
+				if err != nil {
+					return err
+				}
+				ka := arena.GetKernelArgs()
+				defer arena.PutKernelArgs(ka)
+				ka.PushUint64(uint64(xPtr))
+				ka.PushUint64(uint64(wPtr))
+				ka.PushUint64(uint64(biasPtr))
+				ka.PushUint64(uint64(scalePtr))
+				ka.PushUint64(uint64(resPtr))
+				ka.PushUint64(uint64(mulGatePtr))
+				ka.PushUint64(uint64(outPtr))
+				ka.PushUint64(uint64(N))
+				ka.PushUint64(kVec)
+				ka.PushUint32(uint32(p.Options.Activation.Type))
+				err = e.backend.api.LaunchKernel(fn, gridX, 1, 1, blockDim, 1, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				return err
+			}
+		}
+	}
+
+	applyMulGate := func() error {
+		if mulGateBuf == nil {
+			return nil
+		}
+		return e.execBinaryInContext(compute.OpTypeMul, out, mulGateBuf, out, stream)
+	}
+
 	// Fast path: fuse GEMM + bias + residual (beta=1.0) + ReLU/GELU in a single cuBLASLt Tensor Core call.
 	if biasBuf != nil || gemmResBuf != nil || p.Options.Activation.Type != compute.ActivationNone {
 		accDT := xBuf.shape.DType
@@ -1759,9 +1897,11 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, sca
 		}
 		if handled {
 			if pendingColScale != nil {
-				return e.launchScaleResInContext(out, pendingColScale, resBuf, M, N, stream)
+				if err := e.launchScaleResInContext(out, pendingColScale, resBuf, M, N, stream); err != nil {
+					return err
+				}
 			}
-			return nil
+			return applyMulGate()
 		}
 		// When bias (or residual) is present and the activation is not natively supported by cuBLASLt
 		// (e.g., exact FP32 GELU, SiLU), prefer cuBLASLt GEMM+Bias[+Res] followed by zero-modulo 128-bit
@@ -1778,7 +1918,10 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, sca
 				return err
 			}
 			if handledBias {
-				return e.execFusedActivationCfgInContext(p.Options.Activation, out, out, stream)
+				if err := e.execFusedActivationCfgInContext(p.Options.Activation, out, out, stream); err != nil {
+					return err
+				}
+				return applyMulGate()
 			}
 		}
 	}
@@ -1793,16 +1936,21 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, sca
 				return err
 			}
 		}
-		return e.launchScaleResInContext(out, pendingColScale, resBuf, M, N, stream)
+		if err := e.launchScaleResInContext(out, pendingColScale, resBuf, M, N, stream); err != nil {
+			return err
+		}
+		return applyMulGate()
 	}
 
 	if biasBuf == nil && resBuf == nil && p.Options.Activation.Type == compute.ActivationNone {
-		return nil
+		return applyMulGate()
 	}
 
-	customSoftplus := p.Options.Activation.Type == compute.ActivationSoftplus && p.Options.Activation.EffectiveBeta() != 1.0
 	if biasBuf == nil && resBuf == nil && customSoftplus {
-		return e.execFusedSoftplusInContext(out, out, p.Options.Activation.EffectiveBeta(), stream)
+		if err := e.execFusedSoftplusInContext(out, out, p.Options.Activation.EffectiveBeta(), stream); err != nil {
+			return err
+		}
+		return applyMulGate()
 	}
 	epilogueAct := p.Options.Activation.Type
 	if customSoftplus {
@@ -1813,9 +1961,11 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, sca
 		return err
 	}
 	if customSoftplus {
-		return e.execFusedSoftplusInContext(out, out, p.Options.Activation.EffectiveBeta(), stream)
+		if err := e.execFusedSoftplusInContext(out, out, p.Options.Activation.EffectiveBeta(), stream); err != nil {
+			return err
+		}
 	}
-	return nil
+	return applyMulGate()
 }
 
 func (e *Executable) execFusedDenseVJPInContext(node *irNode, inBufs []*Buffer, deviceNum compute.DeviceNum, stream driver.Stream, forkSched *graphForkScheduler) ([]*Buffer, error) {
@@ -2450,20 +2600,23 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 
 	totalRows := batchSize * numHeads * seqLen
 
-	// Fast vectorized FlashDecoding path for low-row autoregressive decode (seqLen <= 4, headDim <= 256):
+	// Fast vectorized FlashDecoding path for low-row autoregressive decode (seqLen <= 4, headDim <= 256 for F32 / <= 512 for F16/BF16):
 	// - Uses 128-bit float4/uint4 loads with register-resident Q & O and zero inner-loop barriers.
 	// - For short KV (< 256) or high-batch decode (totalRows > 64), launches a single-pass
 	//   direct-out kernel (fused_sdpa_decode_gqa_vec*) with zero scratch and zero stage-2 reduce.
-	// - For long KV (>= 256) and low-row decode (totalRows <= 64), splits kvLen across up to 32
+	// - For long KV (>= 256) and low-row decode (totalRows <= 64), splits kvLen across up to 128
 	//   CTAs per head/GQA-group to saturate SMs.
-	if seqLen <= 4 && kvLen > 0 && headDim > 0 && headDim <= 256 &&
+	maxDecodeHeadDim := uint64(512)
+	if outDT == dtypes.Float32 {
+		maxDecodeHeadDim = 256
+	}
+	if seqLen <= 4 && kvLen > 0 && headDim > 0 && headDim <= maxDecodeHeadDim &&
 		(outDT == dtypes.Float32 || outDT == dtypes.Float16 || outDT == dtypes.BFloat16) {
 		numSMs := uint64(max(1, e.backend.devCtx.Info().MultiprocessorCount))
 		vecElems := uint64(8)
-		maxVecs := uint64(32)
+		maxVecs := uint64(64)
 		if outDT == dtypes.Float32 {
 			vecElems = 4
-			maxVecs = 64
 		}
 		canGQAVec := numKVHeads > 0 && numHeads%numKVHeads == 0 &&
 			headDim%vecElems == 0 && headDim/vecElems <= maxVecs &&

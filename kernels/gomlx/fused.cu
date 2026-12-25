@@ -2126,13 +2126,14 @@ extern "C" __global__ __launch_bounds__(512, 1) void fused_layernorm_block_q8k_b
 }
 
 // Fused sandwich-norm kernel (Gemma-2/3/4, Muse-Glimmer):
-//   sum = RMSNorm(x, gamma1, eps1, g1_off) + residual   (written to sum_out when non-null)
+//   sum = (RMSNorm(x, gamma1, eps1, g1_off) + residual) [* res_scale]   (written to sum_out when non-null)
 //   out = RMSNorm(sum, gamma2, eps2, g2_off)
 // Keeps all vectors in registers across both normalizations, eliminating the intermediate
-// global read of sum and cutting two back-to-back RMSNorm launches into one.
+// global read of sum and cutting two back-to-back RMSNorm launches (+ optional layer_scalar Mul) into one.
 template <int Mode, int Q8Mode = 0>
 __device__ void layernorm_sandwich_block_vec_impl(
     const uint4* x, const uint4* gamma1, const uint4* gamma2, const uint4* residual,
+    const void* res_scale,
     uint4* out, uint4* sum_out,
     uint64_t outer, uint64_t n_vecs,
     float eps1, float g1_off, float eps2, float g2_off,
@@ -2181,6 +2182,12 @@ __device__ void layernorm_sandwich_block_vec_impl(
         bool g1_is_f32 = (has_g1 & 4U) != 0U;
         bool g2_present = (has_g2 & 1U) != 0U;
         bool g2_is_f32 = (has_g2 & 4U) != 0U;
+        float rs = 1.0f;
+        if (res_scale != nullptr) {
+            if constexpr (Mode == 0) rs = *reinterpret_cast<const float*>(res_scale);
+            else if constexpr (Mode == 1) rs = f16_to_f32(*reinterpret_cast<const uint16_t*>(res_scale));
+            else rs = bf16_to_f32(*reinterpret_cast<const uint16_t*>(res_scale));
+        }
         float sq2 = 0.0f;
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -2194,6 +2201,7 @@ __device__ void layernorm_sandwich_block_vec_impl(
                     float v = reg[r][k] * inv_rms1;
                     if (g1_present) v *= (g1v[k] + g1_off);
                     float s = v + rv[k];
+                    if (res_scale != nullptr) s *= rs;
                     reg[r][k] = s;
                     sq2 = __fmaf_rn(s, s, sq2);
                 }
@@ -2291,84 +2299,84 @@ __device__ void layernorm_sandwich_block_vec_impl(
 
 extern "C" __global__ __launch_bounds__(1024, 1) void fused_layernorm_sandwich_f32(
     const uint4* x, const uint4* gamma1, const uint4* gamma2, const uint4* residual,
-    uint4* out, uint4* sum_out,
+    const void* res_scale, uint4* out, uint4* sum_out,
     uint64_t outer, uint64_t n_vecs,
     float eps1, float g1_off, float eps2, float g2_off,
     uint32_t has_g1, uint32_t has_g2
 ) {
-    layernorm_sandwich_block_vec_impl<0, 0>(x, gamma1, gamma2, residual, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2);
+    layernorm_sandwich_block_vec_impl<0, 0>(x, gamma1, gamma2, residual, res_scale, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2);
 }
 extern "C" __global__ __launch_bounds__(512, 1) void fused_layernorm_sandwich_f16(
     const uint4* x, const uint4* gamma1, const uint4* gamma2, const uint4* residual,
-    uint4* out, uint4* sum_out,
+    const void* res_scale, uint4* out, uint4* sum_out,
     uint64_t outer, uint64_t n_vecs,
     float eps1, float g1_off, float eps2, float g2_off,
     uint32_t has_g1, uint32_t has_g2
 ) {
-    layernorm_sandwich_block_vec_impl<1, 0>(x, gamma1, gamma2, residual, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2);
+    layernorm_sandwich_block_vec_impl<1, 0>(x, gamma1, gamma2, residual, res_scale, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2);
 }
 extern "C" __global__ __launch_bounds__(512, 1) void fused_layernorm_sandwich_bf16(
     const uint4* x, const uint4* gamma1, const uint4* gamma2, const uint4* residual,
-    uint4* out, uint4* sum_out,
+    const void* res_scale, uint4* out, uint4* sum_out,
     uint64_t outer, uint64_t n_vecs,
     float eps1, float g1_off, float eps2, float g2_off,
     uint32_t has_g1, uint32_t has_g2
 ) {
-    layernorm_sandwich_block_vec_impl<2, 0>(x, gamma1, gamma2, residual, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2);
+    layernorm_sandwich_block_vec_impl<2, 0>(x, gamma1, gamma2, residual, res_scale, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2);
 }
 extern "C" __global__ __launch_bounds__(1024, 1) void fused_layernorm_sandwich_q8_f32(
     const uint4* x, const uint4* gamma1, const uint4* gamma2, const uint4* residual,
-    uint4* out, uint4* sum_out, uint32_t* q8_qs, float2* q8_ds,
+    const void* res_scale, uint4* out, uint4* sum_out, uint32_t* q8_qs, float2* q8_ds,
     uint64_t outer, uint64_t n_vecs,
     float eps1, float g1_off, float eps2, float g2_off,
     uint32_t has_g1, uint32_t has_g2
 ) {
-    layernorm_sandwich_block_vec_impl<0, 1>(x, gamma1, gamma2, residual, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2, q8_qs, q8_ds);
+    layernorm_sandwich_block_vec_impl<0, 1>(x, gamma1, gamma2, residual, res_scale, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2, q8_qs, q8_ds);
 }
 extern "C" __global__ __launch_bounds__(512, 1) void fused_layernorm_sandwich_q8_f16(
     const uint4* x, const uint4* gamma1, const uint4* gamma2, const uint4* residual,
-    uint4* out, uint4* sum_out, uint32_t* q8_qs, float2* q8_ds,
+    const void* res_scale, uint4* out, uint4* sum_out, uint32_t* q8_qs, float2* q8_ds,
     uint64_t outer, uint64_t n_vecs,
     float eps1, float g1_off, float eps2, float g2_off,
     uint32_t has_g1, uint32_t has_g2
 ) {
-    layernorm_sandwich_block_vec_impl<1, 1>(x, gamma1, gamma2, residual, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2, q8_qs, q8_ds);
+    layernorm_sandwich_block_vec_impl<1, 1>(x, gamma1, gamma2, residual, res_scale, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2, q8_qs, q8_ds);
 }
 extern "C" __global__ __launch_bounds__(512, 1) void fused_layernorm_sandwich_q8_bf16(
     const uint4* x, const uint4* gamma1, const uint4* gamma2, const uint4* residual,
-    uint4* out, uint4* sum_out, uint32_t* q8_qs, float2* q8_ds,
+    const void* res_scale, uint4* out, uint4* sum_out, uint32_t* q8_qs, float2* q8_ds,
     uint64_t outer, uint64_t n_vecs,
     float eps1, float g1_off, float eps2, float g2_off,
     uint32_t has_g1, uint32_t has_g2
 ) {
-    layernorm_sandwich_block_vec_impl<2, 1>(x, gamma1, gamma2, residual, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2, q8_qs, q8_ds);
+    layernorm_sandwich_block_vec_impl<2, 1>(x, gamma1, gamma2, residual, res_scale, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2, q8_qs, q8_ds);
 }
 extern "C" __global__ __launch_bounds__(1024, 1) void fused_layernorm_sandwich_q8k_f32(
     const uint4* x, const uint4* gamma1, const uint4* gamma2, const uint4* residual,
-    uint4* out, uint4* sum_out, uint32_t* q8_qs, float* q8_d, uint32_t* q8_bsums,
+    const void* res_scale, uint4* out, uint4* sum_out, uint32_t* q8_qs, float* q8_d, uint32_t* q8_bsums,
     uint64_t outer, uint64_t n_vecs,
     float eps1, float g1_off, float eps2, float g2_off,
     uint32_t has_g1, uint32_t has_g2
 ) {
-    layernorm_sandwich_block_vec_impl<0, 2>(x, gamma1, gamma2, residual, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2, q8_qs, nullptr, q8_d, q8_bsums);
+    layernorm_sandwich_block_vec_impl<0, 2>(x, gamma1, gamma2, residual, res_scale, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2, q8_qs, nullptr, q8_d, q8_bsums);
 }
 extern "C" __global__ __launch_bounds__(512, 1) void fused_layernorm_sandwich_q8k_f16(
     const uint4* x, const uint4* gamma1, const uint4* gamma2, const uint4* residual,
-    uint4* out, uint4* sum_out, uint32_t* q8_qs, float* q8_d, uint32_t* q8_bsums,
+    const void* res_scale, uint4* out, uint4* sum_out, uint32_t* q8_qs, float* q8_d, uint32_t* q8_bsums,
     uint64_t outer, uint64_t n_vecs,
     float eps1, float g1_off, float eps2, float g2_off,
     uint32_t has_g1, uint32_t has_g2
 ) {
-    layernorm_sandwich_block_vec_impl<1, 2>(x, gamma1, gamma2, residual, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2, q8_qs, nullptr, q8_d, q8_bsums);
+    layernorm_sandwich_block_vec_impl<1, 2>(x, gamma1, gamma2, residual, res_scale, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2, q8_qs, nullptr, q8_d, q8_bsums);
 }
 extern "C" __global__ __launch_bounds__(512, 1) void fused_layernorm_sandwich_q8k_bf16(
     const uint4* x, const uint4* gamma1, const uint4* gamma2, const uint4* residual,
-    uint4* out, uint4* sum_out, uint32_t* q8_qs, float* q8_d, uint32_t* q8_bsums,
+    const void* res_scale, uint4* out, uint4* sum_out, uint32_t* q8_qs, float* q8_d, uint32_t* q8_bsums,
     uint64_t outer, uint64_t n_vecs,
     float eps1, float g1_off, float eps2, float g2_off,
     uint32_t has_g1, uint32_t has_g2
 ) {
-    layernorm_sandwich_block_vec_impl<2, 2>(x, gamma1, gamma2, residual, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2, q8_qs, nullptr, q8_d, q8_bsums);
+    layernorm_sandwich_block_vec_impl<2, 2>(x, gamma1, gamma2, residual, res_scale, out, sum_out, outer, n_vecs, eps1, g1_off, eps2, g2_off, has_g1, has_g2, q8_qs, nullptr, q8_d, q8_bsums);
 }
 
 // LayerNorm/RMSNorm VJP Stage 1: computes dx and saves per-row (mean, inv_std) for Stage 2 (dGamma/dBeta).
@@ -3674,7 +3682,7 @@ __device__ void sdpa_splitkv_reduce_impl(
     __shared__ uint16_t s_act_sp[128];
     __shared__ uint32_t s_n_active;
     __shared__ float s_inv_sum;
-    __shared__ float s_wpart[4][256];
+    __shared__ float s_wpart[4][512];
 
     const uint64_t p_base = row * static_cast<uint64_t>(num_splits);
     if (warp_id == 0) {
@@ -3734,8 +3742,8 @@ __device__ void sdpa_splitkv_reduce_impl(
     const float inv_sum = s_inv_sum;
     const uint32_t n_act = s_n_active;
 
-    // Fast 128-bit float4 4-warp split-parallel reduction when head_dim <= 256 and head_dim % 4 == 0.
-    if (head_dim <= 256ULL && (head_dim & 3ULL) == 0ULL) {
+    // Fast 128-bit float4 4-warp split-parallel reduction when head_dim <= 512 and head_dim % 4 == 0.
+    if (head_dim <= 512ULL && (head_dim & 3ULL) == 0ULL) {
         const uint64_t n_f4 = head_dim >> 2;
         const float4* part_out_f4 = reinterpret_cast<const float4*>(part_out);
         if (n_act == 0U || (inv_sum == 0.0f && !isnan(inv_sum))) {
@@ -3898,8 +3906,8 @@ __device__ void sdpa_splitkv_gqa_vec_impl(
     constexpr int NUM_SUB = BLOCK_SIZE / SubLanes;
     constexpr int NUM_WARPS = BLOCK_SIZE / 32;
     constexpr int MAX_D = SubLanes * ELEMS;
-    // Reduce up to 4 heads in parallel per barrier (16 KiB SMEM for MAX_D=128; 2 heads = 16 KiB for MAX_D=256).
-    constexpr int WOUT_HEADS = (MAX_D <= 128) ? 4 : 2;
+    // Reduce up to 4 heads in parallel per barrier (16 KiB SMEM for MAX_D=128; 2 heads = 16 KiB for MAX_D=256; 1 head = 16 KiB for MAX_D=512).
+    constexpr int WOUT_HEADS = (MAX_D <= 128) ? 4 : ((MAX_D <= 256) ? 2 : 1);
 
     const uint32_t split = blockIdx.x;
     const uint64_t grp_idx = blockIdx.y;
@@ -4326,6 +4334,8 @@ DEFINE_SDPA_SPLITKV_GQA_VEC_CHUNKS(vec32_f32,  0, 32, 1, 4)
 DEFINE_SDPA_SPLITKV_GQA_VEC_CHUNKS(vec32_f16,  1, 32, 1, 2)
 DEFINE_SDPA_SPLITKV_GQA_VEC_CHUNKS(vec32_bf16, 2, 32, 1, 2)
 DEFINE_SDPA_SPLITKV_GQA_VEC_CHUNKS(vec64_f32,  0, 32, 2, 2)
+DEFINE_SDPA_SPLITKV_GQA_VEC_CHUNKS(vec64_f16,  1, 32, 2, 2)
+DEFINE_SDPA_SPLITKV_GQA_VEC_CHUNKS(vec64_bf16, 2, 32, 2, 2)
 
 // Fast coalesced [B, S, H, D] <-> [B, H, S, D] layout transpose (1 thread per element).
 // dir == 0: BSHD -> BHSD; dir == 1: BHSD -> BSHD.
@@ -5523,9 +5533,11 @@ struct QKVPrepSpec {
     float k_gamma_offset;
     uint32_t flags;
     uint32_t pos_dtype;
+    float v_eps;
+    uint32_t _pad;
 };
 
-static_assert(sizeof(QKVPrepSpec) == 216, "QKVPrepSpec size mismatch");
+static_assert(sizeof(QKVPrepSpec) == 224, "QKVPrepSpec size mismatch");
 
 __device__ __forceinline__ int64_t qkv_read_pos_scalar(const void* base, uint32_t idx_dt) {
     switch (idx_dt) {
@@ -5545,7 +5557,7 @@ struct QKVPrepScatterPos {
     uint64_t ptrs[32];
 };
 
-template <typename T, bool IsF16, bool IsBF16, bool ScatterPos = false>
+template <typename T, bool IsF16, bool IsBF16, bool ScatterPos = false, int MaxHalfK = 4>
 __device__ void qkv_prep_impl(
     const T* __restrict__ q_in,
     const T* __restrict__ k_in,
@@ -5561,6 +5573,7 @@ __device__ void qkv_prep_impl(
     QKVPrepSpec spec,
     const QKVPrepScatterPos* scatter_pos = nullptr
 ) {
+    constexpr int MAX_FULL_K = MaxHalfK * 2;
     const uint64_t warp_id = (static_cast<uint64_t>(blockIdx.x) << 2) + static_cast<uint64_t>(threadIdx.x >> 5);
     const uint64_t lane = static_cast<uint64_t>(threadIdx.x & 31);
 
@@ -5574,7 +5587,7 @@ __device__ void qkv_prep_impl(
 
     const uint64_t head_dim = spec.head_dim;
 
-    // V cache copy branch (handles optional BSHD -> BHSD layout transposition on the fly).
+    // V cache copy / scaleless RMSNorm branch (handles optional BSHD -> BHSD layout transposition on the fly).
     if (warp_id >= rows_q + rows_k) {
         const uint64_t idx = warp_id - (rows_q + rows_k);
         const uint64_t s = idx % spec.seq_len;
@@ -5604,8 +5617,31 @@ __device__ void qkv_prep_impl(
 
         const uint64_t src_base = b * spec.v_in_batch_stride + h * spec.v_in_head_stride + s * spec.v_in_seq_stride;
         const uint64_t dst_base = b * spec.k_out_batch_stride + h * spec.k_out_head_stride + dst_seq * spec.k_out_seq_stride;
-        for (uint64_t d = lane; d < head_dim; d += 32ULL) {
-            v_out[dst_base + d] = v_in[src_base + d];
+        const bool has_v_norm = (spec.flags & (1U << 10)) != 0U;
+        if (!has_v_norm) {
+            for (uint64_t d = lane; d < head_dim; d += 32ULL) {
+                v_out[dst_base + d] = v_in[src_base + d];
+            }
+        } else {
+            float vv[MAX_FULL_K];
+            float sum_sq = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < MAX_FULL_K; ++k) {
+                const uint64_t d = lane + static_cast<uint64_t>(k) * 32ULL;
+                if (d < head_dim) {
+                    const float v = load_norm_val<T, float, IsF16, IsBF16>(v_in, src_base + d);
+                    vv[k] = v;
+                    sum_sq = __fmaf_rn(v, v, sum_sq);
+                }
+            }
+            const float inv_rms = rsqrtf(warp_reduce_sum_f32(sum_sq) / static_cast<float>(head_dim) + spec.v_eps);
+            #pragma unroll
+            for (int k = 0; k < MAX_FULL_K; ++k) {
+                const uint64_t d = lane + static_cast<uint64_t>(k) * 32ULL;
+                if (d < head_dim) {
+                    store_norm_val<T, float, IsF16, IsBF16>(v_out, dst_base + d, vv[k] * inv_rms);
+                }
+            }
         }
         return;
     }
@@ -5662,13 +5698,13 @@ __device__ void qkv_prep_impl(
     const uint64_t rot_end = half_dim << 1;
     const bool is_interleaved = (spec.flags & (1U << 7)) != 0U;
 
-    float lo[4];
-    float hi[4];
-    float tail[8];
+    float lo[MaxHalfK];
+    float hi[MaxHalfK];
+    float tail[MAX_FULL_K];
     float sum_sq = 0.0f;
 
     #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < MaxHalfK; ++k) {
         const uint64_t d = lane + static_cast<uint64_t>(k) * 32ULL;
         if (d < half_dim) {
             const uint64_t idx0 = is_interleaved ? (d << 1) : d;
@@ -5684,7 +5720,7 @@ __device__ void qkv_prep_impl(
     }
     if (rot_end < head_dim) {
         #pragma unroll
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < MAX_FULL_K; ++k) {
             const uint64_t d = rot_end + lane + static_cast<uint64_t>(k) * 32ULL;
             if (d < head_dim) {
                 const float v = load_norm_val<T, float, IsF16, IsBF16>(in_ptr, src_base + d);
@@ -5710,7 +5746,7 @@ __device__ void qkv_prep_impl(
     const uint64_t cos_base = (b * spec.cos_batch_stride + s * spec.cos_seq_stride) * half_dim;
 
     #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < MaxHalfK; ++k) {
         const uint64_t d = lane + static_cast<uint64_t>(k) * 32ULL;
         if (d < half_dim) {
             const uint64_t idx0 = is_interleaved ? (d << 1) : d;
@@ -5735,7 +5771,7 @@ __device__ void qkv_prep_impl(
     }
     if (rot_end < head_dim) {
         #pragma unroll
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < MAX_FULL_K; ++k) {
             const uint64_t d = rot_end + lane + static_cast<uint64_t>(k) * 32ULL;
             if (d < head_dim) {
                 float v = tail[k];
@@ -5758,7 +5794,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_qkv_prep_f32(
     float* q_out, float* k_out, float* v_out,
     QKVPrepSpec spec
 ) {
-    qkv_prep_impl<float, false, false>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, pos_raw, q_out, k_out, v_out, spec);
+    qkv_prep_impl<float, false, false, false, 4>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, pos_raw, q_out, k_out, v_out, spec);
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void fused_qkv_prep_f16(
@@ -5768,7 +5804,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_qkv_prep_f16(
     uint16_t* q_out, uint16_t* k_out, uint16_t* v_out,
     QKVPrepSpec spec
 ) {
-    qkv_prep_impl<uint16_t, true, false>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, pos_raw, q_out, k_out, v_out, spec);
+    qkv_prep_impl<uint16_t, true, false, false, 4>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, pos_raw, q_out, k_out, v_out, spec);
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void fused_qkv_prep_bf16(
@@ -5778,7 +5814,37 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_qkv_prep_bf16(
     uint16_t* q_out, uint16_t* k_out, uint16_t* v_out,
     QKVPrepSpec spec
 ) {
-    qkv_prep_impl<uint16_t, false, true, false>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, pos_raw, q_out, k_out, v_out, spec);
+    qkv_prep_impl<uint16_t, false, true, false, 4>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, pos_raw, q_out, k_out, v_out, spec);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void fused_qkv_prep_d512_f32(
+    const float* q_in, const float* k_in, const float* v_in,
+    const float* q_gamma, const float* k_gamma,
+    const void* cos_raw, const void* sin_raw, const void* pos_raw,
+    float* q_out, float* k_out, float* v_out,
+    QKVPrepSpec spec
+) {
+    qkv_prep_impl<float, false, false, false, 8>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, pos_raw, q_out, k_out, v_out, spec);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void fused_qkv_prep_d512_f16(
+    const uint16_t* q_in, const uint16_t* k_in, const uint16_t* v_in,
+    const uint16_t* q_gamma, const uint16_t* k_gamma,
+    const void* cos_raw, const void* sin_raw, const void* pos_raw,
+    uint16_t* q_out, uint16_t* k_out, uint16_t* v_out,
+    QKVPrepSpec spec
+) {
+    qkv_prep_impl<uint16_t, true, false, false, 8>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, pos_raw, q_out, k_out, v_out, spec);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void fused_qkv_prep_d512_bf16(
+    const uint16_t* q_in, const uint16_t* k_in, const uint16_t* v_in,
+    const uint16_t* q_gamma, const uint16_t* k_gamma,
+    const void* cos_raw, const void* sin_raw, const void* pos_raw,
+    uint16_t* q_out, uint16_t* k_out, uint16_t* v_out,
+    QKVPrepSpec spec
+) {
+    qkv_prep_impl<uint16_t, false, true, false, 8>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, pos_raw, q_out, k_out, v_out, spec);
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void fused_qkv_prep_scatter_f32(
@@ -5789,7 +5855,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_qkv_prep_scatter_f32(
     float* q_out, float* k_out, float* v_out,
     QKVPrepSpec spec
 ) {
-    qkv_prep_impl<float, false, false, true>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, nullptr, q_out, k_out, v_out, spec, &scatter_pos);
+    qkv_prep_impl<float, false, false, true, 4>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, nullptr, q_out, k_out, v_out, spec, &scatter_pos);
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void fused_qkv_prep_scatter_f16(
@@ -5800,7 +5866,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_qkv_prep_scatter_f16(
     uint16_t* q_out, uint16_t* k_out, uint16_t* v_out,
     QKVPrepSpec spec
 ) {
-    qkv_prep_impl<uint16_t, true, false, true>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, nullptr, q_out, k_out, v_out, spec, &scatter_pos);
+    qkv_prep_impl<uint16_t, true, false, true, 4>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, nullptr, q_out, k_out, v_out, spec, &scatter_pos);
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void fused_qkv_prep_scatter_bf16(
@@ -5811,7 +5877,40 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_qkv_prep_scatter_bf16
     uint16_t* q_out, uint16_t* k_out, uint16_t* v_out,
     QKVPrepSpec spec
 ) {
-    qkv_prep_impl<uint16_t, false, true, true>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, nullptr, q_out, k_out, v_out, spec, &scatter_pos);
+    qkv_prep_impl<uint16_t, false, true, true, 4>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, nullptr, q_out, k_out, v_out, spec, &scatter_pos);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void fused_qkv_prep_scatter_d512_f32(
+    const float* q_in, const float* k_in, const float* v_in,
+    const float* q_gamma, const float* k_gamma,
+    const void* cos_raw, const void* sin_raw,
+    QKVPrepScatterPos scatter_pos,
+    float* q_out, float* k_out, float* v_out,
+    QKVPrepSpec spec
+) {
+    qkv_prep_impl<float, false, false, true, 8>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, nullptr, q_out, k_out, v_out, spec, &scatter_pos);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void fused_qkv_prep_scatter_d512_f16(
+    const uint16_t* q_in, const uint16_t* k_in, const uint16_t* v_in,
+    const uint16_t* q_gamma, const uint16_t* k_gamma,
+    const void* cos_raw, const void* sin_raw,
+    QKVPrepScatterPos scatter_pos,
+    uint16_t* q_out, uint16_t* k_out, uint16_t* v_out,
+    QKVPrepSpec spec
+) {
+    qkv_prep_impl<uint16_t, true, false, true, 8>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, nullptr, q_out, k_out, v_out, spec, &scatter_pos);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void fused_qkv_prep_scatter_d512_bf16(
+    const uint16_t* q_in, const uint16_t* k_in, const uint16_t* v_in,
+    const uint16_t* q_gamma, const uint16_t* k_gamma,
+    const void* cos_raw, const void* sin_raw,
+    QKVPrepScatterPos scatter_pos,
+    uint16_t* q_out, uint16_t* k_out, uint16_t* v_out,
+    QKVPrepSpec spec
+) {
+    qkv_prep_impl<uint16_t, false, true, true, 8>(q_in, k_in, v_in, q_gamma, k_gamma, cos_raw, sin_raw, nullptr, q_out, k_out, v_out, spec, &scatter_pos);
 }
 
 // ============================================================================
@@ -5952,4 +6051,664 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_bf16(
     uint64_t B, uint32_t K, uint64_t C, uint32_t w_dt, uint32_t act
 ) {
     conv1d_step_scalar_impl<uint16_t, false, true>(conv_state, x, weight_raw, out, new_conv_state, B, K, C, w_dt, act);
+}
+
+// ============================================================================
+// Pure-PTX 128-bit (uint4 = 8 elements) Half/BF16 M=1 GEMV Kernels
+// ============================================================================
+// Matches ptx.HalfMultiDenseArgs (168 bytes, 8-byte aligned).
+struct __align__(8) FusedHalfMultiOut {
+    uint64_t w_ptrs[4];
+    uint64_t out_ptrs[4];
+    uint64_t bias_ptrs[4];
+    uint64_t offsets[4];
+    uint64_t dims[4];
+    uint32_t count;
+    uint32_t has_bias;
+};
+
+template <int Mode>
+__device__ __forceinline__ float half_gemv_load(const uint16_t* ptr, uint64_t idx) {
+    if constexpr (Mode == 1) {
+        return f16_to_f32(ptr[idx]);
+    } else {
+        return bf16_to_f32(ptr[idx]);
+    }
+}
+
+template <int Mode>
+__device__ __forceinline__ void half_gemv_store(uint16_t* ptr, uint64_t idx, float val) {
+    if constexpr (Mode == 1) {
+        ptr[idx] = f32_to_f16(val);
+    } else {
+        ptr[idx] = f32_to_bf16(val);
+    }
+}
+
+template <int Mode>
+__device__ __forceinline__ float half_vec8_dot_acc(uint4 xv, uint4 wv, float acc) {
+    if constexpr (Mode == 2) {
+        acc = __fmaf_rn(__uint_as_float(xv.x << 16),         __uint_as_float(wv.x << 16),         acc);
+        acc = __fmaf_rn(__uint_as_float(xv.x & 0xFFFF0000U), __uint_as_float(wv.x & 0xFFFF0000U), acc);
+        acc = __fmaf_rn(__uint_as_float(xv.y << 16),         __uint_as_float(wv.y << 16),         acc);
+        acc = __fmaf_rn(__uint_as_float(xv.y & 0xFFFF0000U), __uint_as_float(wv.y & 0xFFFF0000U), acc);
+        acc = __fmaf_rn(__uint_as_float(xv.z << 16),         __uint_as_float(wv.z << 16),         acc);
+        acc = __fmaf_rn(__uint_as_float(xv.z & 0xFFFF0000U), __uint_as_float(wv.z & 0xFFFF0000U), acc);
+        acc = __fmaf_rn(__uint_as_float(xv.w << 16),         __uint_as_float(wv.w << 16),         acc);
+        acc = __fmaf_rn(__uint_as_float(xv.w & 0xFFFF0000U), __uint_as_float(wv.w & 0xFFFF0000U), acc);
+    } else {
+        float2 xf0 = __half22float2(*reinterpret_cast<const __half2*>(&xv.x));
+        float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&wv.x));
+        acc = __fmaf_rn(xf0.x, wf0.x, acc);
+        acc = __fmaf_rn(xf0.y, wf0.y, acc);
+        float2 xf1 = __half22float2(*reinterpret_cast<const __half2*>(&xv.y));
+        float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&wv.y));
+        acc = __fmaf_rn(xf1.x, wf1.x, acc);
+        acc = __fmaf_rn(xf1.y, wf1.y, acc);
+        float2 xf2 = __half22float2(*reinterpret_cast<const __half2*>(&xv.z));
+        float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&wv.z));
+        acc = __fmaf_rn(xf2.x, wf2.x, acc);
+        acc = __fmaf_rn(xf2.y, wf2.y, acc);
+        float2 xf3 = __half22float2(*reinterpret_cast<const __half2*>(&xv.w));
+        float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&wv.w));
+        acc = __fmaf_rn(xf3.x, wf3.x, acc);
+        acc = __fmaf_rn(xf3.y, wf3.y, acc);
+    }
+    return acc;
+}
+
+__device__ __forceinline__ float warp_sum_f32(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFU, v, off);
+    }
+    return v;
+}
+
+template <int Mode, int RowsPerWarp>
+__device__ void fused_half_gemv_m1_impl(
+    const uint4* __restrict__ x_vec,
+    const uint4* __restrict__ w_vec,
+    const uint16_t* __restrict__ bias,
+    const uint16_t* __restrict__ col_scale,
+    const uint16_t* __restrict__ residual,
+    const uint16_t* __restrict__ mul_gate,
+    uint16_t* __restrict__ out,
+    uint64_t N,
+    uint64_t K_vec,
+    uint32_t act_type
+) {
+    const uint32_t lane = threadIdx.x & 31U;
+    const uint64_t warp_global = (static_cast<uint64_t>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    const uint64_t row0 = warp_global * static_cast<uint64_t>(RowsPerWarp);
+    if (row0 >= N) return;
+
+    if constexpr (RowsPerWarp == 1) {
+        const uint4* w0 = w_vec + row0 * K_vec;
+        float acc0 = 0.0f;
+        uint64_t k = static_cast<uint64_t>(lane);
+        for (; k + 32ULL < K_vec; k += 64ULL) {
+            uint4 x0 = __ldg(x_vec + k);
+            uint4 wv0 = w0[k];
+            uint4 x1 = __ldg(x_vec + k + 32ULL);
+            uint4 wv1 = w0[k + 32ULL];
+            acc0 = half_vec8_dot_acc<Mode>(x0, wv0, acc0);
+            acc0 = half_vec8_dot_acc<Mode>(x1, wv1, acc0);
+        }
+        for (; k < K_vec; k += 32ULL) {
+            acc0 = half_vec8_dot_acc<Mode>(__ldg(x_vec + k), w0[k], acc0);
+        }
+        acc0 = warp_sum_f32(acc0);
+        if (lane == 0U) {
+            if (bias != nullptr) acc0 += half_gemv_load<Mode>(bias, row0);
+            if (col_scale != nullptr) acc0 *= half_gemv_load<Mode>(col_scale, row0);
+            if (residual != nullptr) acc0 += half_gemv_load<Mode>(residual, row0);
+            if (act_type != ACT_NONE) acc0 = apply_act_f32(acc0, act_type);
+            if (mul_gate != nullptr) acc0 *= half_gemv_load<Mode>(mul_gate, row0);
+            half_gemv_store<Mode>(out, row0, acc0);
+        }
+    } else {
+        const bool has_r1 = (row0 + 1ULL < N);
+        const uint4* w0 = w_vec + row0 * K_vec;
+        const uint4* w1 = has_r1 ? (w0 + K_vec) : w0;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        uint64_t k = static_cast<uint64_t>(lane);
+        for (; k + 32ULL < K_vec; k += 64ULL) {
+            uint4 x0 = __ldg(x_vec + k);
+            uint4 w00 = w0[k];
+            uint4 w10 = w1[k];
+            uint4 x1 = __ldg(x_vec + k + 32ULL);
+            uint4 w01 = w0[k + 32ULL];
+            uint4 w11 = w1[k + 32ULL];
+            acc0 = half_vec8_dot_acc<Mode>(x0, w00, acc0);
+            acc1 = half_vec8_dot_acc<Mode>(x0, w10, acc1);
+            acc0 = half_vec8_dot_acc<Mode>(x1, w01, acc0);
+            acc1 = half_vec8_dot_acc<Mode>(x1, w11, acc1);
+        }
+        for (; k < K_vec; k += 32ULL) {
+            uint4 xv = __ldg(x_vec + k);
+            acc0 = half_vec8_dot_acc<Mode>(xv, w0[k], acc0);
+            acc1 = half_vec8_dot_acc<Mode>(xv, w1[k], acc1);
+        }
+        acc0 = warp_sum_f32(acc0);
+        acc1 = warp_sum_f32(acc1);
+        if (lane == 0U) {
+            if (bias != nullptr) acc0 += half_gemv_load<Mode>(bias, row0);
+            if (col_scale != nullptr) acc0 *= half_gemv_load<Mode>(col_scale, row0);
+            if (residual != nullptr) acc0 += half_gemv_load<Mode>(residual, row0);
+            if (act_type != ACT_NONE) acc0 = apply_act_f32(acc0, act_type);
+            if (mul_gate != nullptr) acc0 *= half_gemv_load<Mode>(mul_gate, row0);
+            half_gemv_store<Mode>(out, row0, acc0);
+            if (has_r1) {
+                uint64_t row1 = row0 + 1ULL;
+                if (bias != nullptr) acc1 += half_gemv_load<Mode>(bias, row1);
+                if (col_scale != nullptr) acc1 *= half_gemv_load<Mode>(col_scale, row1);
+                if (residual != nullptr) acc1 += half_gemv_load<Mode>(residual, row1);
+                if (act_type != ACT_NONE) acc1 = apply_act_f32(acc1, act_type);
+                if (mul_gate != nullptr) acc1 *= half_gemv_load<Mode>(mul_gate, row1);
+                half_gemv_store<Mode>(out, row1, acc1);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void fused_half_gemv_m1_r1_f16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemv_m1_impl<1, 1>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, N, K_vec, act_type);
+}
+
+extern "C" __global__ void fused_half_gemv_m1_r1_bf16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemv_m1_impl<2, 1>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, N, K_vec, act_type);
+}
+
+extern "C" __global__ void fused_half_gemv_m1_r2_f16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemv_m1_impl<1, 2>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, N, K_vec, act_type);
+}
+
+extern "C" __global__ void fused_half_gemv_m1_r2_bf16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemv_m1_impl<2, 2>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, N, K_vec, act_type);
+}
+
+// 4-warp (128-thread) cooperative K-split M=1 GEMV for medium/small N with wide K
+// (e.g. down_proj N=1536 K=12288, o_proj N=1536 K=2048..4096, ple_gate N=256 K=1536):
+// all 4 warps stride across K_vec together (128 threads * 8 elems = 1024 elems/iter),
+// multiplying active warp occupancy by 4x on wide-K matrices and saturating HBM bandwidth.
+template <int Mode, int RowsPerCTA>
+__device__ void fused_half_gemv_m1_k4_impl(
+    const uint4* __restrict__ x_vec,
+    const uint4* __restrict__ w_vec,
+    const uint16_t* __restrict__ bias,
+    const uint16_t* __restrict__ col_scale,
+    const uint16_t* __restrict__ residual,
+    const uint16_t* __restrict__ mul_gate,
+    uint16_t* __restrict__ out,
+    uint64_t N,
+    uint64_t K_vec,
+    uint32_t act_type
+) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31U;
+    const uint32_t warp_id = tid >> 5;
+    const uint64_t row0 = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(RowsPerCTA);
+    if (row0 >= N) return;
+
+    __shared__ float s_part[RowsPerCTA][4];
+
+    if constexpr (RowsPerCTA == 1) {
+        const uint4* w0 = w_vec + row0 * K_vec;
+        float acc0 = 0.0f;
+        uint64_t k = static_cast<uint64_t>(tid);
+        for (; k + 128ULL < K_vec; k += 256ULL) {
+            uint4 x0 = __ldg(x_vec + k);
+            uint4 wv0 = w0[k];
+            uint4 x1 = __ldg(x_vec + k + 128ULL);
+            uint4 wv1 = w0[k + 128ULL];
+            acc0 = half_vec8_dot_acc<Mode>(x0, wv0, acc0);
+            acc0 = half_vec8_dot_acc<Mode>(x1, wv1, acc0);
+        }
+        for (; k < K_vec; k += 128ULL) {
+            acc0 = half_vec8_dot_acc<Mode>(__ldg(x_vec + k), w0[k], acc0);
+        }
+        acc0 = warp_sum_f32(acc0);
+        if (lane == 0U) s_part[0][warp_id] = acc0;
+        __syncthreads();
+        if (tid == 0U) {
+            float v = s_part[0][0] + s_part[0][1] + s_part[0][2] + s_part[0][3];
+            if (bias != nullptr) v += half_gemv_load<Mode>(bias, row0);
+            if (col_scale != nullptr) v *= half_gemv_load<Mode>(col_scale, row0);
+            if (residual != nullptr) v += half_gemv_load<Mode>(residual, row0);
+            if (act_type != ACT_NONE) v = apply_act_f32(v, act_type);
+            if (mul_gate != nullptr) v *= half_gemv_load<Mode>(mul_gate, row0);
+            half_gemv_store<Mode>(out, row0, v);
+        }
+    } else {
+        const bool has_r1 = (row0 + 1ULL < N);
+        const uint4* w0 = w_vec + row0 * K_vec;
+        const uint4* w1 = has_r1 ? (w0 + K_vec) : w0;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        for (uint64_t k = static_cast<uint64_t>(tid); k < K_vec; k += 128ULL) {
+            uint4 xv = __ldg(x_vec + k);
+            uint4 wv0 = w0[k];
+            uint4 wv1 = w1[k];
+            acc0 = half_vec8_dot_acc<Mode>(xv, wv0, acc0);
+            acc1 = half_vec8_dot_acc<Mode>(xv, wv1, acc1);
+        }
+        acc0 = warp_sum_f32(acc0);
+        acc1 = warp_sum_f32(acc1);
+        if (lane == 0U) {
+            s_part[0][warp_id] = acc0;
+            s_part[1][warp_id] = acc1;
+        }
+        __syncthreads();
+        if (tid < 2U) {
+            uint64_t r = row0 + static_cast<uint64_t>(tid);
+            if (r < N) {
+                float v = s_part[tid][0] + s_part[tid][1] + s_part[tid][2] + s_part[tid][3];
+                if (bias != nullptr) v += half_gemv_load<Mode>(bias, r);
+                if (col_scale != nullptr) v *= half_gemv_load<Mode>(col_scale, r);
+                if (residual != nullptr) v += half_gemv_load<Mode>(residual, r);
+                if (act_type != ACT_NONE) v = apply_act_f32(v, act_type);
+                if (mul_gate != nullptr) v *= half_gemv_load<Mode>(mul_gate, r);
+                half_gemv_store<Mode>(out, r, v);
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_half_gemv_m1_k4_r1_f16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemv_m1_k4_impl<1, 1>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, N, K_vec, act_type);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_half_gemv_m1_k4_r1_bf16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemv_m1_k4_impl<2, 1>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, N, K_vec, act_type);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_half_gemv_m1_k4_r2_f16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemv_m1_k4_impl<1, 2>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, N, K_vec, act_type);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_half_gemv_m1_k4_r2_bf16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemv_m1_k4_impl<2, 2>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, N, K_vec, act_type);
+}
+
+// General NumWarps-per-CTA (NumWarps = 2 or 8) cooperative K-split M=1 GEMV (1 row/CTA),
+// 2x K-unrolled: k2 (64 threads) eliminates tail waste on K=1536 (K_vec=192=3*64),
+// while k8 (256 threads) hits 100% SM warp occupancy on wide-K down_proj/o_proj.
+template <int Mode, int NumWarps>
+__device__ void fused_half_gemv_m1_kn_r1_impl(
+    const uint4* __restrict__ x_vec,
+    const uint4* __restrict__ w_vec,
+    const uint16_t* __restrict__ bias,
+    const uint16_t* __restrict__ col_scale,
+    const uint16_t* __restrict__ residual,
+    const uint16_t* __restrict__ mul_gate,
+    uint16_t* __restrict__ out,
+    uint64_t N,
+    uint64_t K_vec,
+    uint32_t act_type
+) {
+    constexpr uint64_t Stride = static_cast<uint64_t>(NumWarps * 32);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31U;
+    const uint32_t warp_id = tid >> 5;
+    const uint64_t row0 = static_cast<uint64_t>(blockIdx.x);
+    if (row0 >= N) return;
+
+    __shared__ float s_part[NumWarps];
+
+    const uint4* w0 = w_vec + row0 * K_vec;
+    float acc0 = 0.0f;
+    uint64_t k = static_cast<uint64_t>(tid);
+    for (; k + Stride < K_vec; k += 2ULL * Stride) {
+        uint4 x0 = __ldg(x_vec + k);
+        uint4 wv0 = w0[k];
+        uint4 x1 = __ldg(x_vec + k + Stride);
+        uint4 wv1 = w0[k + Stride];
+        acc0 = half_vec8_dot_acc<Mode>(x0, wv0, acc0);
+        acc0 = half_vec8_dot_acc<Mode>(x1, wv1, acc0);
+    }
+    for (; k < K_vec; k += Stride) {
+        acc0 = half_vec8_dot_acc<Mode>(__ldg(x_vec + k), w0[k], acc0);
+    }
+    acc0 = warp_sum_f32(acc0);
+    if (lane == 0U) s_part[warp_id] = acc0;
+    __syncthreads();
+    if (tid == 0U) {
+        float v = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < NumWarps; ++w) v += s_part[w];
+        if (bias != nullptr) v += half_gemv_load<Mode>(bias, row0);
+        if (col_scale != nullptr) v *= half_gemv_load<Mode>(col_scale, row0);
+        if (residual != nullptr) v += half_gemv_load<Mode>(residual, row0);
+        if (act_type != ACT_NONE) v = apply_act_f32(v, act_type);
+        if (mul_gate != nullptr) v *= half_gemv_load<Mode>(mul_gate, row0);
+        half_gemv_store<Mode>(out, row0, v);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(64, 8) void fused_half_gemv_m1_k2_r1_f16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemv_m1_kn_r1_impl<1, 2>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, N, K_vec, act_type);
+}
+
+extern "C" __global__ __launch_bounds__(64, 8) void fused_half_gemv_m1_k2_r1_bf16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemv_m1_kn_r1_impl<2, 2>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, N, K_vec, act_type);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void fused_half_gemv_m1_k8_r1_f16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemv_m1_kn_r1_impl<1, 8>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, N, K_vec, act_type);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void fused_half_gemv_m1_k8_r1_bf16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemv_m1_kn_r1_impl<2, 8>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, N, K_vec, act_type);
+}
+
+// Single-kernel M=1 fused Gated GEMV (1 output row/warp = 2 weight rows/warp, 2x K-unrolled):
+// accepts separate wg_vec and wu_vec pointers for zero-copy VRAM operation.
+template <int Mode>
+__device__ void fused_half_gemv_m1_gated_r1_impl(
+    const uint4* __restrict__ x_vec,
+    const uint4* __restrict__ wg_vec,
+    const uint4* __restrict__ wu_vec,
+    uint16_t* __restrict__ out,
+    uint64_t half_dim,
+    uint64_t K_vec,
+    uint32_t act_type
+) {
+    const uint32_t lane = threadIdx.x & 31U;
+    const uint64_t row0 = (static_cast<uint64_t>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (row0 >= half_dim) return;
+
+    const uint4* wg0 = wg_vec + row0 * K_vec;
+    const uint4* wu0 = wu_vec + row0 * K_vec;
+
+    float ag0 = 0.0f, au0 = 0.0f;
+    uint64_t k = static_cast<uint64_t>(lane);
+    for (; k + 32ULL < K_vec; k += 64ULL) {
+        uint4 x0 = __ldg(x_vec + k);
+        uint4 g0 = wg0[k];
+        uint4 u0 = wu0[k];
+        uint4 x1 = __ldg(x_vec + k + 32ULL);
+        uint4 g1 = wg0[k + 32ULL];
+        uint4 u1 = wu0[k + 32ULL];
+        ag0 = half_vec8_dot_acc<Mode>(x0, g0, ag0);
+        au0 = half_vec8_dot_acc<Mode>(x0, u0, au0);
+        ag0 = half_vec8_dot_acc<Mode>(x1, g1, ag0);
+        au0 = half_vec8_dot_acc<Mode>(x1, u1, au0);
+    }
+    for (; k < K_vec; k += 32ULL) {
+        uint4 xv = __ldg(x_vec + k);
+        ag0 = half_vec8_dot_acc<Mode>(xv, wg0[k], ag0);
+        au0 = half_vec8_dot_acc<Mode>(xv, wu0[k], au0);
+    }
+    ag0 = warp_sum_f32(ag0);
+    au0 = warp_sum_f32(au0);
+    if (lane == 0U) {
+        half_gemv_store<Mode>(out, row0, apply_act_f32(ag0, act_type) * au0);
+    }
+}
+
+extern "C" __global__ void fused_half_gemv_m1_gated_r1_f16(
+    const uint4* x_vec, const uint4* wg_vec, const uint4* wu_vec, uint16_t* out,
+    uint64_t half_dim, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemv_m1_gated_r1_impl<1>(x_vec, wg_vec, wu_vec, out, half_dim, K_vec, act_type);
+}
+
+extern "C" __global__ void fused_half_gemv_m1_gated_r1_bf16(
+    const uint4* x_vec, const uint4* wg_vec, const uint4* wu_vec, uint16_t* out,
+    uint64_t half_dim, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemv_m1_gated_r1_impl<2>(x_vec, wg_vec, wu_vec, out, half_dim, K_vec, act_type);
+}
+
+// Single-kernel M=1 fused Gated GEMV: computes act(x @ W_gate[row]) * (x @ W_up[row])
+// for 2 output rows per warp (4 weight rows sharing 1 x load) with zero intermediate buffer
+// and separate wg_vec/wu_vec pointers for zero-copy VRAM operation.
+template <int Mode>
+__device__ void fused_half_gemv_m1_gated_impl(
+    const uint4* __restrict__ x_vec,
+    const uint4* __restrict__ wg_vec,
+    const uint4* __restrict__ wu_vec,
+    uint16_t* __restrict__ out,
+    uint64_t half_dim,
+    uint64_t K_vec,
+    uint32_t act_type
+) {
+    const uint32_t lane = threadIdx.x & 31U;
+    const uint64_t warp_global = (static_cast<uint64_t>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    const uint64_t row0 = warp_global * 2ULL;
+    if (row0 >= half_dim) return;
+    const bool has_r1 = (row0 + 1ULL < half_dim);
+
+    const uint4* wg0 = wg_vec + row0 * K_vec;
+    const uint4* wu0 = wu_vec + row0 * K_vec;
+    const uint4* wg1 = has_r1 ? (wg0 + K_vec) : wg0;
+    const uint4* wu1 = has_r1 ? (wu0 + K_vec) : wu0;
+
+    float ag0 = 0.0f, au0 = 0.0f;
+    float ag1 = 0.0f, au1 = 0.0f;
+    for (uint64_t k = static_cast<uint64_t>(lane); k < K_vec; k += 32ULL) {
+        uint4 xv = __ldg(x_vec + k);
+        uint4 g0 = wg0[k];
+        uint4 u0 = wu0[k];
+        uint4 g1 = wg1[k];
+        uint4 u1 = wu1[k];
+        ag0 = half_vec8_dot_acc<Mode>(xv, g0, ag0);
+        au0 = half_vec8_dot_acc<Mode>(xv, u0, au0);
+        ag1 = half_vec8_dot_acc<Mode>(xv, g1, ag1);
+        au1 = half_vec8_dot_acc<Mode>(xv, u1, au1);
+    }
+    ag0 = warp_sum_f32(ag0);
+    au0 = warp_sum_f32(au0);
+    ag1 = warp_sum_f32(ag1);
+    au1 = warp_sum_f32(au1);
+    if (lane == 0U) {
+        half_gemv_store<Mode>(out, row0, apply_act_f32(ag0, act_type) * au0);
+        if (has_r1) {
+            half_gemv_store<Mode>(out, row0 + 1ULL, apply_act_f32(ag1, act_type) * au1);
+        }
+    }
+}
+
+extern "C" __global__ void fused_half_gemv_m1_gated_f16(
+    const uint4* x_vec, const uint4* wg_vec, const uint4* wu_vec, uint16_t* out,
+    uint64_t half_dim, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemv_m1_gated_impl<1>(x_vec, wg_vec, wu_vec, out, half_dim, K_vec, act_type);
+}
+
+extern "C" __global__ void fused_half_gemv_m1_gated_bf16(
+    const uint4* x_vec, const uint4* wg_vec, const uint4* wu_vec, uint16_t* out,
+    uint64_t half_dim, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemv_m1_gated_impl<2>(x_vec, wg_vec, wu_vec, out, half_dim, K_vec, act_type);
+}
+
+// Single-kernel M=1 zero-copy Multi-Output GEMV: reads per-member weights from mo.w_ptrs[m]
+// and writes directly to up to 4 member outputs (e.g. Q, K, V) with zero merged weight copy.
+__device__ __forceinline__ void half_gemv_lookup_member(
+    const FusedHalfMultiOut& mo, uint64_t row, uint32_t& m_out, uint64_t& local_row_out
+) {
+    m_out = 0U;
+    local_row_out = 0ULL;
+    #pragma unroll
+    for (uint32_t m = 0U; m < 4U; ++m) {
+        if (m >= mo.count) break;
+        if (row >= mo.offsets[m] && row < mo.offsets[m] + mo.dims[m]) {
+            m_out = m;
+            local_row_out = row - mo.offsets[m];
+            return;
+        }
+    }
+}
+
+template <int Mode>
+__device__ __forceinline__ void half_gemv_store_member(
+    const FusedHalfMultiOut& mo, uint32_t m, uint64_t local_row, float val
+) {
+    if (mo.has_bias && mo.bias_ptrs[m] != 0ULL) {
+        val += half_gemv_load<Mode>(reinterpret_cast<const uint16_t*>(mo.bias_ptrs[m]), local_row);
+    }
+    half_gemv_store<Mode>(reinterpret_cast<uint16_t*>(mo.out_ptrs[m]), local_row, val);
+}
+
+template <int Mode>
+__device__ void fused_half_gemv_m1_multi_impl(
+    const uint4* __restrict__ x_vec,
+    FusedHalfMultiOut mo,
+    uint64_t total_out,
+    uint64_t K_vec
+) {
+    const uint32_t lane = threadIdx.x & 31U;
+    const uint64_t warp_global = (static_cast<uint64_t>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    const uint64_t row0 = warp_global * 2ULL;
+    if (row0 >= total_out) return;
+    const bool has_r1 = (row0 + 1ULL < total_out);
+
+    uint32_t m0 = 0U, m1 = 0U;
+    uint64_t lr0 = 0ULL, lr1 = 0ULL;
+    half_gemv_lookup_member(mo, row0, m0, lr0);
+    const uint4* w0 = reinterpret_cast<const uint4*>(mo.w_ptrs[m0]) + lr0 * K_vec;
+    const uint4* w1 = w0;
+    if (has_r1) {
+        half_gemv_lookup_member(mo, row0 + 1ULL, m1, lr1);
+        w1 = reinterpret_cast<const uint4*>(mo.w_ptrs[m1]) + lr1 * K_vec;
+    }
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint64_t k = static_cast<uint64_t>(lane); k < K_vec; k += 32ULL) {
+        uint4 xv = __ldg(x_vec + k);
+        uint4 wv0 = w0[k];
+        uint4 wv1 = w1[k];
+        acc0 = half_vec8_dot_acc<Mode>(xv, wv0, acc0);
+        acc1 = half_vec8_dot_acc<Mode>(xv, wv1, acc1);
+    }
+    acc0 = warp_sum_f32(acc0);
+    acc1 = warp_sum_f32(acc1);
+    if (lane == 0U) {
+        half_gemv_store_member<Mode>(mo, m0, lr0, acc0);
+        if (has_r1) {
+            half_gemv_store_member<Mode>(mo, m1, lr1, acc1);
+        }
+    }
+}
+
+extern "C" __global__ void fused_half_gemv_m1_multi_f16(
+    const uint4* x_vec, FusedHalfMultiOut mo,
+    uint64_t total_out, uint64_t K_vec
+) {
+    fused_half_gemv_m1_multi_impl<1>(x_vec, mo, total_out, K_vec);
+}
+
+extern "C" __global__ void fused_half_gemv_m1_multi_bf16(
+    const uint4* x_vec, FusedHalfMultiOut mo,
+    uint64_t total_out, uint64_t K_vec
+) {
+    fused_half_gemv_m1_multi_impl<2>(x_vec, mo, total_out, K_vec);
+}
+
+// 2-warp (64-thread) cooperative K-split zero-copy M=1 Multi-Output GEMV (1 row/CTA, 2x K-unrolled):
+// quadruples SM warp occupancy on medium QKV total_out (e.g. 2560..5120) with zero tail waste
+// on K=1536 (K_vec=192=3*64) and zero merged weight copy.
+template <int Mode>
+__device__ void fused_half_gemv_m1_multi_k2_impl(
+    const uint4* __restrict__ x_vec,
+    FusedHalfMultiOut mo,
+    uint64_t total_out,
+    uint64_t K_vec
+) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31U;
+    const uint32_t warp_id = tid >> 5;
+    const uint64_t row0 = static_cast<uint64_t>(blockIdx.x);
+    if (row0 >= total_out) return;
+
+    uint32_t m0 = 0U;
+    uint64_t lr0 = 0ULL;
+    half_gemv_lookup_member(mo, row0, m0, lr0);
+
+    __shared__ float s_part[2];
+    const uint4* w0 = reinterpret_cast<const uint4*>(mo.w_ptrs[m0]) + lr0 * K_vec;
+    float acc0 = 0.0f;
+    uint64_t k = static_cast<uint64_t>(tid);
+    for (; k + 64ULL < K_vec; k += 128ULL) {
+        uint4 x0 = __ldg(x_vec + k);
+        uint4 wv0 = w0[k];
+        uint4 x1 = __ldg(x_vec + k + 64ULL);
+        uint4 wv1 = w0[k + 64ULL];
+        acc0 = half_vec8_dot_acc<Mode>(x0, wv0, acc0);
+        acc0 = half_vec8_dot_acc<Mode>(x1, wv1, acc0);
+    }
+    for (; k < K_vec; k += 64ULL) {
+        acc0 = half_vec8_dot_acc<Mode>(__ldg(x_vec + k), w0[k], acc0);
+    }
+    acc0 = warp_sum_f32(acc0);
+    if (lane == 0U) s_part[warp_id] = acc0;
+    __syncthreads();
+    if (tid == 0U) {
+        half_gemv_store_member<Mode>(mo, m0, lr0, s_part[0] + s_part[1]);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(64, 8) void fused_half_gemv_m1_multi_k2_f16(
+    const uint4* x_vec, FusedHalfMultiOut mo,
+    uint64_t total_out, uint64_t K_vec
+) {
+    fused_half_gemv_m1_multi_k2_impl<1>(x_vec, mo, total_out, K_vec);
+}
+
+extern "C" __global__ __launch_bounds__(64, 8) void fused_half_gemv_m1_multi_k2_bf16(
+    const uint4* x_vec, FusedHalfMultiOut mo,
+    uint64_t total_out, uint64_t K_vec
+) {
+    fused_half_gemv_m1_multi_k2_impl<2>(x_vec, mo, total_out, K_vec);
 }

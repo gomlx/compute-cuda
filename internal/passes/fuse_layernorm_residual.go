@@ -371,5 +371,138 @@ func (*FuseLayerNormResidual) Apply(g *Graph, state *State) bool {
 		modified = true
 	}
 
+	if modified {
+		useCount = state.CountUses(g)
+	}
+
+	// 4b. Scaled sandwich-norm fusion (Gemma 4 layer boundary: post_per_layer_input_norm +
+	//     residual + Mul(layer_scalar) -> next layer input_norm / final_norm):
+	//     ln1 (LayerNormResidualPost, single-use) -> mulNode = Mul(ln1, scalar_or_broadcast_scalar)
+	//     -> ln2 (trailing-axis RMSNorm, ResidualNone) becomes:
+	//       sum = (RMSNorm(x, g1, eps1, off1) + residual) * resScale  [written to mulNode if multi-use]
+	//       out = RMSNorm(sum, g2, eps2, off2)
+	//     Input order: [x, (gamma2 if HasGamma), (gamma1 if HasPostNormGamma), residual, resScale].
+	unwrapScalarOfDType := func(cand *Node, dt dtypes.DType) *Node {
+		cur := cand
+		for range 4 {
+			if cur == nil || cur.Shape.DType != dt {
+				return nil
+			}
+			if !cur.Shape.IsDynamic() && cur.Shape.Size() == 1 {
+				return cur
+			}
+			switch cur.OpType {
+			case compute.OpTypeBroadcastInDim, compute.OpTypeDynamicBroadcastInDim, compute.OpTypeReshape:
+				if len(cur.Inputs) >= 1 {
+					cur = cur.Inputs[0]
+					continue
+				}
+			}
+			return nil
+		}
+		return nil
+	}
+
+	for step, node := range g.Nodes {
+		if !state.Live[step] || node.OpType != compute.OpTypeFusedLayerNorm || len(node.Inputs) < 1 {
+			continue
+		}
+		p2 := node.Data.(FusedLayerNormParams)
+		if !p2.IsRMSNorm || p2.IsL2Norm || p2.HasBeta || p2.HasOutputScale || p2.HasResScale ||
+			p2.ResidualMode != LayerNormResidualNone {
+			continue
+		}
+		if len(p2.Axes) != 1 || p2.Axes[0] != node.Shape.Rank()-1 {
+			continue
+		}
+		var vecElems, maxVecs int
+		switch node.Shape.DType {
+		case dtypes.Float32:
+			vecElems = 4
+			maxVecs = 4096
+		case dtypes.Float16, dtypes.BFloat16:
+			vecElems = 8
+			maxVecs = 2048
+		default:
+			continue
+		}
+		normSize := node.Shape.Dimensions[p2.Axes[0]]
+		if normSize <= 0 || normSize%vecElems != 0 || normSize/vecElems > maxVecs {
+			continue
+		}
+		mulNode := node.Inputs[0]
+		if !state.Live[mulNode.ID] || mulNode.OpType != compute.OpTypeMul || len(mulNode.Inputs) != 2 {
+			continue
+		}
+		if _, alreadySkipped := state.LayerNormSumSkipped[mulNode.ID]; alreadySkipped {
+			continue
+		}
+		if !ShapesMatchForBinaryFusion(mulNode.Shape, node.Shape) || mulNode.Shape.DType != node.Shape.DType {
+			continue
+		}
+		a, b := mulNode.Inputs[0], mulNode.Inputs[1]
+		var ln1, resScaleNode *Node
+		if s := unwrapScalarOfDType(b, node.Shape.DType); s != nil {
+			ln1, resScaleNode = a, s
+		} else if s := unwrapScalarOfDType(a, node.Shape.DType); s != nil {
+			ln1, resScaleNode = b, s
+		} else {
+			continue
+		}
+		if !state.Live[ln1.ID] || ln1.OpType != compute.OpTypeFusedLayerNorm {
+			continue
+		}
+		if useCount[ln1.ID] != 1 || state.IsOutput[ln1.ID] || ln1.IsCaptured {
+			continue
+		}
+		p1 := ln1.Data.(FusedLayerNormParams)
+		if !p1.IsRMSNorm || p1.IsL2Norm || p1.HasBeta || p1.HasOutputScale || p1.HasResScale ||
+			p1.ResidualMode != LayerNormResidualPost {
+			continue
+		}
+		if len(p1.Axes) != 1 || p1.Axes[0] != p2.Axes[0] {
+			continue
+		}
+		if !ShapesMatchForBinaryFusion(ln1.Shape, node.Shape) || ln1.Shape.DType != node.Shape.DType {
+			continue
+		}
+		needWriteSum := useCount[mulNode.ID] > 1 || state.IsOutput[mulNode.ID] || mulNode.IsCaptured
+		if needWriteSum && hasInterveningUse(mulNode.ID, step) {
+			continue
+		}
+
+		resNode := ln1.Inputs[len(ln1.Inputs)-1]
+		newInputs := make([]*Node, 0, 5)
+		newInputs = append(newInputs, ln1.Inputs[0])
+		if p2.HasGamma {
+			newInputs = append(newInputs, node.Inputs[1])
+		}
+		if p1.HasGamma {
+			newInputs = append(newInputs, ln1.Inputs[1])
+		}
+		newInputs = append(newInputs, resNode, resScaleNode)
+
+		if needWriteSum {
+			p2.ResidualMode = LayerNormResidualPostNormWriteSum
+			p2.ResidualSumOutID = mulNode.ID
+			if state.LayerNormSumSkipped == nil {
+				state.LayerNormSumSkipped = make(map[int]int)
+			}
+			state.LayerNormSumSkipped[mulNode.ID] = step
+			mulNode.Inputs = nil
+		} else {
+			p2.ResidualMode = LayerNormResidualPostNorm
+			state.Live[mulNode.ID] = false
+		}
+		p2.PostNormEpsilon = p1.Epsilon
+		p2.PostNormGammaOffset = p1.GammaOffset
+		p2.HasPostNormGamma = p1.HasGamma
+		p2.HasResScale = true
+		node.Inputs = newInputs
+		node.Data = p2
+		state.Live[ln1.ID] = false
+		modified = true
+	}
+
 	return modified
 }
