@@ -243,8 +243,11 @@ func TestShapeMultiSpecSizes(t *testing.T) {
 	if sz := unsafe.Sizeof(ptx.LinearAttnSpec{}); sz != 104 {
 		t.Fatalf("sizeof(LinearAttnSpec) = %d, want 104", sz)
 	}
-	if sz := unsafe.Sizeof(ptx.QKVPrepSpec{}); sz != 216 {
-		t.Fatalf("sizeof(QKVPrepSpec) = %d, want 216", sz)
+	if sz := unsafe.Sizeof(ptx.QKVPrepSpec{}); sz != 224 {
+		t.Fatalf("sizeof(QKVPrepSpec) = %d, want 224", sz)
+	}
+	if sz := unsafe.Sizeof(ptx.HalfMultiDenseArgs{}); sz != 168 {
+		t.Fatalf("sizeof(HalfMultiDenseArgs) = %d, want 168", sz)
 	}
 	if sz := unsafe.Sizeof(ptx.BroadcastSpec{}); sz != 392 {
 		t.Fatalf("sizeof(BroadcastSpec) = %d, want 392", sz)

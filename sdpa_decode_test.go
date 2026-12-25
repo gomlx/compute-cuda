@@ -222,6 +222,10 @@ func TestSDPADecodeGQAComprehensive(t *testing.T) {
 		{"F32_BSHD_GQA4_D64_KV192_DirectOut", dtypes.Float32, compute.AttentionAxesLayoutBSHD, 1, 1, 192, 8, 2, 64, false, 1, 123, false},
 		{"F32_BHSD_MHA_D128_KV512_SeqLen", dtypes.Float32, compute.AttentionAxesLayoutBHSD, 2, 1, 512, 4, 4, 128, false, 0, 0, true},
 		{"F32_BHSD_MHA_D128_KV512_Causal", dtypes.Float32, compute.AttentionAxesLayoutBHSD, 2, 1, 512, 4, 4, 128, true, 0, 0, true},
+		{"BF16_BSHD_GQA8_D512_KV1024_SeqLen", dtypes.BFloat16, compute.AttentionAxesLayoutBSHD, 1, 1, 1024, 8, 1, 512, false, 0, 0, true},
+		{"BF16_BSHD_GQA8_D512_KV128_DirectOut", dtypes.BFloat16, compute.AttentionAxesLayoutBSHD, 1, 1, 128, 8, 1, 512, false, 1, 97, false},
+		{"F16_BSHD_GQA8_D512_KV1024_BoolMask", dtypes.Float16, compute.AttentionAxesLayoutBSHD, 1, 1, 1024, 8, 1, 512, false, 1, 777, false},
+		{"BF16_BHSD_GQA8_D512_KV1024_AllFalse", dtypes.BFloat16, compute.AttentionAxesLayoutBHSD, 1, 1, 1024, 8, 1, 512, false, 3, 0, false},
 	}
 
 	for _, tc := range cases {

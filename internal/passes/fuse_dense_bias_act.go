@@ -4,6 +4,7 @@ package passes
 
 import (
 	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/dtypes"
 )
 
 func init() {
@@ -363,6 +364,94 @@ func (*FuseDenseBiasAct) Apply(g *Graph, state *State) bool {
 	}
 
 	if actModified {
+		state.PruneDead(g)
+		useCount = state.CountUses(g)
+	}
+
+	// 5. Fuse equal-shaped post-activation elementwise Mul(FusedDense(...), gate) — including
+	//    FusedActMul(act, FusedDense(act=None), gate) produced by FuseActMul (priority 90) —
+	//    into FusedDense (e.g. Gemma 4 PLE gate: Mul(GELU(FusedDense(x, W_ple_gate)), perLayerInput)),
+	//    executed in-register inside fused_half_gemv_m1 for M=1 decode (zero extra Mul kernel).
+	mulGateModified := false
+	for step, node := range g.Nodes {
+		if !state.Live[step] || node.OpType != compute.OpTypeMul || len(node.Inputs) != 2 {
+			continue
+		}
+		if _, isGD := state.FusedGatedDense[node.ID]; isGD {
+			continue
+		}
+		dt := node.Shape.DType
+		if dt != dtypes.Float16 && dt != dtypes.BFloat16 {
+			continue
+		}
+		if node.Shape.Rank() < 1 {
+			continue
+		}
+		actMulType := state.FusedActMul[node.ID]
+		if actMulType != compute.ActivationNone &&
+			!isFusibleConvActivation(compute.ActivationConfig{Type: actMulType}) {
+			continue
+		}
+		a, b := node.Inputs[0], node.Inputs[1]
+		if a == b || !ShapesMatchForBinaryFusion(a.Shape, b.Shape) {
+			continue
+		}
+		canFuseMulGate := func(cand, gate *Node, requireNoAct bool) bool {
+			if !state.Live[cand.ID] || cand.OpType != compute.OpTypeFusedDense || cand.IsCaptured {
+				return false
+			}
+			if useCount[cand.ID] != 1 || state.IsOutput[cand.ID] || isExcludedBySiblingFusion(state, cand.ID) {
+				return false
+			}
+			// Avoid materializing a single-use broadcast into DRAM just to feed mulGate.
+			if (gate.OpType == compute.OpTypeBroadcastInDim || gate.OpType == compute.OpTypeDynamicBroadcastInDim) &&
+				useCount[gate.ID] == 1 && !state.IsOutput[gate.ID] {
+				return false
+			}
+			p, ok := cand.Data.(FusedDenseParams)
+			if !ok || p.HasMulGate || p.HasColScale ||
+				p.Options.WeightLayout != compute.DenseLayoutOutputsInput ||
+				p.Options.Activation.Type == compute.ActivationSwiGLU {
+				return false
+			}
+			if requireNoAct && p.Options.Activation.Type != compute.ActivationNone {
+				return false
+			}
+			return true
+		}
+		var denseNode, gateNode *Node
+		if actMulType != compute.ActivationNone {
+			// In FusedActMul, Inputs[0] is the activated gate and Inputs[1] is the unactivated up.
+			if canFuseMulGate(a, b, true) {
+				denseNode, gateNode = a, b
+			}
+		} else {
+			if canFuseMulGate(a, b, false) {
+				denseNode, gateNode = a, b
+			} else if canFuseMulGate(b, a, false) {
+				denseNode, gateNode = b, a
+			}
+		}
+		if denseNode == nil {
+			continue
+		}
+		p := denseNode.Data.(FusedDenseParams)
+		if actMulType != compute.ActivationNone {
+			p.Options.Activation = compute.ActivationConfig{Type: actMulType}
+			delete(state.FusedActMul, node.ID)
+		}
+		p.HasMulGate = true
+		newInputs := make([]*Node, len(denseNode.Inputs)+1)
+		copy(newInputs, denseNode.Inputs)
+		newInputs[len(denseNode.Inputs)] = gateNode
+		node.OpType = compute.OpTypeFusedDense
+		node.Inputs = newInputs
+		node.Data = p
+		state.Live[denseNode.ID] = false
+		mulGateModified = true
+		modified = true
+	}
+	if mulGateModified {
 		state.PruneDead(g)
 	}
 	return modified

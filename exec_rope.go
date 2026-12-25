@@ -257,10 +257,14 @@ func (e *Executable) execFusedQKVPrepInContext(
 		}
 	}
 	hasQ := qOutBuf != nil && qInBuf != nil
+	hasK := kOutBuf != nil && kInBuf != nil
+	if !hasQ && !hasK {
+		return nil
+	}
 	if hasQ && qOutBuf.shape.IsZeroSize() {
 		return nil
 	}
-	if kInBuf == nil || kInBuf.shape.IsZeroSize() {
+	if hasK && kInBuf.shape.IsZeroSize() {
 		return nil
 	}
 
@@ -274,7 +278,9 @@ func (e *Executable) execFusedQKVPrepInContext(
 		seqLen = uint64(qOutBuf.shape.Dimensions[spec.SeqAxis])
 		numQHeads = uint64(qOutBuf.shape.Dimensions[headAxis])
 		headDim = uint64(qOutBuf.shape.Dimensions[3])
-		numKVHeads = uint64(kOutBuf.shape.Dimensions[headAxis])
+		if hasK {
+			numKVHeads = uint64(kOutBuf.shape.Dimensions[headAxis])
+		}
 	} else {
 		dt = kOutBuf.shape.DType
 		batchSize = uint64(kOutBuf.shape.Dimensions[0])
@@ -341,6 +347,9 @@ func (e *Executable) execFusedQKVPrepInContext(
 	}
 	if spec.HasKGamma {
 		flags |= ptx.QKVPrepFlagHasKGamma
+	}
+	if spec.HasVNorm {
+		flags |= ptx.QKVPrepFlagHasVNorm
 	}
 	if spec.HasKCache {
 		flags |= ptx.QKVPrepFlagHasKCache
@@ -421,6 +430,7 @@ func (e *Executable) execFusedQKVPrepInContext(
 		KGammaOffset:    spec.KGammaOff,
 		Flags:           flags,
 		PosDType:        posDType,
+		VEps:            spec.VEps,
 	}
 
 	optPtr := func(b *Buffer) (driver.DevicePtr, error) {
@@ -433,7 +443,7 @@ func (e *Executable) execFusedQKVPrepInContext(
 	if err != nil {
 		return err
 	}
-	kInPtr, err := kInBuf.devicePtrLocked()
+	kInPtr, err := optPtr(kInBuf)
 	if err != nil {
 		return err
 	}
@@ -475,7 +485,7 @@ func (e *Executable) execFusedQKVPrepInContext(
 	if err != nil {
 		return err
 	}
-	kOutPtr, err := kOutBuf.devicePtrLocked()
+	kOutPtr, err := optPtr(kOutBuf)
 	if err != nil {
 		return err
 	}
@@ -488,9 +498,14 @@ func (e *Executable) execFusedQKVPrepInContext(
 	if !ok {
 		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedQKVPrep unsupported dtype %s", BackendName, dt)
 	}
+	useD512 := headDim > 256 || halfDim > 128
 	kname := "fused_qkv_prep_" + suffix
-	if isScatter {
+	if isScatter && useD512 {
+		kname = "fused_qkv_prep_scatter_d512_" + suffix
+	} else if isScatter {
 		kname = "fused_qkv_prep_scatter_" + suffix
+	} else if useD512 {
+		kname = "fused_qkv_prep_d512_" + suffix
 	}
 	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
 	if err != nil {

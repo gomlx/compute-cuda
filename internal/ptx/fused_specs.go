@@ -78,9 +78,10 @@ const (
 	QKVPrepFlagInterleaved uint32 = 1 << 7
 	QKVPrepFlagQGammaIsF32 uint32 = 1 << 8
 	QKVPrepFlagKGammaIsF32 uint32 = 1 << 9
+	QKVPrepFlagHasVNorm    uint32 = 1 << 10
 )
 
-// QKVPrepSpec matches struct QKVPrepSpec in kernels/gomlx/fused.cu (216 bytes, 8-byte aligned).
+// QKVPrepSpec matches struct QKVPrepSpec in kernels/gomlx/fused.cu (224 bytes, 8-byte aligned).
 type QKVPrepSpec struct {
 	BatchSize       uint64
 	SeqLen          uint64
@@ -112,9 +113,24 @@ type QKVPrepSpec struct {
 	KGammaOffset    float32
 	Flags           uint32
 	PosDType        uint32
+	VEps            float32
+	Pad             uint32
 }
 
 // QKVPrepScatterPos matches struct QKVPrepScatterPos in kernels/gomlx/fused.cu (256 bytes, 8-byte aligned).
 type QKVPrepScatterPos struct {
 	Ptrs [32]uint64
+}
+
+// HalfMultiDenseArgs matches struct FusedHalfMultiOut in kernels/gomlx/fused.cu (168 bytes, 8-byte aligned).
+// Passes per-member weight, output, and optional bias pointers directly so BF16/FP16 multi-output
+// M=1 GEMVs (e.g. Q+K+V) execute zero-copy without duplicating weights in VRAM.
+type HalfMultiDenseArgs struct {
+	WPtrs    [4]uint64
+	OutPtrs  [4]uint64
+	BiasPtrs [4]uint64
+	Offsets  [4]uint64
+	Dims     [4]uint64
+	Count    uint32
+	HasBias  uint32
 }

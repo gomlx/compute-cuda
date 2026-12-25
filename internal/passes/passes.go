@@ -259,12 +259,13 @@ type FusedActivationVJPParams struct {
 }
 
 // FusedDenseParams holds immutable parameters (and pass-fused epilogue flags) for OpTypeFusedDense.
-// Input order is [x, w, (bias if HasBias), (colScale if HasColScale), (residual if HasResidual)].
+// Input order is [x, w, (bias if HasBias), (colScale if HasColScale), (residual if HasResidual), (mulGate if HasMulGate)].
 type FusedDenseParams struct {
 	Options     compute.DenseConfig
 	HasBias     bool
 	HasColScale bool
 	HasResidual bool
+	HasMulGate  bool // equal-shaped post-activation elementwise multiply (e.g. Gemma 4 PLE gate * perLayerInput)
 }
 
 // FusedLayerNormParams holds immutable parameters (and pass-fused residual/norm modes) for OpTypeFusedLayerNorm.
@@ -278,11 +279,12 @@ type FusedLayerNormParams struct {
 	HasOutputScale      bool    // when true (and !HasGamma), scales normalized output by OutputScale
 	OutputScale         float64 // scalar output scale when HasOutputScale is true
 	GammaOffset         float64
-	ResidualMode        uint32  // LayerNormResidualNone, Pre, Post, PreWriteSum, PostSiLUGate, PostNorm, or PostNormWriteSum; residual/gate is last input when != 0
+	ResidualMode        uint32  // LayerNormResidualNone, Pre, Post, PreWriteSum, PostSiLUGate, PostNorm, or PostNormWriteSum; residual/gate is last input (before optional resScale) when != 0
 	ResidualSumOutID    int     // node ID receiving the residual sum when IsLayerNormWriteSum(ResidualMode)
 	PostNormEpsilon     float64 // epsilon for the inner (first) RMSNorm in PostNorm / PostNormWriteSum
 	PostNormGammaOffset float64 // gamma offset for the inner (first) RMSNorm in PostNorm / PostNormWriteSum
 	HasPostNormGamma    bool    // whether the inner (first) RMSNorm has a gamma weight (placed right before residual)
+	HasResScale         bool    // optional scalar multiplier applied to (post_norm(x) + residual) before sum_out and outer RMSNorm (e.g. Gemma 4 layer_scalar)
 }
 
 // Node is the driver-free SSA IR node view operated on by compile-time passes.
