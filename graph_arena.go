@@ -264,6 +264,9 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 		if _, skipped := cf.conv1DStepSkipped[step]; skipped {
 			continue
 		}
+		if _, skipped := cf.linearAttnHistSkipped[step]; skipped {
+			continue
+		}
 		if _, skipped := cf.layerNormSumSkipped[step]; skipped {
 			continue
 		}
@@ -442,6 +445,14 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 				sumOut += b
 			}
 			live += sumOut - nodeBytes[step]
+		} else if lahSpec, ok := cf.fusedLinearAttnHist[step]; ok {
+			var sumOut uintptr
+			for _, id := range lahSpec.OutIDs() {
+				b := resolveBytes(cf.nodes[id].shape)
+				nodeBytes[id] = b
+				sumOut += b
+			}
+			live += sumOut - nodeBytes[step]
 		} else if node.opType == compute.OpTypeFusedLayerNorm {
 			if p, ok := node.data.(fusedLayerNormParams); ok && isLayerNormWriteSum(p.ResidualMode) {
 				sb := resolveBytes(cf.nodes[p.ResidualSumOutID].shape)
@@ -582,7 +593,7 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 					if kvSeq < 0 && seqAxis < len(kSh.AxisNames) && axisBindings != nil {
 						kvSeq = axisBindings[kSh.AxisNames[seqAxis]]
 					}
-					if qSeq >= 5 && qSeq < 64 && kvSeq >= 64 {
+					if qSeq >= 2 && qSeq < 64 && kvSeq >= 64 {
 						headDim := max(qSh.Dimensions[3], 1)
 						bDim := max(qSh.Dimensions[0], 1)
 						nHeads := max(qSh.Dimensions[headsAxis], 1)
@@ -599,20 +610,20 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 			}
 		} else if node.opType == compute.OpTypeFusedLinearAttention {
 			// Optional Dk > 256 temporary state workspace when ReturnFinalState == false.
-			if p, ok := node.data.(fusedLinearAttentionParams); ok && !p.returnFinalState && len(node.inputs) >= 3 {
+			if p, ok := node.data.(fusedLinearAttentionParams); ok && !p.ReturnFinalState && len(node.inputs) >= 3 {
 				vShape := node.inputs[2].shape
-				qShape := node.inputs[0].shape
-				if qShape.Rank() == 4 && vShape.Rank() == 4 && qShape.Dimensions[3] > 256 {
+				kShape := node.inputs[1].shape
+				if kShape.Rank() == 4 && vShape.Rank() == 4 && kShape.Dimensions[3] > 256 {
 					stateDT := dtypes.Float32
-					if qShape.DType == dtypes.Float64 {
+					if kShape.DType == dtypes.Float64 {
 						stateDT = dtypes.Float64
 					}
-					headsAxis := p.axesLayout.HeadsAxis()
+					headsAxis := p.AxesLayout.HeadsAxis()
 					bDim := vShape.Dimensions[0]
 					if bDim == shapes.DynamicDim {
 						bDim = 1
 					}
-					scratch = alignUp256(uintptr(bDim*vShape.Dimensions[headsAxis]*qShape.Dimensions[3]*vShape.Dimensions[3]) * uintptr(stateDT.Size()))
+					scratch = alignUp256(uintptr(bDim*vShape.Dimensions[headsAxis]*kShape.Dimensions[3]*vShape.Dimensions[3]) * uintptr(stateDT.Size()))
 				}
 			}
 		}

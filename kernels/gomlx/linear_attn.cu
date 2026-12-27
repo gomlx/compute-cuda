@@ -559,6 +559,14 @@ DEFINE_LINEAR_ATTN_REG_KERNEL(256)
 // Each warp loads/stores 8 rows x 16 contiguous float32 Dv columns using 100%-coalesced 128-bit
 // float4 transactions (64B per row = 2 full 32B sectors, zero wasted bandwidth), supporting safe
 // in-place state update (init_state_ptr == final_state_ptr).
+__device__ __forceinline__ float la_softplus_f32(float x) {
+    return (x > 0.0f) ? (x + log1pf(expf(-x))) : log1pf(expf(x));
+}
+
+__device__ __forceinline__ float la_sigmoid_f32(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
 template <int DK>
 __device__ void fused_linear_attn_decode_impl(
     const uint8_t* __restrict__ q_ptr,
@@ -567,10 +575,22 @@ __device__ void fused_linear_attn_decode_impl(
     const uint8_t* __restrict__ g_ptr,
     const uint8_t* __restrict__ beta_ptr,
     const uint8_t* __restrict__ init_state_ptr,
+    const uint8_t* __restrict__ commit_idx_ptr,
+    const uint8_t* __restrict__ g_bias_ptr,
+    const uint8_t* __restrict__ g_scale_ptr,
     uint8_t* __restrict__ out_ptr,
     float* __restrict__ final_state_ptr,
+    uint32_t compact_q_steps,
+    uint32_t compact_g_steps,
+    uint32_t init_hist_slots,
+    uint32_t commit_idx_is_i64,
+    uint32_t gate_flags, // bit0=beta_sigmoid, bit1=g_softplus, bits2..3=g_bias_dt, bits4..5=g_scale_dt
     LinearAttnSpec spec
 ) {
+    const bool beta_sigmoid = (gate_flags & 1U) != 0U;
+    const bool g_softplus = (gate_flags & 2U) != 0U;
+    const uint32_t g_bias_dt = (gate_flags >> 2) & 3U;
+    const uint32_t g_scale_dt = (gate_flags >> 4) & 3U;
     constexpr int R_PER_T = DK / 32; // 1, 2, 4, or 8
     const uint64_t h = blockIdx.x;
     const uint64_t b = blockIdx.y;
@@ -612,10 +632,20 @@ __device__ void fused_linear_attn_decode_impl(
         gb_stride_t = 1ULL;
     }
 
+    uint64_t init_slot_off = 0ULL;
+    if (init_hist_slots > 0U) {
+        int64_t raw = commit_idx_is_i64
+            ? *reinterpret_cast<const int64_t*>(commit_idx_ptr)
+            : static_cast<int64_t>(*reinterpret_cast<const int32_t*>(commit_idx_ptr));
+        if (raw < 0) raw = 0;
+        else if (raw >= static_cast<int64_t>(init_hist_slots)) raw = static_cast<int64_t>(init_hist_slots) - 1;
+        init_slot_off = static_cast<uint64_t>(raw) * (spec.B * Hv * static_cast<uint64_t>(DK) * Dv);
+    }
+
     const uint64_t state_head_base = (b * Hv + h) * (static_cast<uint64_t>(DK) * Dv);
     float4 s_reg[R_PER_T];
     if (spec.has_init_state && col_valid) {
-        const float* s_in = reinterpret_cast<const float*>(init_state_ptr) + state_head_base;
+        const float* s_in = reinterpret_cast<const float*>(init_state_ptr) + init_slot_off + state_head_base;
         #pragma unroll
         for (int r = 0; r < R_PER_T; ++r) {
             const uint64_t row = static_cast<uint64_t>(r) * 32ULL + static_cast<uint64_t>(row_group);
@@ -643,10 +673,19 @@ __device__ void fused_linear_attn_decode_impl(
     const float q_scale = spec.query_scale_f32;
 
     uint64_t qk_off = qk_base;
+    uint64_t q_off = (compact_q_steps > 1U) ? ((b * (S / compact_q_steps) * Hk + hk) * DK) : qk_base;
     uint64_t vo_off = vo_base;
     uint64_t gb_off = gb_base;
+    uint64_t g_off = (compact_g_steps > 1U) ? (b * (S / compact_g_steps) * Hv + h) : gb_base;
+    uint32_t q_sub = 0U;
+    uint32_t g_sub = 0U;
+    const float g_bias_h = (g_softplus && warp_id == 2U && lane == 0U) ? la_load_f32(g_bias_ptr, h, g_bias_dt) : 0.0f;
+    const float g_scale_h = (g_softplus && warp_id == 2U && lane == 0U) ? la_load_f32(g_scale_ptr, h, g_scale_dt) : 1.0f;
 
     for (uint64_t t = 0ULL; t < S; ++t) {
+        const bool q_is_zero = (compact_q_steps > 1U) && (q_sub + 1U != compact_q_steps);
+        const bool g_is_zero = (compact_g_steps > 1U) && (g_sub != 0U);
+
         // Warp 0 loads & normalizes K; Warp 1 loads & normalizes Q; Warp 2 loads V, g, beta.
         if (warp_id == 0U) {
             float kv[R_PER_T];
@@ -666,13 +705,13 @@ __device__ void fused_linear_attn_decode_impl(
             for (int r = 0; r < R_PER_T; ++r) {
                 s_k[static_cast<uint32_t>(r) * 32U + lane] = kv[r] * inv_k;
             }
-        } else if (warp_id == 1U) {
+        } else if (warp_id == 1U && !q_is_zero) {
             float qv[R_PER_T];
             float q_sq = 0.0f;
             #pragma unroll
             for (int r = 0; r < R_PER_T; ++r) {
                 const uint32_t idx = static_cast<uint32_t>(r) * 32U + lane;
-                float v = la_load_f32(q_ptr, qk_off + idx, qkv_dt);
+                float v = la_load_f32(q_ptr, q_off + idx, qkv_dt);
                 qv[r] = v;
                 if (use_norm) q_sq = fmaf(v, v, q_sq);
             }
@@ -686,8 +725,15 @@ __device__ void fused_linear_attn_decode_impl(
             }
         } else if (warp_id == 2U) {
             if (lane == 0U) {
-                s_g = expf(la_load_f32(g_ptr, gb_off, g_dt));
-                s_beta = la_load_f32(beta_ptr, gb_off, beta_dt);
+                if (g_is_zero) {
+                    s_g = 1.0f;
+                } else {
+                    float gv = la_load_f32(g_ptr, g_off, g_dt);
+                    if (g_softplus) gv = g_scale_h * la_softplus_f32(gv + g_bias_h);
+                    s_g = expf(gv);
+                }
+                float bv = la_load_f32(beta_ptr, gb_off, beta_dt);
+                s_beta = beta_sigmoid ? la_sigmoid_f32(bv) : bv;
             }
             if (lane < 16U) {
                 const uint64_t c = col_base + lane;
@@ -738,7 +784,6 @@ __device__ void fused_linear_attn_decode_impl(
         for (int r = 0; r < R_PER_T; ++r) {
             const uint32_t row = static_cast<uint32_t>(r) * 32U + row_group;
             const float kr = s_k[row];
-            const float qr = s_q[row];
             float4 sn;
             sn.x = fmaf(g_val, s_reg[r].x, kr * delta4.x);
             sn.y = fmaf(g_val, s_reg[r].y, kr * delta4.y);
@@ -748,37 +793,64 @@ __device__ void fused_linear_attn_decode_impl(
             if (write_state) {
                 *reinterpret_cast<float4*>(s_out + static_cast<uint64_t>(row) * Dv + col_vec) = sn;
             }
-            out4.x = fmaf(sn.x, qr, out4.x);
-            out4.y = fmaf(sn.y, qr, out4.y);
-            out4.z = fmaf(sn.z, qr, out4.z);
-            out4.w = fmaf(sn.w, qr, out4.w);
+            if (!q_is_zero) {
+                const float qr = s_q[row];
+                out4.x = fmaf(sn.x, qr, out4.x);
+                out4.y = fmaf(sn.y, qr, out4.y);
+                out4.z = fmaf(sn.z, qr, out4.z);
+                out4.w = fmaf(sn.w, qr, out4.w);
+            }
         }
-        #pragma unroll
-        for (int off = 16; off >= 4; off >>= 1) {
-            out4.x += __shfl_xor_sync(0xFFFFFFFFU, out4.x, off);
-            out4.y += __shfl_xor_sync(0xFFFFFFFFU, out4.y, off);
-            out4.z += __shfl_xor_sync(0xFFFFFFFFU, out4.z, off);
-            out4.w += __shfl_xor_sync(0xFFFFFFFFU, out4.w, off);
-        }
-        if (row_in_warp == 0U) {
-            s_out_red[warp_id][col4] = out4;
-        }
-        __syncthreads();
-        if (warp_id == 0U && row_in_warp == 0U && col_valid) {
-            const float4 o0 = s_out_red[0][col4];
-            const float4 o1 = s_out_red[1][col4];
-            const float4 o2 = s_out_red[2][col4];
-            const float4 o3 = s_out_red[3][col4];
+        if (!q_is_zero) {
+            #pragma unroll
+            for (int off = 16; off >= 4; off >>= 1) {
+                out4.x += __shfl_xor_sync(0xFFFFFFFFU, out4.x, off);
+                out4.y += __shfl_xor_sync(0xFFFFFFFFU, out4.y, off);
+                out4.z += __shfl_xor_sync(0xFFFFFFFFU, out4.z, off);
+                out4.w += __shfl_xor_sync(0xFFFFFFFFU, out4.w, off);
+            }
+            if (row_in_warp == 0U) {
+                s_out_red[warp_id][col4] = out4;
+            }
+            __syncthreads();
+            if (warp_id == 0U && row_in_warp == 0U && col_valid) {
+                const float4 o0 = s_out_red[0][col4];
+                const float4 o1 = s_out_red[1][col4];
+                const float4 o2 = s_out_red[2][col4];
+                const float4 o3 = s_out_red[3][col4];
+                const uint64_t o_off = vo_off + col_vec;
+                la_store_f32(out_ptr, o_off + 0ULL, qkv_dt, o0.x + o1.x + o2.x + o3.x);
+                la_store_f32(out_ptr, o_off + 1ULL, qkv_dt, o0.y + o1.y + o2.y + o3.y);
+                la_store_f32(out_ptr, o_off + 2ULL, qkv_dt, o0.z + o1.z + o2.z + o3.z);
+                la_store_f32(out_ptr, o_off + 3ULL, qkv_dt, o0.w + o1.w + o2.w + o3.w);
+            }
+        } else if (warp_id == 0U && row_in_warp == 0U && col_valid) {
             const uint64_t o_off = vo_off + col_vec;
-            la_store_f32(out_ptr, o_off + 0ULL, qkv_dt, o0.x + o1.x + o2.x + o3.x);
-            la_store_f32(out_ptr, o_off + 1ULL, qkv_dt, o0.y + o1.y + o2.y + o3.y);
-            la_store_f32(out_ptr, o_off + 2ULL, qkv_dt, o0.z + o1.z + o2.z + o3.z);
-            la_store_f32(out_ptr, o_off + 3ULL, qkv_dt, o0.w + o1.w + o2.w + o3.w);
+            la_store_f32(out_ptr, o_off + 0ULL, qkv_dt, 0.0f);
+            la_store_f32(out_ptr, o_off + 1ULL, qkv_dt, 0.0f);
+            la_store_f32(out_ptr, o_off + 2ULL, qkv_dt, 0.0f);
+            la_store_f32(out_ptr, o_off + 3ULL, qkv_dt, 0.0f);
         }
 
         qk_off += qk_stride_t;
         vo_off += vo_stride_t;
         gb_off += gb_stride_t;
+        if (compact_q_steps > 1U) {
+            if (++q_sub == compact_q_steps) {
+                q_sub = 0U;
+                q_off += qk_stride_t;
+            }
+        } else {
+            q_off += qk_stride_t;
+        }
+        if (compact_g_steps > 1U) {
+            if (++g_sub == compact_g_steps) {
+                g_sub = 0U;
+                g_off += gb_stride_t;
+            }
+        } else {
+            g_off += gb_stride_t;
+        }
         if (t + 1ULL < S) {
             __syncthreads();
         }
@@ -793,19 +865,342 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_linear_attn_decode_d#
     const uint8_t* __restrict__ g_ptr,                                                \
     const uint8_t* __restrict__ beta_ptr,                                             \
     const uint8_t* __restrict__ init_state_ptr,                                       \
+    const uint8_t* __restrict__ commit_idx_ptr,                                       \
+    const uint8_t* __restrict__ g_bias_ptr,                                           \
+    const uint8_t* __restrict__ g_scale_ptr,                                          \
     uint8_t* __restrict__ out_ptr,                                                    \
     float* __restrict__ final_state_ptr,                                              \
+    uint32_t compact_q_steps,                                                         \
+    uint32_t compact_g_steps,                                                         \
+    uint32_t init_hist_slots,                                                         \
+    uint32_t commit_idx_is_i64,                                                       \
+    uint32_t gate_flags,                                                              \
     LinearAttnSpec spec                                                               \
 ) {                                                                                   \
     fused_linear_attn_decode_impl<DK>(                                                \
-        q_ptr, k_ptr, v_ptr, g_ptr, beta_ptr, init_state_ptr,                         \
-        out_ptr, final_state_ptr, spec);                                              \
+        q_ptr, k_ptr, v_ptr, g_ptr, beta_ptr, init_state_ptr, commit_idx_ptr,         \
+        g_bias_ptr, g_scale_ptr, out_ptr, final_state_ptr, compact_q_steps,           \
+        compact_g_steps, init_hist_slots, commit_idx_is_i64, gate_flags, spec);       \
 }
 
 DEFINE_LINEAR_ATTN_DECODE_KERNEL(32)
 DEFINE_LINEAR_ATTN_DECODE_KERNEL(64)
 DEFINE_LINEAR_ATTN_DECODE_KERNEL(128)
 DEFINE_LINEAR_ATTN_DECODE_KERNEL(256)
+
+// ============================================================================
+// 1c. Speculative Snapshot Coalesced Decode Kernel (H tokens x m sub-steps)
+// ============================================================================
+// Loads initial state ONCE from historyState[commitIdx] (or direct initState) into registers,
+// loops through all H*m virtual delta-rule steps with S kept 100% in registers, writes each
+// token's post-update state directly into historyOut[tok] (safe for init == final in-place
+// donation!), and writes token outputs directly to out_ptr (skipping Q load & output reduction
+// on intermediate sub-steps when keep_last_substep != 0).
+template <int DK>
+__device__ void fused_linear_attn_decode_snapshots_impl(
+    const uint8_t* __restrict__ q_ptr,
+    const uint8_t* __restrict__ k_ptr,
+    const uint8_t* __restrict__ v_ptr,
+    const uint8_t* __restrict__ g_ptr,
+    const uint8_t* __restrict__ beta_ptr,
+    const uint8_t* __restrict__ init_state_ptr,
+    const uint8_t* __restrict__ commit_idx_ptr,
+    const uint8_t* __restrict__ g_bias_ptr,
+    const uint8_t* __restrict__ g_scale_ptr,
+    uint8_t* __restrict__ out_ptr,
+    float* __restrict__ final_state_ptr,
+    uint32_t num_tokens,
+    uint32_t steps_per_tok,
+    uint32_t flags, // bit0=has_commit_idx, bit1=commit_idx_is_i64, bit2=keep_last_substep, bit3=compact_q, bit4=compact_g, bit5=beta_sigmoid, bit6=g_softplus, bits8..9=g_bias_dt, bits10..11=g_scale_dt
+    LinearAttnSpec spec
+) {
+    const bool has_commit_idx = (flags & 1U) != 0U;
+    const bool commit_idx_is_i64 = (flags & 2U) != 0U;
+    const bool keep_last_substep = (flags & 4U) != 0U;
+    const bool compact_q = (flags & 8U) != 0U;
+    const bool compact_g = (flags & 16U) != 0U;
+    const bool beta_sigmoid = (flags & 32U) != 0U;
+    const bool g_softplus = (flags & 64U) != 0U;
+    const uint32_t g_bias_dt = (flags >> 8) & 3U;
+    const uint32_t g_scale_dt = (flags >> 10) & 3U;
+    constexpr int R_PER_T = DK / 32;
+    const uint64_t h = blockIdx.x;
+    const uint64_t b = blockIdx.y;
+    const uint64_t col_base = static_cast<uint64_t>(blockIdx.z) * 16ULL;
+
+    const uint32_t lane = threadIdx.x;
+    const uint32_t warp_id = threadIdx.y;
+    const uint32_t col4 = lane & 3U;
+    const uint32_t row_in_warp = lane >> 2;
+    const uint32_t row_group = warp_id * 8U + row_in_warp;
+    const uint64_t col_vec = col_base + static_cast<uint64_t>(col4) * 4ULL;
+
+    const uint64_t S = spec.S; // num_tokens * steps_per_tok
+    const uint64_t Dv = spec.head_v_dim;
+    const uint64_t Hk = spec.num_k_heads;
+    const uint64_t Hv = spec.num_v_heads;
+    const bool col_valid = (col_vec < Dv);
+
+    const uint64_t hk = spec.tiled_kv_heads
+        ? (h % Hk)
+        : (h / (Hv / Hk));
+
+    // BSHD input strides.
+    const uint64_t qk_base = (b * S * Hk + hk) * DK;
+    const uint64_t qk_stride_t = Hk * DK;
+    const uint64_t v_base = (b * S * Hv + h) * Dv;
+    const uint64_t v_stride_t = Hv * Dv;
+    const uint64_t gb_base = b * S * Hv + h;
+    const uint64_t gb_stride_t = Hv;
+    const uint64_t out_s = keep_last_substep ? static_cast<uint64_t>(num_tokens) : S;
+    const uint64_t out_base = (b * out_s * Hv + h) * Dv;
+    const uint64_t out_stride_t = Hv * Dv;
+
+    const uint64_t state_slot_stride = spec.B * Hv * static_cast<uint64_t>(DK) * Dv;
+    const uint64_t state_head_base = (b * Hv + h) * (static_cast<uint64_t>(DK) * Dv);
+
+    uint64_t init_slot = 0ULL;
+    if (has_commit_idx) {
+        int64_t raw = commit_idx_is_i64
+            ? *reinterpret_cast<const int64_t*>(commit_idx_ptr)
+            : static_cast<int64_t>(*reinterpret_cast<const int32_t*>(commit_idx_ptr));
+        if (raw < 0) raw = 0;
+        else if (raw >= static_cast<int64_t>(num_tokens)) raw = static_cast<int64_t>(num_tokens) - 1;
+        init_slot = static_cast<uint64_t>(raw);
+    }
+
+    // Load starting state ONCE into registers before any writes to final_state_ptr
+    // (100% safe when init_state_ptr == final_state_ptr for in-place history donation).
+    float4 s_reg[R_PER_T];
+    if (col_valid) {
+        const float* s_in = reinterpret_cast<const float*>(init_state_ptr) + init_slot * state_slot_stride + state_head_base;
+        #pragma unroll
+        for (int r = 0; r < R_PER_T; ++r) {
+            const uint64_t row = static_cast<uint64_t>(r) * 32ULL + static_cast<uint64_t>(row_group);
+            s_reg[r] = *reinterpret_cast<const float4*>(s_in + row * Dv + col_vec);
+        }
+    } else {
+        #pragma unroll
+        for (int r = 0; r < R_PER_T; ++r) {
+            s_reg[r] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+
+    __shared__ float s_k[DK];
+    __shared__ float s_q[DK];
+    __shared__ float s_v[16];
+    __shared__ float s_g;
+    __shared__ float s_beta;
+    __shared__ float4 s_kv_red[4][4];
+    __shared__ float4 s_out_red[4][4];
+
+    const uint32_t qkv_dt = spec.qkv_dt;
+    const uint32_t g_dt = spec.g_dt;
+    const uint32_t beta_dt = spec.beta_dt;
+    const bool use_norm = (spec.use_qk_l2_norm != 0U);
+    const float q_scale = spec.query_scale_f32;
+
+    uint64_t qk_off = qk_base;
+    uint64_t q_off = compact_q ? ((b * static_cast<uint64_t>(num_tokens) * Hk + hk) * DK) : qk_base;
+    uint64_t v_off = v_base;
+    uint64_t gb_off = gb_base;
+    uint64_t g_off = compact_g ? (b * static_cast<uint64_t>(num_tokens) * Hv + h) : gb_base;
+    uint64_t out_off = out_base;
+    const float g_bias_h = (g_softplus && warp_id == 2U && lane == 0U) ? la_load_f32(g_bias_ptr, h, g_bias_dt) : 0.0f;
+    const float g_scale_h = (g_softplus && warp_id == 2U && lane == 0U) ? la_load_f32(g_scale_ptr, h, g_scale_dt) : 1.0f;
+
+    for (uint32_t tok = 0U; tok < num_tokens; ++tok) {
+        for (uint32_t sub = 0U; sub < steps_per_tok; ++sub) {
+            const bool is_tok_end = (sub + 1U == steps_per_tok);
+            const bool need_out = (!keep_last_substep) || is_tok_end;
+            const bool q_is_zero = compact_q && !is_tok_end;
+            const bool compute_out = need_out && !q_is_zero;
+
+            if (warp_id == 0U) {
+                float kv[R_PER_T];
+                float k_sq = 0.0f;
+                #pragma unroll
+                for (int r = 0; r < R_PER_T; ++r) {
+                    const uint32_t idx = static_cast<uint32_t>(r) * 32U + lane;
+                    float v = la_load_f32(k_ptr, qk_off + idx, qkv_dt);
+                    kv[r] = v;
+                    if (use_norm) k_sq = fmaf(v, v, k_sq);
+                }
+                float inv_k = use_norm ? rsqrtf(la_reduce_sum_32(k_sq) + 1e-6f) : 1.0f;
+                #pragma unroll
+                for (int r = 0; r < R_PER_T; ++r) {
+                    s_k[static_cast<uint32_t>(r) * 32U + lane] = kv[r] * inv_k;
+                }
+            } else if (warp_id == 1U && compute_out) {
+                float qv[R_PER_T];
+                float q_sq = 0.0f;
+                #pragma unroll
+                for (int r = 0; r < R_PER_T; ++r) {
+                    const uint32_t idx = static_cast<uint32_t>(r) * 32U + lane;
+                    float v = la_load_f32(q_ptr, q_off + idx, qkv_dt);
+                    qv[r] = v;
+                    if (use_norm) q_sq = fmaf(v, v, q_sq);
+                }
+                float inv_q = use_norm ? (q_scale * rsqrtf(la_reduce_sum_32(q_sq) + 1e-6f)) : q_scale;
+                #pragma unroll
+                for (int r = 0; r < R_PER_T; ++r) {
+                    s_q[static_cast<uint32_t>(r) * 32U + lane] = qv[r] * inv_q;
+                }
+            } else if (warp_id == 2U) {
+                if (lane == 0U) {
+                    if (compact_g && sub > 0U) {
+                        s_g = 1.0f;
+                    } else {
+                        float gv = la_load_f32(g_ptr, g_off, g_dt);
+                        if (g_softplus) gv = g_scale_h * la_softplus_f32(gv + g_bias_h);
+                        s_g = expf(gv);
+                    }
+                    float bv = la_load_f32(beta_ptr, gb_off, beta_dt);
+                    s_beta = beta_sigmoid ? la_sigmoid_f32(bv) : bv;
+                }
+                if (lane < 16U) {
+                    const uint64_t c = col_base + lane;
+                    s_v[lane] = (c < Dv) ? la_load_f32(v_ptr, v_off + c, qkv_dt) : 0.0f;
+                }
+            }
+            __syncthreads();
+
+            float4 kv4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            #pragma unroll
+            for (int r = 0; r < R_PER_T; ++r) {
+                const float kr = s_k[static_cast<uint32_t>(r) * 32U + row_group];
+                kv4.x = fmaf(s_reg[r].x, kr, kv4.x);
+                kv4.y = fmaf(s_reg[r].y, kr, kv4.y);
+                kv4.z = fmaf(s_reg[r].z, kr, kv4.z);
+                kv4.w = fmaf(s_reg[r].w, kr, kv4.w);
+            }
+            #pragma unroll
+            for (int off = 16; off >= 4; off >>= 1) {
+                kv4.x += __shfl_xor_sync(0xFFFFFFFFU, kv4.x, off);
+                kv4.y += __shfl_xor_sync(0xFFFFFFFFU, kv4.y, off);
+                kv4.z += __shfl_xor_sync(0xFFFFFFFFU, kv4.z, off);
+                kv4.w += __shfl_xor_sync(0xFFFFFFFFU, kv4.w, off);
+            }
+            if (row_in_warp == 0U) {
+                s_kv_red[warp_id][col4] = kv4;
+            }
+            __syncthreads();
+
+            const float4 r0 = s_kv_red[0][col4];
+            const float4 r1 = s_kv_red[1][col4];
+            const float4 r2 = s_kv_red[2][col4];
+            const float4 r3 = s_kv_red[3][col4];
+            const float g_val = s_g;
+            const float beta_val = s_beta;
+            const float4 v4 = *reinterpret_cast<const float4*>(s_v + col4 * 4U);
+            const float4 delta4 = make_float4(
+                (v4.x - g_val * (r0.x + r1.x + r2.x + r3.x)) * beta_val,
+                (v4.y - g_val * (r0.y + r1.y + r2.y + r3.y)) * beta_val,
+                (v4.z - g_val * (r0.z + r1.z + r2.z + r3.z)) * beta_val,
+                (v4.w - g_val * (r0.w + r1.w + r2.w + r3.w)) * beta_val
+            );
+
+            float4 out4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float* s_out = final_state_ptr + static_cast<uint64_t>(tok) * state_slot_stride + state_head_base;
+            #pragma unroll
+            for (int r = 0; r < R_PER_T; ++r) {
+                const uint32_t row = static_cast<uint32_t>(r) * 32U + row_group;
+                const float kr = s_k[row];
+                float4 sn;
+                sn.x = fmaf(g_val, s_reg[r].x, kr * delta4.x);
+                sn.y = fmaf(g_val, s_reg[r].y, kr * delta4.y);
+                sn.z = fmaf(g_val, s_reg[r].z, kr * delta4.z);
+                sn.w = fmaf(g_val, s_reg[r].w, kr * delta4.w);
+                s_reg[r] = sn;
+                if (is_tok_end && col_valid) {
+                    *reinterpret_cast<float4*>(s_out + static_cast<uint64_t>(row) * Dv + col_vec) = sn;
+                }
+                if (compute_out) {
+                    const float qr = s_q[row];
+                    out4.x = fmaf(sn.x, qr, out4.x);
+                    out4.y = fmaf(sn.y, qr, out4.y);
+                    out4.z = fmaf(sn.z, qr, out4.z);
+                    out4.w = fmaf(sn.w, qr, out4.w);
+                }
+            }
+
+            if (compute_out) {
+                #pragma unroll
+                for (int off = 16; off >= 4; off >>= 1) {
+                    out4.x += __shfl_xor_sync(0xFFFFFFFFU, out4.x, off);
+                    out4.y += __shfl_xor_sync(0xFFFFFFFFU, out4.y, off);
+                    out4.z += __shfl_xor_sync(0xFFFFFFFFU, out4.z, off);
+                    out4.w += __shfl_xor_sync(0xFFFFFFFFU, out4.w, off);
+                }
+                if (row_in_warp == 0U) {
+                    s_out_red[warp_id][col4] = out4;
+                }
+                __syncthreads();
+                if (warp_id == 0U && row_in_warp == 0U && col_valid) {
+                    const float4 o0 = s_out_red[0][col4];
+                    const float4 o1 = s_out_red[1][col4];
+                    const float4 o2 = s_out_red[2][col4];
+                    const float4 o3 = s_out_red[3][col4];
+                    const uint64_t o_off = out_off + col_vec;
+                    la_store_f32(out_ptr, o_off + 0ULL, qkv_dt, o0.x + o1.x + o2.x + o3.x);
+                    la_store_f32(out_ptr, o_off + 1ULL, qkv_dt, o0.y + o1.y + o2.y + o3.y);
+                    la_store_f32(out_ptr, o_off + 2ULL, qkv_dt, o0.z + o1.z + o2.z + o3.z);
+                    la_store_f32(out_ptr, o_off + 3ULL, qkv_dt, o0.w + o1.w + o2.w + o3.w);
+                }
+                out_off += out_stride_t;
+            } else if (need_out) {
+                if (warp_id == 0U && row_in_warp == 0U && col_valid) {
+                    const uint64_t o_off = out_off + col_vec;
+                    la_store_f32(out_ptr, o_off + 0ULL, qkv_dt, 0.0f);
+                    la_store_f32(out_ptr, o_off + 1ULL, qkv_dt, 0.0f);
+                    la_store_f32(out_ptr, o_off + 2ULL, qkv_dt, 0.0f);
+                    la_store_f32(out_ptr, o_off + 3ULL, qkv_dt, 0.0f);
+                }
+                out_off += out_stride_t;
+            }
+
+            qk_off += qk_stride_t;
+            if (!compact_q) q_off += qk_stride_t;
+            v_off += v_stride_t;
+            gb_off += gb_stride_t;
+            if (!compact_g) g_off += gb_stride_t;
+            if (tok + 1U < num_tokens || sub + 1U < steps_per_tok) {
+                __syncthreads();
+            }
+        }
+        if (compact_q) q_off += qk_stride_t;
+        if (compact_g) g_off += gb_stride_t;
+    }
+}
+
+#define DEFINE_LINEAR_ATTN_DECODE_SNAPSHOTS_KERNEL(DK)                                          \
+extern "C" __global__ __launch_bounds__(128, 4) void fused_linear_attn_decode_snapshots_d##DK(  \
+    const uint8_t* __restrict__ q_ptr,                                                          \
+    const uint8_t* __restrict__ k_ptr,                                                          \
+    const uint8_t* __restrict__ v_ptr,                                                          \
+    const uint8_t* __restrict__ g_ptr,                                                          \
+    const uint8_t* __restrict__ beta_ptr,                                                       \
+    const uint8_t* __restrict__ init_state_ptr,                                                 \
+    const uint8_t* __restrict__ commit_idx_ptr,                                                 \
+    const uint8_t* __restrict__ g_bias_ptr,                                                     \
+    const uint8_t* __restrict__ g_scale_ptr,                                                    \
+    uint8_t* __restrict__ out_ptr,                                                              \
+    float* __restrict__ final_state_ptr,                                                        \
+    uint32_t num_tokens,                                                                        \
+    uint32_t steps_per_tok,                                                                     \
+    uint32_t flags,                                                                             \
+    LinearAttnSpec spec                                                                         \
+) {                                                                                             \
+    fused_linear_attn_decode_snapshots_impl<DK>(                                                \
+        q_ptr, k_ptr, v_ptr, g_ptr, beta_ptr, init_state_ptr, commit_idx_ptr,                   \
+        g_bias_ptr, g_scale_ptr, out_ptr, final_state_ptr, num_tokens, steps_per_tok,           \
+        flags, spec);                                                                           \
+}
+
+DEFINE_LINEAR_ATTN_DECODE_SNAPSHOTS_KERNEL(32)
+DEFINE_LINEAR_ATTN_DECODE_SNAPSHOTS_KERNEL(64)
+DEFINE_LINEAR_ATTN_DECODE_SNAPSHOTS_KERNEL(128)
+DEFINE_LINEAR_ATTN_DECODE_SNAPSHOTS_KERNEL(256)
 
 // ============================================================================
 // 1c. Chunkwise Parallel Gated DeltaNet Helper Kernels (Chunk Size C = 64)

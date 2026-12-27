@@ -2879,3 +2879,71 @@ Profiling identified six primary bottlenecks across prefill and decode:
 | **Final `--limit 10` Verification** | **`80.0% / 80.0%`** | **`7,695.3`** | **`84.3`** | **`14.1 s`** | — | `1,051` eval tokens (`cached_toks=0`, greedy) |
 
 *(Verified with `CGO_ENABLED=0 go test ./...` and `go test -race ./...` in `compute-cuda`.)*
+
+### Follow-Up 45 (2026-12-27): NVIDIA Nemotron-Labs Dory2.0 4B Self-Speculative `loop_draft` Decoding (`M=2..8` Half GEMM & 6-Way Multi-Dense, `seqLen>=2` GQA Split-KV FA2, `FuseLinearAttnHistory`, Compact `Q`/`g` + Fused `beta`/`logDecay` Linear Attention, Multi-Step `FusedConv1DStep`)
+
+#### Baseline & Root-Cause Profiling (`hf-generate`, `-model nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF -draft loop_draft`, BF16, `draft_loops=1 → target_loops=4, block=4`, RTX 5090)
+Dory2.0's self-speculative `loop_draft` reuses 100% of target weights (`0` extra VRAM weights) to draft `3` tokens/round through `52` layers (`draft_loops=1`) in one fused CUDA Graph (`proposeExec` `[S=1, 1, 1]`, or `proposeCatchupExec` `[S=2, 1, 1]` when all 3 draft tokens were accepted in the prior round), then verifies all `4` tokens (`M=4`) in parallel through `124` effective layers (`verifyExec`) with history-buffered linear-attention states (`histRecState [4, 1, 96, 64, 32]`, `histConvState [1, 6, 11264]`) and scalar `commitIdx` rollback.
+
+Baseline measurements on RTX 5090 (`sm_120`, 170 SMs, CUDA 13.5):
+- **`dolly` (`-n 6 -warmup 1 -gen_tokens 128`, 5 warm)**: Prefill `2,133.91 tok/s` (`308.4 ms`), **Decode `93.06 tok/s`** (`3.34 tok/step`, `77.9%` acc, **`35.20 ms/step`**), Total `4.7 s`.
+- **`swebench` (`-n 4 -warmup 1 -gen_tokens 128`, 3 warm)**: Prefill `5,253.53 tok/s` (`536.6 ms`), **Decode `103.88 tok/s`** (`3.72 tok/step`, `90.6%` acc, **`35.88 ms/step`**), Total `4.2 s`.
+- **CUDA Graph debug (`GOMLX_CUDA_GRAPH_DEBUG=1`)**: All 3 graphs captured cleanly, but `verifyExec` had **`highWater = 182 MiB`** (`56 × 3 MiB` non-donatable `Stack` linear-state history buffers).
+- **Eager per-round op profile (`GOMLX_BACKEND=cuda:nograph`)**:
+  - **Target Verify (`M=4`, ~4,100 ops, `21.2 ms` eager)**:
+    1. `FusedDense` (`8.87 ms`) + `FusedMultiDense` (`5.19 ms`): `M=4` missed `fused_half_gemv_m1` and fell back to `cuBLASLt` + separate epilogues + 6 separate `cuBLAS` GEMMs per GDP layer (`85.0 µs` for 6-way `M=4` vs `56.5 µs` for `M=1`).
+    2. `56 × (Gather(histState) + 4× FusedLinearAttention(S=3) + 20× Slice + Concat(outs) + 4× Reshape + Stack(states))` (`~2.95 ms`, `168 MiB` arena VRAM, `756 MB` redundant state traffic).
+    3. `56 × (Gather(convHist) + Concat([v,k,q]) + Concat([state,x]) + Slice(newConvHist) + ConvGeneral + FusedMultiSlice)` (`1.15 ms`, 336 ops).
+    4. `15 × FusedScaledDotProductAttention` (`0.809 ms`, `54.0 µs/layer`): `useGQASplitKV` required `seqLen >= 5` while FlashDecoding `SplitKV` capped at `totalRows <= 64` (`24 × 4 = 96 > 64`), forcing 32-CTA single-pass `fused_sdpa_decode_gqa`.
+    5. `112 × CUDA.FusedElemVM` (`0.554 ms`) for GDP `beta = sigmoid(b)` & `logDecay = -exp(A_log) * softplus(a + dt_bias)`, plus `112 × Concatenate` (`0.392 ms`) for zero-padded `qVirtual`/`logDecayVirtual`.
+  - **Draft `propose` / `proposeCatchup` (`S=1,1,1` / `S=2,1,1`, `2,637–2,808` ops)**: `M=2` Catchup fell back to `cuBLAS` (`+1.69 ms` over `M=1`) and `S=6` uncoalesced linear attention; `138 × Concatenate` (`0.482 ms`) zero-padded `Q`/`g`; `138 × CUDA.FusedElemVM` (`0.656 ms`) computed `beta`/`logDecay`; `46 × Gather` (`0.325 ms`) extracted `histRecState`/`histConvState`.
+
+#### Optimizations Implemented
+1. **Step 1 — Lower GQA-Packed Split-KV FA2 Threshold to `seqLen >= 2` (`exec_fused.go`, `graph_arena.go`):**
+   - Enabled `sdpa_fa2_gqa_splitkv_*` for half-precision `seqLen >= 2` and `Float32` `seqLen >= 2` when `totalRows > 64` (preserving full FP32 FlashDecoding precision for small `Float32` `totalRows <= 64`).
+   - Cut Verify SDPA **`0.809 → 0.242 ms`** (`54.0 → 16.1 µs/layer`, **`3.34×`**) and Draft Catchup SDPA **`0.435 → 0.217 ms`** (`2.0×`).
+   - Benchmarks: `dolly` `93.06 → 94.63 tok/s` (`35.20 → 34.82 ms/step`); `swebench` `35.88 → 34.84 ms/step` (`-1.04 ms/step`).
+2. **Step 2 — Pure-PTX 128-Bit Small-Batch (`M = 2..8`) Half (`BF16`/`FP16`) GEMM & Zero-Copy 6-Way Multi-Dense (`kernels/gomlx/fused.cu`, `exec_fused.go`, `exec_multidense.go`):**
+   - Added `fused_half_gemm_small_m_{k2,k4,k8,r1}_{f16,bf16}` and 6-way zero-copy `fused_half_gemm_small_m_multi_k2_{f16,bf16}` (specialized 2× K-unrolled `M==4` & `M==2` paths + generic `M<=8` loop, streaming weights once via 128-bit `uint4`, fusing `bias + col_scale + residual + activation + mul_gate` in registers, parallel `tid < M` epilogue/store).
+   - Eliminated the entire `M=2`/`M=4` penalty over `M=1`: GDP 6-way `M=4` dropped **`85.0 → 57.1 µs`** (`1,584 GB/s`, matching `M=1`'s `57.2 µs`!), MLP `12288` hit `49.1 µs` (`1,538 GB/s`), and `lm_head` `M=4` hit `478.8 µs` (`1,681 GB/s`, 93.8% of RTX 5090 theoretical HBM peak!).
+   - Benchmarks: `dolly` **`94.63 → 104.88 tok/s`** (`34.82 → 31.42 ms/step`); `swebench` **`103.00 → 113.97 tok/s`** (`34.84 → 31.20 ms/step`, **`-4.68 ms/step`** vs baseline).
+3. **Step 3 — `FuseLinearAttnHistory` Pass (Priority 64) & Register-Resident Snapshot Kernel (`internal/passes/{passes,fuse_linear_attn_history,fuse_elem_vm,fuse_elem_vm_reduce,fuse_sibling_slices}.go`, `kernels/gomlx/linear_attn.cu`, `ops_{fused,shape}.go`, `exec_{linear_attn,cudagraph,while_graph,graph_fork}.go`, `executable.go`, `builder.go`, `const_hoist.go`, `graph_arena.go`, `profile.go`):**
+   - Collapsed each layer's speculative verification chain (`optional Gather(histRecState, commitIdx) + H × FusedLinearAttention(S=m) + Slice(last sub-step) + Concat(outs, 1) + Stack(states, 0)`) into one `fused_linear_attn_decode_snapshots_d{32,64,128,256}` launch that loads the starting state once into registers, writes all `H` post-token snapshots safely in-place (`init == final` donated history reuse), and skips `Q` loads & output reductions on intermediate sub-steps (`keep_last_substep`).
+   - All 56 Verify GDP layers fused (`~2.95 → 0.922 ms`, ops **`~4,100 → 1,943`**), slashing Verify CUDA Graph arena **`182 → 9 MiB` (`20×` reduction)**!
+   - Benchmarks: `dolly` **`104.88 → 108.20 tok/s`** (`31.42 → 30.33 ms/step`); `swebench` **`113.97 → 117.45 tok/s`** (`31.20 → 29.63 ms/step`).
+4. **Step 4 — Coalesced `S <= 32` Linear Attention + Compact Zero-Padded `Q`/`g` & Draft `Gather(histState, commitIdx)` Absorption (`internal/passes/{passes,fuse_linear_attn_history}.go`, `kernels/gomlx/linear_attn.cu`, `exec_linear_attn.go`, `executable.go`, `graph_arena.go`):**
+   - Raised `canCoalescedDecode` from `S <= 4` to `S <= 32` (covering Draft Catchup `S=6` and short prefill), peeled zero-padded GDP `Concat([zeros, qReal])` and `Concat([gReal, zeros])` in both `FuseLinearAttnHistory` and standalone coalesced `FusedLinearAttention` (eliminating `112` Verify + `138` Draft `Concatenate` launches and skipping `expf(0)` + `Q` loads/reductions on 2/3 of sub-steps), and absorbed upstream axis-0 scalar `Gather(histState, commitIdx)` in standalone `FusedLinearAttention` (`-23` Draft `Gather`s).
+   - Eager GPU time dropped `-0.706 ms` in Draft (`19.72 → 19.02 ms`) and `-0.467 ms` in Verify (`16.23 → 15.77 ms`).
+   - Benchmarks: `dolly` **`108.20 → 110.64 tok/s`** (`29.75 ms/step`); `swebench` **`117.45 → 119.05 tok/s`** (identical `86.1%` acc).
+5. **Step 5 — Multi-Step `FuseConv1DStep` (`S = 1..8`) with History `GatherAxis`, 3-Way Input Concat & 3-Way Output Split + Zero-Spill `K=4` Kernel (`internal/passes/fuse_conv1d_step.go`, `kernels/gomlx/fused.cu`, `exec_fused.go`, `executable.go`):**
+   - Extended `FuseConv1DStep` to match `S = 2..8` 1D depthwise `ConvGeneral`, upstream `GatherAxis(convHist, Add(Iota(K-1), commitIdx), 1)` (also eliminating 23 `Gather`s in Draft `propose`), 2/3-way input channel `Concatenate`, and 2/3-way output channel `Slice` split with in-place `convHist` donation (`Verify` ops `1,719 → 1,437`, zero `Concatenate`, zero `ConvGeneral`, zero `FusedMultiSlice`).
+   - **Step 5a (generic `raw_st[7]`/`raw_x[8]` multi-step kernel)**: Initial `fused_conv1d_step_multi_vec8_bf16` took `11.6 µs/layer` (`0.649 ms`) due to a `240 B/thread` `.local` stack spill from runtime-indexed arrays (`dolly` `111.41 tok/s`, `swebench` `119.94 tok/s`).
+   - **Step 5b (zero-spill `K=4` sliding-register `fused_conv1d_step_multi_vec8_k4_{f16,bf16}`, `64` threads/block)**: Replaced arrays with explicit register variables `t0, t1, t2` and single weight load per channel (`0` `.local` bytes in PTX), dropping Verify `FusedConv1DStep` `11.6 → 9.5 µs` (`0.649 → 0.531 ms`, vs `1.154 ms` unfused).
+   - Benchmarks: `dolly` **`110.64 → 112.51 tok/s`** (`29.68 ms/step`); `swebench` **`119.05 → 121.51 tok/s`** (`29.53 ms/step`).
+6. **Step 6 — Fused `beta = sigmoid(b_raw)` & `logDecay = scale * softplus(a_raw + bias)` inside Linear Attention Warp 2 (`internal/passes/{passes,fuse_linear_attn_history}.go`, `kernels/gomlx/linear_attn.cu`, `exec_linear_attn.go`):**
+   - Absorbed `beta = Logistic/Sigmoid(ConvertDType(b_raw))` and `logDecay = Mul(scale[Hv], Softplus(Add(ConvertDType(a_raw), bias[Hv])))` directly into warp 2 `lane == 0` of both `FusedLinearAttnHist` and coalesced `FusedLinearAttention` (`S <= 32`), overlapping scalar gate computation inside Warp 0/1's `K`/`Q` L2-norm shadow.
+   - Eliminated **`250` `CUDA.FusedElemVM` launches/round** (`Verify`: `118 → 6`, `0.634 → 0.058 ms`; `Draft`: `141 → 3`, `0.647 → 0.029 ms`), reducing total Verify ops to **`1,213`** (`834` real GPU launches, `79.1%` pure HBM-floor dense GEMMs) and also lifting non-speculative Dory2.0 decode (`84.3 → 86.9 tok/s`).
+   - Benchmarks: `dolly` **`112.51 → 114.69 tok/s` (`+23.2%` vs baseline, `29.11 ms/step`)**; `swebench` **`121.51 → 123.81 tok/s` (`+19.2%` vs baseline, `28.99 ms/step`, identical `86.3%` acc)**.
+
+#### Step-by-Step Progression (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF`, BF16, `hf-generate -draft loop_draft`, RTX 5090)
+
+| Stage | `dolly` Decode (`n=6`) | `dolly` ms/step | `swebench` Decode (`n=4`) | `swebench` ms/step | Verify Arena | Key Change |
+|---|---:|---:|---:|---:|---:|---|
+| Baseline (`loop_draft`) | `93.06 tok/s` | `35.20 ms` | `103.88 tok/s` | `35.88 ms` | `182 MiB` | Initial `loop_draft` speculative baseline (`~4,100` Verify ops) |
+| + Step 1 (FA2 Split-KV `S>=2`) | `94.63 tok/s` | `34.82 ms` | `103.00 tok/s` | `34.84 ms` | `182 MiB` | GQA Split-KV FA2 for `seqLen >= 2` (Verify SDPA `54.0→16.1 µs`) |
+| + Step 2 (`M=2..8` Half GEMM + Multi6) | `104.88 tok/s` | `31.42 ms` | `113.97 tok/s` | `31.20 ms` | `182 MiB` | Pure-PTX 128-bit `M=2..8` GEMM + 6-way Multi-Dense (`85→57 µs`, 88–94% HBM peak) |
+| + Step 3 (`FuseLinearAttnHistory`) | `108.20 tok/s` | `30.33 ms` | `117.45 tok/s` | `29.63 ms` | **`9 MiB`** | Single-launch register-resident `H`-token snapshot kernel + in-place donation (`-173 MiB` arena) |
+| + Step 4 (Compact `Q`/`g` + `S<=32` LA) | `110.64 tok/s` | `29.75 ms` | `119.05 tok/s` | `29.87 ms` | `9 MiB` | Coalesced `S<=32` + zero-pad `Q`/`g` & Draft `Gather` absorption (`-250` Concats, `-23` Gathers) |
+| + Step 5 (`FusedConv1DStep` Multi + `K=4`) | `112.51 tok/s` | `29.68 ms` | `121.51 tok/s` | `29.53 ms` | `9 MiB` | Multi-step `S=1..8` Conv1D + `GatherAxis` + 3-in/3-out split + zero-spill `K=4` (`11.6→9.5 µs`) |
+| **+ Step 6 (Fused `beta`/`logDecay` LA)** | **`114.69 tok/s`** | **`29.11 ms`** | **`123.81 tok/s`** | **`28.99 ms`** | **`9 MiB`** | Warp-2 fused `sigmoid`/`softplus` gates (`-250` `ElemVM`s; `1,213` Verify ops) |
+
+#### Final Verification (`dolly -n 11` / 10 warm & `swebench -n 6` / 5 warm, `gen_tokens=128`, RTX 5090)
+
+| Dataset | Mode | Prefill (tok/s) | Decode (tok/s) | Acceptance / tok-step | Step Latency | Speedup vs Non-Spec |
+|---|---|---:|---:|---:|---:|---:|
+| `dolly` (10 warm) | `-draft none` | `4,207.16` | `86.87` | — | `11.51 ms/tok` | `1.00×` |
+| `dolly` (10 warm) | **`-draft loop_draft`** | `2,361.25` | **`114.57`** | `78.4%` (`3.35 tok/step`) | **`28.98 ms/step`** | **`1.32×` (`+31.9%`)** |
+| `swebench` (5 warm) | `-draft none` | `8,270.43` | `86.54` | — | `11.56 ms/tok` | `1.00×` |
+| `swebench` (5 warm) | **`-draft loop_draft`** | `5,349.68` | **`128.21`** *(peak `137.60`)* | `90.5%` (`3.72 tok/step`) | **`29.02 ms/step`** | **`1.48×` (`+48.2%`)** |
+
+*(Verified with `CGO_ENABLED=0 go test ./...` and `go test -race ./...` in `compute-cuda`.)*

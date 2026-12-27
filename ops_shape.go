@@ -69,6 +69,32 @@ type gatherParams struct {
 	axis2   int
 }
 
+// IsAxis0ScalarGather reports whether this Gather extracts a single full slice along axis 0
+// using a scalar/size-1 index (e.g. historyState[commitIdx] for speculative linear-state rollback).
+func (p gatherParams) IsAxis0ScalarGather(opShape, idxShape, outShape shapes.Shape) bool {
+	if p.fused2D || opShape.IsDynamic() || idxShape.IsDynamic() || outShape.IsDynamic() {
+		return false
+	}
+	opRank := opShape.Rank()
+	if opRank < 2 || outShape.Rank() != opRank-1 || idxShape.Size() != 1 {
+		return false
+	}
+	if len(p.startIndexMap) != 1 || p.startIndexMap[0] != 0 ||
+		len(p.collapsedSliceAxes) != 1 || p.collapsedSliceAxes[0] != 0 ||
+		len(p.sliceSizes) != opRank || p.sliceSizes[0] != 1 ||
+		len(p.offsetOutputAxes) != opRank-1 {
+		return false
+	}
+	for a := 1; a < opRank; a++ {
+		if p.sliceSizes[a] != opShape.Dimensions[a] ||
+			outShape.Dimensions[a-1] != opShape.Dimensions[a] ||
+			p.offsetOutputAxes[a-1] != a-1 {
+			return false
+		}
+	}
+	return true
+}
+
 // SingleAxisGatherAxis checks if this Gather is a rank-preserving single-axis gather along
 // one axis (preserving all other axes in identical positions, including dynamic batch axes).
 func (p gatherParams) SingleAxisGatherAxis(opShape, idxShape, outShape shapes.Shape) (int, bool) {

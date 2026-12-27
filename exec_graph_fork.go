@@ -77,6 +77,9 @@ func isForkPurePTXOp(cf *compiledFunc, node *irNode) bool {
 	if _, ok := cf.fusedConv1DStep[node.id]; ok {
 		return false
 	}
+	if _, ok := cf.fusedLinearAttnHist[node.id]; ok {
+		return false
+	}
 	if spec, ok := cf.fusedElemVMReduce[node.id]; ok {
 		return !spec.InShape.IsDynamic() && spec.InShape.Size() > 1
 	}
@@ -149,6 +152,9 @@ func newGraphForkScheduler(b *Backend, lane *execLane, cf *compiledFunc, baseStr
 		if _, skipped := cf.conv1DStepSkipped[step]; skipped {
 			continue
 		}
+		if _, skipped := cf.linearAttnHistSkipped[step]; skipped {
+			continue
+		}
 		if _, skipped := cf.layerNormSumSkipped[step]; skipped {
 			continue
 		}
@@ -214,6 +220,13 @@ func newGraphForkScheduler(b *Backend, lane *execLane, cf *compiledFunc, baseStr
 			}
 		} else if c1dSpec, ok := cf.fusedConv1DStep[step]; ok {
 			for _, outID := range c1dSpec.OutIDs() {
+				if feedsHeavy[outID] {
+					feedsHeavy[step] = true
+					break
+				}
+			}
+		} else if lahSpec, ok := cf.fusedLinearAttnHist[step]; ok {
+			for _, outID := range lahSpec.OutIDs() {
 				if feedsHeavy[outID] {
 					feedsHeavy[step] = true
 					break
@@ -453,6 +466,11 @@ func (s *graphForkScheduler) finishStep(cf *compiledFunc, node *irNode, dstIdx i
 		}
 	} else if c1dSpec, ok := cf.fusedConv1DStep[node.id]; ok {
 		for _, outID := range c1dSpec.OutIDs() {
+			s.nodeStream[outID] = dstIdx
+			s.nodeStep[outID] = cur
+		}
+	} else if lahSpec, ok := cf.fusedLinearAttnHist[node.id]; ok {
+		for _, outID := range lahSpec.OutIDs() {
 			s.nodeStream[outID] = dstIdx
 			s.nodeStep[outID] = cur
 		}

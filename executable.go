@@ -504,6 +504,9 @@ func (e *Executable) execFuncInContextWithProf(
 		if _, skipped := cf.conv1DStepSkipped[node.id]; skipped {
 			continue
 		}
+		if _, skipped := cf.linearAttnHistSkipped[node.id]; skipped {
+			continue
+		}
 		if _, skipped := cf.layerNormSumSkipped[node.id]; skipped {
 			continue
 		}
@@ -550,18 +553,60 @@ func (e *Executable) execFuncInContextWithProf(
 			nodeBufs[node.id] = cf.constBufs[node.id]
 			owned[node.id] = false
 
+		case cf.fusedLinearAttnHist != nil && cf.fusedLinearAttnHist[node.id].NumTokens >= 2:
+			lahSpec := cf.fusedLinearAttnHist[node.id]
+			inBufs := gatherInputs(node)
+			newStateShape := cf.nodes[lahSpec.NewStateOutID].shape
+			newStateBuf := tryReuseInputLocked(step, newStateShape, node.inputs[5])
+			if newStateBuf != nil {
+				inBufs[5] = newStateBuf
+			} else {
+				var aErr error
+				newStateBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, newStateShape, stream)
+				if aErr != nil {
+					cleanupOnErr()
+					return nil, aErr
+				}
+			}
+			outShape := cf.nodes[lahSpec.OutID].shape
+			outBuf, aErr := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			if aErr != nil {
+				_ = newStateBuf.finalizeOnStreamInContextLocked(stream)
+				cleanupOnErr()
+				return nil, aErr
+			}
+			if err := e.execFusedLinearAttnHistInContext(lahSpec, inBufs, outBuf, newStateBuf, stream); err != nil {
+				_ = outBuf.finalizeOnStreamInContextLocked(stream)
+				_ = newStateBuf.finalizeOnStreamInContextLocked(stream)
+				cleanupOnErr()
+				return nil, err
+			}
+			nodeBufs[lahSpec.OutID] = outBuf
+			owned[lahSpec.OutID] = true
+			nodeBufs[lahSpec.NewStateOutID] = newStateBuf
+			owned[lahSpec.NewStateOutID] = true
+
 		case cf.fusedConv1DStep != nil && cf.fusedConv1DStep[node.id].K >= 2:
 			c1dSpec := cf.fusedConv1DStep[node.id]
 			convStateBuf := nodeBufs[node.inputs[0].id]
 			x0Buf := nodeBufs[node.inputs[1].id]
 			wBuf := nodeBufs[node.inputs[2].id]
 			xBufs := [3]*Buffer{x0Buf, x0Buf, x0Buf}
+			xNodes := [3]*irNode{node.inputs[1], node.inputs[1], node.inputs[1]}
 			if c1dSpec.XConcatCount == 2 {
 				xBufs[1] = nodeBufs[node.inputs[3].id]
 				xBufs[2] = xBufs[1]
+				xNodes[1] = node.inputs[3]
+				xNodes[2] = node.inputs[3]
 			} else if c1dSpec.XConcatCount == 3 {
 				xBufs[1] = nodeBufs[node.inputs[3].id]
 				xBufs[2] = nodeBufs[node.inputs[4].id]
+				xNodes[1] = node.inputs[3]
+				xNodes[2] = node.inputs[4]
+			}
+			var commitIdxBuf *Buffer
+			if c1dSpec.HasCommitIdx {
+				commitIdxBuf = nodeBufs[node.inputs[c1dSpec.CommitIdxInputIdx].id]
 			}
 			var newStateBuf *Buffer
 			if c1dSpec.NewStateOutID >= 0 {
@@ -578,34 +623,77 @@ func (e *Executable) execFuncInContextWithProf(
 					}
 				}
 			}
-			var outBuf *Buffer
-			if c1dSpec.XConcatCount == 0 {
-				outBuf = tryReuseInputLocked(step, node.shape, node.inputs[1])
-				if outBuf != nil {
-					xBufs = [3]*Buffer{outBuf, outBuf, outBuf}
-				}
+			var outBufs [3]*Buffer
+			nOuts := 1
+			if c1dSpec.OutSplitCount >= 2 {
+				nOuts = c1dSpec.OutSplitCount
 			}
-			if outBuf == nil {
-				var aErr error
-				outBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, node.shape, stream)
-				if aErr != nil {
-					if newStateBuf != nil {
-						_ = newStateBuf.finalizeOnStreamInContextLocked(stream)
-					}
-					cleanupOnErr()
-					return nil, aErr
+			allocConvOutErr := func(upto int) {
+				for k := range upto {
+					_ = outBufs[k].finalizeOnStreamInContextLocked(stream)
 				}
-			}
-			if err := e.execFusedConv1DStepInContext(c1dSpec, convStateBuf, xBufs, wBuf, outBuf, newStateBuf, stream); err != nil {
-				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				if newStateBuf != nil {
 					_ = newStateBuf.finalizeOnStreamInContextLocked(stream)
 				}
+			}
+			if c1dSpec.OutSplitCount >= 2 {
+				for i := range c1dSpec.OutSplitCount {
+					oShape := cf.nodes[c1dSpec.OutSplitIDs[i]].shape
+					var ob *Buffer
+					if c1dSpec.XConcatCount == c1dSpec.OutSplitCount && c1dSpec.XConcatDims[i] == c1dSpec.OutSplitDims[i] {
+						ob = tryReuseInputLocked(step, oShape, xNodes[i])
+						if ob != nil {
+							xBufs[i] = ob
+						}
+					}
+					if ob == nil {
+						var aErr error
+						ob, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, oShape, stream)
+						if aErr != nil {
+							allocConvOutErr(i)
+							cleanupOnErr()
+							return nil, aErr
+						}
+					}
+					outBufs[i] = ob
+				}
+				for i := c1dSpec.OutSplitCount; i < 3; i++ {
+					outBufs[i] = outBufs[c1dSpec.OutSplitCount-1]
+				}
+			} else {
+				var ob *Buffer
+				if c1dSpec.XConcatCount == 0 {
+					ob = tryReuseInputLocked(step, node.shape, node.inputs[1])
+					if ob != nil {
+						xBufs = [3]*Buffer{ob, ob, ob}
+					}
+				}
+				if ob == nil {
+					var aErr error
+					ob, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, node.shape, stream)
+					if aErr != nil {
+						allocConvOutErr(0)
+						cleanupOnErr()
+						return nil, aErr
+					}
+				}
+				outBufs = [3]*Buffer{ob, ob, ob}
+			}
+			if err := e.execFusedConv1DStepInContext(c1dSpec, convStateBuf, xBufs, wBuf, commitIdxBuf, outBufs, newStateBuf, stream); err != nil {
+				allocConvOutErr(nOuts)
 				cleanupOnErr()
 				return nil, err
 			}
-			nodeBufs[node.id] = outBuf
-			owned[node.id] = true
+			if c1dSpec.OutSplitCount >= 2 {
+				for i := range c1dSpec.OutSplitCount {
+					oid := c1dSpec.OutSplitIDs[i]
+					nodeBufs[oid] = outBufs[i]
+					owned[oid] = true
+				}
+			} else {
+				nodeBufs[node.id] = outBufs[0]
+				owned[node.id] = true
+			}
 			if c1dSpec.NewStateOutID >= 0 {
 				nodeBufs[c1dSpec.NewStateOutID] = newStateBuf
 				owned[c1dSpec.NewStateOutID] = true
@@ -2671,22 +2759,22 @@ func (e *Executable) execFuncInContextWithProf(
 		case node.opType == compute.OpTypeFusedLinearAttention:
 			inBufs := gatherInputs(node)
 			var reusedStateBuf *Buffer
-			if p, ok := node.data.(fusedLinearAttentionParams); ok && p.returnFinalState && p.initStateIdx >= 0 && p.initStateIdx < len(node.inputs) {
-				qBuf, vBuf := inBufs[0], inBufs[2]
+			if p, ok := node.data.(fusedLinearAttentionParams); ok && p.ReturnFinalState && p.InitStateIdx >= 0 && p.InitStateIdx < len(node.inputs) && p.InitHistSlots == 0 {
+				kBuf, vBuf := inBufs[1], inBufs[2]
 				stateDType := dtypes.Float32
-				if qBuf.shape.DType == dtypes.Float64 {
+				if kBuf.shape.DType == dtypes.Float64 {
 					stateDType = dtypes.Float64
 				}
 				stateShape := shapes.Make(
 					stateDType,
-					qBuf.shape.Dimensions[0],
-					vBuf.shape.Dimensions[p.axesLayout.HeadsAxis()],
-					qBuf.shape.Dimensions[3],
+					kBuf.shape.Dimensions[0],
+					vBuf.shape.Dimensions[p.AxesLayout.HeadsAxis()],
+					kBuf.shape.Dimensions[3],
 					vBuf.shape.Dimensions[3],
 				)
-				reusedStateBuf = tryReuseInputLocked(step, stateShape, node.inputs[p.initStateIdx])
+				reusedStateBuf = tryReuseInputLocked(step, stateShape, node.inputs[p.InitStateIdx])
 				if reusedStateBuf != nil {
-					inBufs[p.initStateIdx] = reusedStateBuf
+					inBufs[p.InitStateIdx] = reusedStateBuf
 				}
 			}
 			outs, err := e.execFusedLinearAttentionInContext(node, inBufs, reusedStateBuf, deviceNum, stream)

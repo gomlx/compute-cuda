@@ -90,9 +90,11 @@ type compiledFunc struct {
 	fusedDUSChain       map[int]fusedDUSChainSpec
 	fusedQKVPrep        map[int]fusedQKVPrepSpec
 	qkvPrepSkipped      map[int]int
-	fusedConv1DStep     map[int]fusedConv1DStepSpec
-	conv1DStepSkipped   map[int]int
-	layerNormSumSkipped map[int]int
+	fusedConv1DStep       map[int]fusedConv1DStepSpec
+	conv1DStepSkipped     map[int]int
+	fusedLinearAttnHist   map[int]fusedLinearAttnHistSpec
+	linearAttnHistSkipped map[int]int
+	layerNormSumSkipped   map[int]int
 	mergedWeights       map[int]*Buffer
 	scaledDenseWeights  map[int]*Buffer
 	scaledDenseBias     map[int]*Buffer
@@ -854,9 +856,11 @@ func (b *Builder) compileFunctionLocked(fn *Function, deviceNum compute.DeviceNu
 		fusedDUSChain:       optState.FusedDUSChain,
 		fusedQKVPrep:        optState.FusedQKVPrep,
 		qkvPrepSkipped:      optState.QKVPrepSkipped,
-		fusedConv1DStep:     optState.FusedConv1DStep,
-		conv1DStepSkipped:   optState.Conv1DStepSkipped,
-		layerNormSumSkipped: optState.LayerNormSumSkipped,
+		fusedConv1DStep:       optState.FusedConv1DStep,
+		conv1DStepSkipped:     optState.Conv1DStepSkipped,
+		fusedLinearAttnHist:   optState.FusedLinearAttnHist,
+		linearAttnHistSkipped: optState.LinearAttnHistSkipped,
+		layerNormSumSkipped:   optState.LayerNormSumSkipped,
 		cachedWeightNodes:   cachedWeightNodes,
 		constHoisted:        make([]bool, len(fn.nodes)),
 	}

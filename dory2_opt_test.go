@@ -3,6 +3,7 @@
 package cudabackend
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -10,8 +11,25 @@ import (
 	"github.com/gomlx/compute-cuda/internal/passes"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/dtypes/bfloat16"
+	"github.com/gomlx/compute/dtypes/float16"
 	"github.com/gomlx/compute/shapes"
 )
+
+func toF16Slice(xs []float32) []float16.Float16 {
+	out := make([]float16.Float16, len(xs))
+	for i, v := range xs {
+		out[i] = float16.FromFloat32(v)
+	}
+	return out
+}
+
+func fromF16Slice(xs []float16.Float16) []float32 {
+	out := make([]float32, len(xs))
+	for i, v := range xs {
+		out[i] = v.Float32()
+	}
+	return out
+}
 
 func toBF16Slice(xs []float32) []bfloat16.BFloat16 {
 	out := make([]bfloat16.BFloat16, len(xs))
@@ -843,6 +861,1031 @@ func TestFusedConv1DStepVec8Concat3(t *testing.T) {
 		}
 		if gotStBF[(K-2)*C+c] != xAll[c] {
 			t.Fatalf("newState[%d,%d]: got=%v want=%v", K-2, c, gotStBF[(K-2)*C+c], xAll[c])
+		}
+	}
+}
+
+func TestSmallMHalfGEMMAndMultiDense(t *testing.T) {
+	bRaw, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bRaw.Finalize()
+	b := bRaw.(*Backend)
+
+	// 1. Test FusedDense M in {2, 3, 4, 5, 8} across BF16 & F16 with bias + colScale + residual + Relu2 + mulGate.
+	for _, dt := range []dtypes.DType{dtypes.BFloat16, dtypes.Float16} {
+		for _, tc := range []struct {
+			name    string
+			M, K, N int
+		}{
+			{"M2_SmallN_k8", 2, 512, 128},
+			{"M3_MedN_k4", 3, 256, 384},
+			{"M4_WideN_k2", 4, 256, 640},
+			{"M5_UnalignedK_r1", 5, 68, 96},
+			{"M8_MaxSmallM", 8, 128, 192},
+		} {
+			t.Run(dt.String()+"_"+tc.name, func(t *testing.T) {
+				M, K, N := tc.M, tc.K, tc.N
+				xF32 := make([]float32, M*K)
+				wF32 := make([]float32, N*K)
+				biasF32 := make([]float32, N)
+				scaleF32 := make([]float32, N)
+				resF32 := make([]float32, M*N)
+				gateF32 := make([]float32, M*N)
+				for i := range xF32 {
+					xF32[i] = float32(((i*7)%13)-6) * 0.08
+				}
+				for i := range wF32 {
+					wF32[i] = float32(((i*11)%15)-7) * 0.04
+				}
+				for i := range biasF32 {
+					biasF32[i] = float32(((i*5)%9)-4) * 0.05
+					scaleF32[i] = 0.5 + float32((i%7))*0.15
+				}
+				for i := range resF32 {
+					resF32[i] = float32(((i*3)%11)-5) * 0.05
+					gateF32[i] = float32(((i*13)%9)-4) * 0.1
+				}
+
+				bld := b.Builder("small_m_dense_" + dt.String() + "_" + tc.name)
+				fn := bld.Main()
+				xNode, _ := fn.Parameter("x", shapes.Make(dt, 1, M, K), nil)
+				resNode, _ := fn.Parameter("res", shapes.Make(dt, 1, M, N), nil)
+				gateNode, _ := fn.Parameter("gate", shapes.Make(dt, 1, M, N), nil)
+				var wNode, bNode, sNode compute.Value
+				if dt == dtypes.BFloat16 {
+					wNode, _ = fn.Constant(toBF16Slice(wF32), N, K)
+					bNode, _ = fn.Constant(toBF16Slice(biasF32), N)
+					sNode, _ = fn.Constant(toBF16Slice(scaleF32), 1, 1, N)
+				} else {
+					wNode, _ = fn.Constant(toF16Slice(wF32), N, K)
+					bNode, _ = fn.Constant(toF16Slice(biasF32), N)
+					sNode, _ = fn.Constant(toF16Slice(scaleF32), 1, 1, N)
+				}
+				dOut, err := fn.(compute.FusedOps).FusedDense(xNode, wNode, bNode, compute.DenseConfig{
+					WeightLayout: compute.DenseLayoutOutputsInput,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				sBcast, _ := fn.BroadcastInDim(sNode, shapes.Make(dt, 1, M, N), []int{0, 1, 2})
+				scaled, _ := fn.Mul(dOut, sBcast)
+				withRes, _ := fn.Add(scaled, resNode)
+				actOut, _ := fn.(compute.FusedOps).FusedActivation(withRes, compute.ActivationConfig{Type: compute.ActivationRelu2})
+				finalOut, _ := fn.Mul(actOut, gateNode)
+				if err := fn.Return([]compute.Value{finalOut}, nil); err != nil {
+					t.Fatal(err)
+				}
+
+				exec, err := bld.Compile()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer exec.Finalize()
+
+				var xBuf, resBuf, gateBuf compute.Buffer
+				if dt == dtypes.BFloat16 {
+					xBuf, _ = b.BufferFromFlatData(0, toBF16Slice(xF32), shapes.Make(dt, 1, M, K))
+					resBuf, _ = b.BufferFromFlatData(0, toBF16Slice(resF32), shapes.Make(dt, 1, M, N))
+					gateBuf, _ = b.BufferFromFlatData(0, toBF16Slice(gateF32), shapes.Make(dt, 1, M, N))
+				} else {
+					xBuf, _ = b.BufferFromFlatData(0, toF16Slice(xF32), shapes.Make(dt, 1, M, K))
+					resBuf, _ = b.BufferFromFlatData(0, toF16Slice(resF32), shapes.Make(dt, 1, M, N))
+					gateBuf, _ = b.BufferFromFlatData(0, toF16Slice(gateF32), shapes.Make(dt, 1, M, N))
+				}
+				defer xBuf.Finalize()
+				defer resBuf.Finalize()
+				defer gateBuf.Finalize()
+
+				outs, err := exec.Execute([]compute.Buffer{xBuf, resBuf, gateBuf}, nil, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer outs[0].Finalize()
+
+				var got []float32
+				if dt == dtypes.BFloat16 {
+					raw := make([]bfloat16.BFloat16, M*N)
+					_ = outs[0].ToFlatData(raw)
+					got = fromBF16Slice(raw)
+				} else {
+					raw := make([]float16.Float16, M*N)
+					_ = outs[0].ToFlatData(raw)
+					got = fromF16Slice(raw)
+				}
+
+				maxErr := 0.0
+				for m := range M {
+					for n := range N {
+						var acc float64
+						for k := range K {
+							acc += float64(xF32[m*K+k]) * float64(wF32[n*K+k])
+						}
+						v := (acc+float64(biasF32[n]))*float64(scaleF32[n]) + float64(resF32[m*N+n])
+						if v < 0 {
+							v = 0
+						}
+						want := v * v * float64(gateF32[m*N+n])
+						diff := math.Abs(float64(got[m*N+n]) - want)
+						if diff > maxErr {
+							maxErr = diff
+						}
+					}
+				}
+				tol := 0.08
+				if dt == dtypes.Float16 {
+					tol = 0.03
+				}
+				if maxErr > tol {
+					t.Fatalf("%s %s maxErr=%v > %v", dt, tc.name, maxErr, tol)
+				}
+			})
+		}
+	}
+
+	// 2. Test 6-way zero-copy Half FusedMultiDense for M = 2 and M = 4 (BF16 & F16).
+	for _, dt := range []dtypes.DType{dtypes.BFloat16, dtypes.Float16} {
+		for _, M := range []int{2, 4} {
+			t.Run(fmt.Sprintf("Multi6_%s_M%d", dt, M), func(t *testing.T) {
+				const K = 128
+				dims := [6]int{192, 64, 32, 96, 16, 48}
+				xF32 := make([]float32, M*K)
+				for i := range xF32 {
+					xF32[i] = float32(((i*5)%13)-6) * 0.07
+				}
+				ws := make([][]float32, 6)
+				bs := make([][]float32, 6)
+				for s := range 6 {
+					ws[s] = make([]float32, dims[s]*K)
+					bs[s] = make([]float32, dims[s])
+					for i := range ws[s] {
+						ws[s][i] = float32((((i+s*17)*7)%15)-7) * 0.05
+					}
+					for i := range bs[s] {
+						bs[s][i] = float32((((i+s*3)*5)%9)-4) * 0.04
+					}
+				}
+
+				bld := b.Builder(fmt.Sprintf("multi6_%s_m%d", dt, M))
+				fn := bld.Main()
+				xNode, _ := fn.Parameter("x", shapes.Make(dt, 1, M, K), nil)
+				outNodes := make([]compute.Value, 6)
+				for s := range 6 {
+					var wNode, bNode compute.Value
+					if dt == dtypes.BFloat16 {
+						wNode, _ = fn.Constant(toBF16Slice(ws[s]), dims[s], K)
+						bNode, _ = fn.Constant(toBF16Slice(bs[s]), dims[s])
+					} else {
+						wNode, _ = fn.Constant(toF16Slice(ws[s]), dims[s], K)
+						bNode, _ = fn.Constant(toF16Slice(bs[s]), dims[s])
+					}
+					var err error
+					outNodes[s], err = fn.(compute.FusedOps).FusedDense(xNode, wNode, bNode, compute.DenseConfig{
+						WeightLayout: compute.DenseLayoutOutputsInput,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := fn.Return(outNodes, nil); err != nil {
+					t.Fatal(err)
+				}
+				exec, err := bld.Compile()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer exec.Finalize()
+				ce := exec.(*Executable)
+				if len(ce.mainFn.fusedMultiDense) != 1 {
+					t.Fatalf("expected 1 fusedMultiDense, got %d", len(ce.mainFn.fusedMultiDense))
+				}
+
+				var xBuf compute.Buffer
+				if dt == dtypes.BFloat16 {
+					xBuf, _ = b.BufferFromFlatData(0, toBF16Slice(xF32), shapes.Make(dt, 1, M, K))
+				} else {
+					xBuf, _ = b.BufferFromFlatData(0, toF16Slice(xF32), shapes.Make(dt, 1, M, K))
+				}
+				defer xBuf.Finalize()
+
+				outs, err := exec.Execute([]compute.Buffer{xBuf}, nil, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for s := range 6 {
+					defer outs[s].Finalize()
+					var got []float32
+					if dt == dtypes.BFloat16 {
+						raw := make([]bfloat16.BFloat16, M*dims[s])
+						_ = outs[s].ToFlatData(raw)
+						got = fromBF16Slice(raw)
+					} else {
+						raw := make([]float16.Float16, M*dims[s])
+						_ = outs[s].ToFlatData(raw)
+						got = fromF16Slice(raw)
+					}
+					for m := range M {
+						for n := range dims[s] {
+							var acc float64
+							for k := range K {
+								acc += float64(xF32[m*K+k]) * float64(ws[s][n*K+k])
+							}
+							want := acc + float64(bs[s][n])
+							if math.Abs(float64(got[m*dims[s]+n])-want) > 0.05 {
+								t.Fatalf("s=%d m=%d n=%d got=%v want=%v", s, m, n, got[m*dims[s]+n], want)
+							}
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestGQASplitKVFA2SmallSeqLen(t *testing.T) {
+	bRaw, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bRaw.Finalize()
+	b := bRaw.(*Backend)
+	if !b.devCtx.Info().SupportsNativeBF16() {
+		t.Skip("requires sm_80+")
+	}
+
+	const B, numH, numKVH, kvLen, D = 1, 24, 8, 256, 128
+	scale := 1.0 / math.Sqrt(float64(D))
+
+	for _, seqLen := range []int{2, 4} {
+		t.Run(fmt.Sprintf("S%d", seqLen), func(t *testing.T) {
+			qF32 := make([]float32, B*seqLen*numH*D)
+			kF32 := make([]float32, B*kvLen*numKVH*D)
+			vF32 := make([]float32, B*kvLen*numKVH*D)
+			for i := range qF32 {
+				qF32[i] = float32(((i*7)%13)-6) * 0.1
+			}
+			for i := range kF32 {
+				kF32[i] = float32(((i*11)%15)-7) * 0.1
+				vF32[i] = float32(((i*5)%11)-5) * 0.1
+			}
+			// Mask valid keys [0, 200+q) for each query q (causal suffix decode/verify mask).
+			mask := make([]bool, B*1*seqLen*kvLen)
+			for q := range seqLen {
+				validLen := 200 + q + 1
+				for k := range validLen {
+					mask[q*kvLen+k] = true
+				}
+			}
+
+			bld := b.Builder(fmt.Sprintf("gqa_splitkv_s%d", seqLen))
+			fn := bld.Main()
+			qNode, _ := fn.Parameter("q", shapes.Make(dtypes.BFloat16, B, seqLen, numH, D), nil)
+			kNode, _ := fn.Parameter("k", shapes.Make(dtypes.BFloat16, B, kvLen, numKVH, D), nil)
+			vNode, _ := fn.Parameter("v", shapes.Make(dtypes.BFloat16, B, kvLen, numKVH, D), nil)
+			mNode, _ := fn.Parameter("mask", shapes.Make(dtypes.Bool, seqLen, kvLen), nil)
+			out, _, err := fn.(compute.FusedOps).FusedScaledDotProductAttention(
+				qNode, kNode, vNode, compute.AttentionAxesLayoutBSHD,
+				&compute.ScaledDotProductAttentionConfig{
+					Scale: scale,
+					Mask:  mNode,
+				},
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := fn.Return([]compute.Value{out}, nil); err != nil {
+				t.Fatal(err)
+			}
+			exec, err := bld.Compile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer exec.Finalize()
+
+			qBuf, _ := b.BufferFromFlatData(0, toBF16Slice(qF32), shapes.Make(dtypes.BFloat16, B, seqLen, numH, D))
+			kBuf, _ := b.BufferFromFlatData(0, toBF16Slice(kF32), shapes.Make(dtypes.BFloat16, B, kvLen, numKVH, D))
+			vBuf, _ := b.BufferFromFlatData(0, toBF16Slice(vF32), shapes.Make(dtypes.BFloat16, B, kvLen, numKVH, D))
+			mBuf, _ := b.BufferFromFlatData(0, mask, shapes.Make(dtypes.Bool, seqLen, kvLen))
+			defer qBuf.Finalize()
+			defer kBuf.Finalize()
+			defer vBuf.Finalize()
+			defer mBuf.Finalize()
+
+			// Run twice to exercise CUDA Graph capture + replay.
+			for run := range 2 {
+				outs, err := exec.Execute([]compute.Buffer{qBuf, kBuf, vBuf, mBuf}, nil, 0)
+				if err != nil {
+					t.Fatalf("run %d: %v", run, err)
+				}
+				gotBF := make([]bfloat16.BFloat16, B*seqLen*numH*D)
+				_ = outs[0].ToFlatData(gotBF)
+				outs[0].Finalize()
+				got := fromBF16Slice(gotBF)
+
+				group := numH / numKVH
+				maxErr := 0.0
+				for q := range seqLen {
+					validLen := 200 + q + 1
+					for h := range numH {
+						kvh := h / group
+						scores := make([]float64, validLen)
+						maxS := math.Inf(-1)
+						for k := range validLen {
+							var dot float64
+							for d := range D {
+								dot += float64(qF32[(q*numH+h)*D+d]) * float64(kF32[(k*numKVH+kvh)*D+d])
+							}
+							s := dot * scale
+							scores[k] = s
+							if s > maxS {
+								maxS = s
+							}
+						}
+						sumE := 0.0
+						for k := range validLen {
+							scores[k] = math.Exp(scores[k] - maxS)
+							sumE += scores[k]
+						}
+						for d := range D {
+							var acc float64
+							for k := range validLen {
+								acc += (scores[k] / sumE) * float64(vF32[(k*numKVH+kvh)*D+d])
+							}
+							diff := math.Abs(float64(got[(q*numH+h)*D+d]) - acc)
+							if diff > maxErr {
+								maxErr = diff
+							}
+						}
+					}
+				}
+				if maxErr > 0.02 {
+					t.Fatalf("S=%d run=%d maxErr=%v > 0.02", seqLen, run, maxErr)
+				}
+			}
+		})
+	}
+}
+
+func TestFuseLinearAttnHistoryWithCompactAndGates(t *testing.T) {
+	bRaw, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bRaw.Finalize()
+	b := bRaw.(*Backend)
+
+	const (
+		B  = 1
+		H  = 4
+		m  = 3
+		Hk = 2
+		Hv = 6
+		Dk = 64
+		Dv = 32
+	)
+	S := H * m
+
+	qRealF32 := make([]float32, B*H*1*Hk*Dk)
+	kF32 := make([]float32, B*S*Hk*Dk)
+	vF32 := make([]float32, B*S*Hv*Dv)
+	aRawF32 := make([]float32, B*H*Hv)
+	bRawF32 := make([]float32, B*S*Hv)
+	dtBiasF32 := make([]float32, Hv)
+	negExpAF32 := make([]float32, Hv)
+	histInit := make([]float32, H*B*Hv*Dk*Dv)
+
+	for i := range qRealF32 {
+		qRealF32[i] = float32(((i*7)%13)-6) * 0.1
+	}
+	for i := range kF32 {
+		kF32[i] = float32(((i*11)%15)-7) * 0.1
+	}
+	for i := range vF32 {
+		vF32[i] = float32(((i*5)%11)-5) * 0.1
+	}
+	for i := range aRawF32 {
+		aRawF32[i] = float32(((i*3)%13)-6) * 0.2
+	}
+	for i := range bRawF32 {
+		bRawF32[i] = float32(((i*9)%15)-7) * 0.25
+	}
+	for h := range Hv {
+		dtBiasF32[h] = 0.5 + float32(h)*0.1
+		negExpAF32[h] = -float32(math.Exp(float64(-0.5 - float64(h)*0.1)))
+	}
+	for i := range histInit {
+		histInit[i] = float32(((i*13)%17)-8) * 0.03
+	}
+
+	qRealBF := toBF16Slice(qRealF32)
+	kBF := toBF16Slice(kF32)
+	vBF := toBF16Slice(vF32)
+	aRawBF := toBF16Slice(aRawF32)
+	bRawBF := toBF16Slice(bRawF32)
+
+	bld := b.Builder("linear_attn_hist_gdp")
+	fn := bld.Main()
+	qIn, _ := fn.Parameter("q_real", shapes.Make(dtypes.BFloat16, B, H, 1, Hk, Dk), nil)
+	kIn, _ := fn.Parameter("k_virt", shapes.Make(dtypes.BFloat16, B, S, Hk, Dk), nil)
+	vIn, _ := fn.Parameter("v_virt", shapes.Make(dtypes.BFloat16, B, S, Hv, Dv), nil)
+	aIn, _ := fn.Parameter("a_raw", shapes.Make(dtypes.BFloat16, B, H, Hv), nil)
+	bIn, _ := fn.Parameter("b_raw", shapes.Make(dtypes.BFloat16, B, H, m*Hv), nil)
+	histIn, _ := fn.Parameter("hist_state", shapes.Make(dtypes.Float32, H, B, Hv, Dk, Dv), nil)
+	commitIn, _ := fn.Parameter("commit_idx", shapes.Make(dtypes.Int32), nil)
+
+	// Build GDP zero-padded Q, softplus logDecay, and sigmoid beta.
+	qZeroScalar, _ := fn.Constant([]bfloat16.BFloat16{bfloat16.FromFloat32(0)})
+	qZeros, _ := fn.BroadcastInDim(qZeroScalar, shapes.Make(dtypes.BFloat16, B, H, m-1, Hk, Dk), nil)
+	qCat, _ := fn.Concatenate(2, qZeros, qIn)
+	qVirt, _ := fn.Reshape(qCat, B, S, Hk, Dk)
+
+	aF32Node, _ := fn.ConvertDType(aIn, dtypes.Float32)
+	biasConst, _ := fn.Constant(dtBiasF32, 1, 1, Hv)
+	biasBcast, _ := fn.BroadcastInDim(biasConst, shapes.Make(dtypes.Float32, B, H, Hv), []int{0, 1, 2})
+	aPlusB, _ := fn.Add(aF32Node, biasBcast)
+	spNode, _ := fn.(compute.FusedOps).FusedActivation(aPlusB, compute.ActivationConfig{Type: compute.ActivationSoftplus})
+	scaleConst, _ := fn.Constant(negExpAF32, 1, 1, Hv)
+	scaleBcast, _ := fn.BroadcastInDim(scaleConst, shapes.Make(dtypes.Float32, B, H, Hv), []int{0, 1, 2})
+	gReal, _ := fn.Mul(scaleBcast, spNode)
+	gExp, _ := fn.Reshape(gReal, B, H, 1, Hv)
+	gZeroScalar, _ := fn.Constant([]float32{0})
+	gZeros, _ := fn.BroadcastInDim(gZeroScalar, shapes.Make(dtypes.Float32, B, H, m-1, Hv), nil)
+	gCat, _ := fn.Concatenate(2, gExp, gZeros)
+	gVirt, _ := fn.Reshape(gCat, B, S, Hv)
+
+	bF32Node, _ := fn.ConvertDType(bIn, dtypes.Float32)
+	bSig, _ := fn.Logistic(bF32Node)
+	bVirt, _ := fn.Reshape(bSig, B, S, Hv)
+
+	// Gather starting state from hist_state[commit_idx].
+	commit1D, _ := fn.Reshape(commitIn, 1)
+	curState, err := fn.Gather(histIn, commit1D, 0, []int{0, 1, 2, 3}, []int{0}, []int{0}, []int{1, B, Hv, Dk, Dv}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	outs := make([]compute.Value, H)
+	states := make([]compute.Value, H)
+	for tok := range H {
+		s0, s1 := tok*m, (tok+1)*m
+		qTok, _ := fn.Slice(qVirt, []int{0, s0, 0, 0}, []int{B, s1, Hk, Dk}, []int{1, 1, 1, 1})
+		kTok, _ := fn.Slice(kIn, []int{0, s0, 0, 0}, []int{B, s1, Hk, Dk}, []int{1, 1, 1, 1})
+		vTok, _ := fn.Slice(vIn, []int{0, s0, 0, 0}, []int{B, s1, Hv, Dv}, []int{1, 1, 1, 1})
+		gTok, _ := fn.Slice(gVirt, []int{0, s0, 0}, []int{B, s1, Hv}, []int{1, 1, 1})
+		bTok, _ := fn.Slice(bVirt, []int{0, s0, 0}, []int{B, s1, Hv}, []int{1, 1, 1})
+		tokOut, nextSt, err := fn.(compute.FusedOps).FusedLinearAttention(
+			qTok, kTok, vTok, compute.AttentionAxesLayoutBSHD,
+			&compute.FusedLinearAttentionConfig{
+				LogDecay:         gTok,
+				Beta:             bTok,
+				InitialState:     curState,
+				UseQKL2Norm:      true,
+				ReturnFinalState: true,
+			},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		curState = nextSt
+		states[tok], _ = fn.Reshape(nextSt, 1, B, Hv, Dk, Dv)
+		outs[tok], _ = fn.Slice(tokOut, []int{0, m - 1, 0, 0}, []int{B, m, Hv, Dv}, []int{1, 1, 1, 1})
+	}
+	coreOut, _ := fn.Concatenate(1, outs...)
+	newHist, _ := fn.Concatenate(0, states...)
+	if err := fn.Return([]compute.Value{coreOut, newHist}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	exec, err := bld.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exec.Finalize()
+	ce := exec.(*Executable)
+	if len(ce.mainFn.fusedLinearAttnHist) != 1 {
+		t.Fatalf("expected 1 fusedLinearAttnHist, got %d", len(ce.mainFn.fusedLinearAttnHist))
+	}
+	for _, spec := range ce.mainFn.fusedLinearAttnHist {
+		if !spec.HasCommitIdx || !spec.CompactQ || !spec.CompactG || !spec.BetaApplySigmoid || !spec.GModeSoftplus || !spec.KeepLastSubStep {
+			t.Fatalf("unexpected spec flags: %+v", spec)
+		}
+	}
+
+	qBuf, _ := b.BufferFromFlatData(0, qRealBF, shapes.Make(dtypes.BFloat16, B, H, 1, Hk, Dk))
+	kBuf, _ := b.BufferFromFlatData(0, kBF, shapes.Make(dtypes.BFloat16, B, S, Hk, Dk))
+	vBuf, _ := b.BufferFromFlatData(0, vBF, shapes.Make(dtypes.BFloat16, B, S, Hv, Dv))
+	aBuf, _ := b.BufferFromFlatData(0, aRawBF, shapes.Make(dtypes.BFloat16, B, H, Hv))
+	bBuf, _ := b.BufferFromFlatData(0, bRawBF, shapes.Make(dtypes.BFloat16, B, H, m*Hv))
+	defer qBuf.Finalize()
+	defer kBuf.Finalize()
+	defer vBuf.Finalize()
+	defer aBuf.Finalize()
+	defer bBuf.Finalize()
+
+	// Run twice (commitIdx=2 donated in-place, then commitIdx=0 exercising CUDA Graph replay!).
+	for _, commitSlot := range []int32{2, 0} {
+		histCopy := make([]float32, len(histInit))
+		copy(histCopy, histInit)
+		histBuf, _ := b.BufferFromFlatData(0, histCopy, shapes.Make(dtypes.Float32, H, B, Hv, Dk, Dv))
+		cBuf, _ := b.BufferFromFlatData(0, []int32{commitSlot}, shapes.Make(dtypes.Int32))
+
+		res, err := exec.Execute(
+			[]compute.Buffer{qBuf, kBuf, vBuf, aBuf, bBuf, histBuf, cBuf},
+			[]bool{false, false, false, false, false, true, false},
+			0,
+		)
+		cBuf.Finalize()
+		if err != nil {
+			t.Fatalf("commitSlot=%d: %v", commitSlot, err)
+		}
+		gotOutBF := make([]bfloat16.BFloat16, B*H*Hv*Dv)
+		gotHist := make([]float32, len(histInit))
+		_ = res[0].ToFlatData(gotOutBF)
+		_ = res[1].ToFlatData(gotHist)
+		res[0].Finalize()
+		res[1].Finalize()
+		gotOut := fromBF16Slice(gotOutBF)
+
+		// Float64 reference matching BF16 inputs.
+		qScale := 1.0 / math.Sqrt(float64(Dk))
+		slotSize := B * Hv * Dk * Dv
+		state := make([]float64, slotSize)
+		for i := range slotSize {
+			state[i] = float64(histInit[int(commitSlot)*slotSize+i])
+		}
+		group := Hv / Hk
+		for tok := range H {
+			for sub := range m {
+				tStep := tok*m + sub
+				for hv := range Hv {
+					hk := hv / group
+					var kVec [Dk]float64
+					kSq := 0.0
+					for d := range Dk {
+						v := float64(kBF[(tStep*Hk+hk)*Dk+d].Float32())
+						kVec[d] = v
+						kSq += v * v
+					}
+					invK := 1.0 / math.Sqrt(kSq+1e-6)
+					for d := range Dk {
+						kVec[d] *= invK
+					}
+					gVal := 1.0
+					if sub == 0 {
+						x := float64(aRawBF[tok*Hv+hv].Float32()) + float64(dtBiasF32[hv])
+						var sp float64
+						if x > 0 {
+							sp = x + math.Log1p(math.Exp(-x))
+						} else {
+							sp = math.Log1p(math.Exp(x))
+						}
+						gVal = math.Exp(float64(negExpAF32[hv]) * sp)
+					}
+					bv := float64(bRawBF[tStep*Hv+hv].Float32())
+					beta := 1.0 / (1.0 + math.Exp(-bv))
+
+					sOff := hv * Dk * Dv
+					for dv := range Dv {
+						var kv float64
+						for dk := range Dk {
+							kv += state[sOff+dk*Dv+dv] * kVec[dk]
+						}
+						vVal := float64(vBF[(tStep*Hv+hv)*Dv+dv].Float32())
+						delta := (vVal - gVal*kv) * beta
+						for dk := range Dk {
+							state[sOff+dk*Dv+dv] = gVal*state[sOff+dk*Dv+dv] + kVec[dk]*delta
+						}
+					}
+
+					if sub == m-1 {
+						var qVec [Dk]float64
+						qSq := 0.0
+						for d := range Dk {
+							v := float64(qRealBF[(tok*Hk+hk)*Dk+d].Float32())
+							qVec[d] = v
+							qSq += v * v
+						}
+						invQ := qScale / math.Sqrt(qSq+1e-6)
+						for d := range Dk {
+							qVec[d] *= invQ
+						}
+						for dv := range Dv {
+							var o float64
+							for dk := range Dk {
+								o += state[sOff+dk*Dv+dv] * qVec[dk]
+							}
+							got := float64(gotOut[(tok*Hv+hv)*Dv+dv])
+							if math.Abs(got-o) > 0.03 {
+								t.Fatalf("commit=%d out[tok=%d hv=%d dv=%d]: got=%v want=%v", commitSlot, tok, hv, dv, got, o)
+							}
+						}
+					}
+				}
+			}
+			for i := range slotSize {
+				got := float64(gotHist[tok*slotSize+i])
+				if math.Abs(got-state[i]) > 1e-3 {
+					t.Fatalf("commit=%d hist[tok=%d idx=%d]: got=%v want=%v", commitSlot, tok, i, got, state[i])
+				}
+			}
+		}
+	}
+}
+
+func TestFusedConv1DStepMultiHistoryAndSplit(t *testing.T) {
+	bRaw, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bRaw.Finalize()
+	b := bRaw.(*Backend)
+
+	const B, S, K = 1, 4, 4
+	const padLen = K - 1
+	const histLen = padLen + S - 1 // 6
+	const c0, c1, c2 = 64, 32, 16
+	const C = c0 + c1 + c2
+
+	histF32 := make([]float32, B*histLen*C)
+	vF32 := make([]float32, B*S*c0)
+	kF32 := make([]float32, B*S*c1)
+	qF32 := make([]float32, B*S*c2)
+	wF32 := make([]float32, K*1*C)
+	for i := range histF32 {
+		histF32[i] = float32(((i*3)%15)-7) * 0.1
+	}
+	for i := range vF32 {
+		vF32[i] = float32(((i*5)%13)-6) * 0.12
+	}
+	for i := range kF32 {
+		kF32[i] = float32(((i*7)%11)-5) * 0.12
+	}
+	for i := range qF32 {
+		qF32[i] = float32(((i*9)%13)-6) * 0.12
+	}
+	for i := range wF32 {
+		wF32[i] = float32(((i*11)%17)-8) * 0.08
+	}
+	histBF := toBF16Slice(histF32)
+	vBF, kBF, qBF := toBF16Slice(vF32), toBF16Slice(kF32), toBF16Slice(qF32)
+	wBF := toBF16Slice(wF32)
+
+	bld := b.Builder("conv1d_multi_hist_split")
+	fn := bld.Main()
+	histIn, _ := fn.Parameter("hist", shapes.Make(dtypes.BFloat16, B, histLen, C), nil)
+	vIn, _ := fn.Parameter("v", shapes.Make(dtypes.BFloat16, B, S, c0), nil)
+	kIn, _ := fn.Parameter("k", shapes.Make(dtypes.BFloat16, B, S, c1), nil)
+	qIn, _ := fn.Parameter("q", shapes.Make(dtypes.BFloat16, B, S, c2), nil)
+	commitIn, _ := fn.Parameter("commit_idx", shapes.Make(dtypes.Int32), nil)
+	wNode, _ := fn.Constant(wBF, K, 1, C)
+
+	// Build activeConvState = GatherAxis(hist, Iota(3) + commit_idx, 1).
+	iota3, _ := fn.Iota(shapes.Make(dtypes.Int32, padLen), 0)
+	cBcast, _ := fn.BroadcastInDim(commitIn, shapes.Make(dtypes.Int32, padLen), nil)
+	idx1D, _ := fn.Add(iota3, cBcast)
+	idx2D, _ := fn.Reshape(idx1D, padLen, 1)
+	activeSt, err := fn.Gather(histIn, idx2D, 1, []int{0, 2}, []int{1}, []int{1}, []int{B, 1, C}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	xCat, _ := fn.Concatenate(2, vIn, kIn, qIn)
+	padded, _ := fn.Concatenate(1, activeSt, xCat)
+	newHist, _ := fn.Slice(padded, []int{0, 1, 0}, []int{B, histLen + 1, C}, []int{1, 1, 1})
+	convOut, err := fn.ConvGeneral(
+		padded, wNode,
+		compute.ConvolveAxesConfig{
+			InputBatch: 0, InputSpatial: []int{1}, InputChannels: 2,
+			KernelSpatial: []int{0}, KernelInputChannels: 1, KernelOutputChannels: 2,
+			OutputBatch: 0, OutputSpatial: []int{1}, OutputChannels: 2,
+		},
+		[]int{1}, nil, nil, nil, C, 1,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actOut, _ := fn.(compute.FusedOps).FusedActivation(convOut, compute.ActivationConfig{Type: compute.ActivationSilu})
+	vOut, _ := fn.Slice(actOut, []int{0, 0, 0}, []int{B, S, c0}, []int{1, 1, 1})
+	kOut, _ := fn.Slice(actOut, []int{0, 0, c0}, []int{B, S, c0 + c1}, []int{1, 1, 1})
+	qOut, _ := fn.Slice(actOut, []int{0, 0, c0 + c1}, []int{B, S, C}, []int{1, 1, 1})
+	if err := fn.Return([]compute.Value{vOut, kOut, qOut, newHist}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	exec, err := bld.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exec.Finalize()
+	ce := exec.(*Executable)
+	if len(ce.mainFn.fusedConv1DStep) != 1 {
+		t.Fatalf("expected 1 fusedConv1DStep, got %d", len(ce.mainFn.fusedConv1DStep))
+	}
+	for _, spec := range ce.mainFn.fusedConv1DStep {
+		if spec.S != S || !spec.HasCommitIdx || spec.XConcatCount != 3 || spec.OutSplitCount != 3 {
+			t.Fatalf("unexpected spec: %+v", spec)
+		}
+	}
+
+	vBuf, _ := b.BufferFromFlatData(0, vBF, shapes.Make(dtypes.BFloat16, B, S, c0))
+	kBuf, _ := b.BufferFromFlatData(0, kBF, shapes.Make(dtypes.BFloat16, B, S, c1))
+	qBuf, _ := b.BufferFromFlatData(0, qBF, shapes.Make(dtypes.BFloat16, B, S, c2))
+	defer vBuf.Finalize()
+	defer kBuf.Finalize()
+	defer qBuf.Finalize()
+
+	for _, commitSlot := range []int32{2, 0} {
+		hCopy := make([]bfloat16.BFloat16, len(histBF))
+		copy(hCopy, histBF)
+		hBuf, _ := b.BufferFromFlatData(0, hCopy, shapes.Make(dtypes.BFloat16, B, histLen, C))
+		cBuf, _ := b.BufferFromFlatData(0, []int32{commitSlot}, shapes.Make(dtypes.Int32))
+
+		outs, err := exec.Execute(
+			[]compute.Buffer{hBuf, vBuf, kBuf, qBuf, cBuf},
+			[]bool{true, false, false, false, false},
+			0,
+		)
+		cBuf.Finalize()
+		if err != nil {
+			t.Fatalf("commitSlot=%d: %v", commitSlot, err)
+		}
+		gotV := make([]bfloat16.BFloat16, B*S*c0)
+		gotK := make([]bfloat16.BFloat16, B*S*c1)
+		gotQ := make([]bfloat16.BFloat16, B*S*c2)
+		gotH := make([]bfloat16.BFloat16, B*histLen*C)
+		_ = outs[0].ToFlatData(gotV)
+		_ = outs[1].ToFlatData(gotK)
+		_ = outs[2].ToFlatData(gotQ)
+		_ = outs[3].ToFlatData(gotH)
+		for _, o := range outs {
+			o.Finalize()
+		}
+
+		// Reference padded [padLen+S, C].
+		padRef := make([]bfloat16.BFloat16, (padLen+S)*C)
+		for tIdx := range padLen {
+			copy(padRef[tIdx*C:(tIdx+1)*C], histBF[(int(commitSlot)+tIdx)*C:(int(commitSlot)+tIdx+1)*C])
+		}
+		for sIdx := range S {
+			row := padRef[(padLen+sIdx)*C : (padLen+sIdx+1)*C]
+			copy(row[0:c0], vBF[sIdx*c0:(sIdx+1)*c0])
+			copy(row[c0:c0+c1], kBF[sIdx*c1:(sIdx+1)*c1])
+			copy(row[c0+c1:C], qBF[sIdx*c2:(sIdx+1)*c2])
+		}
+		for tIdx := range histLen {
+			for c := range C {
+				if gotH[tIdx*C+c] != padRef[(1+tIdx)*C+c] {
+					t.Fatalf("commit=%d newHist[%d,%d]: got=%v want=%v", commitSlot, tIdx, c, gotH[tIdx*C+c], padRef[(1+tIdx)*C+c])
+				}
+			}
+		}
+		for sIdx := range S {
+			for c := range C {
+				var acc float64
+				for kIdx := range K {
+					acc += float64(padRef[(sIdx+kIdx)*C+c].Float32()) * float64(wBF[kIdx*C+c].Float32())
+				}
+				want := acc / (1.0 + math.Exp(-acc))
+				var got float32
+				if c < c0 {
+					got = gotV[sIdx*c0+c].Float32()
+				} else if c < c0+c1 {
+					got = gotK[sIdx*c1+(c-c0)].Float32()
+				} else {
+					got = gotQ[sIdx*c2+(c-c0-c1)].Float32()
+				}
+				if math.Abs(float64(got)-want) > 0.025 {
+					t.Fatalf("commit=%d out[s=%d c=%d]: got=%v want=%v", commitSlot, sIdx, c, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestFusedLinearAttentionCompactAndGather(t *testing.T) {
+	bRaw, err := New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bRaw.Finalize()
+	b := bRaw.(*Backend)
+
+	const (
+		B     = 1
+		Toks  = 2
+		m     = 3
+		H     = 4
+		Hk    = 2
+		Hv    = 6
+		Dk    = 64
+		Dv    = 32
+	)
+	S := Toks * m
+
+	qRealF32 := make([]float32, B*Toks*1*Hk*Dk)
+	kF32 := make([]float32, B*S*Hk*Dk)
+	vF32 := make([]float32, B*S*Hv*Dv)
+	aRawF32 := make([]float32, B*Toks*Hv)
+	bRawF32 := make([]float32, B*S*Hv)
+	dtBiasF32 := make([]float32, Hv)
+	negExpAF32 := make([]float32, Hv)
+	histInit := make([]float32, H*B*Hv*Dk*Dv)
+	for i := range qRealF32 {
+		qRealF32[i] = float32(((i*5)%13)-6) * 0.1
+	}
+	for i := range kF32 {
+		kF32[i] = float32(((i*7)%15)-7) * 0.1
+	}
+	for i := range vF32 {
+		vF32[i] = float32(((i*3)%11)-5) * 0.1
+	}
+	for i := range aRawF32 {
+		aRawF32[i] = float32(((i*11)%13)-6) * 0.2
+	}
+	for i := range bRawF32 {
+		bRawF32[i] = float32(((i*9)%15)-7) * 0.25
+	}
+	for h := range Hv {
+		dtBiasF32[h] = 0.4 + float32(h)*0.12
+		negExpAF32[h] = -float32(math.Exp(float64(-0.4 - float64(h)*0.12)))
+	}
+	for i := range histInit {
+		histInit[i] = float32(((i*17)%15)-7) * 0.03
+	}
+	qRealBF, kBF, vBF := toBF16Slice(qRealF32), toBF16Slice(kF32), toBF16Slice(vF32)
+	aRawBF, bRawBF := toBF16Slice(aRawF32), toBF16Slice(bRawF32)
+
+	bld := b.Builder("linear_attn_compact_gather")
+	fn := bld.Main()
+	qIn, _ := fn.Parameter("q_real", shapes.Make(dtypes.BFloat16, B, Toks, 1, Hk, Dk), nil)
+	kIn, _ := fn.Parameter("k_virt", shapes.Make(dtypes.BFloat16, B, S, Hk, Dk), nil)
+	vIn, _ := fn.Parameter("v_virt", shapes.Make(dtypes.BFloat16, B, S, Hv, Dv), nil)
+	aIn, _ := fn.Parameter("a_raw", shapes.Make(dtypes.BFloat16, B, Toks, Hv), nil)
+	bIn, _ := fn.Parameter("b_raw", shapes.Make(dtypes.BFloat16, B, Toks, m*Hv), nil)
+	histIn, _ := fn.Parameter("hist_state", shapes.Make(dtypes.Float32, H, B, Hv, Dk, Dv), nil)
+	commitIn, _ := fn.Parameter("commit_idx", shapes.Make(dtypes.Int32), nil)
+
+	qZeroScalar, _ := fn.Constant([]bfloat16.BFloat16{bfloat16.FromFloat32(0)})
+	qZeros, _ := fn.BroadcastInDim(qZeroScalar, shapes.Make(dtypes.BFloat16, B, Toks, m-1, Hk, Dk), nil)
+	qCat, _ := fn.Concatenate(2, qZeros, qIn)
+	qVirt, _ := fn.Reshape(qCat, B, S, Hk, Dk)
+
+	aF32Node, _ := fn.ConvertDType(aIn, dtypes.Float32)
+	biasConst, _ := fn.Constant(dtBiasF32, 1, 1, Hv)
+	biasBcast, _ := fn.BroadcastInDim(biasConst, shapes.Make(dtypes.Float32, B, Toks, Hv), []int{0, 1, 2})
+	aPlusB, _ := fn.Add(aF32Node, biasBcast)
+	spNode, _ := fn.(compute.FusedOps).FusedActivation(aPlusB, compute.ActivationConfig{Type: compute.ActivationSoftplus})
+	scaleConst, _ := fn.Constant(negExpAF32, 1, 1, Hv)
+	scaleBcast, _ := fn.BroadcastInDim(scaleConst, shapes.Make(dtypes.Float32, B, Toks, Hv), []int{0, 1, 2})
+	gReal, _ := fn.Mul(scaleBcast, spNode)
+	gExp, _ := fn.Reshape(gReal, B, Toks, 1, Hv)
+	gZeroScalar, _ := fn.Constant([]float32{0})
+	gZeros, _ := fn.BroadcastInDim(gZeroScalar, shapes.Make(dtypes.Float32, B, Toks, m-1, Hv), nil)
+	gCat, _ := fn.Concatenate(2, gExp, gZeros)
+	gVirt, _ := fn.Reshape(gCat, B, S, Hv)
+
+	bF32Node, _ := fn.ConvertDType(bIn, dtypes.Float32)
+	bSig, _ := fn.Logistic(bF32Node)
+	bVirt, _ := fn.Reshape(bSig, B, S, Hv)
+
+	commit1D, _ := fn.Reshape(commitIn, 1)
+	initSt, err := fn.Gather(histIn, commit1D, 0, []int{0, 1, 2, 3}, []int{0}, []int{0}, []int{1, B, Hv, Dk, Dv}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outNode, stNode, err := fn.(compute.FusedOps).FusedLinearAttention(
+		qVirt, kIn, vIn, compute.AttentionAxesLayoutBSHD,
+		&compute.FusedLinearAttentionConfig{
+			LogDecay:         gVirt,
+			Beta:             bVirt,
+			InitialState:     initSt,
+			UseQKL2Norm:      true,
+			ReturnFinalState: true,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fn.Return([]compute.Value{outNode, stNode}, nil); err != nil {
+		t.Fatal(err)
+	}
+	exec, err := bld.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exec.Finalize()
+
+	qBuf, _ := b.BufferFromFlatData(0, qRealBF, shapes.Make(dtypes.BFloat16, B, Toks, 1, Hk, Dk))
+	kBuf, _ := b.BufferFromFlatData(0, kBF, shapes.Make(dtypes.BFloat16, B, S, Hk, Dk))
+	vBuf, _ := b.BufferFromFlatData(0, vBF, shapes.Make(dtypes.BFloat16, B, S, Hv, Dv))
+	aBuf, _ := b.BufferFromFlatData(0, aRawBF, shapes.Make(dtypes.BFloat16, B, Toks, Hv))
+	bBuf, _ := b.BufferFromFlatData(0, bRawBF, shapes.Make(dtypes.BFloat16, B, Toks, m*Hv))
+	histBuf, _ := b.BufferFromFlatData(0, histInit, shapes.Make(dtypes.Float32, H, B, Hv, Dk, Dv))
+	cBuf, _ := b.BufferFromFlatData(0, []int32{3}, shapes.Make(dtypes.Int32))
+	defer qBuf.Finalize()
+	defer kBuf.Finalize()
+	defer vBuf.Finalize()
+	defer aBuf.Finalize()
+	defer bBuf.Finalize()
+	defer histBuf.Finalize()
+	defer cBuf.Finalize()
+
+	res, err := exec.Execute([]compute.Buffer{qBuf, kBuf, vBuf, aBuf, bBuf, histBuf, cBuf}, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotOutBF := make([]bfloat16.BFloat16, B*S*Hv*Dv)
+	gotSt := make([]float32, B*Hv*Dk*Dv)
+	_ = res[0].ToFlatData(gotOutBF)
+	_ = res[1].ToFlatData(gotSt)
+	res[0].Finalize()
+	res[1].Finalize()
+	gotOut := fromBF16Slice(gotOutBF)
+
+	// Reference check (commitSlot=3, S=6).
+	qScale := 1.0 / math.Sqrt(float64(Dk))
+	slotSize := B * Hv * Dk * Dv
+	state := make([]float64, slotSize)
+	for i := range slotSize {
+		state[i] = float64(histInit[3*slotSize+i])
+	}
+	group := Hv / Hk
+	for tok := range Toks {
+		for sub := range m {
+			tStep := tok*m + sub
+			for hv := range Hv {
+				hk := hv / group
+				var kVec [Dk]float64
+				kSq := 0.0
+				for d := range Dk {
+					v := float64(kBF[(tStep*Hk+hk)*Dk+d].Float32())
+					kVec[d] = v
+					kSq += v * v
+				}
+				invK := 1.0 / math.Sqrt(kSq+1e-6)
+				for d := range Dk {
+					kVec[d] *= invK
+				}
+				gVal := 1.0
+				if sub == 0 {
+					x := float64(aRawBF[tok*Hv+hv].Float32()) + float64(dtBiasF32[hv])
+					var sp float64
+					if x > 0 {
+						sp = x + math.Log1p(math.Exp(-x))
+					} else {
+						sp = math.Log1p(math.Exp(x))
+					}
+					gVal = math.Exp(float64(negExpAF32[hv]) * sp)
+				}
+				beta := 1.0 / (1.0 + math.Exp(-float64(bRawBF[tStep*Hv+hv].Float32())))
+				sOff := hv * Dk * Dv
+				for dv := range Dv {
+					var kv float64
+					for dk := range Dk {
+						kv += state[sOff+dk*Dv+dv] * kVec[dk]
+					}
+					vVal := float64(vBF[(tStep*Hv+hv)*Dv+dv].Float32())
+					delta := (vVal - gVal*kv) * beta
+					for dk := range Dk {
+						state[sOff+dk*Dv+dv] = gVal*state[sOff+dk*Dv+dv] + kVec[dk]*delta
+					}
+				}
+				if sub < m-1 {
+					for dv := range Dv {
+						if gotOut[(tStep*Hv+hv)*Dv+dv] != 0 {
+							t.Fatalf("non-final sub-step out[%d,%d,%d] = %v, want 0", tStep, hv, dv, gotOut[(tStep*Hv+hv)*Dv+dv])
+						}
+					}
+				} else {
+					var qVec [Dk]float64
+					qSq := 0.0
+					for d := range Dk {
+						v := float64(qRealBF[(tok*Hk+hk)*Dk+d].Float32())
+						qVec[d] = v
+						qSq += v * v
+					}
+					invQ := qScale / math.Sqrt(qSq+1e-6)
+					for d := range Dk {
+						qVec[d] *= invQ
+					}
+					for dv := range Dv {
+						var o float64
+						for dk := range Dk {
+							o += state[sOff+dk*Dv+dv] * qVec[dk]
+						}
+						got := float64(gotOut[(tStep*Hv+hv)*Dv+dv])
+						if math.Abs(got-o) > 0.03 {
+							t.Fatalf("out[t=%d hv=%d dv=%d]: got=%v want=%v", tStep, hv, dv, got, o)
+						}
+					}
+				}
+			}
+		}
+	}
+	for i := range slotSize {
+		if math.Abs(float64(gotSt[i])-state[i]) > 1e-3 {
+			t.Fatalf("finalState[%d]: got=%v want=%v", i, gotSt[i], state[i])
 		}
 	}
 }

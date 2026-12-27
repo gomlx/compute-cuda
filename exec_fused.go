@@ -1865,12 +1865,13 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, sca
 		gemmResBuf = nil
 	}
 
-	// Fast Pure-PTX 128-bit M=1 GEMV path for half-precision (FP16/BF16) row-major [N, K] weights:
-	// saturates HBM bandwidth (~1.6 TB/s on RTX 5090) and eliminates cuBLASLt small-N launch overhead
-	// while fusing bias, colScale, residual, and activation in lane 0 with zero extra kernels.
+	// Fast Pure-PTX 128-bit M=1..8 GEMV/Small-M GEMM path for half-precision (FP16/BF16)
+	// row-major [N, K] weights: streams W once at peak HBM bandwidth (~1.6 TB/s on RTX 5090),
+	// eliminates cuBLASLt small-M launch overhead (e.g. speculative verification M=2..8), and
+	// fuses bias, colScale, residual, activation, and mulGate in registers with zero extra kernels.
 	dt := xBuf.shape.DType
 	customSoftplus := p.Options.Activation.Type == compute.ActivationSoftplus && p.Options.Activation.EffectiveBeta() != 1.0
-	if M == 1 && rhsTrans && (dt == dtypes.Float16 || dt == dtypes.BFloat16) &&
+	if M >= 1 && M <= 8 && rhsTrans && (dt == dtypes.Float16 || dt == dtypes.BFloat16) &&
 		wBuf.shape.DType == dt && out.shape.DType == dt &&
 		K%8 == 0 && N > 0 &&
 		p.Options.Activation.Type != compute.ActivationSwiGLU && !customSoftplus {
@@ -1899,7 +1900,7 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, sca
 				}
 			}
 			if resBuf != nil {
-				if resBuf.shape.DType != dt {
+				if resBuf.shape.DType != dt || resBuf.shape.Size() != M*N {
 					epOK = false
 				} else if rp, err := resBuf.devicePtrLocked(); err == nil {
 					resPtr = rp
@@ -1908,7 +1909,7 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, sca
 				}
 			}
 			if mulGateBuf != nil {
-				if mulGateBuf.shape.DType != dt {
+				if mulGateBuf.shape.DType != dt || mulGateBuf.shape.Size() != M*N {
 					epOK = false
 				} else if mp, err := mulGateBuf.devicePtrLocked(); err == nil {
 					mulGatePtr = mp
@@ -1924,39 +1925,83 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, sca
 				kVec := uint64(K / 8)
 				var kname string
 				var gridX, blockDim uint32
+				if M == 1 {
+					if (kVec >= 512 && N <= 4096) || (kVec >= 256 && N <= 512) {
+						// 8-warp (256-thread) cooperative K-split, 1 row/CTA: hits peak HBM bandwidth
+						// on wide-K projections (down_proj K=6144..12288, N<=4096) and small-N adapters
+						// (N=256, K=3072).
+						blockDim = 256
+						kname = "fused_half_gemv_m1_k8_r1_" + suffix
+						gridX = uint32(N)
+					} else if kVec >= 256 || (kVec >= 128 && N <= 512) {
+						// 4-warp (128-thread) cooperative K-split, 1 row/CTA: maximizes SM occupancy
+						// on K>=2048 projections (up_proj, out_proj, lm_head) and small-N medium-K.
+						blockDim = 128
+						kname = "fused_half_gemv_m1_k4_r1_" + suffix
+						gridX = uint32(N)
+					} else if kVec >= 128 && N <= 4096 {
+						// 2-warp (64-thread) cooperative K-split, 1 row/CTA: matches K=1536 (kVec=192=3*64)
+						// with zero tail waste and 4096..8192 active warps (q_proj).
+						blockDim = 64
+						kname = "fused_half_gemv_m1_k2_r1_" + suffix
+						gridX = uint32(N)
+					} else {
+						rowsPerWarp := uint64(2)
+						kname = "fused_half_gemv_m1_r2_" + suffix
+						if N < 1024 {
+							rowsPerWarp = 1
+							kname = "fused_half_gemv_m1_r1_" + suffix
+						}
+						warpsNeeded := (uint64(N) + rowsPerWarp - 1) / rowsPerWarp
+						warpsPerBlock := uint32(2)
+						if warpsNeeded >= 1024 {
+							warpsPerBlock = 4
+						}
+						blockDim = warpsPerBlock * 32
+						gridX = uint32((warpsNeeded + uint64(warpsPerBlock) - 1) / uint64(warpsPerBlock))
+					}
+					fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
+					if err != nil {
+						return err
+					}
+					ka := arena.GetKernelArgs()
+					defer arena.PutKernelArgs(ka)
+					ka.PushUint64(uint64(xPtr))
+					ka.PushUint64(uint64(wPtr))
+					ka.PushUint64(uint64(biasPtr))
+					ka.PushUint64(uint64(scalePtr))
+					ka.PushUint64(uint64(resPtr))
+					ka.PushUint64(uint64(mulGatePtr))
+					ka.PushUint64(uint64(outPtr))
+					ka.PushUint64(uint64(N))
+					ka.PushUint64(kVec)
+					ka.PushUint32(uint32(p.Options.Activation.Type))
+					err = e.backend.api.LaunchKernel(fn, gridX, 1, 1, blockDim, 1, 1, 0, stream, ka.ParamsPtr())
+					runtime.KeepAlive(ka)
+					return err
+				}
+
+				// M in [2, 8] small-batch bandwidth-bound half GEMM with fused in-register epilogue.
 				if (kVec >= 512 && N <= 4096) || (kVec >= 256 && N <= 512) {
-					// 8-warp (256-thread) cooperative K-split, 1 row/CTA: hits peak HBM bandwidth
-					// on wide-K projections (down_proj K=6144..12288, N<=4096) and small-N adapters
-					// (N=256, K=3072).
 					blockDim = 256
-					kname = "fused_half_gemv_m1_k8_r1_" + suffix
+					kname = "fused_half_gemm_small_m_k8_" + suffix
 					gridX = uint32(N)
 				} else if kVec >= 256 || (kVec >= 128 && N <= 512) {
-					// 4-warp (128-thread) cooperative K-split, 1 row/CTA: maximizes SM occupancy
-					// on K>=2048 projections (up_proj, out_proj, lm_head) and small-N medium-K.
 					blockDim = 128
-					kname = "fused_half_gemv_m1_k4_r1_" + suffix
+					kname = "fused_half_gemm_small_m_k4_" + suffix
 					gridX = uint32(N)
 				} else if kVec >= 128 && N <= 4096 {
-					// 2-warp (64-thread) cooperative K-split, 1 row/CTA: matches K=1536 (kVec=192=3*64)
-					// with zero tail waste and 4096..8192 active warps (q_proj).
 					blockDim = 64
-					kname = "fused_half_gemv_m1_k2_r1_" + suffix
+					kname = "fused_half_gemm_small_m_k2_" + suffix
 					gridX = uint32(N)
 				} else {
-					rowsPerWarp := uint64(2)
-					kname = "fused_half_gemv_m1_r2_" + suffix
-					if N < 1024 {
-						rowsPerWarp = 1
-						kname = "fused_half_gemv_m1_r1_" + suffix
-					}
-					warpsNeeded := (uint64(N) + rowsPerWarp - 1) / rowsPerWarp
-					warpsPerBlock := uint32(2)
-					if warpsNeeded >= 1024 {
-						warpsPerBlock = 4
+					kname = "fused_half_gemm_small_m_r1_" + suffix
+					warpsPerBlock := uint32(4)
+					if N < 512 {
+						warpsPerBlock = 2
 					}
 					blockDim = warpsPerBlock * 32
-					gridX = uint32((warpsNeeded + uint64(warpsPerBlock) - 1) / uint64(warpsPerBlock))
+					gridX = uint32((uint64(N) + uint64(warpsPerBlock) - 1) / uint64(warpsPerBlock))
 				}
 				fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
 				if err != nil {
@@ -1971,6 +2016,7 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, sca
 				ka.PushUint64(uint64(resPtr))
 				ka.PushUint64(uint64(mulGatePtr))
 				ka.PushUint64(uint64(outPtr))
+				ka.PushUint64(uint64(M))
 				ka.PushUint64(uint64(N))
 				ka.PushUint64(kVec)
 				ka.PushUint32(uint32(p.Options.Activation.Type))
@@ -2549,10 +2595,16 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 			totalGroupsGQA := batchSize * numKVHeads * qTilesGQA
 			totalRows := batchSize * numHeads * seqLen
 
-			// Keep seqLen <= 4 on the specialized FlashDecoding GQA vec path when eligible;
-			// use GQA-packed Split-KV FA2 for seqLen >= 5 (e.g. blockSize=16 speculative verify/draft)
-			// or small seqLen with GQA/low-CTA long KV.
-			useGQASplitKV := seqLen >= 5 && totalGroupsGQA <= 65535 &&
+			// Keep seqLen == 1 on the specialized FlashDecoding GQA vec path; use GQA-packed
+			// Split-KV FA2 for half-precision seqLen >= 2 (speculative verify blockSize=2..16,
+			// draft catchup S=2, chunked decode) and Float32 seqLen >= 2 when totalRows > 64
+			// (exceeding FlashDecoding SplitKV's 64-row cap) so K/V are read once per KV head
+			// across all seqLen*groupSize queries and kvLen splits saturate SMs.
+			minSeqGQA := uint64(5)
+			if outDT != dtypes.Float32 || totalRows > 64 {
+				minSeqGQA = 2
+			}
+			useGQASplitKV := seqLen >= minSeqGQA && totalGroupsGQA <= 65535 &&
 				((seqLen < 64 && (groupSize > 1 || stdCTAs < numSMs)) || (stdCTAs < numSMs && kvLen >= 256))
 			if useGQASplitKV {
 				gqaTag := fa2Tag
@@ -2840,10 +2892,13 @@ func (e *Executable) execFusedConv1DStepInContext(
 	spec fusedConv1DStepSpec,
 	convStateBuf *Buffer,
 	xBufs [3]*Buffer,
-	wBuf, outBuf, newStateBuf *Buffer,
+	wBuf *Buffer,
+	commitIdxBuf *Buffer,
+	outBufs [3]*Buffer,
+	newStateBuf *Buffer,
 	stream driver.Stream,
 ) error {
-	if outBuf.shape.IsZeroSize() {
+	if outBufs[0].shape.IsZeroSize() {
 		return nil
 	}
 	stPtr, err := convStateBuf.devicePtrLocked()
@@ -2866,7 +2921,15 @@ func (e *Executable) execFusedConv1DStepInContext(
 	if err != nil {
 		return err
 	}
-	outPtr, err := outBuf.devicePtrLocked()
+	out0Ptr, err := outBufs[0].devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	out1Ptr, err := outBufs[1].devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	out2Ptr, err := outBufs[2].devicePtrLocked()
 	if err != nil {
 		return err
 	}
@@ -2877,9 +2940,22 @@ func (e *Executable) execFusedConv1DStepInContext(
 			return err
 		}
 	}
+	var commitIdxPtr driver.DevicePtr
+	var flags uint32
+	if spec.HasCommitIdx && commitIdxBuf != nil {
+		commitIdxPtr, err = commitIdxBuf.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+		flags |= 1
+		if commitIdxBuf.shape.DType == dtypes.Int64 {
+			flags |= 2
+		}
+	}
 
 	dt := xBufs[0].shape.DType
 	B := uint64(spec.B)
+	S := uint32(max(spec.S, 1))
 	K := uint32(spec.K)
 	C := uint64(spec.C)
 	c0 := C
@@ -2890,6 +2966,15 @@ func (e *Executable) execFusedConv1DStepInContext(
 	} else if spec.XConcatCount == 3 {
 		c0 = uint64(spec.XConcatDims[0])
 		c01 = c0 + uint64(spec.XConcatDims[1])
+	}
+	oc0 := C
+	oc01 := C
+	if spec.OutSplitCount == 2 {
+		oc0 = uint64(spec.OutSplitDims[0])
+		oc01 = C
+	} else if spec.OutSplitCount == 3 {
+		oc0 = uint64(spec.OutSplitDims[0])
+		oc01 = oc0 + uint64(spec.OutSplitDims[1])
 	}
 	actCode := uint32(spec.ActType)
 
@@ -2908,9 +2993,168 @@ func (e *Executable) execFusedConv1DStepInContext(
 	ka := arena.GetKernelArgs()
 	defer arena.PutKernelArgs(ka)
 
-	allAligned16 := (uint64(stPtr)|uint64(x0Ptr)|uint64(x1Ptr)|uint64(x2Ptr)|uint64(wPtr)|uint64(outPtr)|uint64(newStPtr))%16 == 0
+	allAligned16 := (uint64(stPtr)|uint64(x0Ptr)|uint64(x1Ptr)|uint64(x2Ptr)|uint64(wPtr)|uint64(out0Ptr)|uint64(out1Ptr)|uint64(out2Ptr)|uint64(newStPtr))%16 == 0
 
-	// Fast 128-bit float4 path for Float32 when C, c0, c01 are multiples of 4 and pointers are 16B aligned.
+	// Multi-step (S > 1), history-indexed, or split-output path.
+	if S > 1 || spec.HasCommitIdx || spec.OutSplitCount >= 2 || (newStateBuf != nil && (spec.NewStateStart != 1 || spec.NewStateLen != spec.K-1)) {
+		stLen := uint32(spec.StateLen)
+		if stLen == 0 {
+			stLen = K - 1
+		}
+		newStStart := uint32(spec.NewStateStart)
+		newStLen := uint32(spec.NewStateLen)
+
+		if dt == dtypes.Float32 && wDT == 0 && C%4 == 0 && c0%4 == 0 && c01%4 == 0 && oc0%4 == 0 && oc01%4 == 0 && allAligned16 {
+			fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_conv1d_step_multi_vec4_f32")
+			if err != nil {
+				return err
+			}
+			c4 := C / 4
+			ka.PushUint64(uint64(stPtr))
+			ka.PushUint64(uint64(x0Ptr))
+			ka.PushUint64(uint64(x1Ptr))
+			ka.PushUint64(uint64(x2Ptr))
+			ka.PushUint64(uint64(wPtr))
+			ka.PushUint64(uint64(commitIdxPtr))
+			ka.PushUint64(uint64(out0Ptr))
+			ka.PushUint64(uint64(out1Ptr))
+			ka.PushUint64(uint64(out2Ptr))
+			ka.PushUint64(uint64(newStPtr))
+			ka.PushUint64(B)
+			ka.PushUint32(S)
+			ka.PushUint32(K)
+			ka.PushUint32(stLen)
+			ka.PushUint32(newStStart)
+			ka.PushUint32(newStLen)
+			ka.PushUint64(c4)
+			ka.PushUint64(c0 / 4)
+			ka.PushUint64(c01 / 4)
+			ka.PushUint64(oc0 / 4)
+			ka.PushUint64(oc01 / 4)
+			ka.PushUint32(actCode)
+			ka.PushUint32(flags)
+			grid := ptx.Grid1D(B*c4, 128)
+			err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 128, 1, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return err
+		}
+
+		if (dt == dtypes.Float16 || dt == dtypes.BFloat16) && C%8 == 0 && c0%8 == 0 && c01%8 == 0 && oc0%8 == 0 && oc01%8 == 0 && allAligned16 {
+			c8 := C / 8
+			if K == 4 {
+				kname := "fused_conv1d_step_multi_vec8_k4_bf16"
+				if dt == dtypes.Float16 {
+					kname = "fused_conv1d_step_multi_vec8_k4_f16"
+				}
+				fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
+				if err != nil {
+					return err
+				}
+				ka.PushUint64(uint64(stPtr))
+				ka.PushUint64(uint64(x0Ptr))
+				ka.PushUint64(uint64(x1Ptr))
+				ka.PushUint64(uint64(x2Ptr))
+				ka.PushUint64(uint64(wPtr))
+				ka.PushUint64(uint64(commitIdxPtr))
+				ka.PushUint64(uint64(out0Ptr))
+				ka.PushUint64(uint64(out1Ptr))
+				ka.PushUint64(uint64(out2Ptr))
+				ka.PushUint64(uint64(newStPtr))
+				ka.PushUint64(B)
+				ka.PushUint32(S)
+				ka.PushUint32(stLen)
+				ka.PushUint32(newStStart)
+				ka.PushUint32(newStLen)
+				ka.PushUint64(c8)
+				ka.PushUint64(c0 / 8)
+				ka.PushUint64(c01 / 8)
+				ka.PushUint64(oc0 / 8)
+				ka.PushUint64(oc01 / 8)
+				ka.PushUint32(wDT)
+				ka.PushUint32(actCode)
+				ka.PushUint32(flags)
+				grid := ptx.Grid1D(B*c8, 64)
+				err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 64, 1, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				return err
+			}
+			kname := "fused_conv1d_step_multi_vec8_bf16"
+			if dt == dtypes.Float16 {
+				kname = "fused_conv1d_step_multi_vec8_f16"
+			}
+			fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
+			if err != nil {
+				return err
+			}
+			ka.PushUint64(uint64(stPtr))
+			ka.PushUint64(uint64(x0Ptr))
+			ka.PushUint64(uint64(x1Ptr))
+			ka.PushUint64(uint64(x2Ptr))
+			ka.PushUint64(uint64(wPtr))
+			ka.PushUint64(uint64(commitIdxPtr))
+			ka.PushUint64(uint64(out0Ptr))
+			ka.PushUint64(uint64(out1Ptr))
+			ka.PushUint64(uint64(out2Ptr))
+			ka.PushUint64(uint64(newStPtr))
+			ka.PushUint64(B)
+			ka.PushUint32(S)
+			ka.PushUint32(K)
+			ka.PushUint32(stLen)
+			ka.PushUint32(newStStart)
+			ka.PushUint32(newStLen)
+			ka.PushUint64(c8)
+			ka.PushUint64(c0 / 8)
+			ka.PushUint64(c01 / 8)
+			ka.PushUint64(oc0 / 8)
+			ka.PushUint64(oc01 / 8)
+			ka.PushUint32(wDT)
+			ka.PushUint32(actCode)
+			ka.PushUint32(flags)
+			grid := ptx.Grid1D(B*c8, 128)
+			err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 128, 1, 1, 0, stream, ka.ParamsPtr())
+			runtime.KeepAlive(ka)
+			return err
+		}
+
+		suffix, ok := ptx.DTypeSuffix(dt)
+		if !ok {
+			return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedConv1DStep dtype %s", BackendName, dt)
+		}
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_conv1d_step_multi_"+suffix)
+		if err != nil {
+			return err
+		}
+		ka.PushUint64(uint64(stPtr))
+		ka.PushUint64(uint64(x0Ptr))
+		ka.PushUint64(uint64(x1Ptr))
+		ka.PushUint64(uint64(x2Ptr))
+		ka.PushUint64(uint64(wPtr))
+		ka.PushUint64(uint64(commitIdxPtr))
+		ka.PushUint64(uint64(out0Ptr))
+		ka.PushUint64(uint64(out1Ptr))
+		ka.PushUint64(uint64(out2Ptr))
+		ka.PushUint64(uint64(newStPtr))
+		ka.PushUint64(B)
+		ka.PushUint32(S)
+		ka.PushUint32(K)
+		ka.PushUint32(stLen)
+		ka.PushUint32(newStStart)
+		ka.PushUint32(newStLen)
+		ka.PushUint64(C)
+		ka.PushUint64(c0)
+		ka.PushUint64(c01)
+		ka.PushUint64(oc0)
+		ka.PushUint64(oc01)
+		ka.PushUint32(wDT)
+		ka.PushUint32(actCode)
+		ka.PushUint32(flags)
+		grid := ptx.Grid1D(B*C, 128)
+		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 128, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
+
+	// Fast 128-bit float4 path for S == 1 Float32 when C, c0, c01 are multiples of 4 and pointers are 16B aligned.
 	if dt == dtypes.Float32 && wDT == 0 && C%4 == 0 && c0%4 == 0 && c01%4 == 0 && allAligned16 {
 		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_conv1d_step_vec4_f32")
 		if err != nil {
@@ -2922,7 +3166,7 @@ func (e *Executable) execFusedConv1DStepInContext(
 		ka.PushUint64(uint64(x1Ptr))
 		ka.PushUint64(uint64(x2Ptr))
 		ka.PushUint64(uint64(wPtr))
-		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(uint64(out0Ptr))
 		ka.PushUint64(uint64(newStPtr))
 		ka.PushUint64(B)
 		ka.PushUint32(K)
@@ -2936,7 +3180,7 @@ func (e *Executable) execFusedConv1DStepInContext(
 		return err
 	}
 
-	// Fast 128-bit uint4 (8 elements/thread) path for Float16/BFloat16.
+	// Fast 128-bit uint4 (8 elements/thread) path for S == 1 Float16/BFloat16.
 	if (dt == dtypes.Float16 || dt == dtypes.BFloat16) && C%8 == 0 && c0%8 == 0 && c01%8 == 0 && allAligned16 {
 		kname := "fused_conv1d_step_vec8_bf16"
 		if dt == dtypes.Float16 {
@@ -2952,7 +3196,7 @@ func (e *Executable) execFusedConv1DStepInContext(
 		ka.PushUint64(uint64(x1Ptr))
 		ka.PushUint64(uint64(x2Ptr))
 		ka.PushUint64(uint64(wPtr))
-		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(uint64(out0Ptr))
 		ka.PushUint64(uint64(newStPtr))
 		ka.PushUint64(B)
 		ka.PushUint32(K)
@@ -2981,7 +3225,7 @@ func (e *Executable) execFusedConv1DStepInContext(
 	ka.PushUint64(uint64(x1Ptr))
 	ka.PushUint64(uint64(x2Ptr))
 	ka.PushUint64(uint64(wPtr))
-	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(uint64(out0Ptr))
 	ka.PushUint64(uint64(newStPtr))
 	ka.PushUint64(B)
 	ka.PushUint32(K)

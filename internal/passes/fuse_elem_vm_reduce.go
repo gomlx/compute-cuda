@@ -220,6 +220,12 @@ func (*FuseElemVMReduce) Apply(g *Graph, state *State) bool {
 		if _, isC1D := state.FusedConv1DStep[step]; isC1D {
 			continue
 		}
+		if _, skipped := state.LinearAttnHistSkipped[step]; skipped {
+			continue
+		}
+		if _, isLAH := state.FusedLinearAttnHist[step]; isLAH {
+			continue
+		}
 		for _, in := range node.Inputs {
 			consumers[in.ID] = append(consumers[in.ID], step)
 		}
@@ -254,6 +260,12 @@ func (*FuseElemVMReduce) Apply(g *Graph, state *State) bool {
 			continue
 		}
 		if _, isC1D := state.FusedConv1DStep[step]; isC1D {
+			continue
+		}
+		if _, skipped := state.LinearAttnHistSkipped[step]; skipped {
+			continue
+		}
+		if _, isLAH := state.FusedLinearAttnHist[step]; isLAH {
 			continue
 		}
 		inNode := redNode.Inputs[0]
@@ -347,6 +359,12 @@ func (*FuseElemVMReduce) Apply(g *Graph, state *State) bool {
 			continue
 		}
 		if _, ok := state.FusedConv1DStep[inID]; ok {
+			continue
+		}
+		if _, ok := state.LinearAttnHistSkipped[inID]; ok {
+			continue
+		}
+		if _, ok := state.FusedLinearAttnHist[inID]; ok {
 			continue
 		}
 		if _, ok := state.FusedElemVMReduce[inID]; ok {

@@ -35,13 +35,13 @@ func (e *Executable) execFusedLinearAttentionInContext(
 		return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLinearAttention unsupported dtype %s", BackendName, dt)
 	}
 
-	seqAxis := p.axesLayout.SeqAxis()
-	headsAxis := p.axesLayout.HeadsAxis()
+	seqAxis := p.AxesLayout.SeqAxis()
+	headsAxis := p.AxesLayout.HeadsAxis()
 
-	B := uint64(qBuf.shape.Dimensions[0])
-	S := uint64(qBuf.shape.Dimensions[seqAxis])
-	numKHeads := uint64(qBuf.shape.Dimensions[headsAxis])
-	headKDim := uint64(qBuf.shape.Dimensions[3])
+	B := uint64(kBuf.shape.Dimensions[0])
+	S := uint64(kBuf.shape.Dimensions[seqAxis])
+	numKHeads := uint64(kBuf.shape.Dimensions[headsAxis])
+	headKDim := uint64(kBuf.shape.Dimensions[3])
 	numVHeads := uint64(vBuf.shape.Dimensions[headsAxis])
 	headVDim := uint64(vBuf.shape.Dimensions[3])
 
@@ -59,7 +59,7 @@ func (e *Executable) execFusedLinearAttentionInContext(
 	if dt == dtypes.Float64 {
 		stateDType = dtypes.Float64
 	}
-	if p.returnFinalState {
+	if p.ReturnFinalState {
 		if reusedStateBuf != nil {
 			stateBuf = reusedStateBuf
 		} else {
@@ -77,9 +77,9 @@ func (e *Executable) execFusedLinearAttentionInContext(
 
 	if outShape.IsZeroSize() {
 		if stateBuf != nil {
-			if p.initStateIdx >= 0 {
-				if !stateBuf.shape.IsZeroSize() && inBufs[p.initStateIdx].shape.DType == stateDType {
-					srcPtr, err := inBufs[p.initStateIdx].devicePtrLocked()
+			if p.InitStateIdx >= 0 {
+				if !stateBuf.shape.IsZeroSize() && inBufs[p.InitStateIdx].shape.DType == stateDType {
+					srcPtr, err := inBufs[p.InitStateIdx].devicePtrLocked()
 					if err != nil {
 						_ = outBuf.finalizeOnStreamInContextLocked(stream)
 						_ = stateBuf.finalizeOnStreamInContextLocked(stream)
@@ -99,7 +99,7 @@ func (e *Executable) execFusedLinearAttentionInContext(
 						}
 					}
 				} else if !stateBuf.shape.IsZeroSize() {
-					if err := e.execConvertDTypeInContext(inBufs[p.initStateIdx], stateBuf, stream); err != nil {
+					if err := e.execConvertDTypeInContext(inBufs[p.InitStateIdx], stateBuf, stream); err != nil {
 						_ = outBuf.finalizeOnStreamInContextLocked(stream)
 						_ = stateBuf.finalizeOnStreamInContextLocked(stream)
 						return nil, err
@@ -153,8 +153,8 @@ func (e *Executable) execFusedLinearAttentionInContext(
 
 	var gPtr, betaPtr, initStatePtr, finalStatePtr driver.DevicePtr
 	var gDT, betaDT, stateDT, decayMode, hasBeta, hasInitState uint32
-	if p.logDecayIdx >= 0 {
-		gb := inBufs[p.logDecayIdx]
+	if p.LogDecayIdx >= 0 {
+		gb := inBufs[p.LogDecayIdx]
 		gPtr, err = gb.devicePtrLocked()
 		if err != nil {
 			cleanup()
@@ -165,14 +165,14 @@ func (e *Executable) execFusedLinearAttentionInContext(
 			cleanup()
 			return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLinearAttention unsupported LogDecay dtype %s", BackendName, gb.shape.DType)
 		}
-		if p.channelDecay {
+		if p.ChannelDecay {
 			decayMode = 2
 		} else {
 			decayMode = 1
 		}
 	}
-	if p.betaIdx >= 0 {
-		bb := inBufs[p.betaIdx]
+	if p.BetaIdx >= 0 {
+		bb := inBufs[p.BetaIdx]
 		betaPtr, err = bb.devicePtrLocked()
 		if err != nil {
 			cleanup()
@@ -185,8 +185,8 @@ func (e *Executable) execFusedLinearAttentionInContext(
 		}
 		hasBeta = 1
 	}
-	if p.initStateIdx >= 0 {
-		sb := inBufs[p.initStateIdx]
+	if p.InitStateIdx >= 0 {
+		sb := inBufs[p.InitStateIdx]
 		initStatePtr, err = sb.devicePtrLocked()
 		if err != nil {
 			cleanup()
@@ -224,7 +224,7 @@ func (e *Executable) execFusedLinearAttentionInContext(
 		}
 	}
 
-	scale := p.queryScale
+	scale := p.QueryScale
 	if scale == 0 {
 		scale = 1.0 / math.Sqrt(float64(headKDim))
 	} else if scale < 0 {
@@ -232,16 +232,16 @@ func (e *Executable) execFusedLinearAttentionInContext(
 	}
 
 	var isBSHD, useNorm, tiledKV, retFinal uint32
-	if p.axesLayout == compute.AttentionAxesLayoutBSHD {
+	if p.AxesLayout == compute.AttentionAxesLayoutBSHD {
 		isBSHD = 1
 	}
-	if p.useQKL2Norm {
+	if p.UseQKL2Norm {
 		useNorm = 1
 	}
-	if p.tiledKVHeads {
+	if p.TiledKVHeads {
 		tiledKV = 1
 	}
-	if p.returnFinalState {
+	if p.ReturnFinalState {
 		retFinal = 1
 	}
 
@@ -288,8 +288,9 @@ func (e *Executable) execFusedLinearAttentionInContext(
 	var kname string
 	var colsPerBlock uint64 = 4
 	var blockY uint32 = 4
+	useCoalescedDecode := false
 	canCoalescedDecode := dt != dtypes.Float64 &&
-		S <= 4 &&
+		S <= 32 &&
 		decayMode == 1 && hasBeta == 1 &&
 		headVDim%4 == 0 &&
 		(hasInitState == 0 || stateDT == 0) && // Float32 state for 128-bit float4 loads/stores
@@ -297,6 +298,7 @@ func (e *Executable) execFusedLinearAttentionInContext(
 	if dt == dtypes.Float64 {
 		kname = "fused_linear_attn_general_f64"
 	} else if canCoalescedDecode && (headKDim == 32 || headKDim == 64 || headKDim == 128 || headKDim == 256) {
+		useCoalescedDecode = true
 		colsPerBlock = 16
 		blockY = 4
 		switch headKDim {
@@ -350,8 +352,59 @@ func (e *Executable) execFusedLinearAttentionInContext(
 	ka.PushUint64(uint64(gPtr))
 	ka.PushUint64(uint64(betaPtr))
 	ka.PushUint64(uint64(initStatePtr))
-	ka.PushUint64(uint64(outPtr))
-	ka.PushUint64(uint64(finalStatePtr))
+	if useCoalescedDecode {
+		var commitIdxPtr, gBiasPtr, gScalePtr driver.DevicePtr
+		var commitIdxIsI64, gateFlags uint32
+		if p.InitHistSlots > 0 {
+			idxBuf := inBufs[p.InitStateCommitIdx]
+			commitIdxPtr, err = idxBuf.devicePtrLocked()
+			if err != nil {
+				cleanup()
+				return nil, err
+			}
+			if idxBuf.shape.DType == dtypes.Int64 {
+				commitIdxIsI64 = 1
+			}
+		}
+		if p.BetaApplySigmoid {
+			gateFlags |= 1
+		}
+		if p.GModeSoftplus {
+			gateFlags |= 2
+			biasBuf := inBufs[p.GBiasIdx]
+			scaleBuf := inBufs[p.GScaleIdx]
+			gBiasPtr, err = biasBuf.devicePtrLocked()
+			if err != nil {
+				cleanup()
+				return nil, err
+			}
+			gScalePtr, err = scaleBuf.devicePtrLocked()
+			if err != nil {
+				cleanup()
+				return nil, err
+			}
+			bDT, okB := ptx.LinearAttnDTypeCode(biasBuf.shape.DType)
+			sDT, okS := ptx.LinearAttnDTypeCode(scaleBuf.shape.DType)
+			if !okB || !okS {
+				cleanup()
+				return nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLinearAttention unsupported gate bias/scale dtype", BackendName)
+			}
+			gateFlags |= (bDT << 2) | (sDT << 4)
+		}
+		ka.PushUint64(uint64(commitIdxPtr))
+		ka.PushUint64(uint64(gBiasPtr))
+		ka.PushUint64(uint64(gScalePtr))
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(uint64(finalStatePtr))
+		ka.PushUint32(uint32(p.CompactQSteps))
+		ka.PushUint32(uint32(p.CompactGSteps))
+		ka.PushUint32(uint32(p.InitHistSlots))
+		ka.PushUint32(commitIdxIsI64)
+		ka.PushUint32(gateFlags)
+	} else {
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(uint64(finalStatePtr))
+	}
 	arena.PushValue(ka, spec)
 
 	err = e.backend.api.LaunchKernel(fn, gridX, gridY, gridZ, 32, blockY, 1, 0, stream, ka.ParamsPtr())
@@ -425,7 +478,7 @@ func (e *Executable) execFusedLinearAttentionChunkwiseInContext(
 
 	// Initialize working state from InitialState (when HasInitState == 0, chunk 0 overwrites S with beta=0).
 	if spec.HasInitState != 0 {
-		initBuf := inBufs[p.initStateIdx]
+		initBuf := inBufs[p.InitStateIdx]
 		if initBuf.shape.DType == dtypes.Float32 {
 			if workStatePtr != initStatePtr {
 				if err := e.backend.api.MemcpyDtoDAsync(workStatePtr, initStatePtr, stateBytes, stream); err != nil {
@@ -839,4 +892,206 @@ func (e *Executable) execFusedLinearAttentionChunkwiseInContext(
 	runtime.KeepAlive(betaZero)
 	runtime.KeepAlive(betaOne)
 	return nil
+}
+
+// execFusedLinearAttnHistInContext runs a fused speculative-verification linear-attention
+// snapshot chain (H tokens x m sub-steps) in a single register-resident kernel launch,
+// loading the starting state once from historyState[commitIdx] (or direct initState) and
+// writing all H post-token state snapshots directly to newStateBuf (safe when init == new).
+func (e *Executable) execFusedLinearAttnHistInContext(
+	lahSpec fusedLinearAttnHistSpec,
+	inBufs []*Buffer,
+	outBuf, newStateBuf *Buffer,
+	stream driver.Stream,
+) error {
+	qBuf, kBuf, vBuf, gBuf, bBuf, initBuf := inBufs[0], inBufs[1], inBufs[2], inBufs[3], inBufs[4], inBufs[5]
+	qkvDT, ok := ptx.LinearAttnDTypeCode(qBuf.shape.DType)
+	if !ok {
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLinearAttnHist unsupported QKV dtype %s", BackendName, qBuf.shape.DType)
+	}
+	gDT, ok := ptx.LinearAttnDTypeCode(gBuf.shape.DType)
+	if !ok {
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLinearAttnHist unsupported LogDecay dtype %s", BackendName, gBuf.shape.DType)
+	}
+	betaDT, ok := ptx.LinearAttnDTypeCode(bBuf.shape.DType)
+	if !ok {
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLinearAttnHist unsupported Beta dtype %s", BackendName, bBuf.shape.DType)
+	}
+
+	B := uint64(kBuf.shape.Dimensions[0])
+	S := uint64(kBuf.shape.Dimensions[1])
+	numKHeads := uint64(kBuf.shape.Dimensions[2])
+	headKDim := uint64(kBuf.shape.Dimensions[3])
+	numVHeads := uint64(vBuf.shape.Dimensions[2])
+	headVDim := uint64(vBuf.shape.Dimensions[3])
+
+	qPtr, err := qBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	kPtr, err := kBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	vPtr, err := vBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	gPtr, err := gBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	betaPtr, err := bBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	initStatePtr, err := initBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	outPtr, err := outBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	finalStatePtr, err := newStateBuf.devicePtrLocked()
+	if err != nil {
+		return err
+	}
+
+	var commitIdxPtr, gBiasPtr, gScalePtr driver.DevicePtr
+	var hasCommitIdx, commitIdxIsI64 uint32
+	if lahSpec.HasCommitIdx {
+		hasCommitIdx = 1
+		idxBuf := inBufs[lahSpec.CommitIdxInputIdx]
+		commitIdxPtr, err = idxBuf.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+		if idxBuf.shape.DType == dtypes.Int64 {
+			commitIdxIsI64 = 1
+		}
+	}
+	var gBiasDT, gScaleDT uint32
+	if lahSpec.GModeSoftplus {
+		biasBuf := inBufs[lahSpec.GBiasInputIdx]
+		scaleBuf := inBufs[lahSpec.GScaleInputIdx]
+		gBiasPtr, err = biasBuf.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+		gScalePtr, err = scaleBuf.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+		var okB, okS bool
+		gBiasDT, okB = ptx.LinearAttnDTypeCode(biasBuf.shape.DType)
+		gScaleDT, okS = ptx.LinearAttnDTypeCode(scaleBuf.shape.DType)
+		if !okB || !okS {
+			return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLinearAttnHist unsupported gate bias/scale dtype", BackendName)
+		}
+	}
+
+	scale := lahSpec.QueryScale
+	if scale == 0 {
+		scale = 1.0 / math.Sqrt(float64(headKDim))
+	} else if scale < 0 {
+		scale = 1.0
+	}
+
+	var useNorm, tiledKV uint32
+	if lahSpec.UseQKL2Norm {
+		useNorm = 1
+	}
+	if lahSpec.TiledKVHeads {
+		tiledKV = 1
+	}
+	var flags uint32
+	if hasCommitIdx != 0 {
+		flags |= 1
+	}
+	if commitIdxIsI64 != 0 {
+		flags |= 2
+	}
+	if lahSpec.KeepLastSubStep {
+		flags |= 4
+	}
+	if lahSpec.CompactQ {
+		flags |= 8
+	}
+	if lahSpec.CompactG {
+		flags |= 16
+	}
+	if lahSpec.BetaApplySigmoid {
+		flags |= 32
+	}
+	if lahSpec.GModeSoftplus {
+		flags |= 64 | (gBiasDT << 8) | (gScaleDT << 10)
+	}
+
+	spec := ptx.LinearAttnSpec{
+		B:                B,
+		S:                S,
+		NumKHeads:        numKHeads,
+		NumVHeads:        numVHeads,
+		HeadKDim:         headKDim,
+		HeadVDim:         headVDim,
+		QueryScaleF32:    float32(scale),
+		IsBSHD:           1,
+		QKVDType:         qkvDT,
+		GDType:           gDT,
+		BetaDType:        betaDT,
+		StateDType:       0, // Float32
+		DecayMode:        1,
+		HasBeta:          1,
+		HasInitState:     1,
+		UseQKL2Norm:      useNorm,
+		TiledKVHeads:     tiledKV,
+		ReturnFinalState: 1,
+		QueryScaleF64:    scale,
+	}
+
+	var kname string
+	switch headKDim {
+	case 32:
+		kname = "fused_linear_attn_decode_snapshots_d32"
+	case 64:
+		kname = "fused_linear_attn_decode_snapshots_d64"
+	case 128:
+		kname = "fused_linear_attn_decode_snapshots_d128"
+	case 256:
+		kname = "fused_linear_attn_decode_snapshots_d256"
+	default:
+		return errors.Errorf("backend %q: FusedLinearAttnHist unsupported headKDim %d", BackendName, headKDim)
+	}
+
+	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleLinearAttn, kname)
+	if err != nil {
+		return err
+	}
+
+	gridX := uint32(numVHeads)
+	gridY := uint32(B)
+	gridZ := uint32((headVDim + 15) / 16)
+
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+	ka.PushUint64(uint64(qPtr))
+	ka.PushUint64(uint64(kPtr))
+	ka.PushUint64(uint64(vPtr))
+	ka.PushUint64(uint64(gPtr))
+	ka.PushUint64(uint64(betaPtr))
+	ka.PushUint64(uint64(initStatePtr))
+	ka.PushUint64(uint64(commitIdxPtr))
+	ka.PushUint64(uint64(gBiasPtr))
+	ka.PushUint64(uint64(gScalePtr))
+	ka.PushUint64(uint64(outPtr))
+	ka.PushUint64(uint64(finalStatePtr))
+	ka.PushUint32(uint32(lahSpec.NumTokens))
+	ka.PushUint32(uint32(lahSpec.StepsPerToken))
+	ka.PushUint32(flags)
+	arena.PushValue(ka, spec)
+
+	err = e.backend.api.LaunchKernel(fn, gridX, gridY, gridZ, 32, 4, 1, 0, stream, ka.ParamsPtr())
+	runtime.KeepAlive(ka)
+	return err
 }

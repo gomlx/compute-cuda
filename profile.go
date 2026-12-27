@@ -58,6 +58,7 @@ func mergeCompiledFuncFusionAnnotations(cf *compiledFunc) {
 	mergeMap(cf.multiSliceSkipped)
 	mergeMap(cf.qkvPrepSkipped)
 	mergeMap(cf.conv1DStepSkipped)
+	mergeMap(cf.linearAttnHistSkipped)
 	mergeMap(cf.layerNormSumSkipped)
 }
 
@@ -102,6 +103,8 @@ func buildCUDAExecHandle(sess *profile.Session, execName string, cf *compiledFun
 			m.Label = "CUDA.FusedQKVPrep"
 		} else if _, ok := cf.fusedConv1DStep[i]; ok {
 			m.Label = "CUDA.FusedConv1DStep"
+		} else if _, ok := cf.fusedLinearAttnHist[i]; ok {
+			m.Label = "CUDA.FusedLinearAttnHist"
 		}
 		metas[i] = m
 	}

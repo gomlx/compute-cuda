@@ -6476,6 +6476,581 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_bf16(
 }
 
 // ============================================================================
+// Multi-step (S = 1..8) Causal Depthwise Conv1D with Optional History Indexing,
+// Input Channel Concatenation (up to 3), and Output Channel Split (up to 3).
+// ============================================================================
+__device__ __forceinline__ uint32_t conv1d_resolve_st_off(
+    const uint8_t* commit_idx_ptr, uint32_t st_len, uint32_t km1, uint32_t flags
+) {
+    if ((flags & 1U) == 0U) return 0U;
+    int64_t raw = ((flags & 2U) != 0U)
+        ? *reinterpret_cast<const int64_t*>(commit_idx_ptr)
+        : static_cast<int64_t>(*reinterpret_cast<const int32_t*>(commit_idx_ptr));
+    const int64_t max_off = static_cast<int64_t>(st_len) - static_cast<int64_t>(km1);
+    if (raw < 0) raw = 0;
+    else if (raw > max_off) raw = max_off;
+    return static_cast<uint32_t>(raw);
+}
+
+template <bool IsBF16>
+__device__ __forceinline__ void conv1d_step_multi_vec8_k4_half_impl(
+    const uint4* __restrict__ conv_state,
+    const uint4* __restrict__ x0,
+    const uint4* __restrict__ x1,
+    const uint4* __restrict__ x2,
+    const void* __restrict__ weight_raw,
+    const uint8_t* __restrict__ commit_idx_ptr,
+    uint4* __restrict__ out0,
+    uint4* __restrict__ out1,
+    uint4* __restrict__ out2,
+    uint4* __restrict__ new_conv_state,
+    uint64_t B, uint32_t S, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
+    uint64_t C8, uint64_t c0_8, uint64_t c01_8, uint64_t oc0_8, uint64_t oc01_8,
+    uint32_t w_dt, uint32_t act, uint32_t flags
+) {
+    const uint64_t total = B * C8;
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const uint64_t b = idx / C8;
+    const uint64_t c8 = idx % C8;
+    const uint32_t st_off = conv1d_resolve_st_off(commit_idx_ptr, st_len, 3U, flags);
+
+    // Load 3 initial state taps into explicit registers (zero local-memory stack frame,
+    // 100% safe for in-place conv_state == new_conv_state).
+    const uint64_t st_base = (b * static_cast<uint64_t>(st_len) + static_cast<uint64_t>(st_off)) * C8 + c8;
+    uint4 t0 = conv_state[st_base];
+    uint4 t1 = conv_state[st_base + C8];
+    uint4 t2 = conv_state[st_base + 2ULL * C8];
+
+    // Write any state-sourced slots of new_conv_state now before registers shift.
+    const uint64_t nst_base = b * static_cast<uint64_t>(new_st_len) * C8 + c8;
+    const uint32_t new_st_end = new_st_start + new_st_len;
+    if (new_conv_state != nullptr) {
+        if (0U >= new_st_start && 0U < new_st_end) {
+            new_conv_state[nst_base + static_cast<uint64_t>(0U - new_st_start) * C8] = t0;
+        }
+        if (1U >= new_st_start && 1U < new_st_end) {
+            new_conv_state[nst_base + static_cast<uint64_t>(1U - new_st_start) * C8] = t1;
+        }
+        if (2U >= new_st_start && 2U < new_st_end) {
+            new_conv_state[nst_base + static_cast<uint64_t>(2U - new_st_start) * C8] = t2;
+        }
+    }
+
+    // Load all 4 kernel taps ONCE into packed registers (avoids Sx redundant weight loads).
+    auto load_w8 = [&](uint64_t w_vec_idx, float w_out[8]) {
+        if (w_dt == 0U) {
+            const float4* wf4 = static_cast<const float4*>(weight_raw);
+            float4 a = wf4[w_vec_idx * 2ULL];
+            float4 bv = wf4[w_vec_idx * 2ULL + 1ULL];
+            w_out[0] = a.x; w_out[1] = a.y; w_out[2] = a.z; w_out[3] = a.w;
+            w_out[4] = bv.x; w_out[5] = bv.y; w_out[6] = bv.z; w_out[7] = bv.w;
+        } else {
+            uint4 wraw = static_cast<const uint4*>(weight_raw)[w_vec_idx];
+            const uint16_t* wp = reinterpret_cast<const uint16_t*>(&wraw);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                w_out[j] = (w_dt == 1U) ? f16_to_f32(wp[j]) : bf16_to_f32(wp[j]);
+            }
+        }
+    };
+    float w0[8], w1[8], w2[8], w3[8];
+    load_w8(c8, w0);
+    load_w8(C8 + c8, w1);
+    load_w8(2ULL * C8 + c8, w2);
+    load_w8(3ULL * C8 + c8, w3);
+
+    const uint4* src_ptr;
+    uint64_t src_stride;
+    uint64_t src_base;
+    if (c8 < c0_8) {
+        src_ptr = x0;
+        src_stride = c0_8;
+        src_base = b * static_cast<uint64_t>(S) * c0_8 + c8;
+    } else if (c8 < c01_8) {
+        const uint64_t c1_8 = c01_8 - c0_8;
+        src_ptr = x1;
+        src_stride = c1_8;
+        src_base = b * static_cast<uint64_t>(S) * c1_8 + (c8 - c0_8);
+    } else {
+        const uint64_t c2_8 = C8 - c01_8;
+        src_ptr = x2;
+        src_stride = c2_8;
+        src_base = b * static_cast<uint64_t>(S) * c2_8 + (c8 - c01_8);
+    }
+
+    uint4* dst_ptr;
+    uint64_t dst_stride;
+    uint64_t dst_base;
+    if (c8 < oc0_8) {
+        dst_ptr = out0;
+        dst_stride = oc0_8;
+        dst_base = b * static_cast<uint64_t>(S) * oc0_8 + c8;
+    } else if (c8 < oc01_8) {
+        const uint64_t oc1_8 = oc01_8 - oc0_8;
+        dst_ptr = out1;
+        dst_stride = oc1_8;
+        dst_base = b * static_cast<uint64_t>(S) * oc1_8 + (c8 - oc0_8);
+    } else {
+        const uint64_t oc2_8 = C8 - oc01_8;
+        dst_ptr = out2;
+        dst_stride = oc2_8;
+        dst_base = b * static_cast<uint64_t>(S) * oc2_8 + (c8 - oc01_8);
+    }
+
+    auto unpack8 = [](uint4 rv, float out_f[8]) {
+        const uint16_t* p = reinterpret_cast<const uint16_t*>(&rv);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            out_f[j] = IsBF16 ? bf16_to_f32(p[j]) : f16_to_f32(p[j]);
+        }
+    };
+
+    float f0[8], f1[8], f2[8];
+    unpack8(t0, f0);
+    unpack8(t1, f1);
+    unpack8(t2, f2);
+
+    for (uint32_t s = 0U; s < S; ++s) {
+        const uint4 x_s = src_ptr[src_base + static_cast<uint64_t>(s) * src_stride];
+        const uint32_t pos = 3U + s;
+        if (new_conv_state != nullptr && pos >= new_st_start && pos < new_st_end) {
+            new_conv_state[nst_base + static_cast<uint64_t>(pos - new_st_start) * C8] = x_s;
+        }
+        float f3[8];
+        unpack8(x_s, f3);
+
+        uint4 out_raw;
+        uint16_t* op = reinterpret_cast<uint16_t*>(&out_raw);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float acc = fmaf(f0[j], w0[j], fmaf(f1[j], w1[j], fmaf(f2[j], w2[j], f3[j] * w3[j])));
+            float v = (act != ACT_NONE) ? apply_act_f32(acc, act) : acc;
+            op[j] = IsBF16 ? f32_to_bf16(v) : f32_to_f16(v);
+            f0[j] = f1[j];
+            f1[j] = f2[j];
+            f2[j] = f3[j];
+        }
+        dst_ptr[dst_base + static_cast<uint64_t>(s) * dst_stride] = out_raw;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(64, 4) void fused_conv1d_step_multi_vec8_k4_f16(
+    const uint4* conv_state, const uint4* x0, const uint4* x1, const uint4* x2,
+    const void* weight_raw, const uint8_t* commit_idx_ptr,
+    uint4* out0, uint4* out1, uint4* out2, uint4* new_conv_state,
+    uint64_t B, uint32_t S, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
+    uint64_t C8, uint64_t c0_8, uint64_t c01_8, uint64_t oc0_8, uint64_t oc01_8,
+    uint32_t w_dt, uint32_t act, uint32_t flags
+) {
+    conv1d_step_multi_vec8_k4_half_impl<false>(
+        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, out0, out1, out2, new_conv_state,
+        B, S, st_len, new_st_start, new_st_len, C8, c0_8, c01_8, oc0_8, oc01_8, w_dt, act, flags);
+}
+
+extern "C" __global__ __launch_bounds__(64, 4) void fused_conv1d_step_multi_vec8_k4_bf16(
+    const uint4* conv_state, const uint4* x0, const uint4* x1, const uint4* x2,
+    const void* weight_raw, const uint8_t* commit_idx_ptr,
+    uint4* out0, uint4* out1, uint4* out2, uint4* new_conv_state,
+    uint64_t B, uint32_t S, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
+    uint64_t C8, uint64_t c0_8, uint64_t c01_8, uint64_t oc0_8, uint64_t oc01_8,
+    uint32_t w_dt, uint32_t act, uint32_t flags
+) {
+    conv1d_step_multi_vec8_k4_half_impl<true>(
+        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, out0, out1, out2, new_conv_state,
+        B, S, st_len, new_st_start, new_st_len, C8, c0_8, c01_8, oc0_8, oc01_8, w_dt, act, flags);
+}
+
+template <bool IsBF16>
+__device__ __forceinline__ void conv1d_step_multi_vec8_half_impl(
+    const uint4* __restrict__ conv_state,
+    const uint4* __restrict__ x0,
+    const uint4* __restrict__ x1,
+    const uint4* __restrict__ x2,
+    const void* __restrict__ weight_raw,
+    const uint8_t* __restrict__ commit_idx_ptr,
+    uint4* __restrict__ out0,
+    uint4* __restrict__ out1,
+    uint4* __restrict__ out2,
+    uint4* __restrict__ new_conv_state,
+    uint64_t B, uint32_t S, uint32_t K, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
+    uint64_t C8, uint64_t c0_8, uint64_t c01_8, uint64_t oc0_8, uint64_t oc01_8,
+    uint32_t w_dt, uint32_t act, uint32_t flags
+) {
+    const uint64_t total = B * C8;
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const uint64_t b = idx / C8;
+    const uint64_t c8 = idx % C8;
+    const uint32_t km1 = K - 1U;
+    const uint32_t st_off = conv1d_resolve_st_off(commit_idx_ptr, st_len, km1, flags);
+
+    // Load all K-1 state taps and all S input tokens into registers BEFORE any output/state writes
+    // (100% safe for in-place conv_state == new_conv_state and out == x).
+    uint4 raw_st[7];
+    const uint64_t st_base = (b * static_cast<uint64_t>(st_len) + static_cast<uint64_t>(st_off)) * C8 + c8;
+    for (uint32_t t = 0U; t < km1; ++t) {
+        raw_st[t] = conv_state[st_base + static_cast<uint64_t>(t) * C8];
+    }
+
+    uint4 raw_x[8];
+    if (c8 < c0_8) {
+        const uint64_t x_base = b * static_cast<uint64_t>(S) * c0_8 + c8;
+        for (uint32_t s = 0U; s < S; ++s) {
+            raw_x[s] = x0[x_base + static_cast<uint64_t>(s) * c0_8];
+        }
+    } else if (c8 < c01_8) {
+        const uint64_t c1_8 = c01_8 - c0_8;
+        const uint64_t x_base = b * static_cast<uint64_t>(S) * c1_8 + (c8 - c0_8);
+        for (uint32_t s = 0U; s < S; ++s) {
+            raw_x[s] = x1[x_base + static_cast<uint64_t>(s) * c1_8];
+        }
+    } else {
+        const uint64_t c2_8 = C8 - c01_8;
+        const uint64_t x_base = b * static_cast<uint64_t>(S) * c2_8 + (c8 - c01_8);
+        for (uint32_t s = 0U; s < S; ++s) {
+            raw_x[s] = x2[x_base + static_cast<uint64_t>(s) * c2_8];
+        }
+    }
+
+    if (new_conv_state != nullptr) {
+        const uint64_t nst_base = b * static_cast<uint64_t>(new_st_len) * C8 + c8;
+        for (uint32_t t = 0U; t < new_st_len; ++t) {
+            const uint32_t pos = new_st_start + t;
+            new_conv_state[nst_base + static_cast<uint64_t>(t) * C8] = (pos < km1) ? raw_st[pos] : raw_x[pos - km1];
+        }
+    }
+
+    auto load_w8 = [&](uint64_t w_vec_idx, float w_out[8]) {
+        if (w_dt == 0U) {
+            const float4* wf4 = static_cast<const float4*>(weight_raw);
+            float4 a = wf4[w_vec_idx * 2ULL];
+            float4 bv = wf4[w_vec_idx * 2ULL + 1ULL];
+            w_out[0] = a.x; w_out[1] = a.y; w_out[2] = a.z; w_out[3] = a.w;
+            w_out[4] = bv.x; w_out[5] = bv.y; w_out[6] = bv.z; w_out[7] = bv.w;
+        } else {
+            uint4 wraw = static_cast<const uint4*>(weight_raw)[w_vec_idx];
+            const uint16_t* wp = reinterpret_cast<const uint16_t*>(&wraw);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                w_out[j] = (w_dt == 1U) ? f16_to_f32(wp[j]) : bf16_to_f32(wp[j]);
+            }
+        }
+    };
+
+    uint4* dst_ptr;
+    uint64_t dst_stride;
+    uint64_t dst_base;
+    if (c8 < oc0_8) {
+        dst_ptr = out0;
+        dst_stride = oc0_8;
+        dst_base = b * static_cast<uint64_t>(S) * oc0_8 + c8;
+    } else if (c8 < oc01_8) {
+        const uint64_t oc1_8 = oc01_8 - oc0_8;
+        dst_ptr = out1;
+        dst_stride = oc1_8;
+        dst_base = b * static_cast<uint64_t>(S) * oc1_8 + (c8 - oc0_8);
+    } else {
+        const uint64_t oc2_8 = C8 - oc01_8;
+        dst_ptr = out2;
+        dst_stride = oc2_8;
+        dst_base = b * static_cast<uint64_t>(S) * oc2_8 + (c8 - oc01_8);
+    }
+
+    for (uint32_t s = 0U; s < S; ++s) {
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t k = 0U; k < K; ++k) {
+            const uint32_t pos = s + k;
+            const uint4 rv = (pos < km1) ? raw_st[pos] : raw_x[pos - km1];
+            const uint16_t* tp = reinterpret_cast<const uint16_t*>(&rv);
+            float w8[8];
+            load_w8(static_cast<uint64_t>(k) * C8 + c8, w8);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float fv = IsBF16 ? bf16_to_f32(tp[j]) : f16_to_f32(tp[j]);
+                acc[j] = fmaf(fv, w8[j], acc[j]);
+            }
+        }
+        uint4 out_raw;
+        uint16_t* op = reinterpret_cast<uint16_t*>(&out_raw);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float v = (act != ACT_NONE) ? apply_act_f32(acc[j], act) : acc[j];
+            op[j] = IsBF16 ? f32_to_bf16(v) : f32_to_f16(v);
+        }
+        dst_ptr[dst_base + static_cast<uint64_t>(s) * dst_stride] = out_raw;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_multi_vec8_f16(
+    const uint4* conv_state, const uint4* x0, const uint4* x1, const uint4* x2,
+    const void* weight_raw, const uint8_t* commit_idx_ptr,
+    uint4* out0, uint4* out1, uint4* out2, uint4* new_conv_state,
+    uint64_t B, uint32_t S, uint32_t K, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
+    uint64_t C8, uint64_t c0_8, uint64_t c01_8, uint64_t oc0_8, uint64_t oc01_8,
+    uint32_t w_dt, uint32_t act, uint32_t flags
+) {
+    conv1d_step_multi_vec8_half_impl<false>(
+        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, out0, out1, out2, new_conv_state,
+        B, S, K, st_len, new_st_start, new_st_len, C8, c0_8, c01_8, oc0_8, oc01_8, w_dt, act, flags);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_multi_vec8_bf16(
+    const uint4* conv_state, const uint4* x0, const uint4* x1, const uint4* x2,
+    const void* weight_raw, const uint8_t* commit_idx_ptr,
+    uint4* out0, uint4* out1, uint4* out2, uint4* new_conv_state,
+    uint64_t B, uint32_t S, uint32_t K, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
+    uint64_t C8, uint64_t c0_8, uint64_t c01_8, uint64_t oc0_8, uint64_t oc01_8,
+    uint32_t w_dt, uint32_t act, uint32_t flags
+) {
+    conv1d_step_multi_vec8_half_impl<true>(
+        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, out0, out1, out2, new_conv_state,
+        B, S, K, st_len, new_st_start, new_st_len, C8, c0_8, c01_8, oc0_8, oc01_8, w_dt, act, flags);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_multi_vec4_f32(
+    const float4* __restrict__ conv_state,
+    const float4* __restrict__ x0,
+    const float4* __restrict__ x1,
+    const float4* __restrict__ x2,
+    const float4* __restrict__ weight,
+    const uint8_t* __restrict__ commit_idx_ptr,
+    float4* __restrict__ out0,
+    float4* __restrict__ out1,
+    float4* __restrict__ out2,
+    float4* __restrict__ new_conv_state,
+    uint64_t B, uint32_t S, uint32_t K, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
+    uint64_t C4, uint64_t c0_4, uint64_t c01_4, uint64_t oc0_4, uint64_t oc01_4,
+    uint32_t act, uint32_t flags
+) {
+    const uint64_t total = B * C4;
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const uint64_t b = idx / C4;
+    const uint64_t c4 = idx % C4;
+    const uint32_t km1 = K - 1U;
+    const uint32_t st_off = conv1d_resolve_st_off(commit_idx_ptr, st_len, km1, flags);
+
+    float4 st[7];
+    const uint64_t st_base = (b * static_cast<uint64_t>(st_len) + static_cast<uint64_t>(st_off)) * C4 + c4;
+    for (uint32_t t = 0U; t < km1; ++t) {
+        st[t] = conv_state[st_base + static_cast<uint64_t>(t) * C4];
+    }
+
+    float4 xv[8];
+    if (c4 < c0_4) {
+        const uint64_t x_base = b * static_cast<uint64_t>(S) * c0_4 + c4;
+        for (uint32_t s = 0U; s < S; ++s) {
+            xv[s] = x0[x_base + static_cast<uint64_t>(s) * c0_4];
+        }
+    } else if (c4 < c01_4) {
+        const uint64_t c1_4 = c01_4 - c0_4;
+        const uint64_t x_base = b * static_cast<uint64_t>(S) * c1_4 + (c4 - c0_4);
+        for (uint32_t s = 0U; s < S; ++s) {
+            xv[s] = x1[x_base + static_cast<uint64_t>(s) * c1_4];
+        }
+    } else {
+        const uint64_t c2_4 = C4 - c01_4;
+        const uint64_t x_base = b * static_cast<uint64_t>(S) * c2_4 + (c4 - c01_4);
+        for (uint32_t s = 0U; s < S; ++s) {
+            xv[s] = x2[x_base + static_cast<uint64_t>(s) * c2_4];
+        }
+    }
+
+    if (new_conv_state != nullptr) {
+        const uint64_t nst_base = b * static_cast<uint64_t>(new_st_len) * C4 + c4;
+        for (uint32_t t = 0U; t < new_st_len; ++t) {
+            const uint32_t pos = new_st_start + t;
+            new_conv_state[nst_base + static_cast<uint64_t>(t) * C4] = (pos < km1) ? st[pos] : xv[pos - km1];
+        }
+    }
+
+    float4* dst_ptr;
+    uint64_t dst_stride;
+    uint64_t dst_base;
+    if (c4 < oc0_4) {
+        dst_ptr = out0;
+        dst_stride = oc0_4;
+        dst_base = b * static_cast<uint64_t>(S) * oc0_4 + c4;
+    } else if (c4 < oc01_4) {
+        const uint64_t oc1_4 = oc01_4 - oc0_4;
+        dst_ptr = out1;
+        dst_stride = oc1_4;
+        dst_base = b * static_cast<uint64_t>(S) * oc1_4 + (c4 - oc0_4);
+    } else {
+        const uint64_t oc2_4 = C4 - oc01_4;
+        dst_ptr = out2;
+        dst_stride = oc2_4;
+        dst_base = b * static_cast<uint64_t>(S) * oc2_4 + (c4 - oc01_4);
+    }
+
+    for (uint32_t s = 0U; s < S; ++s) {
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (uint32_t k = 0U; k < K; ++k) {
+            const uint32_t pos = s + k;
+            const float4 tv = (pos < km1) ? st[pos] : xv[pos - km1];
+            const float4 wv = weight[static_cast<uint64_t>(k) * C4 + c4];
+            acc.x = fmaf(tv.x, wv.x, acc.x);
+            acc.y = fmaf(tv.y, wv.y, acc.y);
+            acc.z = fmaf(tv.z, wv.z, acc.z);
+            acc.w = fmaf(tv.w, wv.w, acc.w);
+        }
+        if (act != ACT_NONE) {
+            acc.x = apply_act_f32(acc.x, act);
+            acc.y = apply_act_f32(acc.y, act);
+            acc.z = apply_act_f32(acc.z, act);
+            acc.w = apply_act_f32(acc.w, act);
+        }
+        dst_ptr[dst_base + static_cast<uint64_t>(s) * dst_stride] = acc;
+    }
+}
+
+template <typename T, bool IsF16, bool IsBF16>
+__device__ __forceinline__ void conv1d_step_multi_scalar_impl(
+    const T* __restrict__ conv_state,
+    const T* __restrict__ x0,
+    const T* __restrict__ x1,
+    const T* __restrict__ x2,
+    const void* __restrict__ weight_raw,
+    const uint8_t* __restrict__ commit_idx_ptr,
+    T* __restrict__ out0,
+    T* __restrict__ out1,
+    T* __restrict__ out2,
+    T* __restrict__ new_conv_state,
+    uint64_t B, uint32_t S, uint32_t K, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
+    uint64_t C, uint64_t c0, uint64_t c01, uint64_t oc0, uint64_t oc01,
+    uint32_t w_dt, uint32_t act, uint32_t flags
+) {
+    const uint64_t total = B * C;
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const uint64_t b = idx / C;
+    const uint64_t c = idx % C;
+    const uint32_t km1 = K - 1U;
+    const uint32_t st_off = conv1d_resolve_st_off(commit_idx_ptr, st_len, km1, flags);
+
+    T raw_st[7];
+    const uint64_t st_base = (b * static_cast<uint64_t>(st_len) + static_cast<uint64_t>(st_off)) * C + c;
+    for (uint32_t t = 0U; t < km1; ++t) {
+        raw_st[t] = conv_state[st_base + static_cast<uint64_t>(t) * C];
+    }
+
+    T raw_x[8];
+    if (c < c0) {
+        const uint64_t x_base = b * static_cast<uint64_t>(S) * c0 + c;
+        for (uint32_t s = 0U; s < S; ++s) {
+            raw_x[s] = x0[x_base + static_cast<uint64_t>(s) * c0];
+        }
+    } else if (c < c01) {
+        const uint64_t c1 = c01 - c0;
+        const uint64_t x_base = b * static_cast<uint64_t>(S) * c1 + (c - c0);
+        for (uint32_t s = 0U; s < S; ++s) {
+            raw_x[s] = x1[x_base + static_cast<uint64_t>(s) * c1];
+        }
+    } else {
+        const uint64_t c2 = C - c01;
+        const uint64_t x_base = b * static_cast<uint64_t>(S) * c2 + (c - c01);
+        for (uint32_t s = 0U; s < S; ++s) {
+            raw_x[s] = x2[x_base + static_cast<uint64_t>(s) * c2];
+        }
+    }
+
+    if (new_conv_state != nullptr) {
+        const uint64_t nst_base = b * static_cast<uint64_t>(new_st_len) * C + c;
+        for (uint32_t t = 0U; t < new_st_len; ++t) {
+            const uint32_t pos = new_st_start + t;
+            new_conv_state[nst_base + static_cast<uint64_t>(t) * C] = (pos < km1) ? raw_st[pos] : raw_x[pos - km1];
+        }
+    }
+
+    auto load_w = [&](uint64_t wi) -> float {
+        if (w_dt == 0U) return static_cast<const float*>(weight_raw)[wi];
+        if (w_dt == 1U) return f16_to_f32(static_cast<const uint16_t*>(weight_raw)[wi]);
+        return bf16_to_f32(static_cast<const uint16_t*>(weight_raw)[wi]);
+    };
+    auto to_f32 = [](T v) -> float {
+        if constexpr (IsF16) return f16_to_f32(static_cast<uint16_t>(v));
+        else if constexpr (IsBF16) return bf16_to_f32(static_cast<uint16_t>(v));
+        else return static_cast<float>(v);
+    };
+
+    T* dst_ptr;
+    uint64_t dst_stride;
+    uint64_t dst_base;
+    if (c < oc0) {
+        dst_ptr = out0;
+        dst_stride = oc0;
+        dst_base = b * static_cast<uint64_t>(S) * oc0 + c;
+    } else if (c < oc01) {
+        const uint64_t oc1 = oc01 - oc0;
+        dst_ptr = out1;
+        dst_stride = oc1;
+        dst_base = b * static_cast<uint64_t>(S) * oc1 + (c - oc0);
+    } else {
+        const uint64_t oc2 = C - oc01;
+        dst_ptr = out2;
+        dst_stride = oc2;
+        dst_base = b * static_cast<uint64_t>(S) * oc2 + (c - oc01);
+    }
+
+    for (uint32_t s = 0U; s < S; ++s) {
+        float acc = 0.0f;
+        for (uint32_t k = 0U; k < K; ++k) {
+            const uint32_t pos = s + k;
+            const T tv = (pos < km1) ? raw_st[pos] : raw_x[pos - km1];
+            acc = fmaf(to_f32(tv), load_w(static_cast<uint64_t>(k) * C + c), acc);
+        }
+        if (act != ACT_NONE) {
+            acc = apply_act_f32(acc, act);
+        }
+        store_norm_val<T, float, IsF16, IsBF16>(dst_ptr, dst_base + static_cast<uint64_t>(s) * dst_stride, acc);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_multi_f32(
+    const float* conv_state, const float* x0, const float* x1, const float* x2,
+    const void* weight_raw, const uint8_t* commit_idx_ptr,
+    float* out0, float* out1, float* out2, float* new_conv_state,
+    uint64_t B, uint32_t S, uint32_t K, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
+    uint64_t C, uint64_t c0, uint64_t c01, uint64_t oc0, uint64_t oc01,
+    uint32_t w_dt, uint32_t act, uint32_t flags
+) {
+    conv1d_step_multi_scalar_impl<float, false, false>(
+        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, out0, out1, out2, new_conv_state,
+        B, S, K, st_len, new_st_start, new_st_len, C, c0, c01, oc0, oc01, w_dt, act, flags);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_multi_f16(
+    const uint16_t* conv_state, const uint16_t* x0, const uint16_t* x1, const uint16_t* x2,
+    const void* weight_raw, const uint8_t* commit_idx_ptr,
+    uint16_t* out0, uint16_t* out1, uint16_t* out2, uint16_t* new_conv_state,
+    uint64_t B, uint32_t S, uint32_t K, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
+    uint64_t C, uint64_t c0, uint64_t c01, uint64_t oc0, uint64_t oc01,
+    uint32_t w_dt, uint32_t act, uint32_t flags
+) {
+    conv1d_step_multi_scalar_impl<uint16_t, true, false>(
+        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, out0, out1, out2, new_conv_state,
+        B, S, K, st_len, new_st_start, new_st_len, C, c0, c01, oc0, oc01, w_dt, act, flags);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_multi_bf16(
+    const uint16_t* conv_state, const uint16_t* x0, const uint16_t* x1, const uint16_t* x2,
+    const void* weight_raw, const uint8_t* commit_idx_ptr,
+    uint16_t* out0, uint16_t* out1, uint16_t* out2, uint16_t* new_conv_state,
+    uint64_t B, uint32_t S, uint32_t K, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
+    uint64_t C, uint64_t c0, uint64_t c01, uint64_t oc0, uint64_t oc01,
+    uint32_t w_dt, uint32_t act, uint32_t flags
+) {
+    conv1d_step_multi_scalar_impl<uint16_t, false, true>(
+        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, out0, out1, out2, new_conv_state,
+        B, S, K, st_len, new_st_start, new_st_len, C, c0, c01, oc0, oc01, w_dt, act, flags);
+}
+
+// ============================================================================
 // Pure-PTX 128-bit (uint4 = 8 elements) Half/BF16 M=1 GEMV Kernels
 // ============================================================================
 // Matches ptx.HalfMultiDenseArgs (248 bytes, 8-byte aligned).
@@ -7133,4 +7708,394 @@ extern "C" __global__ __launch_bounds__(64, 8) void fused_half_gemv_m1_multi_k2_
     uint64_t total_out, uint64_t K_vec
 ) {
     fused_half_gemv_m1_multi_k2_impl<2>(x_vec, mo, total_out, K_vec);
+}
+
+// ============================================================================
+// Pure-PTX 128-bit Small-Batch (M = 2..8) Half/BF16 GEMM & Zero-Copy Multi-Dense
+// ============================================================================
+// Memory-bandwidth-bound speculative verification / catchup (M=2..8) kernels:
+// stream weights W[N, K] ONCE via 128-bit uint4 loads while multiplying against all M
+// L1-cached input rows in registers, fusing bias + col_scale + residual + activation +
+// mul_gate in-register and collapsing up to 6 zero-copy MultiDense siblings into 1 launch.
+
+template <int Mode, int NumWarps>
+__device__ void fused_half_gemm_small_m_kn_impl(
+    const uint4* __restrict__ x_vec,
+    const uint4* __restrict__ w_vec,
+    const uint16_t* __restrict__ bias,
+    const uint16_t* __restrict__ col_scale,
+    const uint16_t* __restrict__ residual,
+    const uint16_t* __restrict__ mul_gate,
+    uint16_t* __restrict__ out,
+    uint64_t M,
+    uint64_t N,
+    uint64_t K_vec,
+    uint32_t act_type
+) {
+    constexpr uint64_t Stride = static_cast<uint64_t>(NumWarps * 32);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31U;
+    const uint32_t warp_id = tid >> 5;
+    const uint64_t row0 = static_cast<uint64_t>(blockIdx.x);
+    if (row0 >= N) return;
+
+    __shared__ float s_part[NumWarps][8];
+    const uint4* w0 = w_vec + row0 * K_vec;
+
+    if (M == 4ULL) {
+        const uint4* x0 = x_vec;
+        const uint4* x1 = x_vec + K_vec;
+        const uint4* x2 = x_vec + 2ULL * K_vec;
+        const uint4* x3 = x_vec + 3ULL * K_vec;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        uint64_t k = static_cast<uint64_t>(tid);
+        for (; k + Stride < K_vec; k += 2ULL * Stride) {
+            uint4 wv0 = w0[k];
+            uint4 wv1 = w0[k + Stride];
+            a0 = half_vec8_dot_acc<Mode>(__ldg(x0 + k), wv0, a0);
+            a1 = half_vec8_dot_acc<Mode>(__ldg(x1 + k), wv0, a1);
+            a2 = half_vec8_dot_acc<Mode>(__ldg(x2 + k), wv0, a2);
+            a3 = half_vec8_dot_acc<Mode>(__ldg(x3 + k), wv0, a3);
+            a0 = half_vec8_dot_acc<Mode>(__ldg(x0 + k + Stride), wv1, a0);
+            a1 = half_vec8_dot_acc<Mode>(__ldg(x1 + k + Stride), wv1, a1);
+            a2 = half_vec8_dot_acc<Mode>(__ldg(x2 + k + Stride), wv1, a2);
+            a3 = half_vec8_dot_acc<Mode>(__ldg(x3 + k + Stride), wv1, a3);
+        }
+        for (; k < K_vec; k += Stride) {
+            uint4 wv = w0[k];
+            a0 = half_vec8_dot_acc<Mode>(__ldg(x0 + k), wv, a0);
+            a1 = half_vec8_dot_acc<Mode>(__ldg(x1 + k), wv, a1);
+            a2 = half_vec8_dot_acc<Mode>(__ldg(x2 + k), wv, a2);
+            a3 = half_vec8_dot_acc<Mode>(__ldg(x3 + k), wv, a3);
+        }
+        a0 = warp_sum_f32(a0);
+        a1 = warp_sum_f32(a1);
+        a2 = warp_sum_f32(a2);
+        a3 = warp_sum_f32(a3);
+        if (lane == 0U) {
+            s_part[warp_id][0] = a0;
+            s_part[warp_id][1] = a1;
+            s_part[warp_id][2] = a2;
+            s_part[warp_id][3] = a3;
+        }
+    } else if (M == 2ULL) {
+        const uint4* x0 = x_vec;
+        const uint4* x1 = x_vec + K_vec;
+        float a0 = 0.0f, a1 = 0.0f;
+        uint64_t k = static_cast<uint64_t>(tid);
+        for (; k + Stride < K_vec; k += 2ULL * Stride) {
+            uint4 wv0 = w0[k];
+            uint4 wv1 = w0[k + Stride];
+            a0 = half_vec8_dot_acc<Mode>(__ldg(x0 + k), wv0, a0);
+            a1 = half_vec8_dot_acc<Mode>(__ldg(x1 + k), wv0, a1);
+            a0 = half_vec8_dot_acc<Mode>(__ldg(x0 + k + Stride), wv1, a0);
+            a1 = half_vec8_dot_acc<Mode>(__ldg(x1 + k + Stride), wv1, a1);
+        }
+        for (; k < K_vec; k += Stride) {
+            uint4 wv = w0[k];
+            a0 = half_vec8_dot_acc<Mode>(__ldg(x0 + k), wv, a0);
+            a1 = half_vec8_dot_acc<Mode>(__ldg(x1 + k), wv, a1);
+        }
+        a0 = warp_sum_f32(a0);
+        a1 = warp_sum_f32(a1);
+        if (lane == 0U) {
+            s_part[warp_id][0] = a0;
+            s_part[warp_id][1] = a1;
+        }
+    } else {
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint64_t k = static_cast<uint64_t>(tid); k < K_vec; k += Stride) {
+            uint4 wv = w0[k];
+            for (uint64_t m = 0ULL; m < M; ++m) {
+                acc[m] = half_vec8_dot_acc<Mode>(__ldg(x_vec + m * K_vec + k), wv, acc[m]);
+            }
+        }
+        for (uint64_t m = 0ULL; m < M; ++m) {
+            float s = warp_sum_f32(acc[m]);
+            if (lane == 0U) s_part[warp_id][m] = s;
+        }
+    }
+
+    __syncthreads();
+    if (tid < static_cast<uint32_t>(M)) {
+        const uint64_t m = static_cast<uint64_t>(tid);
+        float v = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < NumWarps; ++w) v += s_part[w][m];
+        const uint64_t out_idx = m * N + row0;
+        if (bias != nullptr) v += half_gemv_load<Mode>(bias, row0);
+        if (col_scale != nullptr) v *= half_gemv_load<Mode>(col_scale, row0);
+        if (residual != nullptr) v += half_gemv_load<Mode>(residual, out_idx);
+        if (act_type != ACT_NONE) v = apply_act_f32(v, act_type);
+        if (mul_gate != nullptr) v *= half_gemv_load<Mode>(mul_gate, out_idx);
+        half_gemv_store<Mode>(out, out_idx, v);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(64, 8) void fused_half_gemm_small_m_k2_f16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t M, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemm_small_m_kn_impl<1, 2>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, M, N, K_vec, act_type);
+}
+
+extern "C" __global__ __launch_bounds__(64, 8) void fused_half_gemm_small_m_k2_bf16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t M, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemm_small_m_kn_impl<2, 2>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, M, N, K_vec, act_type);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_half_gemm_small_m_k4_f16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t M, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemm_small_m_kn_impl<1, 4>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, M, N, K_vec, act_type);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_half_gemm_small_m_k4_bf16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t M, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemm_small_m_kn_impl<2, 4>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, M, N, K_vec, act_type);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void fused_half_gemm_small_m_k8_f16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t M, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemm_small_m_kn_impl<1, 8>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, M, N, K_vec, act_type);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void fused_half_gemm_small_m_k8_bf16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t M, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemm_small_m_kn_impl<2, 8>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, M, N, K_vec, act_type);
+}
+
+// 1-warp-per-row zero-SMEM small-M GEMM for short-K projections (e.g. Adapter up K=256, K_vec=32).
+template <int Mode>
+__device__ void fused_half_gemm_small_m_r1_impl(
+    const uint4* __restrict__ x_vec,
+    const uint4* __restrict__ w_vec,
+    const uint16_t* __restrict__ bias,
+    const uint16_t* __restrict__ col_scale,
+    const uint16_t* __restrict__ residual,
+    const uint16_t* __restrict__ mul_gate,
+    uint16_t* __restrict__ out,
+    uint64_t M,
+    uint64_t N,
+    uint64_t K_vec,
+    uint32_t act_type
+) {
+    const uint32_t lane = threadIdx.x & 31U;
+    const uint64_t row0 = (static_cast<uint64_t>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (row0 >= N) return;
+    const uint4* w0 = w_vec + row0 * K_vec;
+
+    float v_mine = 0.0f;
+    if (M == 4ULL) {
+        const uint4* x0 = x_vec;
+        const uint4* x1 = x_vec + K_vec;
+        const uint4* x2 = x_vec + 2ULL * K_vec;
+        const uint4* x3 = x_vec + 3ULL * K_vec;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint64_t k = static_cast<uint64_t>(lane); k < K_vec; k += 32ULL) {
+            uint4 wv = w0[k];
+            a0 = half_vec8_dot_acc<Mode>(__ldg(x0 + k), wv, a0);
+            a1 = half_vec8_dot_acc<Mode>(__ldg(x1 + k), wv, a1);
+            a2 = half_vec8_dot_acc<Mode>(__ldg(x2 + k), wv, a2);
+            a3 = half_vec8_dot_acc<Mode>(__ldg(x3 + k), wv, a3);
+        }
+        a0 = warp_sum_f32(a0);
+        a1 = warp_sum_f32(a1);
+        a2 = warp_sum_f32(a2);
+        a3 = warp_sum_f32(a3);
+        if (lane == 0U) v_mine = a0;
+        else if (lane == 1U) v_mine = a1;
+        else if (lane == 2U) v_mine = a2;
+        else if (lane == 3U) v_mine = a3;
+    } else if (M == 2ULL) {
+        const uint4* x0 = x_vec;
+        const uint4* x1 = x_vec + K_vec;
+        float a0 = 0.0f, a1 = 0.0f;
+        for (uint64_t k = static_cast<uint64_t>(lane); k < K_vec; k += 32ULL) {
+            uint4 wv = w0[k];
+            a0 = half_vec8_dot_acc<Mode>(__ldg(x0 + k), wv, a0);
+            a1 = half_vec8_dot_acc<Mode>(__ldg(x1 + k), wv, a1);
+        }
+        a0 = warp_sum_f32(a0);
+        a1 = warp_sum_f32(a1);
+        if (lane == 0U) v_mine = a0;
+        else if (lane == 1U) v_mine = a1;
+    } else {
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint64_t k = static_cast<uint64_t>(lane); k < K_vec; k += 32ULL) {
+            uint4 wv = w0[k];
+            for (uint64_t m = 0ULL; m < M; ++m) {
+                acc[m] = half_vec8_dot_acc<Mode>(__ldg(x_vec + m * K_vec + k), wv, acc[m]);
+            }
+        }
+        for (uint64_t m = 0ULL; m < M; ++m) {
+            float s = warp_sum_f32(acc[m]);
+            if (lane == static_cast<uint32_t>(m)) v_mine = s;
+        }
+    }
+
+    if (lane < static_cast<uint32_t>(M)) {
+        const uint64_t m = static_cast<uint64_t>(lane);
+        const uint64_t out_idx = m * N + row0;
+        float v = v_mine;
+        if (bias != nullptr) v += half_gemv_load<Mode>(bias, row0);
+        if (col_scale != nullptr) v *= half_gemv_load<Mode>(col_scale, row0);
+        if (residual != nullptr) v += half_gemv_load<Mode>(residual, out_idx);
+        if (act_type != ACT_NONE) v = apply_act_f32(v, act_type);
+        if (mul_gate != nullptr) v *= half_gemv_load<Mode>(mul_gate, out_idx);
+        half_gemv_store<Mode>(out, out_idx, v);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_half_gemm_small_m_r1_f16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t M, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemm_small_m_r1_impl<1>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, M, N, K_vec, act_type);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void fused_half_gemm_small_m_r1_bf16(
+    const uint4* x_vec, const uint4* w_vec,
+    const uint16_t* bias, const uint16_t* col_scale, const uint16_t* residual, const uint16_t* mul_gate,
+    uint16_t* out, uint64_t M, uint64_t N, uint64_t K_vec, uint32_t act_type
+) {
+    fused_half_gemm_small_m_r1_impl<2>(x_vec, w_vec, bias, col_scale, residual, mul_gate, out, M, N, K_vec, act_type);
+}
+
+// Single-kernel zero-copy M=2..8 Multi-Output Half/BF16 GEMM (2 warps = 64 threads, 1 row/CTA):
+// collapses up to 6 sibling projections (e.g. GDP v+k+q+z+b+a or Q+K+V) into 1 launch at peak HBM bandwidth.
+template <int Mode>
+__device__ void fused_half_gemm_small_m_multi_k2_impl(
+    const uint4* __restrict__ x_vec,
+    FusedHalfMultiOut mo,
+    uint64_t M,
+    uint64_t total_out,
+    uint64_t K_vec
+) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31U;
+    const uint32_t warp_id = tid >> 5;
+    const uint64_t row0 = static_cast<uint64_t>(blockIdx.x);
+    if (row0 >= total_out) return;
+
+    uint32_t m0 = 0U;
+    uint64_t lr0 = 0ULL;
+    half_gemv_lookup_member(mo, row0, m0, lr0);
+
+    __shared__ float s_part[2][8];
+    const uint4* w0 = reinterpret_cast<const uint4*>(mo.w_ptrs[m0]) + lr0 * K_vec;
+
+    if (M == 4ULL) {
+        const uint4* x0 = x_vec;
+        const uint4* x1 = x_vec + K_vec;
+        const uint4* x2 = x_vec + 2ULL * K_vec;
+        const uint4* x3 = x_vec + 3ULL * K_vec;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        uint64_t k = static_cast<uint64_t>(tid);
+        for (; k + 64ULL < K_vec; k += 128ULL) {
+            uint4 wv0 = w0[k];
+            uint4 wv1 = w0[k + 64ULL];
+            a0 = half_vec8_dot_acc<Mode>(__ldg(x0 + k), wv0, a0);
+            a1 = half_vec8_dot_acc<Mode>(__ldg(x1 + k), wv0, a1);
+            a2 = half_vec8_dot_acc<Mode>(__ldg(x2 + k), wv0, a2);
+            a3 = half_vec8_dot_acc<Mode>(__ldg(x3 + k), wv0, a3);
+            a0 = half_vec8_dot_acc<Mode>(__ldg(x0 + k + 64ULL), wv1, a0);
+            a1 = half_vec8_dot_acc<Mode>(__ldg(x1 + k + 64ULL), wv1, a1);
+            a2 = half_vec8_dot_acc<Mode>(__ldg(x2 + k + 64ULL), wv1, a2);
+            a3 = half_vec8_dot_acc<Mode>(__ldg(x3 + k + 64ULL), wv1, a3);
+        }
+        for (; k < K_vec; k += 64ULL) {
+            uint4 wv = w0[k];
+            a0 = half_vec8_dot_acc<Mode>(__ldg(x0 + k), wv, a0);
+            a1 = half_vec8_dot_acc<Mode>(__ldg(x1 + k), wv, a1);
+            a2 = half_vec8_dot_acc<Mode>(__ldg(x2 + k), wv, a2);
+            a3 = half_vec8_dot_acc<Mode>(__ldg(x3 + k), wv, a3);
+        }
+        a0 = warp_sum_f32(a0);
+        a1 = warp_sum_f32(a1);
+        a2 = warp_sum_f32(a2);
+        a3 = warp_sum_f32(a3);
+        if (lane == 0U) {
+            s_part[warp_id][0] = a0;
+            s_part[warp_id][1] = a1;
+            s_part[warp_id][2] = a2;
+            s_part[warp_id][3] = a3;
+        }
+    } else if (M == 2ULL) {
+        const uint4* x0 = x_vec;
+        const uint4* x1 = x_vec + K_vec;
+        float a0 = 0.0f, a1 = 0.0f;
+        uint64_t k = static_cast<uint64_t>(tid);
+        for (; k + 64ULL < K_vec; k += 128ULL) {
+            uint4 wv0 = w0[k];
+            uint4 wv1 = w0[k + 64ULL];
+            a0 = half_vec8_dot_acc<Mode>(__ldg(x0 + k), wv0, a0);
+            a1 = half_vec8_dot_acc<Mode>(__ldg(x1 + k), wv0, a1);
+            a0 = half_vec8_dot_acc<Mode>(__ldg(x0 + k + 64ULL), wv1, a0);
+            a1 = half_vec8_dot_acc<Mode>(__ldg(x1 + k + 64ULL), wv1, a1);
+        }
+        for (; k < K_vec; k += 64ULL) {
+            uint4 wv = w0[k];
+            a0 = half_vec8_dot_acc<Mode>(__ldg(x0 + k), wv, a0);
+            a1 = half_vec8_dot_acc<Mode>(__ldg(x1 + k), wv, a1);
+        }
+        a0 = warp_sum_f32(a0);
+        a1 = warp_sum_f32(a1);
+        if (lane == 0U) {
+            s_part[warp_id][0] = a0;
+            s_part[warp_id][1] = a1;
+        }
+    } else {
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint64_t k = static_cast<uint64_t>(tid); k < K_vec; k += 64ULL) {
+            uint4 wv = w0[k];
+            for (uint64_t r = 0ULL; r < M; ++r) {
+                acc[r] = half_vec8_dot_acc<Mode>(__ldg(x_vec + r * K_vec + k), wv, acc[r]);
+            }
+        }
+        for (uint64_t r = 0ULL; r < M; ++r) {
+            float s = warp_sum_f32(acc[r]);
+            if (lane == 0U) s_part[warp_id][r] = s;
+        }
+    }
+
+    __syncthreads();
+    if (tid < static_cast<uint32_t>(M)) {
+        const uint64_t r = static_cast<uint64_t>(tid);
+        float val = s_part[0][r] + s_part[1][r];
+        if (mo.has_bias && mo.bias_ptrs[m0] != 0ULL) {
+            val += half_gemv_load<Mode>(reinterpret_cast<const uint16_t*>(mo.bias_ptrs[m0]), lr0);
+        }
+        half_gemv_store<Mode>(reinterpret_cast<uint16_t*>(mo.out_ptrs[m0]), r * mo.dims[m0] + lr0, val);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(64, 8) void fused_half_gemm_small_m_multi_k2_f16(
+    const uint4* x_vec, FusedHalfMultiOut mo,
+    uint64_t M, uint64_t total_out, uint64_t K_vec
+) {
+    fused_half_gemm_small_m_multi_k2_impl<1>(x_vec, mo, M, total_out, K_vec);
+}
+
+extern "C" __global__ __launch_bounds__(64, 8) void fused_half_gemm_small_m_multi_k2_bf16(
+    const uint4* x_vec, FusedHalfMultiOut mo,
+    uint64_t M, uint64_t total_out, uint64_t K_vec
+) {
+    fused_half_gemm_small_m_multi_k2_impl<2>(x_vec, mo, M, total_out, K_vec);
 }

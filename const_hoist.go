@@ -18,18 +18,20 @@ type (
 	fusedActivationVJPParams = passes.FusedActivationVJPParams
 	fusedDenseParams         = passes.FusedDenseParams
 	fusedLayerNormParams     = passes.FusedLayerNormParams
-	fusedSDPAParams          = passes.FusedSDPAParams
+	fusedSDPAParams            = passes.FusedSDPAParams
+	fusedLinearAttentionParams = passes.FusedLinearAttentionParams
 
-	fusedGatedDenseSpec   = passes.FusedGatedDenseSpec
-	fusedMultiDenseSpec   = passes.FusedMultiDenseSpec
-	fusedElemVMSpec       = passes.FusedElemVMSpec
-	fusedMultiElemVMItem  = passes.FusedMultiElemVMItem
-	fusedMultiElemVMSpec  = passes.FusedMultiElemVMSpec
-	fusedElemVMReduceSpec = passes.FusedElemVMReduceSpec
-	fusedMultiSliceSpec   = passes.FusedMultiSliceSpec
-	fusedDUSChainSpec     = passes.FusedDUSChainSpec
-	fusedQKVPrepSpec      = passes.FusedQKVPrepSpec
-	fusedConv1DStepSpec   = passes.FusedConv1DStepSpec
+	fusedGatedDenseSpec     = passes.FusedGatedDenseSpec
+	fusedMultiDenseSpec     = passes.FusedMultiDenseSpec
+	fusedElemVMSpec         = passes.FusedElemVMSpec
+	fusedMultiElemVMItem    = passes.FusedMultiElemVMItem
+	fusedMultiElemVMSpec    = passes.FusedMultiElemVMSpec
+	fusedElemVMReduceSpec   = passes.FusedElemVMReduceSpec
+	fusedMultiSliceSpec     = passes.FusedMultiSliceSpec
+	fusedDUSChainSpec       = passes.FusedDUSChainSpec
+	fusedQKVPrepSpec        = passes.FusedQKVPrepSpec
+	fusedConv1DStepSpec     = passes.FusedConv1DStepSpec
+	fusedLinearAttnHistSpec = passes.FusedLinearAttnHistSpec
 )
 
 const (
@@ -77,6 +79,7 @@ func runGraphPasses(fn *Function, state *passes.State) {
 			ID:            node.id,
 			OpType:        node.opType,
 			Shape:         node.shape,
+			OutputIdx:     node.outputIdx,
 			IsCaptured:    node.isCaptured,
 			IsMultiOutput: node.isMultiOutput,
 			HoistAsWeight: hoistAsWt,
@@ -209,6 +212,12 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 			continue
 		}
 		if _, isSkipped := cf.conv1DStepSkipped[step]; isSkipped {
+			continue
+		}
+		if _, isLAH := cf.fusedLinearAttnHist[step]; isLAH {
+			continue
+		}
+		if _, isSkipped := cf.linearAttnHistSkipped[step]; isSkipped {
 			continue
 		}
 		if _, isSkipped := cf.layerNormSumSkipped[step]; isSkipped {
@@ -424,6 +433,9 @@ func (e *Executable) hoistConstExprsLocked(cf *compiledFunc, deviceNum compute.D
 			mark(leadID)
 		}
 		if leadID, ok := cf.conv1DStepSkipped[id]; ok {
+			mark(leadID)
+		}
+		if leadID, ok := cf.linearAttnHistSkipped[id]; ok {
 			mark(leadID)
 		}
 		if leadID, ok := cf.layerNormSumSkipped[id]; ok {
