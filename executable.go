@@ -66,6 +66,11 @@ func (e *Executable) Finalize() {
 				delete(cf.scaledDenseBias, id)
 			}
 			cf.scaledDenseBias = nil
+			for id, sb := range cf.scaledNormGamma {
+				_ = sb.Finalize()
+				delete(cf.scaledNormGamma, id)
+			}
+			cf.scaledNormGamma = nil
 		}
 		e.allCompiled = nil
 		e.compiledMap = nil
@@ -106,6 +111,11 @@ func (e *Executable) finalizeFromBackend() {
 				delete(cf.scaledDenseBias, id)
 			}
 			cf.scaledDenseBias = nil
+			for id, sb := range cf.scaledNormGamma {
+				_ = sb.Finalize()
+				delete(cf.scaledNormGamma, id)
+			}
+			cf.scaledNormGamma = nil
 		}
 		e.allCompiled = nil
 		e.compiledMap = nil
@@ -543,8 +553,16 @@ func (e *Executable) execFuncInContextWithProf(
 		case cf.fusedConv1DStep != nil && cf.fusedConv1DStep[node.id].K >= 2:
 			c1dSpec := cf.fusedConv1DStep[node.id]
 			convStateBuf := nodeBufs[node.inputs[0].id]
-			xBuf := nodeBufs[node.inputs[1].id]
+			x0Buf := nodeBufs[node.inputs[1].id]
 			wBuf := nodeBufs[node.inputs[2].id]
+			xBufs := [3]*Buffer{x0Buf, x0Buf, x0Buf}
+			if c1dSpec.XConcatCount == 2 {
+				xBufs[1] = nodeBufs[node.inputs[3].id]
+				xBufs[2] = xBufs[1]
+			} else if c1dSpec.XConcatCount == 3 {
+				xBufs[1] = nodeBufs[node.inputs[3].id]
+				xBufs[2] = nodeBufs[node.inputs[4].id]
+			}
 			var newStateBuf *Buffer
 			if c1dSpec.NewStateOutID >= 0 {
 				newStateShape := cf.nodes[c1dSpec.NewStateOutID].shape
@@ -560,10 +578,14 @@ func (e *Executable) execFuncInContextWithProf(
 					}
 				}
 			}
-			outBuf := tryReuseInputLocked(step, node.shape, node.inputs[1])
-			if outBuf != nil {
-				xBuf = outBuf
-			} else {
+			var outBuf *Buffer
+			if c1dSpec.XConcatCount == 0 {
+				outBuf = tryReuseInputLocked(step, node.shape, node.inputs[1])
+				if outBuf != nil {
+					xBufs = [3]*Buffer{outBuf, outBuf, outBuf}
+				}
+			}
+			if outBuf == nil {
 				var aErr error
 				outBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, node.shape, stream)
 				if aErr != nil {
@@ -574,7 +596,7 @@ func (e *Executable) execFuncInContextWithProf(
 					return nil, aErr
 				}
 			}
-			if err := e.execFusedConv1DStepInContext(c1dSpec, convStateBuf, xBuf, wBuf, outBuf, newStateBuf, stream); err != nil {
+			if err := e.execFusedConv1DStepInContext(c1dSpec, convStateBuf, xBufs, wBuf, outBuf, newStateBuf, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				if newStateBuf != nil {
 					_ = newStateBuf.finalizeOnStreamInContextLocked(stream)
@@ -2475,7 +2497,7 @@ func (e *Executable) execFuncInContextWithProf(
 				}
 			}
 			var q8Written bool
-			if q8Written, err = e.execFusedLayerNormInContext(node, inBufs, outBuf, sumBuf, q8Buf, lnQ8Mode, deviceNum, stream); err != nil {
+			if q8Written, err = e.execFusedLayerNormInContext(node, inBufs, cf.scaledNormGamma[node.id], outBuf, sumBuf, q8Buf, lnQ8Mode, deviceNum, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				if sumBuf != nil {
 					_ = sumBuf.finalizeOnStreamInContextLocked(stream)

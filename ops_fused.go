@@ -78,7 +78,8 @@ func validateSupportedActivation(opName string, cfg compute.ActivationConfig) er
 		compute.ActivationGelu,
 		compute.ActivationGeluApproximate,
 		compute.ActivationSwiGLU,
-		compute.ActivationSoftplus:
+		compute.ActivationSoftplus,
+		compute.ActivationRelu2:
 		return nil
 	default:
 		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: %s unsupported activation %s", BackendName, opName, cfg.Type)

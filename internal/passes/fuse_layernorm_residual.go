@@ -27,6 +27,7 @@ type FuseLayerNormResidual struct{}
 func (*FuseLayerNormResidual) Name() string { return "FuseLayerNormResidual" }
 
 func (*FuseLayerNormResidual) Apply(g *Graph, state *State) bool {
+	isConstExpr := ComputeConstExprMask(g, state)
 	useCount := state.CountUses(g)
 	modified := false
 
@@ -44,12 +45,19 @@ func (*FuseLayerNormResidual) Apply(g *Graph, state *State) bool {
 		}
 	}
 	for step, node := range g.Nodes {
-		if !state.Live[step] || node.OpType != compute.OpTypeFusedLayerNorm || len(node.Inputs) != 1 {
+		if !state.Live[step] || node.OpType != compute.OpTypeFusedLayerNorm {
 			continue
 		}
 		p := node.Data.(FusedLayerNormParams)
-		if p.HasGamma || p.HasBeta || p.HasOutputScale || p.GammaOffset != 0 ||
+		if p.HasBeta || p.HasGammaScale || p.HasOutputScale || p.GammaOffset != 0 ||
 			p.ResidualMode != LayerNormResidualNone || len(p.Axes) != 1 {
+			continue
+		}
+		if p.HasGamma {
+			if len(node.Inputs) != 2 || !isConstExpr[node.Inputs[1].ID] {
+				continue
+			}
+		} else if len(node.Inputs) != 1 {
 			continue
 		}
 		if useCount[step] != 1 || state.IsOutput[step] || len(consumers[step]) != 1 {
@@ -72,6 +80,9 @@ func (*FuseLayerNormResidual) Apply(g *Graph, state *State) bool {
 		if !okG {
 			continue
 		}
+		if p.HasGamma && !isConstExpr[gammaNode.ID] {
+			continue
+		}
 		// Check for optional trailing Add(mulNode, bias).
 		var addNode, betaNode *Node
 		if useCount[mulNode.ID] == 1 && !state.IsOutput[mulNode.ID] && len(consumers[mulNode.ID]) == 1 {
@@ -92,8 +103,15 @@ func (*FuseLayerNormResidual) Apply(g *Graph, state *State) bool {
 				}
 			}
 		}
-		p.HasGamma = true
-		newInputs := []*Node{node.Inputs[0], gammaNode}
+		var newInputs []*Node
+		if p.HasGamma {
+			// Fold constant AdaLN scale (gamma * gammaScale) and optional shift (beta).
+			p.HasGammaScale = true
+			newInputs = []*Node{node.Inputs[0], node.Inputs[1], gammaNode}
+		} else {
+			p.HasGamma = true
+			newInputs = []*Node{node.Inputs[0], gammaNode}
+		}
 		targetNode := mulNode
 		if addNode != nil {
 			p.HasBeta = true
@@ -281,6 +299,199 @@ func (*FuseLayerNormResidual) Apply(g *Graph, state *State) bool {
 		useCount = state.CountUses(g)
 	}
 
+	// 3b. Pre-gate grouped RMSNorm (Dory2.0 GDP RMSNormGatedGroup, norm_before_gate=false):
+	//     x_f32 * SiLU(z_f32) -> [Dynamic]Reshape(..., numGroups, groupSize) -> RMSNorm(nil, -1, eps)
+	//     -> [Dynamic]Reshape(..., D) -> Mul(w_f32) [-> ConvertDType(origDT)]
+	//     Fuses all 7-8 ops into a single zero-barrier warp-per-group FusedLayerNorm kernel!
+	{
+		groupConsumers := make([][]*Node, len(g.Nodes))
+		for step, node := range g.Nodes {
+			if !state.Live[step] {
+				continue
+			}
+			for _, in := range node.Inputs {
+				groupConsumers[in.ID] = append(groupConsumers[in.ID], node)
+			}
+		}
+		groupModified := false
+		for step, lnNode := range g.Nodes {
+			if !state.Live[step] || lnNode.OpType != compute.OpTypeFusedLayerNorm || len(lnNode.Inputs) != 1 {
+				continue
+			}
+			if useCount[step] != 1 || state.IsOutput[step] || lnNode.IsCaptured || len(groupConsumers[step]) != 1 {
+				continue
+			}
+			p := lnNode.Data.(FusedLayerNormParams)
+			if !p.IsRMSNorm || p.IsL2Norm || p.HasGamma || p.HasBeta || p.HasGammaScale ||
+				p.HasOutputScale || p.GammaOffset != 0 || p.ResidualMode != LayerNormResidualNone {
+				continue
+			}
+			rank := lnNode.Shape.Rank()
+			if rank < 2 || len(p.Axes) != 1 || p.Axes[0] != rank-1 || lnNode.Shape.DType != dtypes.Float32 {
+				continue
+			}
+			numGroups := lnNode.Shape.Dimensions[rank-2]
+			groupSize := lnNode.Shape.Dimensions[rank-1]
+			if numGroups <= 1 || groupSize <= 0 {
+				continue
+			}
+			totalD := numGroups * groupSize
+
+			// Walk UP: grouped = [Dynamic]Reshape(gated) -> gated = FusedActMul(Silu, zW, xW).
+			// Allow extra DynamicDimensionSize consumers on gatedNode (common in dynamic-shape
+			// prefill where DynamicReshape reads seq_len from gatedNode); they are rewired to xSrc.
+			groupedNode := lnNode.Inputs[0]
+			if !state.Live[groupedNode.ID] || useCount[groupedNode.ID] != 1 || state.IsOutput[groupedNode.ID] || groupedNode.IsCaptured {
+				continue
+			}
+			if (groupedNode.OpType != compute.OpTypeReshape && groupedNode.OpType != compute.OpTypeDynamicReshape) || len(groupedNode.Inputs) < 1 {
+				continue
+			}
+			gatedNode := groupedNode.Inputs[0]
+			if !state.Live[gatedNode.ID] || state.IsOutput[gatedNode.ID] || gatedNode.IsCaptured {
+				continue
+			}
+			var ddsToRewire []*Node
+			gatedOK := true
+			for _, cons := range groupConsumers[gatedNode.ID] {
+				if cons.ID == groupedNode.ID {
+					continue
+				}
+				if cons.OpType == compute.OpTypeDynamicDimensionSize && len(cons.Inputs) == 1 {
+					ddsToRewire = append(ddsToRewire, cons)
+					continue
+				}
+				gatedOK = false
+				break
+			}
+			if !gatedOK {
+				continue
+			}
+			if gatedNode.OpType != compute.OpTypeMul || len(gatedNode.Inputs) != 2 || state.FusedActMul[gatedNode.ID] != compute.ActivationSilu {
+				continue
+			}
+			if gatedNode.Shape.Rank() != rank-1 || gatedNode.Shape.DType != dtypes.Float32 || gatedNode.Shape.Dimensions[rank-2] != totalD {
+				continue
+			}
+			zW, xW := gatedNode.Inputs[0], gatedNode.Inputs[1]
+
+			// Walk DOWN: unGrouped = [Dynamic]Reshape(lnNode) -> wMul = Mul(unGrouped, w) [-> ConvertDType(srcDT)].
+			unGrouped := groupConsumers[step][0]
+			if !state.Live[unGrouped.ID] || state.IsOutput[unGrouped.ID] || unGrouped.IsCaptured {
+				continue
+			}
+			if (unGrouped.OpType != compute.OpTypeReshape && unGrouped.OpType != compute.OpTypeDynamicReshape) ||
+				unGrouped.Shape.DType != gatedNode.Shape.DType || !ShapesMatchForBinaryFusion(unGrouped.Shape, gatedNode.Shape) {
+				continue
+			}
+			var wMul *Node
+			unGroupedOK := true
+			for _, cons := range groupConsumers[unGrouped.ID] {
+				if cons.OpType == compute.OpTypeDynamicDimensionSize && len(cons.Inputs) == 1 {
+					ddsToRewire = append(ddsToRewire, cons)
+					continue
+				}
+				if wMul != nil {
+					unGroupedOK = false
+					break
+				}
+				wMul = cons
+			}
+			if !unGroupedOK || wMul == nil {
+				continue
+			}
+			if !state.Live[wMul.ID] || wMul.OpType != compute.OpTypeMul || len(wMul.Inputs) != 2 || wMul.IsCaptured ||
+				wMul.Shape.DType != gatedNode.Shape.DType || !ShapesMatchForBinaryFusion(wMul.Shape, gatedNode.Shape) {
+				continue
+			}
+			var wCand *Node
+			if wMul.Inputs[0].ID == unGrouped.ID {
+				wCand = wMul.Inputs[1]
+			} else if wMul.Inputs[1].ID == unGrouped.ID {
+				wCand = wMul.Inputs[0]
+			} else {
+				continue
+			}
+			wNode, okW := extractChannelBias(wCand, gatedNode.Shape, gatedNode.Shape.Rank()-1)
+			if !okW {
+				continue
+			}
+
+			// Optional half-precision sandwich unwrap: BF16/F16 x, z -> F32 ... -> BF16/F16 out.
+			xSrc, zSrc := xW, zW
+			targetNode := wMul
+			if xW.OpType == compute.OpTypeConvertDType && len(xW.Inputs) == 1 &&
+				zW.OpType == compute.OpTypeConvertDType && len(zW.Inputs) == 1 &&
+				!state.IsOutput[wMul.ID] {
+				var castOut *Node
+				var wMulDDS []*Node
+				wMulOK := true
+				for _, cons := range groupConsumers[wMul.ID] {
+					if cons.OpType == compute.OpTypeDynamicDimensionSize && len(cons.Inputs) == 1 {
+						wMulDDS = append(wMulDDS, cons)
+						continue
+					}
+					if castOut != nil {
+						wMulOK = false
+						break
+					}
+					castOut = cons
+				}
+				if wMulOK && castOut != nil {
+					xOrig, zOrig := xW.Inputs[0], zW.Inputs[0]
+					srcDT := xOrig.Shape.DType
+					if (srcDT == dtypes.BFloat16 || srcDT == dtypes.Float16) && zOrig.Shape.DType == srcDT &&
+						state.Live[castOut.ID] && castOut.OpType == compute.OpTypeConvertDType && !castOut.IsCaptured &&
+						castOut.Shape.DType == srcDT && ShapesMatchForBinaryFusion(xOrig.Shape, zOrig.Shape) {
+						xSrc = xOrig
+						zSrc = zOrig
+						targetNode = castOut
+						ddsToRewire = append(ddsToRewire, wMulDDS...)
+					}
+				}
+			}
+
+			if xSrc.ID >= targetNode.ID || zSrc.ID >= targetNode.ID || wNode.ID >= targetNode.ID {
+				continue
+			}
+			ddsValid := true
+			for _, dds := range ddsToRewire {
+				if xSrc.ID >= dds.ID {
+					ddsValid = false
+					break
+				}
+			}
+			if !ddsValid {
+				continue
+			}
+			for _, dds := range ddsToRewire {
+				dds.Inputs[0] = xSrc
+			}
+
+			p.Axes = []int{targetNode.Shape.Rank() - 1}
+			p.HasGamma = true
+			p.ResidualMode = LayerNormResidualPreSiLUGateGroup
+			p.NumGroups = numGroups
+			targetNode.OpType = compute.OpTypeFusedLayerNorm
+			targetNode.Inputs = []*Node{xSrc, wNode, zSrc}
+			targetNode.Data = p
+			state.Live[step] = false
+			state.Live[groupedNode.ID] = false
+			state.Live[gatedNode.ID] = false
+			state.Live[unGrouped.ID] = false
+			if targetNode.ID != wMul.ID {
+				state.Live[wMul.ID] = false
+			}
+			delete(state.FusedActMul, gatedNode.ID)
+			groupModified = true
+			modified = true
+		}
+		if groupModified {
+			state.PruneDead(g)
+			useCount = state.CountUses(g)
+		}
+	}
+
 	// 4. Sandwich-norm fusion (Gemma-2/3/4, Muse-Glimmer):
 	//    When a single-consumer trailing-axis RMSNorm ln1 feeds one addend of a downstream
 	//    trailing-axis Pre-Norm RMSNorm ln2 (ResidualPre or ResidualPreWriteSum), fuse both
@@ -293,7 +504,7 @@ func (*FuseLayerNormResidual) Apply(g *Graph, state *State) bool {
 			continue
 		}
 		p2 := node.Data.(FusedLayerNormParams)
-		if !p2.IsRMSNorm || p2.IsL2Norm || p2.HasBeta || p2.HasOutputScale {
+		if !p2.IsRMSNorm || p2.IsL2Norm || p2.HasBeta || p2.HasGammaScale || p2.HasOutputScale {
 			continue
 		}
 		if p2.ResidualMode != LayerNormResidualPre && p2.ResidualMode != LayerNormResidualPreWriteSum {
@@ -327,7 +538,7 @@ func (*FuseLayerNormResidual) Apply(g *Graph, state *State) bool {
 				return false
 			}
 			p1 := cand.Data.(FusedLayerNormParams)
-			if !p1.IsRMSNorm || p1.IsL2Norm || p1.HasBeta || p1.HasOutputScale || p1.ResidualMode != LayerNormResidualNone {
+			if !p1.IsRMSNorm || p1.IsL2Norm || p1.HasBeta || p1.HasGammaScale || p1.HasOutputScale || p1.ResidualMode != LayerNormResidualNone {
 				return false
 			}
 			if len(p1.Axes) != 1 || p1.Axes[0] != p2.Axes[0] {
@@ -408,7 +619,7 @@ func (*FuseLayerNormResidual) Apply(g *Graph, state *State) bool {
 			continue
 		}
 		p2 := node.Data.(FusedLayerNormParams)
-		if !p2.IsRMSNorm || p2.IsL2Norm || p2.HasBeta || p2.HasOutputScale || p2.HasResScale ||
+		if !p2.IsRMSNorm || p2.IsL2Norm || p2.HasBeta || p2.HasGammaScale || p2.HasOutputScale || p2.HasResScale ||
 			p2.ResidualMode != LayerNormResidualNone {
 			continue
 		}
@@ -456,7 +667,7 @@ func (*FuseLayerNormResidual) Apply(g *Graph, state *State) bool {
 			continue
 		}
 		p1 := ln1.Data.(FusedLayerNormParams)
-		if !p1.IsRMSNorm || p1.IsL2Norm || p1.HasBeta || p1.HasOutputScale || p1.HasResScale ||
+		if !p1.IsRMSNorm || p1.IsL2Norm || p1.HasBeta || p1.HasGammaScale || p1.HasOutputScale || p1.HasResScale ||
 			p1.ResidualMode != LayerNormResidualPost {
 			continue
 		}

@@ -30,6 +30,7 @@ const (
 	ModuleFused        = "fused"
 	ModuleSDPAFA2      = "sdpa_fa2"
 	ModuleLinearAttn   = "linear_attn"
+	ModuleLinearAttnTC = "linear_attn_tc"
 	ModuleQuant        = "quant"
 	ModuleQuantMMQ     = "quant_mmq"
 	ModuleQuantRepack  = "quant_repack"
@@ -75,6 +76,9 @@ var sdpaFA2PTX []byte
 //go:embed gen_linear_attn.ptx
 var linearAttnPTX []byte
 
+//go:embed gen_linear_attn_tc.ptx
+var linearAttnTCPTX []byte
+
 //go:embed gen_quant.ptx
 var quantPTX []byte
 
@@ -109,6 +113,7 @@ var embeddedModules = map[string][]byte{
 	ModuleFused:        fusedPTX,
 	ModuleSDPAFA2:      sdpaFA2PTX,
 	ModuleLinearAttn:   linearAttnPTX,
+	ModuleLinearAttnTC: linearAttnTCPTX,
 	ModuleQuant:        quantPTX,
 	ModuleQuantMMQ:     quantMMQPTX,
 	ModuleQuantRepack:  quantRepackPTX,
@@ -317,7 +322,7 @@ func (r *Registry) PreloadModulesInContext(moduleNames []string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, moduleName := range moduleNames {
-		if (moduleName == ModuleQuantMMQ || moduleName == ModuleQuantRepack || moduleName == ModuleQuantFP4TC || moduleName == ModuleConv1DTC || moduleName == ModuleSDPAFA2) && !r.devCtx.Info().SupportsInt8TensorCore() {
+		if (moduleName == ModuleQuantMMQ || moduleName == ModuleQuantRepack || moduleName == ModuleQuantFP4TC || moduleName == ModuleConv1DTC || moduleName == ModuleSDPAFA2 || moduleName == ModuleLinearAttnTC) && !r.devCtx.Info().SupportsInt8TensorCore() {
 			continue
 		}
 		if moduleName == ModuleQuantFP4FP8 && !r.devCtx.Info().SupportsFP8TensorCore() {

@@ -558,7 +558,7 @@ func layerNormMidAxes(dims []int, axes []int) (outer, normSize, inner uint64, ok
 	return outer, normSize, inner, inner > 1 && normSize > 0 && outer > 0
 }
 
-func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer, out, sumOut, q8Out *Buffer, q8Mode uint8, deviceNum compute.DeviceNum, stream driver.Stream) (bool, error) {
+func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer, scaledGamma, out, sumOut, q8Out *Buffer, q8Mode uint8, deviceNum compute.DeviceNum, stream driver.Stream) (bool, error) {
 	if out.shape.IsZeroSize() {
 		return false, nil
 	}
@@ -567,10 +567,14 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 		return false, errors.Errorf("backend %q: FusedLayerNorm WriteSum requires non-nil sumOut", BackendName)
 	}
 	xBuf := inBufs[0]
-	var gammaBuf, betaBuf, postGammaBuf, resBuf, resScaleBuf *Buffer
+	var gammaBuf, gammaScaleBuf, betaBuf, postGammaBuf, resBuf, resScaleBuf *Buffer
 	idx := 1
 	if p.HasGamma {
 		gammaBuf = inBufs[idx]
+		idx++
+	}
+	if p.HasGammaScale {
+		gammaScaleBuf = inBufs[idx]
 		idx++
 	}
 	if p.HasBeta {
@@ -591,6 +595,69 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 	if p.HasResScale {
 		resScaleBuf = inBufs[idx]
 		idx++
+	}
+
+	// Fast zero-barrier warp-per-group path for pre-gate grouped RMSNorm (Dory2.0 GDP):
+	//   y = x * SiLU(z); out = RMSNorm_per_group(y, NumGroups, eps) * gamma.
+	if p.ResidualMode == layerNormResidualPreSiLUGateGroup {
+		if gammaBuf == nil || resBuf == nil || p.NumGroups <= 0 {
+			return false, errors.Errorf("backend %q: FusedLayerNorm PreSiLUGateGroup missing inputs/groups", BackendName)
+		}
+		totalD := uint64(xBuf.shape.Dimensions[xBuf.shape.Rank()-1])
+		numGroups := uint64(p.NumGroups)
+		if totalD == 0 || totalD%numGroups != 0 {
+			return false, errors.Errorf("backend %q: FusedLayerNorm PreSiLUGateGroup D=%d not divisible by groups=%d", BackendName, totalD, numGroups)
+		}
+		groupSize := totalD / numGroups
+		outer := uint64(xBuf.shape.Size()) / totalD
+		totalGroups := outer * numGroups
+		if totalGroups == 0 {
+			return false, nil
+		}
+		inPtr, err := xBuf.devicePtrLocked()
+		if err != nil {
+			return false, err
+		}
+		gPtr, err := gammaBuf.devicePtrLocked()
+		if err != nil {
+			return false, err
+		}
+		zPtr, err := resBuf.devicePtrLocked()
+		if err != nil {
+			return false, err
+		}
+		outPtr, err := out.devicePtrLocked()
+		if err != nil {
+			return false, err
+		}
+		var gammaIsF32 uint32
+		if gammaBuf.shape.DType == dtypes.Float32 && out.shape.DType != dtypes.Float32 {
+			gammaIsF32 = 1
+		}
+		suffix, ok := ptx.DTypeSuffix(out.shape.DType)
+		if !ok || out.shape.DType == dtypes.Float64 {
+			return false, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLayerNorm PreSiLUGateGroup dtype %s", BackendName, out.shape.DType)
+		}
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_layernorm_pre_silu_gate_group_"+suffix)
+		if err != nil {
+			return false, err
+		}
+		ka := arena.GetKernelArgs()
+		defer arena.PutKernelArgs(ka)
+		ka.PushUint64(uint64(inPtr))
+		ka.PushUint64(uint64(gPtr))
+		ka.PushUint64(uint64(zPtr))
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(outer)
+		ka.PushUint64(numGroups)
+		ka.PushUint64(groupSize)
+		ka.PushFloat32(float32(p.Epsilon))
+		ka.PushUint32(gammaIsF32)
+		const warpsPerBlock = 4
+		grid := cappedGrid((totalGroups + warpsPerBlock - 1) / warpsPerBlock)
+		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, warpsPerBlock*32, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return false, err
 	}
 
 	// Fast path for fused sandwich-norm: sum = RMSNorm(x, postGamma, eps1, off1) + residual;
@@ -739,6 +806,47 @@ func (e *Executable) execFusedLayerNormInContext(node *irNode, inBufs []*Buffer,
 
 	var temps []*Buffer
 	defer func() { e.freeTempsInContext(temps, stream) }()
+
+	if p.HasGammaScale && gammaBuf != nil && gammaScaleBuf != nil {
+		if scaledGamma != nil {
+			gammaBuf = scaledGamma
+		} else {
+			normSz := gammaBuf.shape.Size()
+			gDT := gammaBuf.shape.DType
+			gShape := shapes.Make(gDT, normSz)
+			g1D, err := gammaBuf.aliasWithShapeLocked(gShape)
+			if err != nil {
+				return false, err
+			}
+			temps = append(temps, g1D)
+			s1D, err := gammaScaleBuf.aliasWithShapeLocked(shapes.Make(gammaScaleBuf.shape.DType, normSz))
+			if err != nil {
+				return false, err
+			}
+			temps = append(temps, s1D)
+			sWork := s1D
+			if gammaScaleBuf.shape.DType != gDT {
+				sConv, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, gShape, stream)
+				if err != nil {
+					return false, err
+				}
+				temps = append(temps, sConv)
+				if err := e.execConvertDTypeInContext(s1D, sConv, stream); err != nil {
+					return false, err
+				}
+				sWork = sConv
+			}
+			gEff, err := e.backend.newExecBufferOnStreamInContextLocked(deviceNum, gShape, stream)
+			if err != nil {
+				return false, err
+			}
+			temps = append(temps, gEff)
+			if err := e.execBinaryInContext(compute.OpTypeMul, g1D, sWork, gEff, stream); err != nil {
+				return false, err
+			}
+			gammaBuf = gEff
+		}
+	}
 
 	isTrailing, perm, invPerm := layerNormAxisPlan(xBuf.shape.Rank(), p.Axes)
 	if !isTrailing && sumOut != nil {
@@ -1816,15 +1924,16 @@ func (e *Executable) execFusedDenseInContext(node *irNode, inBufs []*Buffer, sca
 				kVec := uint64(K / 8)
 				var kname string
 				var gridX, blockDim uint32
-				if kVec >= 512 && N <= 2048 {
-					// 8-warp (256-thread) cooperative K-split, 1 row/CTA: hits 100% SM warp
-					// occupancy on wide-K projections (down_proj K=6144..12288, global o_proj K=4096).
+				if (kVec >= 512 && N <= 4096) || (kVec >= 256 && N <= 512) {
+					// 8-warp (256-thread) cooperative K-split, 1 row/CTA: hits peak HBM bandwidth
+					// on wide-K projections (down_proj K=6144..12288, N<=4096) and small-N adapters
+					// (N=256, K=3072).
 					blockDim = 256
 					kname = "fused_half_gemv_m1_k8_r1_" + suffix
 					gridX = uint32(N)
-				} else if (kVec >= 256 && N <= 2048) || (kVec >= 128 && N <= 512) {
-					// 4-warp (128-thread) cooperative K-split, 1 row/CTA: high occupancy on
-					// medium-K / small-N projections (local o_proj K=2048, ple_gate N=256).
+				} else if kVec >= 256 || (kVec >= 128 && N <= 512) {
+					// 4-warp (128-thread) cooperative K-split, 1 row/CTA: maximizes SM occupancy
+					// on K>=2048 projections (up_proj, out_proj, lm_head) and small-N medium-K.
 					blockDim = 128
 					kname = "fused_half_gemv_m1_k4_r1_" + suffix
 					gridX = uint32(N)
@@ -2729,7 +2838,9 @@ func (e *Executable) execFusedSDPAInContext(node *irNode, inBufs []*Buffer, out 
 
 func (e *Executable) execFusedConv1DStepInContext(
 	spec fusedConv1DStepSpec,
-	convStateBuf, xBuf, wBuf, outBuf, newStateBuf *Buffer,
+	convStateBuf *Buffer,
+	xBufs [3]*Buffer,
+	wBuf, outBuf, newStateBuf *Buffer,
 	stream driver.Stream,
 ) error {
 	if outBuf.shape.IsZeroSize() {
@@ -2739,7 +2850,15 @@ func (e *Executable) execFusedConv1DStepInContext(
 	if err != nil {
 		return err
 	}
-	xPtr, err := xBuf.devicePtrLocked()
+	x0Ptr, err := xBufs[0].devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	x1Ptr, err := xBufs[1].devicePtrLocked()
+	if err != nil {
+		return err
+	}
+	x2Ptr, err := xBufs[2].devicePtrLocked()
 	if err != nil {
 		return err
 	}
@@ -2759,42 +2878,21 @@ func (e *Executable) execFusedConv1DStepInContext(
 		}
 	}
 
-	dt := xBuf.shape.DType
+	dt := xBufs[0].shape.DType
 	B := uint64(spec.B)
 	K := uint32(spec.K)
 	C := uint64(spec.C)
+	c0 := C
+	c01 := C
+	if spec.XConcatCount == 2 {
+		c0 = uint64(spec.XConcatDims[0])
+		c01 = C
+	} else if spec.XConcatCount == 3 {
+		c0 = uint64(spec.XConcatDims[0])
+		c01 = c0 + uint64(spec.XConcatDims[1])
+	}
 	actCode := uint32(spec.ActType)
 
-	ka := arena.GetKernelArgs()
-	defer arena.PutKernelArgs(ka)
-
-	// Fast 128-bit float4 path for Float32 when C % 4 == 0 and all pointers are 16B aligned.
-	if dt == dtypes.Float32 && wBuf.shape.DType == dtypes.Float32 && C%4 == 0 &&
-		(uint64(stPtr)|uint64(xPtr)|uint64(wPtr)|uint64(outPtr)|uint64(newStPtr))%16 == 0 {
-		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_conv1d_step_vec4_f32")
-		if err != nil {
-			return err
-		}
-		c4 := C / 4
-		ka.PushUint64(uint64(stPtr))
-		ka.PushUint64(uint64(xPtr))
-		ka.PushUint64(uint64(wPtr))
-		ka.PushUint64(uint64(outPtr))
-		ka.PushUint64(uint64(newStPtr))
-		ka.PushUint64(B)
-		ka.PushUint32(K)
-		ka.PushUint64(c4)
-		ka.PushUint32(actCode)
-		grid := ptx.Grid1D(B*c4, 128)
-		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 128, 1, 1, 0, stream, ka.ParamsPtr())
-		runtime.KeepAlive(ka)
-		return err
-	}
-
-	suffix, ok := ptx.DTypeSuffix(dt)
-	if !ok {
-		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedConv1DStep dtype %s", BackendName, dt)
-	}
 	var wDT uint32
 	switch wBuf.shape.DType {
 	case dtypes.Float32:
@@ -2807,18 +2905,89 @@ func (e *Executable) execFusedConv1DStepInContext(
 		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedConv1DStep weight dtype %s", BackendName, wBuf.shape.DType)
 	}
 
+	ka := arena.GetKernelArgs()
+	defer arena.PutKernelArgs(ka)
+
+	allAligned16 := (uint64(stPtr)|uint64(x0Ptr)|uint64(x1Ptr)|uint64(x2Ptr)|uint64(wPtr)|uint64(outPtr)|uint64(newStPtr))%16 == 0
+
+	// Fast 128-bit float4 path for Float32 when C, c0, c01 are multiples of 4 and pointers are 16B aligned.
+	if dt == dtypes.Float32 && wDT == 0 && C%4 == 0 && c0%4 == 0 && c01%4 == 0 && allAligned16 {
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_conv1d_step_vec4_f32")
+		if err != nil {
+			return err
+		}
+		c4 := C / 4
+		ka.PushUint64(uint64(stPtr))
+		ka.PushUint64(uint64(x0Ptr))
+		ka.PushUint64(uint64(x1Ptr))
+		ka.PushUint64(uint64(x2Ptr))
+		ka.PushUint64(uint64(wPtr))
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(uint64(newStPtr))
+		ka.PushUint64(B)
+		ka.PushUint32(K)
+		ka.PushUint64(c4)
+		ka.PushUint64(c0 / 4)
+		ka.PushUint64(c01 / 4)
+		ka.PushUint32(actCode)
+		grid := ptx.Grid1D(B*c4, 128)
+		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 128, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
+
+	// Fast 128-bit uint4 (8 elements/thread) path for Float16/BFloat16.
+	if (dt == dtypes.Float16 || dt == dtypes.BFloat16) && C%8 == 0 && c0%8 == 0 && c01%8 == 0 && allAligned16 {
+		kname := "fused_conv1d_step_vec8_bf16"
+		if dt == dtypes.Float16 {
+			kname = "fused_conv1d_step_vec8_f16"
+		}
+		fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
+		if err != nil {
+			return err
+		}
+		c8 := C / 8
+		ka.PushUint64(uint64(stPtr))
+		ka.PushUint64(uint64(x0Ptr))
+		ka.PushUint64(uint64(x1Ptr))
+		ka.PushUint64(uint64(x2Ptr))
+		ka.PushUint64(uint64(wPtr))
+		ka.PushUint64(uint64(outPtr))
+		ka.PushUint64(uint64(newStPtr))
+		ka.PushUint64(B)
+		ka.PushUint32(K)
+		ka.PushUint64(c8)
+		ka.PushUint64(c0 / 8)
+		ka.PushUint64(c01 / 8)
+		ka.PushUint32(wDT)
+		ka.PushUint32(actCode)
+		grid := ptx.Grid1D(B*c8, 128)
+		err = e.backend.api.LaunchKernel(fn, grid, 1, 1, 128, 1, 1, 0, stream, ka.ParamsPtr())
+		runtime.KeepAlive(ka)
+		return err
+	}
+
+	suffix, ok := ptx.DTypeSuffix(dt)
+	if !ok {
+		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedConv1DStep dtype %s", BackendName, dt)
+	}
+
 	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_conv1d_step_"+suffix)
 	if err != nil {
 		return err
 	}
 	ka.PushUint64(uint64(stPtr))
-	ka.PushUint64(uint64(xPtr))
+	ka.PushUint64(uint64(x0Ptr))
+	ka.PushUint64(uint64(x1Ptr))
+	ka.PushUint64(uint64(x2Ptr))
 	ka.PushUint64(uint64(wPtr))
 	ka.PushUint64(uint64(outPtr))
 	ka.PushUint64(uint64(newStPtr))
 	ka.PushUint64(B)
 	ka.PushUint32(K)
 	ka.PushUint64(C)
+	ka.PushUint64(c0)
+	ka.PushUint64(c01)
 	ka.PushUint32(wDT)
 	ka.PushUint32(actCode)
 	grid := ptx.Grid1D(B*C, 128)

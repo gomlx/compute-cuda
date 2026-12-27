@@ -40,7 +40,9 @@ const (
 	layerNormResidualPostSiLUGate     = passes.LayerNormResidualPostSiLUGate
 	layerNormResidualPostNorm         = passes.LayerNormResidualPostNorm
 	layerNormResidualPostNormWriteSum = passes.LayerNormResidualPostNormWriteSum
+	layerNormResidualPreSiLUGateGroup = passes.LayerNormResidualPreSiLUGateGroup
 	maxMergedDenseSiblings            = passes.MaxMergedDenseSiblings
+	maxHalfMultiDenseSiblings         = passes.MaxHalfMultiDenseSiblings
 )
 
 func isLayerNormWriteSum(mode uint32) bool { return passes.IsLayerNormWriteSum(mode) }
@@ -127,6 +129,7 @@ func runGraphPasses(fn *Function, state *passes.State) {
 	for i, pn := range g.Nodes {
 		node := fn.nodes[i]
 		node.opType = pn.OpType
+		node.shape = pn.Shape
 		node.data = pn.Data
 		if len(pn.Inputs) == 0 {
 			node.inputs = nil

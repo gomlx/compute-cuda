@@ -346,6 +346,7 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 		case compute.OpTypeFusedLinearAttention:
 			cf.usesCuBLAS = true
 			addMod(ptx.ModuleLinearAttn)
+			addMod(ptx.ModuleLinearAttnTC)
 			addMod(ptx.ModuleConvert)
 		case compute.OpTypeConvertDType:
 			addMod(ptx.ModuleConvert)
@@ -506,6 +507,7 @@ func buildPrefixCompiledFunc(cf *compiledFunc, splitStep int, usesCuBLAS, usesCu
 		mergedWeights:       cf.mergedWeights,
 		scaledDenseWeights:  cf.scaledDenseWeights,
 		scaledDenseBias:     cf.scaledDenseBias,
+		scaledNormGamma:     cf.scaledNormGamma,
 		quantColScaleSafe:   cf.quantColScaleSafe,
 		constHoisted:        prefixConstHoisted,
 		graphCapturable:     true,

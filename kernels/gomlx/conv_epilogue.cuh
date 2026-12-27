@@ -59,6 +59,10 @@ __device__ __forceinline__ float conv_ep_apply_act_f32(float x, uint32_t act, fl
         }
         case 12U: // Softplus (beta=1)
             return (x > 0.0f ? x : 0.0f) + log1pf(expf(-fabsf(x)));
+        case 13U: { // ReLU2 (Squared ReLU)
+            float r = x > 0.0f ? x : 0.0f;
+            return r * r;
+        }
         default:
             return x;
     }
@@ -99,6 +103,10 @@ __device__ __forceinline__ double conv_ep_apply_act_f64(double x, uint32_t act, 
         }
         case 12U: // Softplus (beta=1)
             return (x > 0.0 ? x : 0.0) + log1p(exp(-fabs(x)));
+        case 13U: { // ReLU2 (Squared ReLU)
+            double r = x > 0.0 ? x : 0.0;
+            return r * r;
+        }
         default:
             return x;
     }

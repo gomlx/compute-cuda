@@ -174,7 +174,8 @@ func isFusibleConvActivation(cfg compute.ActivationConfig) bool {
 		compute.ActivationHardSwish,
 		compute.ActivationTanh,
 		compute.ActivationGelu,
-		compute.ActivationGeluApproximate:
+		compute.ActivationGeluApproximate,
+		compute.ActivationRelu2:
 		return true
 	case compute.ActivationSoftplus:
 		return cfg.EffectiveBeta() == 1.0
@@ -320,6 +321,112 @@ func (*FuseConvBiasAct) Name() string { return "FuseConvBiasAct" }
 func (*FuseConvBiasAct) Apply(g *Graph, state *State) bool {
 	useCount := state.CountUses(g)
 	modified := false
+
+	// 0. Fold half-precision 1D depthwise ConvGeneral sandwiches:
+	//    ConvertDType(half->F32) -> Conv1DDepthwise(F32) -> [Reshape/DynamicReshape] -> ConvertDType(F32->half)
+	//    into native half-precision 1D depthwise ConvGeneral (which accumulates in FP32 internally),
+	//    eliminating 2 ConvertDType launches + halving conv DRAM traffic and letting Step 3 fuse SiLU!
+	{
+		convConsumers := make([][]*Node, len(g.Nodes))
+		for step, node := range g.Nodes {
+			if !state.Live[step] {
+				continue
+			}
+			for _, in := range node.Inputs {
+				convConsumers[in.ID] = append(convConsumers[in.ID], node)
+			}
+		}
+		halfModified := false
+		for step, convNode := range g.Nodes {
+			if !state.Live[step] || convNode.OpType != compute.OpTypeConvGeneral || len(convNode.Inputs) != 2 {
+				continue
+			}
+			if useCount[step] != 1 || state.IsOutput[step] || convNode.IsCaptured || len(convConsumers[step]) != 1 {
+				continue
+			}
+			if convNode.Shape.Rank() != 3 || convNode.Shape.DType != dtypes.Float32 {
+				continue
+			}
+			p := convNode.Data.(ConvGeneralParams)
+			cOut := convNode.Shape.Dimensions[2]
+			if cOut <= 0 || p.BatchGroupCount != 1 || p.ChannelGroupCount != cOut ||
+				p.HasBias || p.HasResidual || p.HasClamp || p.Activation != compute.ActivationNone {
+				continue
+			}
+			a := p.Axes
+			if a.InputBatch != 0 || len(a.InputSpatial) != 1 || a.InputSpatial[0] != 1 || a.InputChannels != 2 ||
+				a.OutputBatch != 0 || len(a.OutputSpatial) != 1 || a.OutputSpatial[0] != 1 || a.OutputChannels != 2 ||
+				len(a.KernelSpatial) != 1 || a.KernelSpatial[0] != 0 || a.KernelInputChannels != 1 || a.KernelOutputChannels != 2 {
+				continue
+			}
+
+			// Input must come from ConvertDType(half -> F32).
+			inCast := convNode.Inputs[0]
+			if !state.Live[inCast.ID] || inCast.OpType != compute.OpTypeConvertDType || len(inCast.Inputs) != 1 {
+				continue
+			}
+			inSrc := inCast.Inputs[0]
+			halfDT := inSrc.Shape.DType
+			if halfDT != dtypes.BFloat16 && halfDT != dtypes.Float16 {
+				continue
+			}
+
+			// Kernel must come from ConvertDType(half -> F32) or single-use Reshape(ConvertDType(half -> F32)).
+			kNode := convNode.Inputs[1]
+			var kSrc *Node
+			var kReshapeToRetype *Node
+			var kRawHalf *Node
+			if kNode.OpType == compute.OpTypeConvertDType && len(kNode.Inputs) == 1 && kNode.Inputs[0].Shape.DType == halfDT {
+				kSrc = kNode.Inputs[0]
+			} else if kNode.OpType == compute.OpTypeReshape && len(kNode.Inputs) == 1 &&
+				useCount[kNode.ID] == 1 && !state.IsOutput[kNode.ID] && !kNode.IsCaptured &&
+				kNode.Inputs[0].OpType == compute.OpTypeConvertDType && len(kNode.Inputs[0].Inputs) == 1 &&
+				kNode.Inputs[0].Inputs[0].Shape.DType == halfDT {
+				kReshapeToRetype = kNode
+				kRawHalf = kNode.Inputs[0].Inputs[0]
+				kSrc = kNode
+			} else {
+				continue
+			}
+
+			// Downstream: optional DynamicReshape/Reshape (same dims) -> ConvertDType(F32 -> halfDT).
+			cur := convConsumers[step][0]
+			var reshapeNode *Node
+			if state.Live[cur.ID] && (cur.OpType == compute.OpTypeDynamicReshape || cur.OpType == compute.OpTypeReshape) &&
+				useCount[cur.ID] == 1 && !state.IsOutput[cur.ID] && !cur.IsCaptured && len(convConsumers[cur.ID]) == 1 &&
+				cur.Shape.Rank() == 3 && cur.Shape.Dimensions[2] == cOut {
+				reshapeNode = cur
+				cur = convConsumers[cur.ID][0]
+			}
+			if !state.Live[cur.ID] || cur.OpType != compute.OpTypeConvertDType || len(cur.Inputs) != 1 || cur.IsCaptured {
+				continue
+			}
+			if cur.Shape.DType != halfDT || cur.Shape.Rank() != 3 || cur.Shape.Dimensions[2] != cOut {
+				continue
+			}
+			if inSrc.ID >= cur.ID || kSrc.ID >= cur.ID {
+				continue
+			}
+
+			if kReshapeToRetype != nil {
+				kReshapeToRetype.Shape.DType = halfDT
+				kReshapeToRetype.Inputs = []*Node{kRawHalf}
+			}
+			cur.OpType = compute.OpTypeConvGeneral
+			cur.Inputs = []*Node{inSrc, kSrc}
+			cur.Data = p
+			state.Live[step] = false
+			if reshapeNode != nil {
+				state.Live[reshapeNode.ID] = false
+			}
+			halfModified = true
+			modified = true
+		}
+		if halfModified {
+			state.PruneDead(g)
+			useCount = state.CountUses(g)
+		}
+	}
 
 	// 1. Fuse ConvGeneral + Add(channel-broadcast bias).
 	for step, node := range g.Nodes {

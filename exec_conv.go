@@ -41,10 +41,10 @@ func (e *Executable) execConvGeneralInContext(node *irNode, input, kernel *Buffe
 	}
 
 	dt := out.shape.DType
-	if handled, err := e.tryExecConv1DDepthwiseInContext(p, input, kernel, out, stream); err != nil {
+	if handled, epDone, err := e.tryExecConv1DDepthwiseInContext(p, input, kernel, epBufs, out, stream); err != nil {
 		return err
 	} else if handled {
-		if hasConvEpilogue(p, epBufs) {
+		if !epDone && hasConvEpilogue(p, epBufs) {
 			return e.launchConvEpilogueInContext(p, out, epBufs, stream)
 		}
 		return nil
@@ -328,18 +328,20 @@ func (e *Executable) tryExecConv2D3x3SmallCInInContext(
 // vectorized coalesced channel reads/writes when aligned.
 func (e *Executable) tryExecConv1DDepthwiseInContext(
 	p convGeneralParams,
-	input, kernel, out *Buffer,
+	input, kernel *Buffer,
+	epBufs convEpilogueBufs,
+	out *Buffer,
 	stream driver.Stream,
-) (bool, error) {
+) (handled bool, epDone bool, err error) {
 	if out.shape.Rank() != 3 || input.shape.Rank() != 3 || kernel.shape.Rank() != 3 {
-		return false, nil
+		return false, false, nil
 	}
 	if p.BatchGroupCount != 1 {
-		return false, nil
+		return false, false, nil
 	}
 	dt := out.shape.DType
 	if input.shape.DType != dt || kernel.shape.DType != dt {
-		return false, nil
+		return false, false, nil
 	}
 	var suffix string
 	var vecKName string
@@ -362,18 +364,18 @@ func (e *Executable) tryExecConv1DDepthwiseInContext(
 		vecKName = "conv1d_depthwise_vec8_bf16"
 		vecElems = 8
 	default:
-		return false, nil
+		return false, false, nil
 	}
 
 	axes := p.Axes
 	if len(axes.InputSpatial) != 1 || len(axes.OutputSpatial) != 1 || len(axes.KernelSpatial) != 1 {
-		return false, nil
+		return false, false, nil
 	}
 	if axes.InputBatch != 0 || axes.InputSpatial[0] != 1 || axes.InputChannels != 2 {
-		return false, nil
+		return false, false, nil
 	}
 	if axes.OutputBatch != 0 || axes.OutputSpatial[0] != 1 || axes.OutputChannels != 2 {
-		return false, nil
+		return false, false, nil
 	}
 
 	B := out.shape.Dimensions[0]
@@ -382,10 +384,10 @@ func (e *Executable) tryExecConv1DDepthwiseInContext(
 	inS := input.shape.Dimensions[1]
 	inC := input.shape.Dimensions[2]
 	if C <= 0 || p.ChannelGroupCount != C || inC != C {
-		return false, nil
+		return false, false, nil
 	}
 	if kernel.shape.Dimensions[axes.KernelInputChannels] != 1 || kernel.shape.Dimensions[axes.KernelOutputChannels] != C {
-		return false, nil
+		return false, false, nil
 	}
 	kSize := kernel.shape.Dimensions[axes.KernelSpatial[0]]
 
@@ -410,25 +412,32 @@ func (e *Executable) tryExecConv1DDepthwiseInContext(
 	if int64(inS)*int64(inDil) >= math.MaxInt32 || int64(outS)*int64(stride)+int64(kSize)*int64(kDil) >= math.MaxInt32 ||
 		padLow < math.MinInt32/2 || padLow > math.MaxInt32/2 ||
 		B > math.MaxInt32 || C > math.MaxInt32 {
-		return false, nil
+		return false, false, nil
 	}
 
 	inPtr, err := input.devicePtrLocked()
 	if err != nil {
-		return true, err
+		return true, false, err
 	}
 	kPtr, err := kernel.devicePtrLocked()
 	if err != nil {
-		return true, err
+		return true, false, err
 	}
 	outPtr, err := out.devicePtrLocked()
 	if err != nil {
-		return true, err
+		return true, false, err
 	}
 
 	kStrides := ptx.RowMajorStrides(kernel.shape.Dimensions)
 	kSpStride := kStrides[axes.KernelSpatial[0]]
 	kChanStride := kStrides[axes.KernelOutputChannels]
+
+	var fuseAct uint32
+	if p.Activation != compute.ActivationNone &&
+		epBufs.bias == nil && epBufs.res == nil && !p.HasClamp && p.ActivationParam == 0 {
+		fuseAct = uint32(p.Activation)
+		epDone = true
+	}
 
 	spec := ptx.Conv1DDepthwiseSpec{
 		KSpStride:   kSpStride,
@@ -442,6 +451,7 @@ func (e *Executable) tryExecConv1DDepthwiseInContext(
 		PadLow:      int32(padLow),
 		InDil:       uint32(inDil),
 		KDil:        uint32(kDil),
+		Act:         fuseAct,
 	}
 
 	kname := "conv1d_depthwise_" + suffix
@@ -454,7 +464,7 @@ func (e *Executable) tryExecConv1DDepthwiseInContext(
 
 	fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleConvPoolBN, kname)
 	if err != nil {
-		return true, err
+		return true, false, err
 	}
 	ka := arena.GetKernelArgs()
 	defer arena.PutKernelArgs(ka)
@@ -465,7 +475,7 @@ func (e *Executable) tryExecConv1DDepthwiseInContext(
 	arena.PushValue(ka, spec)
 	err = e.backend.api.LaunchKernel(fn, ptx.Grid1D(totalWork, ptx.DefaultBlockSize), 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
 	runtime.KeepAlive(ka)
-	return true, err
+	return true, epDone, err
 }
 
 func (e *Executable) launchIm2Col2DNHWCInContext(

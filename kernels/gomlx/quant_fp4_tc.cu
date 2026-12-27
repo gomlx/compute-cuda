@@ -31,6 +31,7 @@
 #define FACT_GELU         9U
 #define FACT_GELU_APPROX  10U
 #define FACT_SOFTPLUS     12U
+#define FACT_RELU2        13U
 
 #define FSELU_ALPHA_F32     1.6732632423543772848170429916717f
 #define FSELU_SCALE_F32     1.0507009873554804934193349852946f
@@ -128,6 +129,7 @@ __device__ __forceinline__ float fp4tc_apply_act(float x, uint32_t act) {
             return 0.5f * x * (1.0f + t);
         }
         case FACT_SOFTPLUS: return (x > 0.0f ? x : 0.0f) + log1pf(expf(-fabsf(x)));
+        case FACT_RELU2: { float r = x > 0.0f ? x : 0.0f; return r * r; }
         default: return x;
     }
 }

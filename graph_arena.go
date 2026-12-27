@@ -450,8 +450,13 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 			}
 		} else if node.opType == compute.OpTypeFusedDense && len(node.inputs) >= 2 {
 			if p, ok := node.data.(fusedDenseParams); ok && p.HasColScale && cf.scaledDenseWeights[step] == nil {
-				// Runtime parameter weight scaling scratch (W' + optional bias').
-				scratch = alignUp256(resolveBytes(node.inputs[1].shape)) + alignUp256(4096)
+				// Runtime parameter weight scaling scratch (W' + optional bias') is only used when K*4 < M.
+				xShape := node.inputs[0].shape
+				k := uint64(max(xShape.Dimensions[xShape.Rank()-1], 1))
+				m := resolveElems(xShape) / k
+				if k*4 < m {
+					scratch = alignUp256(resolveBytes(node.inputs[1].shape)) + alignUp256(4096)
+				}
 			}
 		} else if node.opType == compute.OpTypeFusedQuantizedDense && len(node.inputs) >= 2 {
 			// Estimate actual scratch based on scheme and resolved M so M=1 decode / MMQ

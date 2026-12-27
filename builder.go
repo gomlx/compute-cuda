@@ -96,6 +96,7 @@ type compiledFunc struct {
 	mergedWeights       map[int]*Buffer
 	scaledDenseWeights  map[int]*Buffer
 	scaledDenseBias     map[int]*Buffer
+	scaledNormGamma     map[int]*Buffer
 	quantColScaleSafe   map[int]bool
 	cachedWeightNodes   []int
 	constHoisted        []bool

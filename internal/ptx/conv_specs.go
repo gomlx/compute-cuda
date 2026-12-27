@@ -32,7 +32,7 @@ type Conv1DDepthwiseSpec struct {
 	PadLow      int32
 	InDil       uint32
 	KDil        uint32
-	_           uint32
+	Act         uint32
 }
 
 // Conv2DDepthwiseSpec matches struct Conv2DDepthwiseSpec in kernels/gomlx/conv_pool_bn.cu (88 bytes, 8-byte aligned).

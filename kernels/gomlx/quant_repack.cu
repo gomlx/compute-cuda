@@ -32,6 +32,7 @@
 #define RACT_GELU         9U
 #define RACT_GELU_APPROX  10U
 #define RACT_SOFTPLUS     12U
+#define RACT_RELU2        13U
 
 #define RSELU_ALPHA_F32     1.6732632423543772848170429916717f
 #define RSELU_SCALE_F32     1.0507009873554804934193349852946f
@@ -128,6 +129,7 @@ __device__ __forceinline__ float r_apply_act(float x, uint32_t act) {
             return 0.5f * x * (1.0f + t);
         }
         case RACT_SOFTPLUS: return (x > 0.0f ? x : 0.0f) + log1pf(expf(-fabsf(x)));
+        case RACT_RELU2: { float r = x > 0.0f ? x : 0.0f; return r * r; }
         default: return x;
     }
 }

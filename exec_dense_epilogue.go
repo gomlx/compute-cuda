@@ -13,6 +13,7 @@ import (
 	"github.com/gomlx/compute-cuda/internal/ptx"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/compute/dtypes/float16"
+	"github.com/gomlx/compute/shapes"
 	"github.com/pkg/errors"
 )
 
@@ -193,23 +194,29 @@ func colScaleSafeForFP16FoldInContext(b *Backend, scaleBuf *Buffer, stream drive
 }
 
 // preFoldScaledDenseLocked pre-multiplies compile-time constant weights and biases by fused
-// trailing-channel scales (e.g. ConvNeXt LayerScale gamma) once at Compile() time so runtime
-// FusedDense / FusedQuantizedDense executes with zero extra launches or VRAM traffic.
+// trailing-channel scales (e.g. ConvNeXt LayerScale gamma, Dory2.0 AdaLN gamma * scale)
+// once at Compile() time so runtime ops execute with zero extra launches or VRAM traffic.
 func (e *Executable) preFoldScaledDenseLocked(cf *compiledFunc, deviceNum compute.DeviceNum) {
 	hasWork := false
+	wUses := make(map[int]int)
 	for step, node := range cf.nodes {
 		if !cf.live[step] {
 			continue
 		}
 		if node.opType == compute.OpTypeFusedDense {
+			if len(node.inputs) >= 2 {
+				wUses[node.inputs[1].id]++
+			}
 			if p, ok := node.data.(fusedDenseParams); ok && p.HasColScale {
 				hasWork = true
-				break
 			}
 		} else if node.opType == compute.OpTypeFusedQuantizedDense {
 			if p, ok := node.data.(fusedQuantizedDenseParams); ok && p.colScaleIdx >= 0 {
 				hasWork = true
-				break
+			}
+		} else if node.opType == compute.OpTypeFusedLayerNorm {
+			if p, ok := node.data.(fusedLayerNormParams); ok && p.HasGamma && p.HasGammaScale {
+				hasWork = true
 			}
 		}
 	}
@@ -221,6 +228,12 @@ func (e *Executable) preFoldScaledDenseLocked(cf *compiledFunc, deviceNum comput
 	lane := b.acquireExecLane()
 	defer b.releaseExecLane(lane)
 
+	const (
+		maxSinglePreFoldWeightBytes int64 = 8 << 20  // 8 MiB per weight matrix
+		maxTotalPreFoldWeightBytes  int64 = 64 << 20 // 64 MiB total per executable
+	)
+	var totalPreFoldBytes int64
+
 	_ = b.devCtx.WithContext(func() error {
 		stream := lane.stream
 		needSync := false
@@ -229,6 +242,79 @@ func (e *Executable) preFoldScaledDenseLocked(cf *compiledFunc, deviceNum comput
 				continue
 			}
 			switch node.opType {
+			case compute.OpTypeFusedLayerNorm:
+				p, ok := node.data.(fusedLayerNormParams)
+				if !ok || !p.HasGamma || !p.HasGammaScale || len(node.inputs) < 3 {
+					continue
+				}
+				gammaBuf := cf.constBufs[node.inputs[1].id]
+				scaleBuf := cf.constBufs[node.inputs[2].id]
+				if gammaBuf == nil || scaleBuf == nil {
+					continue
+				}
+				normSize := gammaBuf.shape.Size()
+				if normSize <= 0 || scaleBuf.shape.Size() != normSize {
+					continue
+				}
+				gDT := gammaBuf.shape.DType
+				gShape := shapes.Make(gDT, normSize)
+				g1D, err := gammaBuf.aliasWithShapeLocked(gShape)
+				if err != nil {
+					continue
+				}
+				sShape := shapes.Make(scaleBuf.shape.DType, normSize)
+				s1D, err := scaleBuf.aliasWithShapeLocked(sShape)
+				if err != nil {
+					_ = g1D.finalizeOnStreamInContextLocked(stream)
+					continue
+				}
+				var sConv *Buffer
+				sWork := s1D
+				if scaleBuf.shape.DType != gDT {
+					sConv, err = b.newExecBufferOnStreamInContextLocked(deviceNum, gShape, stream)
+					if err != nil {
+						_ = g1D.finalizeOnStreamInContextLocked(stream)
+						_ = s1D.finalizeOnStreamInContextLocked(stream)
+						continue
+					}
+					if err := e.execConvertDTypeInContext(s1D, sConv, stream); err != nil {
+						_ = sConv.finalizeOnStreamInContextLocked(stream)
+						_ = g1D.finalizeOnStreamInContextLocked(stream)
+						_ = s1D.finalizeOnStreamInContextLocked(stream)
+						continue
+					}
+					sWork = sConv
+				}
+				gEff, err := b.newDeviceBufferOnStreamInContextLocked(deviceNum, gShape, stream)
+				if err != nil {
+					if sConv != nil {
+						_ = sConv.finalizeOnStreamInContextLocked(stream)
+					}
+					_ = g1D.finalizeOnStreamInContextLocked(stream)
+					_ = s1D.finalizeOnStreamInContextLocked(stream)
+					continue
+				}
+				if err := e.execBinaryInContext(compute.OpTypeMul, g1D, sWork, gEff, stream); err != nil {
+					_ = gEff.finalizeOnStreamInContextLocked(stream)
+					if sConv != nil {
+						_ = sConv.finalizeOnStreamInContextLocked(stream)
+					}
+					_ = g1D.finalizeOnStreamInContextLocked(stream)
+					_ = s1D.finalizeOnStreamInContextLocked(stream)
+					continue
+				}
+				if sConv != nil {
+					_ = sConv.finalizeOnStreamInContextLocked(stream)
+				}
+				_ = g1D.finalizeOnStreamInContextLocked(stream)
+				_ = s1D.finalizeOnStreamInContextLocked(stream)
+				gEff.promoteToTrackedLocked()
+				if cf.scaledNormGamma == nil {
+					cf.scaledNormGamma = make(map[int]*Buffer)
+				}
+				cf.scaledNormGamma[node.id] = gEff
+				needSync = true
+
 			case compute.OpTypeFusedDense:
 				p, ok := node.data.(fusedDenseParams)
 				if !ok || !p.HasColScale || len(node.inputs) < 3 {
@@ -240,6 +326,13 @@ func (e *Executable) preFoldScaledDenseLocked(cf *compiledFunc, deviceNum comput
 				}
 				wBuf := cf.constBufs[wNode.id]
 				if wBuf == nil {
+					continue
+				}
+				// Do not duplicate large or multi-use (e.g. looped/recurrent) weights; runtime
+				// fused_half_gemv_m1 (M=1) and fused_scale_res_vec* (M>1) apply colScale in-place
+				// with zero extra VRAM.
+				wBytes := wBuf.shape.ByteSize()
+				if wUses[wNode.id] > 1 || wBytes > maxSinglePreFoldWeightBytes || totalPreFoldBytes+wBytes > maxTotalPreFoldWeightBytes {
 					continue
 				}
 				idx := 2
@@ -292,6 +385,7 @@ func (e *Executable) preFoldScaledDenseLocked(cf *compiledFunc, deviceNum comput
 					cf.scaledDenseWeights = make(map[int]*Buffer)
 				}
 				cf.scaledDenseWeights[node.id] = wScaled
+				totalPreFoldBytes += wBytes
 				if bScaled != nil {
 					bScaled.promoteToTrackedLocked()
 					if cf.scaledDenseBias == nil {

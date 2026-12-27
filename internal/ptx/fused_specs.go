@@ -122,15 +122,15 @@ type QKVPrepScatterPos struct {
 	Ptrs [32]uint64
 }
 
-// HalfMultiDenseArgs matches struct FusedHalfMultiOut in kernels/gomlx/fused.cu (168 bytes, 8-byte aligned).
+// HalfMultiDenseArgs matches struct FusedHalfMultiOut in kernels/gomlx/fused.cu (248 bytes, 8-byte aligned).
 // Passes per-member weight, output, and optional bias pointers directly so BF16/FP16 multi-output
-// M=1 GEMVs (e.g. Q+K+V) execute zero-copy without duplicating weights in VRAM.
+// M=1 GEMVs (e.g. Q+K+V or 6-way GDP v+k+q+z+b+a) execute zero-copy without duplicating weights in VRAM.
 type HalfMultiDenseArgs struct {
-	WPtrs    [4]uint64
-	OutPtrs  [4]uint64
-	BiasPtrs [4]uint64
-	Offsets  [4]uint64
-	Dims     [4]uint64
+	WPtrs    [6]uint64
+	OutPtrs  [6]uint64
+	BiasPtrs [6]uint64
+	Offsets  [6]uint64
+	Dims     [6]uint64
 	Count    uint32
 	HasBias  uint32
 }

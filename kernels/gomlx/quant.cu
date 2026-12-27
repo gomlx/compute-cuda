@@ -62,6 +62,7 @@
 #define ACT_GELU         9U
 #define ACT_GELU_APPROX  10U
 #define ACT_SOFTPLUS     12U
+#define ACT_RELU2        13U
 
 // ActivationParamKind matching shapeinference.ActivationParamKind.
 #define ACT_PARAM_NONE          0U
@@ -218,6 +219,7 @@ __device__ __forceinline__ float q_apply_act(float x, uint32_t act) {
             return 0.5f * x * (1.0f + tanhf(inner));
         }
         case ACT_SOFTPLUS:     return (x > 0.0f ? x : 0.0f) + log1pf(expf(-fabsf(x)));
+        case ACT_RELU2:        { float r = x > 0.0f ? x : 0.0f; return r * r; }
         default: return x;
     }
 }

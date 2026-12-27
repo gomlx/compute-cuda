@@ -74,6 +74,7 @@ const (
 	LayerNormResidualPostSiLUGate     uint32 = 4 // FusedLayerNorm(x) * SiLU(gate)
 	LayerNormResidualPostNorm         uint32 = 5 // RMSNorm(RMSNorm(x, g1) + residual, g2)
 	LayerNormResidualPostNormWriteSum uint32 = 6 // sum = RMSNorm(x, g1) + residual (written to sum_out) AND RMSNorm(sum, g2)
+	LayerNormResidualPreSiLUGateGroup uint32 = 7 // RMSNorm_grouped(x * SiLU(z), NumGroups, eps) * gamma (Dory2.0 GDP)
 )
 
 // IsLayerNormWriteSum reports whether mode writes a secondary residual-sum output buffer.
@@ -273,6 +274,7 @@ type FusedLayerNormParams struct {
 	Axes                []int
 	Epsilon             float64
 	HasGamma            bool
+	HasGammaScale       bool // optional extra channel scale pre-multiplied with gamma (e.g. Dory2.0 AdaLN)
 	HasBeta             bool
 	IsRMSNorm           bool
 	IsL2Norm            bool    // when true, omits 1/N mean factor: x * rsqrt(sum(x^2) + eps)
@@ -285,6 +287,7 @@ type FusedLayerNormParams struct {
 	PostNormGammaOffset float64 // gamma offset for the inner (first) RMSNorm in PostNorm / PostNormWriteSum
 	HasPostNormGamma    bool    // whether the inner (first) RMSNorm has a gamma weight (placed right before residual)
 	HasResScale         bool    // optional scalar multiplier applied to (post_norm(x) + residual) before sum_out and outer RMSNorm (e.g. Gemma 4 layer_scalar)
+	NumGroups           int     // group count for LayerNormResidualPreSiLUGateGroup (Dory2.0 GDP RMSNormGatedGroup)
 }
 
 // Node is the driver-free SSA IR node view operated on by compile-time passes.
@@ -565,6 +568,8 @@ func IsPureConstExprOp(op compute.OpType) bool {
 		compute.OpTypeArgMinMax,
 		compute.OpTypeCumSum,
 		compute.OpTypeCumMax,
+		compute.OpTypeDotGeneral,
+		compute.OpTypeFusedDense,
 		compute.OpTypeFusedActivation,
 		compute.OpTypeFusedSoftmax,
 		compute.OpTypeFusedLayerNorm,

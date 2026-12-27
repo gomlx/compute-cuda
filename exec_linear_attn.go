@@ -378,15 +378,28 @@ func (e *Executable) execFusedLinearAttentionChunkwiseInContext(
 	stream driver.Stream,
 ) error {
 	const (
-		chunkSize    uint64 = 64
-		maxSegChunks uint64 = 16 // 1024 tokens/segment caps scratch workspace <= ~112 MiB
+		chunkSize uint64 = 64
 	)
 	B := spec.B
 	S := spec.S
+	Hk := spec.NumKHeads
 	Hv := spec.NumVHeads
 	Dk := spec.HeadKDim
 	Dv := spec.HeadVDim
 	BH := B * Hv
+	BHk := B * Hk
+	useFusedRecurTC := e.backend.cfg.tf32 && e.backend.devCtx.Info().SupportsNativeBF16() &&
+		Dk == 64 && Dv%8 == 0 && Dv > 0
+	useBF16TC := useFusedRecurTC && Dv%16 == 0 && spec.QKVDType == 3 // LA_DT_BF16
+	maxSegChunks := uint64(16)
+	if useBF16TC {
+		// BF16 V-head intermediates halve scratch VRAM (~64 MiB for 48 chunks, Hv=96 -> 1 segment for S=3072!).
+		maxSegChunks = 48
+	} else if useFusedRecurTC {
+		// Tighter scratch layout (no 2x wqMat, no kDec, no oMat, K-head-shared qCh/kCh/kk/qk)
+		// fits 24 chunks (~78 MiB for Hv=96) in 2 segments instead of 3 for S=3072.
+		maxSegChunks = 24
+	}
 	stateElemsPerHead := Dk * Dv
 	stateBytes := uintptr(BH * stateElemsPerHead * 4)
 
@@ -432,26 +445,30 @@ func (e *Executable) execFusedLinearAttentionChunkwiseInContext(
 
 	totalChunksAll := (S + chunkSize - 1) / chunkSize
 	allocChunks := min(totalChunksAll, maxSegChunks)
-	nMat := BH * allocChunks
+	nMatK := BHk * allocChunks
+	nMatV := BH * allocChunks
 
-	// Pack all chunkwise scratch buffers into a single 256B-aligned allocation:
-	//   qCh     [nMat, 64, Dk]   (unscaled Q; Q_g written to wqMat[64..127])
-	//   kCh     [nMat, 64, Dk]   (becomes K_decay in-place after KK & QK)
-	//   wRaw    [nMat, 64, Dk]
-	//   vBeta   [nMat, 64, Dv]
-	//   wqMat   [nMat, 128, Dk]  (rows 0..63 = -W = -T@wRaw, rows 64..127 = Q_g -> fused [2C,Dk]@S GEMM!)
-	//   uoMat   [nMat, 128, Dv]  (rows 0..63 = U -> D, rows 64..127 = 0 -> O)
-	//   kkT     [nMat, 64, 64]   (becomes T = L^-1 in-place!)
-	//   qkAttn  [nMat, 64, 64]   (becomes causal G*QK in-place!)
-	//   gCum    [nMat, 64]
-	//   betaCh  [nMat, 64]
-	szK := alignUp256(uintptr(nMat * chunkSize * Dk * 4))
-	szV := alignUp256(uintptr(nMat * chunkSize * Dv * 4))
-	szWQ := alignUp256(uintptr(nMat * 2 * chunkSize * Dk * 4))
-	szUO := alignUp256(uintptr(nMat * 2 * chunkSize * Dv * 4))
-	szCC := alignUp256(uintptr(nMat * chunkSize * chunkSize * 4))
-	szG := alignUp256(uintptr(nMat * chunkSize * 4))
-	totalScratch := 3*szK + szV + szWQ + szUO + 2*szCC + 2*szG
+	// Pack all chunkwise scratch buffers into a single 256B-aligned allocation.
+	// K-head-shared buffers (qChK, kChK, kkK, qkK) are sized for B*Hk*allocChunks (12x smaller on Dory2.0!).
+	elemBytesV := uint64(4)
+	if useBF16TC {
+		elemBytesV = 2
+	}
+	szKShared := alignUp256(uintptr(nMatK * chunkSize * Dk * 4))
+	szCCShared := alignUp256(uintptr(nMatK * chunkSize * chunkSize * 4))
+	szKV := alignUp256(uintptr(nMatV * chunkSize * Dk * elemBytesV))
+	szVV := alignUp256(uintptr(nMatV * chunkSize * Dv * elemBytesV))
+	szCCV := alignUp256(uintptr(nMatV * chunkSize * chunkSize * elemBytesV))
+	szG := alignUp256(uintptr(nMatV * chunkSize * 4))
+
+	var totalScratch uintptr
+	if useFusedRecurTC {
+		// qChK, kChK, kkK, qkK, wRaw, wNeg, vBeta, uMat, tMat, qkAttn, gCum, betaCh (no oMat!)
+		totalScratch = 2*szKShared + 2*szCCShared + 2*szKV + 2*szVV + 2*szCCV + 2*szG
+	} else {
+		// qChK, kChK, kkK, qkK, wRaw, kDec, vBeta, wqMat(2C), uoMat(2C), tMat, qkAttn, gCum, betaCh
+		totalScratch = 2*szKShared + 2*szCCShared + 2*szKV + szVV + 2*szKV + 2*szVV + 2*szCCV + 2*szG
+	}
 
 	scratchBuf, err := e.backend.newExecBufferOnStreamInContextLocked(
 		deviceNum, shapes.Make(dtypes.Uint8, int(totalScratch)), stream,
@@ -470,36 +487,74 @@ func (e *Executable) execFusedLinearAttentionChunkwiseInContext(
 		off += sz
 		return ptr
 	}
-	qChPtr := allocPtr(szK)
-	kChPtr := allocPtr(szK)
-	wRawPtr := allocPtr(szK)
-	vBetaPtr := allocPtr(szV)
-	wqMatPtr := allocPtr(szWQ)
-	uoMatPtr := allocPtr(szUO)
-	kkTPtr := allocPtr(szCC)
-	qkAttnPtr := allocPtr(szCC)
+	qChKPtr := allocPtr(szKShared)
+	kChKPtr := allocPtr(szKShared)
+	kkKPtr := allocPtr(szCCShared)
+	qkKPtr := allocPtr(szCCShared)
+	wRawPtr := allocPtr(szKV)
+	vBetaPtr := allocPtr(szVV)
+	tMatPtr := allocPtr(szCCV)
+	qkAttnPtr := allocPtr(szCCV)
 	gCumPtr := allocPtr(szG)
 	betaChPtr := allocPtr(szG)
 
-	fnPrep, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleLinearAttn, "linear_attn_chunk_prep")
+	var wNegPtr, uMatPtr driver.DevicePtr
+	var kDecPtr, wqMatPtr, uoMatPtr driver.DevicePtr
+	if useFusedRecurTC {
+		wNegPtr = allocPtr(szKV)
+		uMatPtr = allocPtr(szVV)
+	} else {
+		kDecPtr = allocPtr(szKV)
+		wqMatPtr = allocPtr(2 * szKV)
+		uoMatPtr = allocPtr(2 * szVV)
+	}
+
+	fnPrepK, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleLinearAttn, "linear_attn_chunk_prep_k")
 	if err != nil {
 		return err
 	}
-	fnSolve, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleLinearAttn, "linear_attn_chunk_solve_t_mask")
+	prepVName := "linear_attn_chunk_prep_v"
+	solveName := "linear_attn_chunk_solve_t_mask_shared"
+	if useBF16TC {
+		prepVName = "linear_attn_chunk_prep_v_bf16"
+		solveName = "linear_attn_chunk_solve_t_mask_shared_bf16"
+	}
+	fnPrepV, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleLinearAttn, prepVName)
 	if err != nil {
 		return err
 	}
-	fnScaleQK, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleLinearAttn, "linear_attn_chunk_scale_qk_zero_o")
+	fnSolveShared, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleLinearAttn, solveName)
 	if err != nil {
 		return err
 	}
-	fnScaleState, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleLinearAttn, "linear_attn_scale_state_f32")
-	if err != nil {
-		return err
-	}
-	fnStoreOut, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleLinearAttn, "linear_attn_chunk_store_out")
-	if err != nil {
-		return err
+	var fnRecurTC, fnScaleState, fnStoreOut driver.Function
+	var recurGridY uint32 = 1
+	if useBF16TC {
+		recurGridY = uint32(Dv / 16)
+		fnRecurTC, err = e.backend.ptxReg.GetFunctionInContext(ptx.ModuleLinearAttnTC, "linear_attn_chunk_recur_out_tc_bf16_d64_vt16")
+		if err != nil {
+			return err
+		}
+	} else if useFusedRecurTC {
+		kname := "linear_attn_chunk_recur_out_tc_d64_vt8"
+		recurGridY = uint32(Dv / 8)
+		if Dv%16 == 0 && BH*(Dv/16) >= 512 {
+			kname = "linear_attn_chunk_recur_out_tc_d64_vt16"
+			recurGridY = uint32(Dv / 16)
+		}
+		fnRecurTC, err = e.backend.ptxReg.GetFunctionInContext(ptx.ModuleLinearAttnTC, kname)
+		if err != nil {
+			return err
+		}
+	} else {
+		fnScaleState, err = e.backend.ptxReg.GetFunctionInContext(ptx.ModuleLinearAttn, "linear_attn_scale_state_f32")
+		if err != nil {
+			return err
+		}
+		fnStoreOut, err = e.backend.ptxReg.GetFunctionInContext(ptx.ModuleLinearAttn, "linear_attn_chunk_store_out")
+		if err != nil {
+			return err
+		}
 	}
 
 	computeType := cublas.Compute32F
@@ -525,38 +580,57 @@ func (e *Executable) execFusedLinearAttentionChunkwiseInContext(
 		for segChunkStart := uint64(0); segChunkStart < totalChunksAll; segChunkStart += maxSegChunks {
 			segChunks := min(maxSegChunks, totalChunksAll-segChunkStart)
 			segStart := segChunkStart * chunkSize
-			batchAll := int32(BH * segChunks)
+			batchK := int32(BHk * segChunks)
+			batchV := int32(BH * segChunks)
 
-			// 1. Pack & L2-normalize Q/K (register-cached), compute inclusive g_cum, w_raw, v_beta.
+			// 1a. Pack & L2-normalize Q/K ONCE per K-head (Hk instead of Hv).
 			ka.Reset()
 			ka.PushUint64(uint64(qPtr))
 			ka.PushUint64(uint64(kPtr))
+			ka.PushUint64(uint64(qChKPtr))
+			ka.PushUint64(uint64(kChKPtr))
+			ka.PushUint64(segStart)
+			ka.PushUint64(segChunks)
+			arena.PushValue(ka, spec)
+			if err := e.backend.api.LaunchKernel(fnPrepK, uint32(segChunks), uint32(Hk), uint32(B), 32, 4, 1, 0, stream, ka.ParamsPtr()); err != nil {
+				return err
+			}
+
+			// 1b. Per-V-head g_cum, beta_ch, w_raw, v_beta (and Q_g/K_decay/zero-O when !useFusedRecurTC).
+			ka.Reset()
 			ka.PushUint64(uint64(vPtr))
 			ka.PushUint64(uint64(gPtr))
 			ka.PushUint64(uint64(betaPtr))
-			ka.PushUint64(uint64(qChPtr))
-			ka.PushUint64(uint64(kChPtr))
+			if !useBF16TC {
+				ka.PushUint64(uint64(qChKPtr))
+			}
+			ka.PushUint64(uint64(kChKPtr))
 			ka.PushUint64(uint64(wRawPtr))
 			ka.PushUint64(uint64(vBetaPtr))
 			ka.PushUint64(uint64(gCumPtr))
 			ka.PushUint64(uint64(betaChPtr))
+			if !useBF16TC {
+				ka.PushUint64(uint64(wqMatPtr))
+				ka.PushUint64(uint64(kDecPtr))
+				ka.PushUint64(uint64(uoMatPtr))
+			}
 			ka.PushUint64(segStart)
 			ka.PushUint64(segChunks)
 			arena.PushValue(ka, spec)
-			if err := e.backend.api.LaunchKernel(fnPrep, uint32(segChunks), uint32(Hv), uint32(B), 32, 4, 1, 0, stream, ka.ParamsPtr()); err != nil {
+			if err := e.backend.api.LaunchKernel(fnPrepV, uint32(segChunks), uint32(Hv), uint32(B), 32, 4, 1, 0, stream, ka.ParamsPtr()); err != nil {
 				return err
 			}
 
-			// 2 & 3. Batched GEMMs: KK = K @ K^T and QK = Q @ K^T ([64, Dk] @ [Dk, 64] -> [64, 64]).
+			// 2 & 3. K-head-shared Batched GEMMs: KK = K @ K^T and QK = Q @ K^T (B*Hk*segChunks!).
 			if err := api.GemmStridedBatchedEx(
 				h, cublas.OpT, cublas.OpN,
 				int32(chunkSize), int32(chunkSize), int32(Dk),
 				alphaOnePtr,
-				kChPtr, cublas.DataR32F, int32(Dk), int64(chunkSize*Dk),
-				kChPtr, cublas.DataR32F, int32(Dk), int64(chunkSize*Dk),
+				kChKPtr, cublas.DataR32F, int32(Dk), int64(chunkSize*Dk),
+				kChKPtr, cublas.DataR32F, int32(Dk), int64(chunkSize*Dk),
 				betaZeroPtr,
-				kkTPtr, cublas.DataR32F, int32(chunkSize), int64(chunkSize*chunkSize),
-				batchAll, computeType, cublas.GemmDefault,
+				kkKPtr, cublas.DataR32F, int32(chunkSize), int64(chunkSize*chunkSize),
+				batchK, computeType, cublas.GemmDefault,
 			); err != nil {
 				return err
 			}
@@ -564,149 +638,194 @@ func (e *Executable) execFusedLinearAttentionChunkwiseInContext(
 				h, cublas.OpT, cublas.OpN,
 				int32(chunkSize), int32(chunkSize), int32(Dk),
 				alphaOnePtr,
-				kChPtr, cublas.DataR32F, int32(Dk), int64(chunkSize*Dk),
-				qChPtr, cublas.DataR32F, int32(Dk), int64(chunkSize*Dk),
+				kChKPtr, cublas.DataR32F, int32(Dk), int64(chunkSize*Dk),
+				qChKPtr, cublas.DataR32F, int32(Dk), int64(chunkSize*Dk),
 				betaZeroPtr,
-				qkAttnPtr, cublas.DataR32F, int32(chunkSize), int64(chunkSize*chunkSize),
-				batchAll, computeType, cublas.GemmDefault,
+				qkKPtr, cublas.DataR32F, int32(chunkSize), int64(chunkSize*chunkSize),
+				batchK, computeType, cublas.GemmDefault,
 			); err != nil {
 				return err
 			}
 
-			// 4. Solve unit lower-triangular T = (I + strictLower(beta * G * KK))^-1 (single 16.6 KiB SMEM matrix)
-			//    and apply causal G = exp(g_i - g_j) mask to QK in-place.
+			// 4. Parallel 4x(16x16) block unit lower-triangular inversion + causal G-mask
+			//    reading L2-cached kkK and qkK.
 			ka.Reset()
-			ka.PushUint64(uint64(kkTPtr))
+			ka.PushUint64(uint64(kkKPtr))
+			ka.PushUint64(uint64(qkKPtr))
+			ka.PushUint64(uint64(tMatPtr))
 			ka.PushUint64(uint64(qkAttnPtr))
 			ka.PushUint64(uint64(gCumPtr))
 			ka.PushUint64(uint64(betaChPtr))
-			ka.PushUint64(BH * segChunks)
-			if err := e.backend.api.LaunchKernel(fnSolve, uint32(BH*segChunks), 1, 1, 64, 1, 1, 0, stream, ka.ParamsPtr()); err != nil {
+			ka.PushUint64(segChunks)
+			ka.PushUint64(Hk)
+			ka.PushUint64(Hv)
+			ka.PushUint32(spec.TiledKVHeads)
+			if err := e.backend.api.LaunchKernel(fnSolveShared, uint32(segChunks), uint32(Hv), uint32(B), 256, 1, 1, 0, stream, ka.ParamsPtr()); err != nil {
 				return err
 			}
 
-			// 5. Write Q_g -> wqMat[64..127], scale kCh -> K_decay in-place, and zero uoMat[64..127] (O).
-			ka.Reset()
-			ka.PushUint64(uint64(qChPtr))
-			ka.PushUint64(uint64(kChPtr))
-			ka.PushUint64(uint64(wqMatPtr))
-			ka.PushUint64(uint64(uoMatPtr))
-			ka.PushUint64(uint64(gCumPtr))
-			ka.PushUint64(BH * segChunks)
-			ka.PushUint64(Dk)
-			ka.PushUint64(Dv)
-			if err := e.backend.api.LaunchKernel(fnScaleQK, uint32(BH*segChunks), 1, 1, 32, 4, 1, 0, stream, ka.ParamsPtr()); err != nil {
-				return err
-			}
+			if useFusedRecurTC {
+				// 6. Batched GEMMs into tight contiguous buffers: W_neg = -T @ W_raw, U = T @ V_beta.
+				wuDataType := cublas.DataR32F
+				wuCompute := computeType
+				if useBF16TC {
+					wuDataType = cublas.DataR16BF
+					wuCompute = cublas.Compute32F
+				}
+				if err := api.GemmStridedBatchedEx(
+					h, cublas.OpN, cublas.OpN,
+					int32(Dk), int32(chunkSize), int32(chunkSize),
+					alphaNegOnePtr,
+					wRawPtr, wuDataType, int32(Dk), int64(chunkSize*Dk),
+					tMatPtr, wuDataType, int32(chunkSize), int64(chunkSize*chunkSize),
+					betaZeroPtr,
+					wNegPtr, wuDataType, int32(Dk), int64(chunkSize*Dk),
+					batchV, wuCompute, cublas.GemmDefault,
+				); err != nil {
+					return err
+				}
+				if err := api.GemmStridedBatchedEx(
+					h, cublas.OpN, cublas.OpN,
+					int32(Dv), int32(chunkSize), int32(chunkSize),
+					alphaOnePtr,
+					vBetaPtr, wuDataType, int32(Dv), int64(chunkSize*Dv),
+					tMatPtr, wuDataType, int32(chunkSize), int64(chunkSize*chunkSize),
+					betaZeroPtr,
+					uMatPtr, wuDataType, int32(Dv), int64(chunkSize*Dv),
+					batchV, wuCompute, cublas.GemmDefault,
+				); err != nil {
+					return err
+				}
 
-			// 6. Batched GEMMs: W_neg = -T @ W_raw -> wqMat[0..63], U = T @ V_beta -> uoMat[0..63].
-			if err := api.GemmStridedBatchedEx(
-				h, cublas.OpN, cublas.OpN,
-				int32(Dk), int32(chunkSize), int32(chunkSize),
-				alphaNegOnePtr,
-				wRawPtr, cublas.DataR32F, int32(Dk), int64(chunkSize*Dk),
-				kkTPtr, cublas.DataR32F, int32(chunkSize), int64(chunkSize*chunkSize),
-				betaZeroPtr,
-				wqMatPtr, cublas.DataR32F, int32(Dk), int64(2*chunkSize*Dk),
-				batchAll, computeType, cublas.GemmDefault,
-			); err != nil {
-				return err
-			}
-			if err := api.GemmStridedBatchedEx(
-				h, cublas.OpN, cublas.OpN,
-				int32(Dv), int32(chunkSize), int32(chunkSize),
-				alphaOnePtr,
-				vBetaPtr, cublas.DataR32F, int32(Dv), int64(chunkSize*Dv),
-				kkTPtr, cublas.DataR32F, int32(chunkSize), int64(chunkSize*chunkSize),
-				betaZeroPtr,
-				uoMatPtr, cublas.DataR32F, int32(Dv), int64(2*chunkSize*Dv),
-				batchAll, computeType, cublas.GemmDefault,
-			); err != nil {
-				return err
-			}
+				// 7+8+9. Single-launch Tensor-Core fused inter-chunk recurrence
+				//        + intra-chunk O += Attn @ D + native out_ptr store across all segChunks!
+				segHasInit := uint32(1)
+				if segChunkStart == 0 && spec.HasInitState == 0 {
+					segHasInit = 0
+				}
+				ka.Reset()
+				ka.PushUint64(uint64(wNegPtr))
+				ka.PushUint64(uint64(uMatPtr))
+				ka.PushUint64(uint64(qkAttnPtr))
+				ka.PushUint64(uint64(qChKPtr))
+				ka.PushUint64(uint64(kChKPtr))
+				ka.PushUint64(uint64(gCumPtr))
+				ka.PushUint64(uint64(workStatePtr))
+				ka.PushUint64(uint64(outPtr))
+				ka.PushUint64(segStart)
+				ka.PushUint64(segChunks)
+				ka.PushUint32(segHasInit)
+				arena.PushValue(ka, spec)
+				if err := e.backend.api.LaunchKernel(fnRecurTC, uint32(BH), recurGridY, 1, 128, 1, 1, 0, stream, ka.ParamsPtr()); err != nil {
+					return err
+				}
+			} else {
+				// 6. Batched GEMMs: W_neg = -T @ W_raw -> wqMat[0..63], U = T @ V_beta -> uoMat[0..63].
+				if err := api.GemmStridedBatchedEx(
+					h, cublas.OpN, cublas.OpN,
+					int32(Dk), int32(chunkSize), int32(chunkSize),
+					alphaNegOnePtr,
+					wRawPtr, cublas.DataR32F, int32(Dk), int64(chunkSize*Dk),
+					tMatPtr, cublas.DataR32F, int32(chunkSize), int64(chunkSize*chunkSize),
+					betaZeroPtr,
+					wqMatPtr, cublas.DataR32F, int32(Dk), int64(2*chunkSize*Dk),
+					batchV, computeType, cublas.GemmDefault,
+				); err != nil {
+					return err
+				}
+				if err := api.GemmStridedBatchedEx(
+					h, cublas.OpN, cublas.OpN,
+					int32(Dv), int32(chunkSize), int32(chunkSize),
+					alphaOnePtr,
+					vBetaPtr, cublas.DataR32F, int32(Dv), int64(chunkSize*Dv),
+					tMatPtr, cublas.DataR32F, int32(chunkSize), int64(chunkSize*chunkSize),
+					betaZeroPtr,
+					uoMatPtr, cublas.DataR32F, int32(Dv), int64(2*chunkSize*Dv),
+					batchV, computeType, cublas.GemmDefault,
+				); err != nil {
+					return err
+				}
 
-			// 7. Inter-chunk state recurrence: fused [D_c; O_c] += [-W_c; Q_g_c] @ S (reads S ONCE per chunk!)
-			//    followed by S = exp(g_last) * S + K_decay_c^T @ D_c.
-			strideHeadK := int64(segChunks * chunkSize * Dk)
-			strideHeadWQ := int64(segChunks * 2 * chunkSize * Dk)
-			strideHeadUO := int64(segChunks * 2 * chunkSize * Dv)
-			strideState := int64(stateElemsPerHead)
-			for c := uint64(0); c < segChunks; c++ {
-				wqCPtr := wqMatPtr + driver.DevicePtr(c*2*chunkSize*Dk*4)
-				uoCPtr := uoMatPtr + driver.DevicePtr(c*2*chunkSize*Dv*4)
-				kDecCPtr := kChPtr + driver.DevicePtr(c*chunkSize*Dk*4)
+				// 7. Inter-chunk state recurrence (cuBLAS batched GEMM fallback for Dk != 64 or !tf32).
+				strideHeadK := int64(segChunks * chunkSize * Dk)
+				strideHeadWQ := int64(segChunks * 2 * chunkSize * Dk)
+				strideHeadUO := int64(segChunks * 2 * chunkSize * Dv)
+				strideState := int64(stateElemsPerHead)
+				for c := uint64(0); c < segChunks; c++ {
+					wqCPtr := wqMatPtr + driver.DevicePtr(c*2*chunkSize*Dk*4)
+					uoCPtr := uoMatPtr + driver.DevicePtr(c*2*chunkSize*Dv*4)
+					kDecCPtr := kDecPtr + driver.DevicePtr(c*chunkSize*Dk*4)
 
-				isZeroInit := (segChunkStart == 0 && c == 0 && spec.HasInitState == 0)
-				if !isZeroInit {
-					// 7a. Single fused [128, Dv] += [128, Dk] @ S [Dk, Dv]:
-					//     rows 0..63: D_c = U_c - W_c @ S; rows 64..127: O_c = 0 + Q_g_c @ S.
+					isZeroInit := (segChunkStart == 0 && c == 0 && spec.HasInitState == 0)
+					if !isZeroInit {
+						if err := api.GemmStridedBatchedEx(
+							h, cublas.OpN, cublas.OpN,
+							int32(Dv), int32(2*chunkSize), int32(Dk),
+							alphaOnePtr,
+							workStatePtr, cublas.DataR32F, int32(Dv), strideState,
+							wqCPtr, cublas.DataR32F, int32(Dk), strideHeadWQ,
+							betaOnePtr,
+							uoCPtr, cublas.DataR32F, int32(Dv), strideHeadUO,
+							int32(BH), computeType, cublas.GemmDefault,
+						); err != nil {
+							return err
+						}
+						ka.Reset()
+						ka.PushUint64(uint64(workStatePtr))
+						ka.PushUint64(uint64(gCumPtr))
+						ka.PushUint64(BH)
+						ka.PushUint64(segChunks)
+						ka.PushUint64(c)
+						ka.PushUint64(stateElemsPerHead)
+						if err := e.backend.api.LaunchKernel(fnScaleState, stateGridX, uint32(BH), 1, 256, 1, 1, 0, stream, ka.ParamsPtr()); err != nil {
+							return err
+						}
+					}
+					stateBetaPtr := betaOnePtr
+					if isZeroInit {
+						stateBetaPtr = betaZeroPtr
+					}
 					if err := api.GemmStridedBatchedEx(
-						h, cublas.OpN, cublas.OpN,
-						int32(Dv), int32(2*chunkSize), int32(Dk),
+						h, cublas.OpN, cublas.OpT,
+						int32(Dv), int32(Dk), int32(chunkSize),
 						alphaOnePtr,
-						workStatePtr, cublas.DataR32F, int32(Dv), strideState,
-						wqCPtr, cublas.DataR32F, int32(Dk), strideHeadWQ,
-						betaOnePtr,
 						uoCPtr, cublas.DataR32F, int32(Dv), strideHeadUO,
+						kDecCPtr, cublas.DataR32F, int32(Dk), strideHeadK,
+						stateBetaPtr,
+						workStatePtr, cublas.DataR32F, int32(Dv), strideState,
 						int32(BH), computeType, cublas.GemmDefault,
 					); err != nil {
 						return err
 					}
-					// 7b. Scale S *= exp(g_cum[bh, c, 63]).
-					ka.Reset()
-					ka.PushUint64(uint64(workStatePtr))
-					ka.PushUint64(uint64(gCumPtr))
-					ka.PushUint64(BH)
-					ka.PushUint64(segChunks)
-					ka.PushUint64(c)
-					ka.PushUint64(stateElemsPerHead)
-					if err := e.backend.api.LaunchKernel(fnScaleState, stateGridX, uint32(BH), 1, 256, 1, 1, 0, stream, ka.ParamsPtr()); err != nil {
-						return err
-					}
 				}
-				// 7c. S = (0 or exp(g_last)*S) + K_decay_c^T @ D_c (D_c sits at uoCPtr[0..63]).
-				stateBetaPtr := betaOnePtr
-				if isZeroInit {
-					stateBetaPtr = betaZeroPtr
-				}
+
+				// 8. Intra-chunk output contribution: O += Attn @ D (D at uoMat[0..63], O at uoMat[64..127]).
+				oBasePtr := uoMatPtr + driver.DevicePtr(chunkSize*Dv*4)
 				if err := api.GemmStridedBatchedEx(
-					h, cublas.OpN, cublas.OpT,
-					int32(Dv), int32(Dk), int32(chunkSize),
+					h, cublas.OpN, cublas.OpN,
+					int32(Dv), int32(chunkSize), int32(chunkSize),
 					alphaOnePtr,
-					uoCPtr, cublas.DataR32F, int32(Dv), strideHeadUO,
-					kDecCPtr, cublas.DataR32F, int32(Dk), strideHeadK,
-					stateBetaPtr,
-					workStatePtr, cublas.DataR32F, int32(Dv), strideState,
-					int32(BH), computeType, cublas.GemmDefault,
+					uoMatPtr, cublas.DataR32F, int32(Dv), int64(2*chunkSize*Dv),
+					qkAttnPtr, cublas.DataR32F, int32(chunkSize), int64(chunkSize*chunkSize),
+					betaOnePtr,
+					oBasePtr, cublas.DataR32F, int32(Dv), int64(2*chunkSize*Dv),
+					batchV, computeType, cublas.GemmDefault,
 				); err != nil {
 					return err
 				}
-			}
 
-			// 8. Intra-chunk output contribution: O += Attn @ D (D at uoMat[0..63], O at uoMat[64..127]).
-			oBasePtr := uoMatPtr + driver.DevicePtr(chunkSize*Dv*4)
-			if err := api.GemmStridedBatchedEx(
-				h, cublas.OpN, cublas.OpN,
-				int32(Dv), int32(chunkSize), int32(chunkSize),
-				alphaOnePtr,
-				uoMatPtr, cublas.DataR32F, int32(Dv), int64(2*chunkSize*Dv),
-				qkAttnPtr, cublas.DataR32F, int32(chunkSize), int64(chunkSize*chunkSize),
-				betaOnePtr,
-				oBasePtr, cublas.DataR32F, int32(Dv), int64(2*chunkSize*Dv),
-				batchAll, computeType, cublas.GemmDefault,
-			); err != nil {
-				return err
-			}
-
-			// 9. Store O (uoMat[64..127]) -> native out_ptr (BSHD/BHSD, native dtype, t < S).
-			ka.Reset()
-			ka.PushUint64(uint64(uoMatPtr))
-			ka.PushUint64(uint64(outPtr))
-			ka.PushUint64(segStart)
-			ka.PushUint64(segChunks)
-			arena.PushValue(ka, spec)
-			if err := e.backend.api.LaunchKernel(fnStoreOut, uint32(segChunks), uint32(Hv), uint32(B), 32, 4, 1, 0, stream, ka.ParamsPtr()); err != nil {
-				return err
+				// 9. Store O (uoMat[64..127]) -> native out_ptr (BSHD/BHSD, native dtype, t < S).
+				ka.Reset()
+				ka.PushUint64(uint64(uoMatPtr))
+				ka.PushUint64(uint64(outPtr))
+				ka.PushUint64(segStart)
+				ka.PushUint64(segChunks)
+				ka.PushUint64(2 * chunkSize)
+				ka.PushUint64(chunkSize)
+				arena.PushValue(ka, spec)
+				if err := e.backend.api.LaunchKernel(fnStoreOut, uint32(segChunks), uint32(Hv), uint32(B), 32, 4, 1, 0, stream, ka.ParamsPtr()); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

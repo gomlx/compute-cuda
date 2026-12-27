@@ -13,6 +13,11 @@ import (
 // a single cuBLAS GEMM + fused_split_multi launch (matches ptx.SplitMultiSpec arrays of size 4).
 const MaxMergedDenseSiblings = 4
 
+// MaxHalfMultiDenseSiblings is the maximum number of sibling zero-copy FP16/BF16 FusedDense
+// projections merged into a single M=1 GEMV (matches ptx.HalfMultiDenseArgs arrays of size 6,
+// e.g. Dory2.0 GDP's 6 projections v_proj, k_proj, q_proj, z_proj, b_proj, a_proj).
+const MaxHalfMultiDenseSiblings = 6
+
 func init() {
 	Register(85, &FuseSiblingDense{})
 }
@@ -70,6 +75,7 @@ type FuseSiblingDense struct{}
 func (*FuseSiblingDense) Name() string { return "FuseSiblingDense" }
 
 func (*FuseSiblingDense) Apply(g *Graph, state *State) bool {
+	isConstExpr := ComputeConstExprMask(g, state)
 	useCount := state.CountUses(g)
 	modified := false
 
@@ -104,7 +110,7 @@ func (*FuseSiblingDense) Apply(g *Graph, state *State) bool {
 	groups := make(map[groupKey][]*Node)
 
 	for step, node := range g.Nodes {
-		if !state.Live[step] || len(node.Inputs) < 2 {
+		if !state.Live[step] || len(node.Inputs) < 2 || isConstExpr[step] {
 			continue
 		}
 		var k groupKey
@@ -446,8 +452,14 @@ func (*FuseSiblingDense) Apply(g *Graph, state *State) bool {
 				remaining = append(remaining, s)
 			}
 		}
-		for start := 0; start+1 < len(remaining); start += MaxMergedDenseSiblings {
-			end := min(start+MaxMergedDenseSiblings, len(remaining))
+		maxGroup := MaxMergedDenseSiblings
+		if !key.isGGML && !key.isLinear4Bit && !key.isFP4 &&
+			key.layout == compute.DenseLayoutOutputsInput &&
+			(key.dtype == dtypes.Float16 || key.dtype == dtypes.BFloat16) {
+			maxGroup = MaxHalfMultiDenseSiblings
+		}
+		for start := 0; start+1 < len(remaining); start += maxGroup {
+			end := min(start+maxGroup, len(remaining))
 			chunk := remaining[start:end]
 			if len(chunk) < 2 {
 				break

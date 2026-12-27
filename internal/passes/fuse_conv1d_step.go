@@ -32,6 +32,8 @@ type FusedConv1DStepSpec struct {
 	OutID         int // == leadID
 	NewStateOutID int // -1 if convState output is not requested
 	ActType       compute.ActivationType
+	XConcatCount  int    // 0 = single x input; 2 or 3 = absorbed Concatenate([x0, x1(, x2)], axis=2)
+	XConcatDims   [3]int // channel widths of absorbed concat slices
 }
 
 // OutIDs returns all live output node IDs written by this fused op.
@@ -262,7 +264,7 @@ func (*FuseConv1DStep) Apply(g *Graph, state *State) bool {
 				apCfg := aCand.Data.(FusedActivationParams).Cfg
 				if apCfg.Type != compute.ActivationSwiGLU &&
 					!(apCfg.Type == compute.ActivationSoftplus && apCfg.EffectiveBeta() != 1.0) &&
-					apCfg.Type >= compute.ActivationNone && apCfg.Type <= compute.ActivationSoftplus {
+					apCfg.Type >= compute.ActivationNone && apCfg.Type <= compute.ActivationRelu2 {
 					actType = apCfg.Type
 					cur = aCand
 				}
@@ -295,8 +297,42 @@ func (*FuseConv1DStep) Apply(g *Graph, state *State) bool {
 			newStateOutID = sliceNode.ID
 		}
 
+		// Optional absorption of a single-consumer channel Concatenate([x0, x1(, x2)], axis=2)
+		// feeding xNode (e.g. Gated DeltaNet / Dory2.0 Concatenate([v, k, q], axis=2)).
+		var xConcatCount int
+		var xConcatDims [3]int
+		leadInputs := []*Node{convState, xNode, wNode}
+		if state.Live[xNode.ID] && xNode.OpType == compute.OpTypeConcatenate &&
+			(len(xNode.Inputs) == 2 || len(xNode.Inputs) == 3) &&
+			useCount[xNode.ID] == 1 && !state.IsOutput[xNode.ID] && len(capturedBy[xNode.ID]) == 0 &&
+			xNode.ParentNode == nil && !xNode.IsCaptured && !xNode.IsMultiOutput && !isConstExpr[xNode.ID] {
+			if xAP, okXAP := xNode.Data.(AxisProvider); okXAP && xAP.GetAxis() == 2 {
+				allSlicesOK := true
+				sumC := 0
+				for i, sx := range xNode.Inputs {
+					if !sx.Shape.Ok() || sx.Shape.IsDynamic() || sx.Shape.DType != dt ||
+						sx.Shape.Rank() != 3 || sx.Shape.Dimensions[0] != B || sx.Shape.Dimensions[1] != 1 ||
+						sx.Shape.Dimensions[2] <= 0 || sx.ID >= leadID {
+						allSlicesOK = false
+						break
+					}
+					xConcatDims[i] = sx.Shape.Dimensions[2]
+					sumC += sx.Shape.Dimensions[2]
+				}
+				if allSlicesOK && sumC == C {
+					xConcatCount = len(xNode.Inputs)
+					leadInputs = []*Node{convState, xNode.Inputs[0], wNode}
+					for i := 1; i < xConcatCount; i++ {
+						leadInputs = append(leadInputs, xNode.Inputs[i])
+					}
+					xNode.Inputs = nil
+					state.Live[xNode.ID] = false
+				}
+			}
+		}
+
 		// Commit fusion anchored at leadID.
-		g.Nodes[leadID].Inputs = []*Node{convState, xNode, wNode}
+		g.Nodes[leadID].Inputs = leadInputs
 		if sliceNode != nil {
 			g.Nodes[sliceNode.ID].Inputs = nil
 			if state.Conv1DStepSkipped == nil {
@@ -312,11 +348,13 @@ func (*FuseConv1DStep) Apply(g *Graph, state *State) bool {
 			K:             K,
 			C:             C,
 			ConvStateID:   convState.ID,
-			XID:           xNode.ID,
+			XID:           leadInputs[1].ID,
 			WeightID:      wNode.ID,
 			OutID:         leadID,
 			NewStateOutID: newStateOutID,
 			ActType:       actType,
+			XConcatCount:  xConcatCount,
+			XConcatDims:   xConcatDims,
 		}
 		modified = true
 	}

@@ -864,10 +864,10 @@ struct Conv1DDepthwiseSpec {
     int32_t  pad_low;
     uint32_t in_dil;
     uint32_t k_dil;
-    uint32_t _pad;
+    uint32_t act;
 };
 
-#define DEFINE_CONV1D_DEPTHWISE_SCALAR(SUFFIX, IN_T, ACC_T, ZERO_EXPR, LOAD_EXPR, STORE_EXPR, FMA_EXPR)  \
+#define DEFINE_CONV1D_DEPTHWISE_SCALAR(SUFFIX, IN_T, ACC_T, ZERO_EXPR, LOAD_EXPR, STORE_EXPR, FMA_EXPR, ACT_FN)  \
     extern "C" __global__ void conv1d_depthwise_##SUFFIX(                                                \
         const IN_T* __restrict__ in,                                                                     \
         const IN_T* __restrict__ kernel,                                                                 \
@@ -917,13 +917,14 @@ struct Conv1DDepthwiseSpec {
                 }                                                                                        \
             }                                                                                            \
         }                                                                                                \
+        if (s.act != 0U) acc = ACT_FN(acc, s.act, ZERO_EXPR);                                            \
         out[idx64] = STORE_EXPR(acc);                                                                    \
     }
 
-DEFINE_CONV1D_DEPTHWISE_SCALAR(f32,  float,    float,  0.0f, (float),     (float),     fmaf)
-DEFINE_CONV1D_DEPTHWISE_SCALAR(f64,  double,   double, 0.0,  (double),    (double),    fma)
-DEFINE_CONV1D_DEPTHWISE_SCALAR(f16,  uint16_t, float,  0.0f, f16_to_f32,  f32_to_f16,  fmaf)
-DEFINE_CONV1D_DEPTHWISE_SCALAR(bf16, uint16_t, float,  0.0f, bf16_to_f32, f32_to_bf16, fmaf)
+DEFINE_CONV1D_DEPTHWISE_SCALAR(f32,  float,    float,  0.0f, (float),     (float),     fmaf, conv_ep_apply_act_f32)
+DEFINE_CONV1D_DEPTHWISE_SCALAR(f64,  double,   double, 0.0,  (double),    (double),    fma,  conv_ep_apply_act_f64)
+DEFINE_CONV1D_DEPTHWISE_SCALAR(f16,  uint16_t, float,  0.0f, f16_to_f32,  f32_to_f16,  fmaf, conv_ep_apply_act_f32)
+DEFINE_CONV1D_DEPTHWISE_SCALAR(bf16, uint16_t, float,  0.0f, bf16_to_f32, f32_to_bf16, fmaf, conv_ep_apply_act_f32)
 
 // 128-bit vectorized 1D depthwise channels-last convolution (k_chan_stride == 1, in_dil == 1).
 extern "C" __global__ void conv1d_depthwise_vec4_f32(
@@ -967,6 +968,12 @@ extern "C" __global__ void conv1d_depthwise_vec4_f32(
             a3 = fmaf(iv.w, kv.w, a3);
         }
     }
+    if (s.act != 0U) {
+        a0 = conv_ep_apply_act_f32(a0, s.act, 0.0f);
+        a1 = conv_ep_apply_act_f32(a1, s.act, 0.0f);
+        a2 = conv_ep_apply_act_f32(a2, s.act, 0.0f);
+        a3 = conv_ep_apply_act_f32(a3, s.act, 0.0f);
+    }
     out[idx64] = make_float4(a0, a1, a2, a3);
 }
 
@@ -1008,6 +1015,10 @@ extern "C" __global__ void conv1d_depthwise_vec2_f64(
             a0 = fma(iv.x, kv.x, a0);
             a1 = fma(iv.y, kv.y, a1);
         }
+    }
+    if (s.act != 0U) {
+        a0 = conv_ep_apply_act_f64(a0, s.act, 0.0);
+        a1 = conv_ep_apply_act_f64(a1, s.act, 0.0);
     }
     out[idx64] = make_double2(a0, a1);
 }
@@ -1056,6 +1067,12 @@ __device__ __forceinline__ void conv1d_depthwise_vec8_half_impl(
                 float kvf = IS_BF16 ? bf16_to_f32(kp[j]) : f16_to_f32(kp[j]);
                 acc[j] = fmaf(ivf, kvf, acc[j]);
             }
+        }
+    }
+    if (s.act != 0U) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            acc[j] = conv_ep_apply_act_f32(acc[j], s.act, 0.0f);
         }
     }
     uint4 ov;

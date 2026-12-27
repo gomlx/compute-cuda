@@ -379,7 +379,7 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 			}
 			wBufs[i] = wb
 		}
-		if !spec.IsGGML && spec.Layout == compute.DenseLayoutOutputsInput && count <= 4 &&
+		if !spec.IsGGML && spec.Layout == compute.DenseLayoutOutputsInput && count <= maxHalfMultiDenseSiblings &&
 			(wBufs[0].shape.DType == dtypes.Float16 || wBufs[0].shape.DType == dtypes.BFloat16) {
 			sameDT := true
 			for i := 1; i < count; i++ {
@@ -712,7 +712,7 @@ func (e *Executable) execFusedMultiDenseInContext(
 	// Single-kernel M=1 fused Multi-Output Half/BF16 GEMV fast path: writes directly into
 	// outBufs[0..count-1] with zero mergedBuf allocation, zero fused_split_multi launch,
 	// and zero merged weight copy when per-member weights are passed directly.
-	if !spec.IsGGML && !spec.IsFP4 && !spec.IsLinear4Bit && M == 1 && count <= 4 &&
+	if !spec.IsGGML && !spec.IsFP4 && !spec.IsLinear4Bit && M == 1 && count <= maxHalfMultiDenseSiblings &&
 		(dt == dtypes.Float16 || dt == dtypes.BFloat16) &&
 		K%8 == 0 && spec.TotalOut > 0 {
 		xPtr, xErr := xBuf.devicePtrLocked()
@@ -777,7 +777,7 @@ func (e *Executable) execFusedMultiDenseInContext(
 				kVec := uint64(K / 8)
 				var kname string
 				var gridX, blockDim uint32
-				if kVec >= 128 && spec.TotalOut <= 8192 {
+				if kVec >= 128 && spec.TotalOut <= 32768 {
 					kname = "fused_half_gemv_m1_multi_k2_" + suffix
 					gridX = uint32(spec.TotalOut)
 					blockDim = 64
