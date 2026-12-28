@@ -1889,3 +1889,220 @@ func TestFusedLinearAttentionCompactAndGather(t *testing.T) {
 		}
 	}
 }
+
+// TestDory2NVFP4ConstHoistAndEpilogue verifies:
+//  1. Pure-constant QuantFP4 projections (e.g. Dory2.0 NVFP4 AdaLN beta_head/gate_head) are
+//     constant-hoisted at Compile() time via IsPureConstExprOp(OpTypeFusedQuantizedDense).
+//  2. QuantFP4 M=1 (quant_fp4_m1*) and M=4 (FP4-FP8 TC) paths execute fused colScale + residual
+//     epilogues accurately, including when the residual buffer is donated in-place (out == res).
+func TestDory2NVFP4ConstHoistAndEpilogue(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer b.Finalize()
+
+	fp4LUT := [16]float64{0, 0.5, 1, 1.5, 2, 3, 4, 6, -0, -0.5, -1, -1.5, -2, -3, -4, -6}
+	const (
+		K      = 128
+		N      = 64
+		condD  = 64
+		blkSz  = 16
+		nBlks  = K / blkSz
+		cBlks  = condD / blkSz
+	)
+
+	makeFP4Weights := func(rows, cols, seed int) ([]uint8, []bfloat16.BFloat16, []float64) {
+		packed := make([]uint8, rows*(cols/2))
+		scales := make([]bfloat16.BFloat16, rows*(cols/blkSz))
+		deq := make([]float64, rows*cols)
+		for r := range rows {
+			for bIdx := range cols / blkSz {
+				s := bfloat16.FromFloat32(float32(0.25 + float64((r*7+bIdx*3+seed)%5)*0.125))
+				scales[r*(cols/blkSz)+bIdx] = s
+				sf := float64(s.Float32())
+				for j := range blkSz {
+					c := bIdx*blkSz + j
+					q := uint8((r*13 + c*5 + seed) & 0x0F)
+					byteIdx := r*(cols/2) + c/2
+					if c%2 == 0 {
+						packed[byteIdx] |= q
+					} else {
+						packed[byteIdx] |= q << 4
+					}
+					deq[r*cols+c] = fp4LUT[q] * sf
+				}
+			}
+		}
+		return packed, scales, deq
+	}
+
+	// AdaLN gate_head weights (NVFP4 [N, condD]) + bias [N] + constant cond [1, condD].
+	wGateP, sGateBF, wGateDeq := makeFP4Weights(N, condD, 1)
+	bGateBF := make([]bfloat16.BFloat16, N)
+	condBF := make([]bfloat16.BFloat16, condD)
+	for i := range N {
+		bGateBF[i] = bfloat16.FromFloat32(float32(0.1*float64(i%7) - 0.3))
+	}
+	for i := range condD {
+		condBF[i] = bfloat16.FromFloat32(float32(0.15*float64((i%5)-2) + 0.05))
+	}
+	// Compute expected hoisted gate = 1 + (cond @ wGate^T + bGate).
+	gateRef := make([]float64, N)
+	for n := range N {
+		sum := float64(bGateBF[n].Float32())
+		for c := range condD {
+			sum += float64(condBF[c].Float32()) * wGateDeq[n*condD+c]
+		}
+		gateRef[n] = float64(bfloat16.FromFloat32(float32(sum + 1.0)).Float32())
+	}
+
+	// Runtime NVFP4 projection weights [N, K] + bias [N].
+	wProjP, sProjBF, wProjDeq := makeFP4Weights(N, K, 11)
+	bProjBF := make([]bfloat16.BFloat16, N)
+	for i := range N {
+		bProjBF[i] = bfloat16.FromFloat32(float32(0.05 * float64((i%9)-4)))
+	}
+
+	for _, M := range []int{1, 4} {
+		t.Run(fmt.Sprintf("M=%d", M), func(t *testing.T) {
+			bld := b.Builder(fmt.Sprintf("nvfp4_hoist_epilogue_m%d", M))
+			fn := bld.Main()
+
+			xParam, err := fn.Parameter("x", shapes.Make(dtypes.BFloat16, M, K), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resParam, err := fn.Parameter("res", shapes.Make(dtypes.BFloat16, M, N), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Constant AdaLN gate_head (NVFP4) -> AddScalar(1.0) -> should be constant-hoisted.
+			condC, _ := fn.Constant(condBF, 1, condD)
+			wGateC, _ := fn.Constant(wGateP, N, condD/2)
+			sGateC, _ := fn.Constant(sGateBF, N, cBlks)
+			bGateC, _ := fn.Constant(bGateBF, N)
+			oneC, _ := fn.Constant([]bfloat16.BFloat16{bfloat16.FromFloat32(1.0)})
+			oneB, _ := fn.BroadcastInDim(oneC, shapes.Make(dtypes.BFloat16, 1, N), nil)
+			gateRaw, err := fn.FusedQuantizedDense(condC, wGateC, bGateC, compute.FusedQuantizedDenseConfig{
+				WeightLayout: compute.DenseLayoutOutputsInput,
+				WeightQuantization: &compute.Quantization{
+					Scheme:      compute.QuantFP4,
+					Scale:       sGateC,
+					BlockAxis:   1,
+					BlockSize:   blkSz,
+					PackedDType: dtypes.Uint4,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gate1, err := fn.Add(gateRaw, oneB) // [1, N]
+			if err != nil {
+				t.Fatal(err)
+			}
+			gateB, err := fn.BroadcastInDim(gate1, shapes.Make(dtypes.BFloat16, M, N), []int{0, 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Runtime NVFP4 projection + bias -> * gate -> + res.
+			wProjC, _ := fn.Constant(wProjP, N, K/2)
+			sProjC, _ := fn.Constant(sProjBF, N, nBlks)
+			bProjC, _ := fn.Constant(bProjBF, N)
+			proj, err := fn.FusedQuantizedDense(xParam, wProjC, bProjC, compute.FusedQuantizedDenseConfig{
+				WeightLayout: compute.DenseLayoutOutputsInput,
+				WeightQuantization: &compute.Quantization{
+					Scheme:      compute.QuantFP4,
+					Scale:       sProjC,
+					BlockAxis:   1,
+					BlockSize:   blkSz,
+					PackedDType: dtypes.Uint4,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			scaled, err := fn.Mul(proj, gateB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := fn.Add(scaled, resParam)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := fn.Return([]compute.Value{out}, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			rawExec, err := bld.Compile()
+			if err != nil {
+				t.Fatalf("Compile: %+v", err)
+			}
+			defer rawExec.Finalize()
+
+			ce := rawExec.(*Executable)
+			// Verify constant AdaLN gate_head was hoisted (only 1 live FusedQuantizedDense remains).
+			liveQD := 0
+			for id, n := range ce.mainFn.nodes {
+				if ce.mainFn.live[id] && !ce.mainFn.constHoisted[id] && n.opType == compute.OpTypeFusedQuantizedDense {
+					liveQD++
+				}
+			}
+			if liveQD != 1 {
+				t.Fatalf("expected 1 live runtime FusedQuantizedDense after AdaLN const-hoisting, got %d", liveQD)
+			}
+
+			xBF := make([]bfloat16.BFloat16, M*K)
+			resBF := make([]bfloat16.BFloat16, M*N)
+			for i := range xBF {
+				xBF[i] = bfloat16.FromFloat32(float32(((i*7+3)%11)-5) * 0.1)
+			}
+			for i := range resBF {
+				resBF[i] = bfloat16.FromFloat32(float32(((i*5+1)%9)-4) * 0.25)
+			}
+
+			// Execute twice: once non-donated, once donating res (out == res aliasing).
+			for _, donateRes := range []bool{false, true} {
+				xBuf, err := b.BufferFromFlatData(0, xBF, shapes.Make(dtypes.BFloat16, M, K))
+				if err != nil {
+					t.Fatal(err)
+				}
+				resBuf, err := b.BufferFromFlatData(0, resBF, shapes.Make(dtypes.BFloat16, M, N))
+				if err != nil {
+					t.Fatal(err)
+				}
+				outs, err := rawExec.Execute([]compute.Buffer{xBuf, resBuf}, []bool{false, donateRes}, 0)
+				if err != nil {
+					t.Fatalf("Execute(donateRes=%v): %+v", donateRes, err)
+				}
+				gotBF := make([]bfloat16.BFloat16, M*N)
+				if err := outs[0].ToFlatData(gotBF); err != nil {
+					t.Fatal(err)
+				}
+				_ = outs[0].Finalize()
+				_ = xBuf.Finalize()
+				if !donateRes {
+					_ = resBuf.Finalize()
+				}
+
+				for m := range M {
+					for n := range N {
+						acc := float64(bProjBF[n].Float32())
+						absAcc := math.Abs(acc)
+						for k := range K {
+							term := float64(xBF[m*K+k].Float32()) * wProjDeq[n*K+k]
+							acc += term
+							absAcc += math.Abs(term)
+						}
+						want := acc*gateRef[n] + float64(resBF[m*N+n].Float32())
+						got := float64(gotBF[m*N+n].Float32())
+						// FP8 E4M3 activation quantization on M>=2 has ~6.25% (1/16) step size.
+						tol := 0.06*math.Abs(want) + 0.04*absAcc*math.Abs(gateRef[n]) + 0.08
+						if math.IsNaN(got) || math.Abs(got-want) > tol {
+							t.Fatalf("donateRes=%v [m=%d,n=%d]: got=%v want=%v (tol=%v)", donateRes, m, n, got, want, tol)
+						}
+					}
+				}
+			}
+		})
+	}
+}

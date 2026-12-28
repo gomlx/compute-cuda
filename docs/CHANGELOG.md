@@ -1,5 +1,11 @@
 ## Unreleased
 
+- 2026-12-28:
+  - **NVFP4 Constant-Hoisting & `QuantFP4` Fused `colScale`/`residual` Epilogues (`internal/passes/passes.go`, `kernels/gomlx/quant.cu`, `internal/ptx/gen_quant.ptx`, `exec_quant.go`, `dory2_opt_test.go`):**
+    - Added `compute.OpTypeFusedQuantizedDense` to `passes.IsPureConstExprOp` so pure-constant quantized projections (e.g. Dory2.0 NVFP4 AdaLN `beta_head`/`gate_head`/`adapter_gate`) are constant-hoisted at `Compile()` time, eliminating ~220 runtime projections and ~320 unfused `Add`s per verify round.
+    - Extended `quant_fp4_m1[_row4|_vec16_r2|_vec16_row4]_{f16,bf16,f32}` with in-register `col_scale` and `residual` epilogue pointers (race-free with in-place `out == residual` donation), and enabled `tryExecFP4FP8TensorCoreInContext` / `tryExecFP4TensorCoreInContext` (`M >= 2`) with `launchScaleResInContext`/`Add` post-epilogue so FP4 layers with `branchGate`/`residual` no longer fall back to full BF16 weight dequantization.
+    - Lifts `Dory2.0-4B-NVFP4` (RTX 5090) non-speculative decode **`105.85 → 120.80 tok/s` (`+14.1%`)**, SWE-bench `loop_draft` `block=4` **`137.96 → 155.13 tok/s` (`+12.4%`)**, and SWE-bench `conf=0.50 max=8` **`138.76 → 152.93 tok/s` (`+10.2%`)** (documented in `docs/Optimizations.md` Follow-Up 46).
+
 - 2026-12-27:
   - **Self-Speculative (`loop_draft`) & Small-Batch (`M = 2..8`) Hybrid Linear-Attention Optimizations (`kernels/gomlx/{fused,linear_attn}.cu`, `internal/ptx/gen_{fused,linear_attn}.ptx`, `internal/passes/{passes,fuse_linear_attn_history,fuse_conv1d_step,fuse_elem_vm,fuse_elem_vm_reduce,fuse_sibling_slices}.go`, `ops_{fused,shape}.go`, `exec_{fused,multidense,linear_attn,cudagraph,while_graph,graph_fork}.go`, `executable.go`, `builder.go`, `const_hoist.go`, `graph_arena.go`, `profile.go`, `{dory2_opt,linear_attn}_test.go`):**
     - **Pure-PTX 128-Bit Small-Batch (`M = 2..8`) Half (`BF16`/`FP16`) GEMM & Zero-Copy 6-Way Multi-Dense:** Added `fused_half_gemm_small_m_{k2,k4,k8,r1,multi_k2}_{f16,bf16}` (specialized `M=2`/`M=4` 2× K-unrolled loops + generic `M<=8`, fused `bias+col_scale+residual+activation+mul_gate`, reaching `1,538–1,681 GB/s` at `M=4`, matching `M=1` HBM speed).

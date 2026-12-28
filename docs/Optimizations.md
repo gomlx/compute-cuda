@@ -2947,3 +2947,27 @@ Baseline measurements on RTX 5090 (`sm_120`, 170 SMs, CUDA 13.5):
 | `swebench` (5 warm) | **`-draft loop_draft`** | `5,349.68` | **`128.21`** *(peak `137.60`)* | `90.5%` (`3.72 tok/step`) | **`29.02 ms/step`** | **`1.48×` (`+48.2%`)** |
 
 *(Verified with `CGO_ENABLED=0 go test ./...` and `go test -race ./...` in `compute-cuda`.)*
+
+---
+
+### Follow-Up 46 — Self-Speculative `loop_draft` Round 2: NVFP4 AdaLN Constant-Hoist, `QuantFP4` Fused `colScale`/`residual` Epilogue, & Dynamic Confidence Optimizations
+
+#### 1. Step 1 — NVFP4 `OpTypeFusedQuantizedDense` Constant-Hoisting + `QuantFP4` `colScale`/`residual` Fast Paths (`internal/passes/passes.go`, `kernels/gomlx/quant.cu`, `internal/ptx/gen_quant.ptx`, `exec_quant.go`, `dory2_opt_test.go`)
+
+- **Diagnosis (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4`, RTX 5090)**:
+  - In `Dory2.0-4B-NVFP4`, AdaLN conditioning heads (`loop_conditioning.{beta_head,gate_head,adapter_gate}`) are `QuantFP4` (`OpTypeFusedQuantizedDense`). Because `IsPureConstExprOp` included `OpTypeFusedDense` but omitted `OpTypeFusedQuantizedDense`, ~220 constant AdaLN projections ran on every decode/draft/verify step and blocked downstream epilogue fusion (`380` unfused `Add`s = `1.59 ms` and `90` `Mul`s = `0.29 ms` in Verify alone).
+  - Worse, in `exec_quant.go`, `!hasScaleOrRes` (`colScaleIdx >= 0 || residualIdx >= 0`) bypassed both `tryExecFP4M1InContext` (`M=1`) and `tryExecFP4FP8TensorCoreInContext` (`M>=2`), forcing FP4 layers with fused `branchGate`/`residual` (`mlp/down_proj`) into `execLinearNF4DequantGemmInContext` (dequantizing the FP4 weights to BF16 in VRAM + cuBLASLt).
+- **Changes**:
+  - Added `compute.OpTypeFusedQuantizedDense` to `passes.IsPureConstExprOp`.
+  - Extended `quant_fp4_m1[_row4|_vec16_r2|_vec16_row4]_{f16,bf16,f32}` with optional in-register `col_scale` + `residual` epilogue pointers (race-free when `out == residual` via in-place donation).
+  - Enabled `tryExecFP4FP8TensorCoreInContext` / `tryExecFP4TensorCoreInContext` (`M >= 2`) when `hasScaleOrRes` is true, applying `launchScaleResInContext` / `Add` in-place (with a tiny `[M, N]` scratch buffer only when `out` aliases `residual`) instead of dequantizing FP4 weights.
+- **Negative Experiment Reverted**:
+  - Implemented zero-spill 128-bit SIMT `quant_fp4_small_m_vec16[_row4|_multi]_{f16,bf16,f32}` kernels for `M in 2..8`. Even with zero `.local` spills, scalar SIMT FMAs across `M=4..8` were compute-bound relative to `tryExecFP4FP8TensorCoreInContext` (`mma.sync.m16n8k32` FP8 Tensor Cores): SWE-bench `conf=0.50 max=8` dropped from `152.41 → 121.33 tok/s` (`27.4 → 33.7 ms/step`), and Dolly `block=4` step latency regressed `22.1 → 23.9 ms/step`. Reverted immediately and kept the FP4-FP8 Tensor Core path for `M >= 2`.
+- **Step 1 Results (`Dory2.0-4B-NVFP4`, RTX 5090, `gen_tokens=128`, warm examples)**:
+
+| Workload (`NVFP4`) | Baseline | **Step 1 (Const-Hoist + FP4 Epilogue)** | Delta |
+| --- | ---: | ---: | ---: |
+| Dolly `-draft=none` (`5` warm) | `105.85 tok/s` (Prefill `3,674`) | **`120.80 tok/s`** (Prefill **`3,928`**) | **`+14.1%` decode (`+6.9%` prefill)** |
+| Dolly `-draft=loop_draft -draft_block 4` (`5` warm) | `134.92 tok/s` (`24.3 ms/step`, Prefill `2,004`) | **`137.14 tok/s`** (**`21.4 ms/step`**, Prefill **`2,207`**) | **`-12.0%` step latency (`+10.1%` prefill)** |
+| SWE-bench `-draft=loop_draft -draft_block 4` (`3` warm) | `137.96 tok/s` (`3.41 tok/step`, `24.7 ms/step`) | **`155.13 tok/s`** (`3.41 tok/step`, **`22.0 ms/step`**) | **`+12.4%` decode (exact `80.2%` acc)** |
+| SWE-bench `-draft=loop_draft -draft_confidence 0.50 -draft_block 8` (`3` warm) | `138.76 tok/s` (`31.5 ms/step`) | **`152.93 tok/s`** (**`27.3 ms/step`**) | **`+10.2%` decode (`-13.3%` step latency)** |

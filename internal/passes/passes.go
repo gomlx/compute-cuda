@@ -604,6 +604,7 @@ func IsPureConstExprOp(op compute.OpType) bool {
 		compute.OpTypeCumMax,
 		compute.OpTypeDotGeneral,
 		compute.OpTypeFusedDense,
+		compute.OpTypeFusedQuantizedDense,
 		compute.OpTypeFusedActivation,
 		compute.OpTypeFusedSoftmax,
 		compute.OpTypeFusedLayerNorm,
