@@ -216,6 +216,39 @@ func (e *Executable) execFusedElemVMReduceInContext(
 	// (saturating all SMs instead of serializing on a single block).
 	inSize := uint64(spec.InShape.Size())
 	if outSize == 1 && inSize > 512 && spec.ReduceOp == ptx.ReduceOpSum {
+		// Specialized zero-spill vectorized fast path for LogSumExp / softmax denominator:
+		//   ReduceSum(Exp(Sub(x, scalar))) where x is contiguous F32/BF16/F16.
+		if spec.Prog.Domain == ptx.ElemVMDomainF32 && spec.ReduceOutShape.DType == dtypes.Float32 && len(spec.SideOutIDs) == 0 {
+			if xSlot, maxSlot, kname, ok := matchReduceSumExpSub(spec); ok {
+				if err := e.backend.api.MemsetD8Async(reduceOutPtr, 0, 4, stream); err != nil {
+					return err
+				}
+				fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleElemVMReduce, kname)
+				if err != nil {
+					return err
+				}
+				vecElems := uint64(4)
+				if spec.Prog.InDTypes[xSlot] != ptx.ElemVMDTypeF32 {
+					vecElems = 8
+				}
+				vecCount := (inSize + vecElems - 1) / vecElems
+				gridX := uint32(min(uint64(256), (vecCount+255)/256))
+				if gridX == 0 {
+					gridX = 1
+				}
+				ka := arena.GetKernelArgs()
+				defer arena.PutKernelArgs(ka)
+				ka.PushUint64(ptrs.InPtrs[xSlot])
+				ka.PushUint64(ptrs.InPtrs[maxSlot])
+				ka.PushUint64(uint64(reduceOutPtr))
+				ka.PushUint64(inSize)
+				ka.PushUint32(uint32(spec.Prog.InDTypes[maxSlot]))
+				err = e.backend.api.LaunchKernel(fn, gridX, 1, 1, ptx.DefaultBlockSize, 1, 1, 0, stream, ka.ParamsPtr())
+				runtime.KeepAlive(ka)
+				return err
+			}
+		}
+
 		var atomicBytes uintptr
 		switch spec.ReduceOutShape.DType {
 		case dtypes.Float32, dtypes.Int32, dtypes.Uint32:
@@ -368,4 +401,86 @@ func (e *Executable) allocElemVMOutputLocked(
 		}
 	}
 	return e.backend.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+}
+
+// matchReduceSumExpSub recognizes full-tensor `ReduceSum(Exp(Sub(x, scalar)))` programs
+// (with optional VMOpCopy register moves) where x is a contiguous F32/BF16/F16 input and
+// scalar is a mode-1 scalar F32/BF16/F16 input, returning (xSlot, maxSlot, kernelName, true).
+func matchReduceSumExpSub(spec fusedElemVMReduceSpec) (xSlot, maxSlot int, kname string, ok bool) {
+	prog := spec.Prog
+	if spec.NumInputs != 2 || prog.NumInsts < 4 || prog.NumInsts > 8 {
+		return 0, 0, "", false
+	}
+	const (
+		tagUnknown = 0
+		tagInput   = 1
+		tagSub     = 2
+		tagExp     = 3
+	)
+	var tag [ptx.ElemVMMaxRegs]uint8
+	var slotOf [ptx.ElemVMMaxRegs]int
+	xSlot, maxSlot = -1, -1
+
+	for pc := range int(prog.NumInsts) {
+		inst := prog.Insts[pc]
+		op := uint8(inst & 0xFF)
+		dst := uint8((inst >> 8) & 0xFF)
+		src0 := uint8((inst >> 16) & 0xFF)
+		src1 := uint8((inst >> 24) & 0xFF)
+		if int(dst) >= ptx.ElemVMMaxRegs {
+			return 0, 0, "", false
+		}
+		switch op {
+		case ptx.VMOpLoadInput:
+			if int(src0) >= spec.NumInputs {
+				return 0, 0, "", false
+			}
+			tag[dst] = tagInput
+			slotOf[dst] = int(src0)
+		case ptx.VMOpCopy:
+			if int(src0) >= ptx.ElemVMMaxRegs {
+				return 0, 0, "", false
+			}
+			tag[dst] = tag[src0]
+			slotOf[dst] = slotOf[src0]
+		case ptx.VMOpSub:
+			if int(src0) >= ptx.ElemVMMaxRegs || int(src1) >= ptx.ElemVMMaxRegs {
+				return 0, 0, "", false
+			}
+			if tag[src0] != tagInput || tag[src1] != tagInput || xSlot >= 0 {
+				return 0, 0, "", false
+			}
+			xs, ms := slotOf[src0], slotOf[src1]
+			if prog.InModes[xs] != ptx.ElemVMModeFull || prog.InModes[ms] != ptx.ElemVMModeScalar {
+				return 0, 0, "", false
+			}
+			xSlot, maxSlot = xs, ms
+			tag[dst] = tagSub
+		case ptx.VMOpExp:
+			if int(src0) >= ptx.ElemVMMaxRegs || tag[src0] != tagSub {
+				return 0, 0, "", false
+			}
+			tag[dst] = tagExp
+		default:
+			return 0, 0, "", false
+		}
+	}
+	if xSlot < 0 || maxSlot < 0 || int(spec.ReduceReg) >= ptx.ElemVMMaxRegs || tag[spec.ReduceReg] != tagExp {
+		return 0, 0, "", false
+	}
+	switch prog.InDTypes[maxSlot] {
+	case ptx.ElemVMDTypeF32, ptx.ElemVMDTypeBF16, ptx.ElemVMDTypeF16:
+	default:
+		return 0, 0, "", false
+	}
+	switch prog.InDTypes[xSlot] {
+	case ptx.ElemVMDTypeF32:
+		return xSlot, maxSlot, "fused_reduce_sum_exp_sub_f32", true
+	case ptx.ElemVMDTypeBF16:
+		return xSlot, maxSlot, "fused_reduce_sum_exp_sub_bf16", true
+	case ptx.ElemVMDTypeF16:
+		return xSlot, maxSlot, "fused_reduce_sum_exp_sub_f16", true
+	default:
+		return 0, 0, "", false
+	}
 }

@@ -2106,3 +2106,150 @@ func TestDory2NVFP4ConstHoistAndEpilogue(t *testing.T) {
 		})
 	}
 }
+
+// TestReduceSumExpSubFastPath verifies the zero-spill vectorized fused_reduce_sum_exp_sub_{f32,bf16,f16}
+// fast path for full-tensor LogSumExp / softmax denominator reductions (e.g. LoopDrafter confidence).
+func TestReduceSumExpSubFastPath(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer b.Finalize()
+
+	const n = 4099 // > 512 and non-multiple-of-8 to exercise both vec and tail loops.
+	for _, dt := range []dtypes.DType{dtypes.Float32, dtypes.BFloat16, dtypes.Float16} {
+		t.Run(dt.String(), func(t *testing.T) {
+			bld := b.Builder("reduce_sum_exp_sub_" + dt.String())
+			fn := bld.Main()
+			xP, err := fn.Parameter("x", shapes.Make(dt, n), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pred, err := fn.ArgMinMax(xP, 0, dtypes.Int32, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pred2D, err := fn.Reshape(pred, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			maxElem, err := fn.Gather(xP, pred2D, 0, nil, []int{0}, []int{0}, []int{1}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			maxSc, err := fn.Reshape(maxElem)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dt != dtypes.Float32 {
+				maxSc, err = fn.ConvertDType(maxSc, dtypes.Float32)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			xF32 := xP
+			if dt != dtypes.Float32 {
+				xF32, err = fn.ConvertDType(xP, dtypes.Float32)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			maxB, err := fn.BroadcastInDim(maxSc, shapes.Make(dtypes.Float32, n), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			diff, err := fn.Sub(xF32, maxB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expV, err := fn.Exp(diff)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sumExp, err := fn.ReduceSum(expV, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := fn.Return([]compute.Value{pred, sumExp}, nil); err != nil {
+				t.Fatal(err)
+			}
+			rawExec, err := bld.Compile()
+			if err != nil {
+				t.Fatalf("Compile: %+v", err)
+			}
+			defer rawExec.Finalize()
+
+			ce := rawExec.(*Executable)
+			matched := false
+			for _, rspec := range ce.mainFn.fusedElemVMReduce {
+				if _, _, _, ok := matchReduceSumExpSub(rspec); ok {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("expected matchReduceSumExpSub fast path to match for %s", dt)
+			}
+
+			vals := make([]float32, n)
+			var maxV float32 = -1e30
+			for i := range n {
+				v := float32(((i*37+11)%201)-100) * 0.05
+				if i == 1234 {
+					v = 8.5
+				}
+				switch dt {
+				case dtypes.BFloat16:
+					v = bfloat16.FromFloat32(v).Float32()
+				case dtypes.Float16:
+					v = float16.FromFloat32(v).Float32()
+				}
+				vals[i] = v
+				if v > maxV {
+					maxV = v
+				}
+			}
+			var wantSum float64
+			for _, v := range vals {
+				wantSum += math.Exp(float64(v - maxV))
+			}
+
+			var xBuf compute.Buffer
+			switch dt {
+			case dtypes.Float32:
+				xBuf, err = b.BufferFromFlatData(0, vals, shapes.Make(dt, n))
+			case dtypes.BFloat16:
+				bf := make([]bfloat16.BFloat16, n)
+				for i, v := range vals {
+					bf[i] = bfloat16.FromFloat32(v)
+				}
+				xBuf, err = b.BufferFromFlatData(0, bf, shapes.Make(dt, n))
+			case dtypes.Float16:
+				f16 := make([]float16.Float16, n)
+				for i, v := range vals {
+					f16[i] = float16.FromFloat32(v)
+				}
+				xBuf, err = b.BufferFromFlatData(0, f16, shapes.Make(dt, n))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer xBuf.Finalize()
+
+			outs, err := rawExec.Execute([]compute.Buffer{xBuf}, nil, 0)
+			if err != nil {
+				t.Fatalf("Execute: %+v", err)
+			}
+			gotPred := make([]int32, 1)
+			gotSum := make([]float32, 1)
+			_ = outs[0].ToFlatData(gotPred)
+			_ = outs[1].ToFlatData(gotSum)
+			_ = outs[0].Finalize()
+			_ = outs[1].Finalize()
+
+			if gotPred[0] != 1234 {
+				t.Fatalf("pred: got=%d want=1234", gotPred[0])
+			}
+			if rel := math.Abs(float64(gotSum[0])-wantSum) / wantSum; rel > 1e-4 {
+				t.Fatalf("sumExp: got=%v want=%v (rel=%v)", gotSum[0], wantSum, rel)
+			}
+		})
+	}
+}

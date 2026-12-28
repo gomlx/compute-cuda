@@ -2971,3 +2971,14 @@ Baseline measurements on RTX 5090 (`sm_120`, 170 SMs, CUDA 13.5):
 | Dolly `-draft=loop_draft -draft_block 4` (`5` warm) | `134.92 tok/s` (`24.3 ms/step`, Prefill `2,004`) | **`137.14 tok/s`** (**`21.4 ms/step`**, Prefill **`2,207`**) | **`-12.0%` step latency (`+10.1%` prefill)** |
 | SWE-bench `-draft=loop_draft -draft_block 4` (`3` warm) | `137.96 tok/s` (`3.41 tok/step`, `24.7 ms/step`) | **`155.13 tok/s`** (`3.41 tok/step`, **`22.0 ms/step`**) | **`+12.4%` decode (exact `80.2%` acc)** |
 | SWE-bench `-draft=loop_draft -draft_confidence 0.50 -draft_block 8` (`3` warm) | `138.76 tok/s` (`31.5 ms/step`) | **`152.93 tok/s`** (**`27.3 ms/step`**) | **`+10.2%` decode (`-13.3%` step latency)** |
+
+#### 2. Step 2 — Zero-Spill Vectorized `ReduceSum(Exp(Sub(x, scalar)))` + Single Packed D2H Sync in `LoopDrafter` (`compute-cuda`: `kernels/gomlx/elem_vm_reduce.cu`, `internal/ptx/gen_elem_vm_reduce.ptx`, `exec_elem_vm.go`, `dory2_opt_test.go`; `gomlx`: `ml/zoo/transformer/loop_drafter.go`)
+
+- **Diagnosis**:
+  - `LoopDrafter`'s `argMaxAndConfidence` cast the full `131,072`-vocab BF16 logits to FP32, ran both `ArgMax` and `ReduceMax` over all 131K floats, evaluated `ReduceSum(Exp(Sub(logitsF32, maxLogit)))` via the generic `fused_elem_vm_reduce_all_f32` bytecode interpreter (`96 B/thread` `.local` register-file spills), and performed 2 separate D2H `CopyFlatData` syncs per dynamic draft step (`pred` + `conf`).
+- **Changes**:
+  - Added zero-spill 128-bit vectorized `fused_reduce_sum_exp_sub_{f32,bf16,f16}` kernels in `elem_vm_reduce.cu` and `matchReduceSumExpSub` dispatch in `exec_elem_vm.go` (reading raw BF16/F16/F32 logits directly without materializing an FP32 intermediate; steady-state `~2.7 µs/call` on 131K BF16 vocab).
+  - Updated `argMaxAndConfidence` in `gomlx/ml/zoo/transformer/loop_drafter.go` to run `ArgMax` on raw logits, replace `ReduceMax` with a single-element `Gather(logits1D, pred)`, and pack `(pred, Bitcast(conf, Int32))` into a single `[2]Int32` output tensor (halving host syncs per dynamic step from 2 → 1).
+- **Step 2 Results (RTX 5090, `gen_tokens=128`, warm examples)**:
+  - Steady-state `Exp`+`ReduceSum` on `131,072` BF16 logits: **`~2.7 µs/call`**, `ReduceMax` calls: **`21 → 0`**, D2H syncs/draft step: **`2 → 1`**.
+  - BF16 Dolly `conf=0.50 max=8`: `107.81 → 108.00 tok/s`; BF16 SWE-bench `conf=0.35 max=8`: `133.65 → 133.85 tok/s`; NVFP4 SWE-bench `conf=0.50 max=8`: `152.93 → 152.94 tok/s`.

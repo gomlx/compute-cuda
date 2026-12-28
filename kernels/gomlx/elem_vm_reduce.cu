@@ -399,6 +399,130 @@ DEFINE_ELEM_VM_REDUCE_KERNELS(f64, double, 2, vmred_eval_f64, vmred_eval_vec_f64
 DEFINE_ELEM_VM_REDUCE_ALL_SUM(f32, float,  vmred_eval_f32)
 DEFINE_ELEM_VM_REDUCE_ALL_SUM(f64, double, vmred_eval_f64)
 
+// Zero-spill vectorized fast paths for full-tensor LogSumExp / softmax denominator:
+//   out = sum_{i=0..n-1} expf(float(x[i]) - float(*max_ptr))
+// Avoids ElemVM register-file .local spills on large vocab reductions (e.g. 131K logits).
+__device__ __forceinline__ void vmred_finish_block_sum_f32(float acc, float* __restrict__ out) {
+    __shared__ float smem[8];
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += vmred_shfl_down<float>(acc, offset);
+    }
+    const uint32_t lane = threadIdx.x & 31U;
+    const uint32_t warp = threadIdx.x >> 5;
+    if (lane == 0U) smem[warp] = acc;
+    __syncthreads();
+    if (warp == 0U) {
+        float v = (lane < 8U) ? smem[lane] : 0.0f;
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            v += vmred_shfl_down<float>(v, offset);
+        }
+        if (lane == 0U) {
+            atomicAdd(out, v);
+        }
+    }
+}
+
+extern "C" __global__ void fused_reduce_sum_exp_sub_f32(
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ max_ptr,
+    float* __restrict__ out,
+    uint64_t n,
+    uint32_t max_dt
+) {
+    const float max_v = elem_vm_load_f32(reinterpret_cast<uint64_t>(max_ptr), 0ULL, static_cast<uint8_t>(max_dt));
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    float acc = 0.0f;
+    if ((reinterpret_cast<uintptr_t>(x) & 15ULL) == 0ULL) {
+        const uint64_t vec_n = n >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        for (uint64_t v = tid; v < vec_n; v += stride) {
+            float4 f = x4[v];
+            acc += expf(f.x - max_v) + expf(f.y - max_v) + expf(f.z - max_v) + expf(f.w - max_v);
+        }
+        for (uint64_t i = (vec_n << 2) + tid; i < n; i += stride) {
+            acc += expf(x[i] - max_v);
+        }
+    } else {
+        for (uint64_t i = tid; i < n; i += stride) {
+            acc += expf(x[i] - max_v);
+        }
+    }
+    vmred_finish_block_sum_f32(acc, out);
+}
+
+extern "C" __global__ void fused_reduce_sum_exp_sub_bf16(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ max_ptr,
+    float* __restrict__ out,
+    uint64_t n,
+    uint32_t max_dt
+) {
+    const float max_v = elem_vm_load_f32(reinterpret_cast<uint64_t>(max_ptr), 0ULL, static_cast<uint8_t>(max_dt));
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    float acc = 0.0f;
+    if ((reinterpret_cast<uintptr_t>(x) & 15ULL) == 0ULL) {
+        const uint64_t vec_n = n >> 3;
+        const uint4* x8 = reinterpret_cast<const uint4*>(x);
+        for (uint64_t v = tid; v < vec_n; v += stride) {
+            uint4 q = x8[v];
+            acc += expf(bf16_to_f32(static_cast<uint16_t>(q.x & 0xFFFFU)) - max_v);
+            acc += expf(bf16_to_f32(static_cast<uint16_t>(q.x >> 16))     - max_v);
+            acc += expf(bf16_to_f32(static_cast<uint16_t>(q.y & 0xFFFFU)) - max_v);
+            acc += expf(bf16_to_f32(static_cast<uint16_t>(q.y >> 16))     - max_v);
+            acc += expf(bf16_to_f32(static_cast<uint16_t>(q.z & 0xFFFFU)) - max_v);
+            acc += expf(bf16_to_f32(static_cast<uint16_t>(q.z >> 16))     - max_v);
+            acc += expf(bf16_to_f32(static_cast<uint16_t>(q.w & 0xFFFFU)) - max_v);
+            acc += expf(bf16_to_f32(static_cast<uint16_t>(q.w >> 16))     - max_v);
+        }
+        for (uint64_t i = (vec_n << 3) + tid; i < n; i += stride) {
+            acc += expf(bf16_to_f32(x[i]) - max_v);
+        }
+    } else {
+        for (uint64_t i = tid; i < n; i += stride) {
+            acc += expf(bf16_to_f32(x[i]) - max_v);
+        }
+    }
+    vmred_finish_block_sum_f32(acc, out);
+}
+
+extern "C" __global__ void fused_reduce_sum_exp_sub_f16(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ max_ptr,
+    float* __restrict__ out,
+    uint64_t n,
+    uint32_t max_dt
+) {
+    const float max_v = elem_vm_load_f32(reinterpret_cast<uint64_t>(max_ptr), 0ULL, static_cast<uint8_t>(max_dt));
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    float acc = 0.0f;
+    if ((reinterpret_cast<uintptr_t>(x) & 15ULL) == 0ULL) {
+        const uint64_t vec_n = n >> 3;
+        const uint4* x8 = reinterpret_cast<const uint4*>(x);
+        for (uint64_t v = tid; v < vec_n; v += stride) {
+            uint4 q = x8[v];
+            float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&q.x));
+            float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&q.y));
+            float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&q.z));
+            float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&q.w));
+            acc += expf(f0.x - max_v) + expf(f0.y - max_v);
+            acc += expf(f1.x - max_v) + expf(f1.y - max_v);
+            acc += expf(f2.x - max_v) + expf(f2.y - max_v);
+            acc += expf(f3.x - max_v) + expf(f3.y - max_v);
+        }
+        for (uint64_t i = (vec_n << 3) + tid; i < n; i += stride) {
+            acc += expf(f16_to_f32(x[i]) - max_v);
+        }
+    } else {
+        for (uint64_t i = tid; i < n; i += stride) {
+            acc += expf(f16_to_f32(x[i]) - max_v);
+        }
+    }
+    vmred_finish_block_sum_f32(acc, out);
+}
+
 #define DEFINE_ELEM_VM_REDUCE_SIGNED_INT(SUFFIX, T, U, BITS, VEC, MIN_V, MAX_V)                                  \
     __device__ __forceinline__ T vmred_eval_##SUFFIX(const ElemVMProgram& prog, uint64_t i, const SinglePtrResolver& res, uint8_t ret_reg) { \
         return elem_vm_exec_int<T, U, BITS, true, SinglePtrResolver, true>(prog, i, res, ret_reg);               \
