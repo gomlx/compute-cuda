@@ -3020,3 +3020,43 @@ Baseline measurements on RTX 5090 (`sm_120`, 170 SMs, CUDA 13.5):
   - **BF16 Dolly `conf=0.50 max=8`**: `114.09 →` **`115.33 tok/s`** (`+1.1%`, `+7.0%` vs baseline `107.81`, exact `3.87 tok/step` & `81.4%` acc).
   - **BF16 SWE-bench `conf=0.35 max=8`**: `135.50 →` **`136.58 tok/s`** (`+0.8%`, `+2.2%` vs baseline `133.65`, exact `6.32 tok/step` & `95.4%` acc).
   - **NVFP4 SWE-bench `conf=0.50 max=8`**: `159.34 tok/s` (`2.4s`, `+14.8%` vs baseline `138.76`); **NVFP4 Dolly `conf=0.50 max=8`**: `141.41 tok/s`.
+
+#### 5. Step 5 — `generate.Generator` Variable-Length Bug Fix, On-Device Greedy `ArgMax` Verify Fast Path & Bucketed Verify (`gomlx`: `ml/zoo/transformer/generate/{generate,draft_decode,options}.go`, `ml/zoo/transformer/loop_drafter_test.go`)
+
+- **Diagnosis**:
+  - `Generator.Decode` (`draft_decode.go:399`) still had a stale `if len(candidateBlock) != blockSize` check that broke variable-length dynamic confidence in `Decode()` (only `Generate()` worked).
+  - Both `Decode()` and `Generate()` cast `[1, verifyLen, vocabSize]` verify logits to `Float32` and copied the full `2–4 MB` logits tensor D2H every verify round even under greedy decoding (`StrategyGreedy`), and padded short dynamic blocks to `maxBlock`.
+- **Changes**:
+  - Removed the stale `len(candidateBlock) != blockSize` error in `draft_decode.go`.
+  - Added `getDraftVerifyGreedyExec` computing `ArgMax(logits, -1, dtypes.Int32)` on-device (transferring `8–32 bytes` instead of `2–4 MB` per verify round) and verifying via `draft.VerifyGreedyPreds` / `draft.VerifyTeacherForcedPreds` in both `Decode()` and `Generate()`.
+  - Added `verifyBlockBucket(actualBlock, maxBlock)` (even buckets `2, 4, 6, ..., maxBlock`) to both `draft_decode.go` and `options.go`.
+  - Expanded `TestDory2LoopDrafterGreedyParity` to test `genDyn.Decode()` alongside `genDyn.Generate()` for `thresh ∈ {0.05, 0.99}` (verified across `go` and `cuda`).
+
+#### 6. Step 6 — Share Dory2.0's 14 Unconditioned Input Layers (`0..13`) Between Target Prefill and `LoopDrafter.Prefill` (`gomlx`: `ml/zoo/transformer/{dory2,loop_drafter,loop_drafter_test}.go`; `go-huggingface`: `benchmarks/generate/draft.go`)
+
+- **Diagnosis**:
+  - In Dory2.0-4B (`14` input + `24` recurrent + `14` output layers), the `14` input layers (`0..13`) have `cond == nil`, making both their output `inputH` (`[1, promptLen, 3072]`) and their post-prefill attention KV / linear conv+recurrent caches bit-for-bit identical between Target Prefill (`4` loops) and `LoopDrafter.Prefill` (`1` loop). Running full `LoopDrafter.Prefill` recomputed all `14` input layers (`26.9%` of draft prefill) from scratch.
+- **Changes**:
+  - **`gomlx/ml/zoo/transformer/dory2.go`**: Factored `forwardDory2FromInputH` out of `forwardDory2Layers` and added `forwardDory2FromInputHWithCache` and `dory2InputCacheScopes`.
+  - **`gomlx/ml/zoo/transformer/loop_drafter.go`**: Added `InputCaptureLayer()`, `CompilePrefillFromInputH`, and `PrefillFromInputH(backend, inputH, targetCache)`. Inside a single dynamic-shape on-device graph, seeds layers `0..nIn-1`'s caches from read-only `targetCache` into donated draft cache buffers via `DynamicUpdateSlice` (copying only slot `0` / first `padLen` conv frames for linear layers, zero host copies, no aliasing) and executes only the `38` recurrent + output layers from `inputH`.
+  - **`go-huggingface/benchmarks/generate/draft.go`**: Captures `loopDrafter.InputCaptureLayer()` during Target Prefill only (zero overhead during Verify) and calls `PrefillFromInputH` whenever `bucketLen == promptLen`.
+  - **`gomlx/ml/zoo/transformer/loop_drafter_test.go`**: Added parity test confirming `PrefillFromInputH` yields identical candidate blocks to full `Prefill` across `go` and `cuda`.
+- **Step 6 Results (RTX 5090, `gen_tokens=128`, warm examples)**:
+
+| Workload (`-draft=loop_draft`) | Prefill Before Step 6 | **Prefill After Step 6 (Shared Input Block)** | Delta (Exact Same Draft Acc/Steps) |
+| --- | ---: | ---: | ---: |
+| BF16 Dolly `conf=0.50 max=8` (`5` warm) | `357.7 ms` (`1,839.5 tok/s`) | **`306.2 ms` (`2,149.0 tok/s`)** | **`+16.8%` prefill (`-14.4%` TTFT)** |
+| BF16 SWE-bench `conf=0.35 max=8` (`3` warm) | `526.1 ms` (`5,358.3 tok/s`) | **`500.2 ms` (`5,635.6 tok/s`)** | **`+5.2%` prefill (`-25.9 ms` TTFT)** |
+| NVFP4 SWE-bench `conf=0.50 max=8` (`3` warm) | `623.3 ms` (`4,522.5 tok/s`) | **`579.3 ms` (`4,866.0 tok/s`)** | **`+7.6%` prefill (`-44.0 ms` TTFT)** |
+| NVFP4 Dolly `conf=0.50 max=8` (`5` warm) | `372.6 ms` (`1,766.0 tok/s`) | **`331.8 ms` (`1,983.3 tok/s`)** | **`+12.3%` prefill (`-40.8 ms` TTFT)** |
+
+#### Follow-Up 46 Cumulative Summary (`Dory2.0-4B`, RTX 5090 `sm_120`, `gen_tokens=128`, warm examples)
+
+| Workload | Baseline | **Final (Steps 1–6)** | Total Gain |
+| --- | ---: | ---: | ---: |
+| NVFP4 Dolly `-draft=none` | `105.85 tok/s` (Prefill `3,674`) | **`120.80 tok/s`** (Prefill **`3,928`**) | **`+14.1%` decode (`+6.9%` prefill)** |
+| NVFP4 SWE-bench `block=4` | `137.96 tok/s` | **`155.13 tok/s`** | **`+12.4%` decode** |
+| NVFP4 SWE-bench `conf=0.50 max=8` | `138.76 tok/s` (Prefill `4,524`) | **`159.25–160.15 tok/s`** (Prefill **`4,866`**) | **`+14.8–15.4%` decode (`+7.6%` prefill)** |
+| NVFP4 Dolly `conf=0.50 max=8` | `134.92 tok/s` (`block=4`, Prefill `2,004`) | **`140.89–141.50 tok/s`** (Prefill **`1,983–2,197`**) | **`+4.4–4.9%` decode (`+9.6%` `block=4` prefill)** |
+| BF16 Dolly `conf=0.50 max=8` | `107.81 tok/s` (Prefill `1,871`) | **`115.30 tok/s`** (Prefill **`2,149`**) | **`+6.9%` decode (`+14.9%` prefill)** |
+| BF16 SWE-bench `conf=0.35 max=8` | `133.65 tok/s` (Prefill `5,349`) | **`136.53 tok/s`** (Prefill **`5,636`**) | **`+2.2%` decode (`+5.4%` prefill)** |
