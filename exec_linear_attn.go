@@ -1008,6 +1008,9 @@ func (e *Executable) execFusedLinearAttnHistInContext(
 	var flags uint32
 	if hasCommitIdx != 0 {
 		flags |= 1
+		if initBuf.shape.Rank() == 5 && initBuf.shape.Dimensions[0] > 0 {
+			flags |= (uint32(initBuf.shape.Dimensions[0]) & 0xFFFF) << 16
+		}
 	}
 	if commitIdxIsI64 != 0 {
 		flags |= 2

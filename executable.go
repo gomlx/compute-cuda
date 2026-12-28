@@ -558,7 +558,8 @@ func (e *Executable) execFuncInContextWithProf(
 			inBufs := gatherInputs(node)
 			newStateShape := cf.nodes[lahSpec.NewStateOutID].shape
 			newStateBuf := tryReuseInputLocked(step, newStateShape, node.inputs[5])
-			if newStateBuf != nil {
+			reusedState := newStateBuf != nil
+			if reusedState {
 				inBufs[5] = newStateBuf
 			} else {
 				var aErr error
@@ -580,6 +581,29 @@ func (e *Executable) execFuncInContextWithProf(
 				_ = newStateBuf.finalizeOnStreamInContextLocked(stream)
 				cleanupOnErr()
 				return nil, err
+			}
+			if !reusedState && newStateShape.Rank() == 5 && newStateShape.Dimensions[0] > lahSpec.NumTokens {
+				// Preserve untouched tail history slots [NumTokens..histSlots-1] for non-donated DUS semantics.
+				slotBytes := uintptr(newStateShape.ByteSize()) / uintptr(newStateShape.Dimensions[0])
+				writtenBytes := uintptr(lahSpec.NumTokens) * slotBytes
+				tailBytes := uintptr(newStateShape.ByteSize()) - writtenBytes
+				srcPtr, pErr1 := inBufs[5].devicePtrLocked()
+				dstPtr, pErr2 := newStateBuf.devicePtrLocked()
+				if pErr1 != nil || pErr2 != nil {
+					_ = outBuf.finalizeOnStreamInContextLocked(stream)
+					_ = newStateBuf.finalizeOnStreamInContextLocked(stream)
+					cleanupOnErr()
+					if pErr1 != nil {
+						return nil, pErr1
+					}
+					return nil, pErr2
+				}
+				if cErr := b.api.MemcpyDtoDAsync(dstPtr+driver.DevicePtr(writtenBytes), srcPtr+driver.DevicePtr(writtenBytes), tailBytes, stream); cErr != nil {
+					_ = outBuf.finalizeOnStreamInContextLocked(stream)
+					_ = newStateBuf.finalizeOnStreamInContextLocked(stream)
+					cleanupOnErr()
+					return nil, cErr
+				}
 			}
 			nodeBufs[lahSpec.OutID] = outBuf
 			owned[lahSpec.OutID] = true
@@ -609,11 +633,13 @@ func (e *Executable) execFuncInContextWithProf(
 				commitIdxBuf = nodeBufs[node.inputs[c1dSpec.CommitIdxInputIdx].id]
 			}
 			var newStateBuf *Buffer
+			reusedConvState := false
 			if c1dSpec.NewStateOutID >= 0 {
 				newStateShape := cf.nodes[c1dSpec.NewStateOutID].shape
 				newStateBuf = tryReuseInputLocked(step, newStateShape, node.inputs[0])
 				if newStateBuf != nil {
 					convStateBuf = newStateBuf
+					reusedConvState = true
 				} else {
 					var aErr error
 					newStateBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, newStateShape, stream)
@@ -661,16 +687,17 @@ func (e *Executable) execFuncInContextWithProf(
 					outBufs[i] = outBufs[c1dSpec.OutSplitCount-1]
 				}
 			} else {
+				outShape := cf.nodes[c1dSpec.OutID].shape
 				var ob *Buffer
 				if c1dSpec.XConcatCount == 0 {
-					ob = tryReuseInputLocked(step, node.shape, node.inputs[1])
+					ob = tryReuseInputLocked(step, outShape, node.inputs[1])
 					if ob != nil {
 						xBufs = [3]*Buffer{ob, ob, ob}
 					}
 				}
 				if ob == nil {
 					var aErr error
-					ob, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, node.shape, stream)
+					ob, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
 					if aErr != nil {
 						allocConvOutErr(0)
 						cleanupOnErr()
@@ -684,6 +711,27 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, err
 			}
+			if newStateBuf != nil && !reusedConvState && c1dSpec.B == 1 && newStateBuf.shape.Rank() == 3 && newStateBuf.shape.Dimensions[1] > c1dSpec.NewStateLen {
+				// Preserve untouched tail frames [NewStateLen..StateLen-1] for non-donated DUS semantics.
+				frameBytes := uintptr(newStateBuf.shape.ByteSize()) / uintptr(newStateBuf.shape.Dimensions[1])
+				writtenBytes := uintptr(c1dSpec.NewStateLen) * frameBytes
+				tailBytes := uintptr(newStateBuf.shape.ByteSize()) - writtenBytes
+				srcPtr, pErr1 := convStateBuf.devicePtrLocked()
+				dstPtr, pErr2 := newStateBuf.devicePtrLocked()
+				if pErr1 != nil || pErr2 != nil {
+					allocConvOutErr(nOuts)
+					cleanupOnErr()
+					if pErr1 != nil {
+						return nil, pErr1
+					}
+					return nil, pErr2
+				}
+				if cErr := b.api.MemcpyDtoDAsync(dstPtr+driver.DevicePtr(writtenBytes), srcPtr+driver.DevicePtr(writtenBytes), tailBytes, stream); cErr != nil {
+					allocConvOutErr(nOuts)
+					cleanupOnErr()
+					return nil, cErr
+				}
+			}
 			if c1dSpec.OutSplitCount >= 2 {
 				for i := range c1dSpec.OutSplitCount {
 					oid := c1dSpec.OutSplitIDs[i]
@@ -691,8 +739,8 @@ func (e *Executable) execFuncInContextWithProf(
 					owned[oid] = true
 				}
 			} else {
-				nodeBufs[node.id] = outBufs[0]
-				owned[node.id] = true
+				nodeBufs[c1dSpec.OutID] = outBufs[0]
+				owned[c1dSpec.OutID] = true
 			}
 			if c1dSpec.NewStateOutID >= 0 {
 				nodeBufs[c1dSpec.NewStateOutID] = newStateBuf

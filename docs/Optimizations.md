@@ -2982,3 +2982,22 @@ Baseline measurements on RTX 5090 (`sm_120`, 170 SMs, CUDA 13.5):
 - **Step 2 Results (RTX 5090, `gen_tokens=128`, warm examples)**:
   - Steady-state `Exp`+`ReduceSum` on `131,072` BF16 logits: **`~2.7 µs/call`**, `ReduceMax` calls: **`21 → 0`**, D2H syncs/draft step: **`2 → 1`**.
   - BF16 Dolly `conf=0.50 max=8`: `107.81 → 108.00 tok/s`; BF16 SWE-bench `conf=0.35 max=8`: `133.65 → 133.85 tok/s`; NVFP4 SWE-bench `conf=0.50 max=8`: `152.93 → 152.94 tok/s`.
+
+#### 3. Step 3 — Bucketed Verify (`M = 2, 4, 6, 8`) for Dynamic Confidence (`gomlx`: `ml/layers/attention/linear/gdp.go`, `gdp_test.go`; `compute-cuda`: `kernels/gomlx/linear_attn.cu`, `internal/ptx/gen_linear_attn.ptx`, `exec_linear_attn.go`, `internal/passes/{fuse_conv1d_step,fuse_linear_attn_history}.go`, `executable.go`, `dory2_opt_test.go`; `go-huggingface`: `benchmarks/generate/draft.go`)
+
+- **Diagnosis**:
+  - In dynamic-confidence mode (`max_block=8`), Target Verify always padded every short candidate block (e.g. `actualBlock = 2..4` on Dolly where average committed length is `3.83 tok/step`) all the way to `M = 8`, wasting `~3.3 ms/round` on unused BF16/NVFP4 verify tokens (`24` vs `12` sequential Householder steps + larger GEMMs).
+- **Changes**:
+  - **`gomlx/ml/layers/attention/linear/gdp.go`**: Relaxed `WithStateCommitIdx` from `seqDim == historySlots` to `2 <= seqDim <= historySlots`. When `seqDim < historySlots`, `newConvState` and `newRecurrentState` update the leading prefix `[0..seqDim-1]` of the fixed-size history buffers via zero-offset `DynamicUpdateSlice` so history buffer shapes stay invariant across all verify buckets.
+  - **`compute-cuda`**:
+    - Extended `FuseConv1DStep` (`B == 1`) and `FuseLinearAttnHistory` to absorb single-consumer zero-offset trailing `DynamicUpdateSlice` nodes directly into `NewStateOutID` (zero extra kernels, in-place donated updates, plus `MemcpyDtoDAsync` tail preservation when non-donated in `executable.go`).
+    - Packed full `hist_slots = initBuf.shape.Dimensions[0]` into upper bits `16..31` of `flags` in `fused_linear_attn_decode_snapshots_impl` (`linear_attn.cu` / `exec_linear_attn.go`) so `commitIdx` clamps against `hist_slots` rather than `num_tokens` (preventing truncation when e.g. an `M=8` round commits 7 tokens with `commitIdx=6` and the next round runs bucket `M=4`).
+  - **`go-huggingface/benchmarks/generate/draft.go`**: Added `verifyBlockBucket(actualBlock, maxBlock)` rounding variable-length dynamic blocks to even buckets (`2, 4, 6, 8`), keeping `0–3 MiB` CUDA Graph arena per bucket and `7` compiled graphs total (`265–366 ms` JIT compile).
+- **Step 3 Results (RTX 5090, `gen_tokens=128`, warm examples)**:
+
+| Workload (`-draft=loop_draft`) | Before Step 3 | **After Step 3 (Bucketed Verify)** | Delta |
+| --- | ---: | ---: | ---: |
+| BF16 Dolly `conf=0.50 max=8` (`5` warm) | `108.00 tok/s` | **`114.09 tok/s`** | **`+5.6%`** (`+5.8%` vs baseline) |
+| BF16 SWE-bench `conf=0.35 max=8` (`3` warm) | `133.85 tok/s` | **`135.50 tok/s`** | **`+1.2%`** (`+1.4%` vs baseline) |
+| NVFP4 SWE-bench `conf=0.50 max=8` (`3` warm) | `152.94 tok/s` | **`160.15 tok/s`** | **`+4.7%`** (**`+15.4%`** vs baseline `138.76`) |
+| NVFP4 Dolly `conf=0.50 max=8` (`5` warm) | — | **`141.50 tok/s`** | **`+4.9%`** vs baseline `block=4` (`134.92`) |

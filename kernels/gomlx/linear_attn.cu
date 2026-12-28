@@ -961,11 +961,13 @@ __device__ void fused_linear_attn_decode_snapshots_impl(
 
     uint64_t init_slot = 0ULL;
     if (has_commit_idx) {
+        const uint32_t hist_slots_flag = (flags >> 16) & 0xFFFFU;
+        const int64_t max_slots = static_cast<int64_t>(hist_slots_flag != 0U ? hist_slots_flag : num_tokens);
         int64_t raw = commit_idx_is_i64
             ? *reinterpret_cast<const int64_t*>(commit_idx_ptr)
             : static_cast<int64_t>(*reinterpret_cast<const int32_t*>(commit_idx_ptr));
         if (raw < 0) raw = 0;
-        else if (raw >= static_cast<int64_t>(num_tokens)) raw = static_cast<int64_t>(num_tokens) - 1;
+        else if (raw >= max_slots) raw = max_slots - 1;
         init_slot = static_cast<uint64_t>(raw);
     }
 

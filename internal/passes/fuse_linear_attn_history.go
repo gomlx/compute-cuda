@@ -516,7 +516,40 @@ func (*FuseLinearAttnHistory) Apply(g *Graph, state *State) bool {
 			continue
 		}
 
-		// Check optional upstream Gather(histRecState [H, B, Hv, Dk, Dv], commitIdx).
+		// Check optional downstream DynamicUpdateSlice(histRecState [histSlots, B, Hv, Dk, Dv], newRecCat, [0,0,0,0,0])
+		// for bucketed speculative verification where H < histSlots.
+		newStateOutNode := newRecCat
+		var absorbedRecCat *Node
+		if useCount[newRecCat.ID] == 1 && !state.IsOutput[newRecCat.ID] &&
+			len(capturedBy[newRecCat.ID]) == 0 && len(consumers[newRecCat.ID]) == 1 {
+			dusCand := g.Nodes[consumers[newRecCat.ID][0]]
+			if state.Live[dusCand.ID] && dusCand.OpType == compute.OpTypeDynamicUpdateSlice &&
+				len(dusCand.Inputs) == 7 && dusCand.ParentNode == nil &&
+				!dusCand.IsCaptured && !dusCand.IsMultiOutput &&
+				dusCand.Inputs[1].ID == newRecCat.ID &&
+				dusCand.Shape.Equal(dusCand.Inputs[0].Shape) &&
+				dusCand.Shape.Rank() == 5 && dusCand.Shape.DType == dtypes.Float32 &&
+				dusCand.Shape.Dimensions[0] >= H &&
+				dusCand.Shape.Dimensions[1] == newRecCat.Shape.Dimensions[1] &&
+				dusCand.Shape.Dimensions[2] == newRecCat.Shape.Dimensions[2] &&
+				dusCand.Shape.Dimensions[3] == newRecCat.Shape.Dimensions[3] &&
+				dusCand.Shape.Dimensions[4] == newRecCat.Shape.Dimensions[4] {
+				allZero := true
+				for i := range 5 {
+					idx := dusCand.Inputs[2+i]
+					if !idx.Shape.Ok() || idx.Shape.Rank() != 0 || !idx.Shape.DType.IsInt() || !isConstZeroTensor(idx, 0) {
+						allZero = false
+						break
+					}
+				}
+				if allZero {
+					newStateOutNode = dusCand
+					absorbedRecCat = newRecCat
+				}
+			}
+		}
+
+		// Check optional upstream Gather(histRecState [histSlots, B, Hv, Dk, Dv], commitIdx).
 		initStateNode := laNodes[0].Inputs[refParams.InitStateIdx]
 		var commitIdxNode *Node
 		var absorbedGather *Node
@@ -526,13 +559,21 @@ func (*FuseLinearAttnHistory) Apply(g *Graph, state *State) bool {
 				gp.IsAxis0ScalarGather(initStateNode.Inputs[0].Shape, initStateNode.Inputs[1].Shape, initStateNode.Shape) {
 				histSrc := initStateNode.Inputs[0]
 				idxSrc := initStateNode.Inputs[1]
-				if histSrc.Shape.Equal(newRecCat.Shape) &&
-					(idxSrc.Shape.DType == dtypes.Int32 || idxSrc.Shape.DType == dtypes.Int64) {
+				shapeMatches := histSrc.Shape.Equal(newStateOutNode.Shape)
+				if absorbedRecCat != nil {
+					shapeMatches = histSrc.ID == newStateOutNode.Inputs[0].ID
+				}
+				if shapeMatches && (idxSrc.Shape.DType == dtypes.Int32 || idxSrc.Shape.DType == dtypes.Int64) {
 					absorbedGather = initStateNode
 					initStateNode = histSrc
 					commitIdxNode = idxSrc
 				}
 			}
+		}
+		// Only absorb downstream DUS when initStateNode is the exact history operand being updated.
+		if absorbedRecCat != nil && initStateNode.ID != newStateOutNode.Inputs[0].ID {
+			newStateOutNode = newRecCat
+			absorbedRecCat = nil
 		}
 		if initStateNode.Shape.DType != dtypes.Float32 {
 			continue
@@ -573,11 +614,11 @@ func (*FuseLinearAttnHistory) Apply(g *Graph, state *State) bool {
 		}
 
 		// Determine lead anchor and check topological order for all inputs and consumers of secondary output.
-		leadID := newRecCat.ID
+		leadID := newStateOutNode.ID
 		otherOutID := coreOutCat.ID
-		if coreOutCat.ID > newRecCat.ID {
+		if coreOutCat.ID > newStateOutNode.ID {
 			leadID = coreOutCat.ID
-			otherOutID = newRecCat.ID
+			otherOutID = newStateOutNode.ID
 		}
 		leadInputs := []*Node{sharedIn[0], sharedIn[1], sharedIn[2], sharedIn[3], sharedIn[4], initStateNode}
 		commitIdxInputIdx := -1
@@ -645,10 +686,13 @@ func (*FuseLinearAttnHistory) Apply(g *Graph, state *State) bool {
 			TiledKVHeads:      refParams.TiledKVHeads,
 			QueryScale:        refParams.QueryScale,
 			OutID:             coreOutCat.ID,
-			NewStateOutID:     newRecCat.ID,
+			NewStateOutID:     newStateOutNode.ID,
 		}
 
 		// Disconnect absorbed intermediate nodes so PruneDead removes them cleanly.
+		if absorbedRecCat != nil {
+			g.Nodes[absorbedRecCat.ID].Inputs = nil
+		}
 		for tok := range H {
 			g.Nodes[recReshapes[tok].ID].Inputs = nil
 			if outSlices[tok] != nil {

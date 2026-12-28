@@ -2253,3 +2253,407 @@ func TestReduceSumExpSubFastPath(t *testing.T) {
 		})
 	}
 }
+
+// TestBucketedVerifyConv1DAndLinearAttnHist verifies that FuseConv1DStep and FuseLinearAttnHistory
+// absorb trailing zero-offset DynamicUpdateSlice nodes emitted by bucketed speculative verify
+// (S < historySlots), clamp commitIdx against full historySlots (including commitIdx >= S), and
+// preserve untouched tail history slots in both donated and non-donated execution modes.
+func TestBucketedVerifyConv1DAndLinearAttnHist(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer b.Finalize()
+
+	t.Run("Conv1DStep_S4_Hist8", func(t *testing.T) {
+		const (
+			B, S, K, histSlots = 1, 4, 4, 8
+			padLen             = K - 1
+			histLen            = padLen + histSlots - 1 // 10
+			newLen             = padLen + S - 1         // 6
+			c0, c1, c2         = 32, 32, 16
+			C                  = c0 + c1 + c2
+		)
+		histBF := make([]bfloat16.BFloat16, B*histLen*C)
+		vBF := make([]bfloat16.BFloat16, B*S*c0)
+		kBF := make([]bfloat16.BFloat16, B*S*c1)
+		qBF := make([]bfloat16.BFloat16, B*S*c2)
+		wBF := make([]bfloat16.BFloat16, K*C)
+		for i := range histBF {
+			histBF[i] = bfloat16.FromFloat32(float32(((i*13+5)%41)-20) * 0.08)
+		}
+		for i := range vBF {
+			vBF[i] = bfloat16.FromFloat32(float32(((i*7+1)%29)-14) * 0.1)
+		}
+		for i := range kBF {
+			kBF[i] = bfloat16.FromFloat32(float32(((i*11+3)%31)-15) * 0.1)
+		}
+		for i := range qBF {
+			qBF[i] = bfloat16.FromFloat32(float32(((i*17+9)%23)-11) * 0.1)
+		}
+		for i := range wBF {
+			wBF[i] = bfloat16.FromFloat32(float32(((i*19+2)%19)-9) * 0.15)
+		}
+
+		bld := b.Builder("bucketed_conv1d_s4_h8")
+		fn := bld.Main()
+		histIn, _ := fn.Parameter("hist", shapes.Make(dtypes.BFloat16, B, histLen, C), nil)
+		vIn, _ := fn.Parameter("v", shapes.Make(dtypes.BFloat16, B, S, c0), nil)
+		kIn, _ := fn.Parameter("k", shapes.Make(dtypes.BFloat16, B, S, c1), nil)
+		qIn, _ := fn.Parameter("q", shapes.Make(dtypes.BFloat16, B, S, c2), nil)
+		commitIn, _ := fn.Parameter("commit", shapes.Make(dtypes.Int32), nil)
+		wNode, _ := fn.Constant(wBF, K, 1, C)
+
+		iotaN, _ := fn.Iota(shapes.Make(dtypes.Int32, padLen), 0)
+		commitB, _ := fn.BroadcastInDim(commitIn, shapes.Make(dtypes.Int32, padLen), nil)
+		idx1D, _ := fn.Add(iotaN, commitB)
+		idx2D, _ := fn.Reshape(idx1D, padLen, 1)
+		activeSt, err := fn.Gather(histIn, idx2D, 1, []int{0, 2}, []int{1}, []int{1}, []int{B, 1, C}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		xCat, _ := fn.Concatenate(2, vIn, kIn, qIn)
+		padded, _ := fn.Concatenate(1, activeSt, xCat)
+		convUpd, _ := fn.Slice(padded, []int{0, 1, 0}, []int{B, padLen + S, C}, []int{1, 1, 1})
+		zero, _ := fn.Constant([]int32{0})
+		newHist, err := fn.DynamicUpdateSlice(histIn, convUpd, []compute.Value{zero, zero, zero})
+		if err != nil {
+			t.Fatal(err)
+		}
+		convOut, err := fn.ConvGeneral(
+			padded, wNode,
+			compute.ConvolveAxesConfig{
+				InputBatch: 0, InputSpatial: []int{1}, InputChannels: 2,
+				KernelSpatial: []int{0}, KernelInputChannels: 1, KernelOutputChannels: 2,
+				OutputBatch: 0, OutputSpatial: []int{1}, OutputChannels: 2,
+			},
+			[]int{1}, nil, nil, nil, C, 1,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actOut, _ := fn.(compute.FusedOps).FusedActivation(convOut, compute.ActivationConfig{Type: compute.ActivationSilu})
+		vOut, _ := fn.Slice(actOut, []int{0, 0, 0}, []int{B, S, c0}, []int{1, 1, 1})
+		kOut, _ := fn.Slice(actOut, []int{0, 0, c0}, []int{B, S, c0 + c1}, []int{1, 1, 1})
+		qOut, _ := fn.Slice(actOut, []int{0, 0, c0 + c1}, []int{B, S, C}, []int{1, 1, 1})
+		if err := fn.Return([]compute.Value{vOut, kOut, qOut, newHist}, nil); err != nil {
+			t.Fatal(err)
+		}
+
+		exec, err := bld.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer exec.Finalize()
+		ce := exec.(*Executable)
+		if len(ce.mainFn.fusedConv1DStep) != 1 {
+			t.Fatalf("expected 1 fusedConv1DStep, got %d", len(ce.mainFn.fusedConv1DStep))
+		}
+		for _, n := range ce.mainFn.nodes {
+			if n.opType == compute.OpTypeDynamicUpdateSlice {
+				if _, skip := ce.mainFn.conv1DStepSkipped[n.id]; !skip {
+					if _, lead := ce.mainFn.fusedConv1DStep[n.id]; !lead {
+						t.Fatalf("unexpected live DynamicUpdateSlice node %d", n.id)
+					}
+				}
+			}
+		}
+
+		vBuf, _ := b.BufferFromFlatData(0, vBF, shapes.Make(dtypes.BFloat16, B, S, c0))
+		kBuf, _ := b.BufferFromFlatData(0, kBF, shapes.Make(dtypes.BFloat16, B, S, c1))
+		qBuf, _ := b.BufferFromFlatData(0, qBF, shapes.Make(dtypes.BFloat16, B, S, c2))
+		defer vBuf.Finalize()
+		defer kBuf.Finalize()
+		defer qBuf.Finalize()
+
+		for _, donate := range []bool{true, false} {
+			for _, commitSlot := range []int32{7, 3, 0} {
+				hCopy := make([]bfloat16.BFloat16, len(histBF))
+				copy(hCopy, histBF)
+				hBuf, _ := b.BufferFromFlatData(0, hCopy, shapes.Make(dtypes.BFloat16, B, histLen, C))
+				cBuf, _ := b.BufferFromFlatData(0, []int32{commitSlot}, shapes.Make(dtypes.Int32))
+				outs, err := exec.Execute(
+					[]compute.Buffer{hBuf, vBuf, kBuf, qBuf, cBuf},
+					[]bool{donate, false, false, false, false},
+					0,
+				)
+				cBuf.Finalize()
+				if !donate {
+					hBuf.Finalize()
+				}
+				if err != nil {
+					t.Fatalf("donate=%v commitSlot=%d: %v", donate, commitSlot, err)
+				}
+				gotV := make([]bfloat16.BFloat16, B*S*c0)
+				gotK := make([]bfloat16.BFloat16, B*S*c1)
+				gotQ := make([]bfloat16.BFloat16, B*S*c2)
+				gotH := make([]bfloat16.BFloat16, B*histLen*C)
+				_ = outs[0].ToFlatData(gotV)
+				_ = outs[1].ToFlatData(gotK)
+				_ = outs[2].ToFlatData(gotQ)
+				_ = outs[3].ToFlatData(gotH)
+				for _, o := range outs {
+					o.Finalize()
+				}
+
+				padRef := make([]bfloat16.BFloat16, (padLen+S)*C)
+				for tIdx := range padLen {
+					copy(padRef[tIdx*C:(tIdx+1)*C], histBF[(int(commitSlot)+tIdx)*C:(int(commitSlot)+tIdx+1)*C])
+				}
+				for sIdx := range S {
+					row := padRef[(padLen+sIdx)*C : (padLen+sIdx+1)*C]
+					copy(row[0:c0], vBF[sIdx*c0:(sIdx+1)*c0])
+					copy(row[c0:c0+c1], kBF[sIdx*c1:(sIdx+1)*c1])
+					copy(row[c0+c1:C], qBF[sIdx*c2:(sIdx+1)*c2])
+				}
+				for tIdx := range histLen {
+					for c := range C {
+						var want bfloat16.BFloat16
+						if tIdx < newLen {
+							want = padRef[(1+tIdx)*C+c]
+						} else {
+							want = histBF[tIdx*C+c]
+						}
+						if gotH[tIdx*C+c] != want {
+							t.Fatalf("donate=%v commit=%d newHist[%d,%d]: got=%v want=%v", donate, commitSlot, tIdx, c, gotH[tIdx*C+c], want)
+						}
+					}
+				}
+				for sIdx := range S {
+					for c := range C {
+						var acc float64
+						for kIdx := range K {
+							acc += float64(padRef[(sIdx+kIdx)*C+c].Float32()) * float64(wBF[kIdx*C+c].Float32())
+						}
+						want := acc / (1.0 + math.Exp(-acc))
+						var got float32
+						if c < c0 {
+							got = gotV[sIdx*c0+c].Float32()
+						} else if c < c0+c1 {
+							got = gotK[sIdx*c1+(c-c0)].Float32()
+						} else {
+							got = gotQ[sIdx*c2+(c-c0-c1)].Float32()
+						}
+						if math.Abs(float64(got)-want) > 0.025 {
+							t.Fatalf("donate=%v commit=%d out[s=%d c=%d]: got=%v want=%v", donate, commitSlot, sIdx, c, got, want)
+						}
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("LinearAttnHist_H4_Hist8", func(t *testing.T) {
+		const (
+			B, H, histSlots, m = 1, 4, 8, 3
+			S                  = H * m
+			Hk, Hv, Dk, Dv     = 2, 4, 32, 16
+		)
+		qBF := make([]bfloat16.BFloat16, B*S*Hk*Dk)
+		kBF := make([]bfloat16.BFloat16, B*S*Hk*Dk)
+		vBF := make([]bfloat16.BFloat16, B*S*Hv*Dv)
+		gF32 := make([]float32, B*S*Hv)
+		betaF32 := make([]float32, B*S*Hv)
+		histInit := make([]float32, histSlots*B*Hv*Dk*Dv)
+		for i := range qBF {
+			qBF[i] = bfloat16.FromFloat32(float32(((i*13+7)%29)-14) * 0.08)
+			kBF[i] = bfloat16.FromFloat32(float32(((i*17+3)%31)-15) * 0.08)
+		}
+		for i := range vBF {
+			vBF[i] = bfloat16.FromFloat32(float32(((i*11+5)%23)-11) * 0.08)
+		}
+		for i := range gF32 {
+			gF32[i] = -0.05 - float32(i%5)*0.02
+			betaF32[i] = 0.2 + float32(i%4)*0.15
+		}
+		for i := range histInit {
+			histInit[i] = float32(((i*7+1)%37)-18) * 0.04
+		}
+
+		bld := b.Builder("bucketed_linattn_h4_hist8")
+		fn := bld.Main()
+		fops := fn.(compute.FusedOps)
+		qIn, _ := fn.Parameter("q", shapes.Make(dtypes.BFloat16, B, S, Hk, Dk), nil)
+		kIn, _ := fn.Parameter("k", shapes.Make(dtypes.BFloat16, B, S, Hk, Dk), nil)
+		vIn, _ := fn.Parameter("v", shapes.Make(dtypes.BFloat16, B, S, Hv, Dv), nil)
+		gIn, _ := fn.Parameter("g", shapes.Make(dtypes.Float32, B, S, Hv), nil)
+		bIn, _ := fn.Parameter("beta", shapes.Make(dtypes.Float32, B, S, Hv), nil)
+		histIn, _ := fn.Parameter("hist", shapes.Make(dtypes.Float32, histSlots, B, Hv, Dk, Dv), nil)
+		commitIn, _ := fn.Parameter("commit", shapes.Make(dtypes.Int32), nil)
+
+		cIdx1, _ := fn.Reshape(commitIn, 1)
+		curSt, err := fn.Gather(histIn, cIdx1, 0, []int{0, 1, 2, 3}, []int{0}, []int{0}, []int{1, B, Hv, Dk, Dv}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		tokOuts := make([]compute.Value, H)
+		recReshapes := make([]compute.Value, H)
+		for tok := range H {
+			qs, _ := fn.Slice(qIn, []int{0, tok * m, 0, 0}, []int{B, (tok + 1) * m, Hk, Dk}, []int{1, 1, 1, 1})
+			ks, _ := fn.Slice(kIn, []int{0, tok * m, 0, 0}, []int{B, (tok + 1) * m, Hk, Dk}, []int{1, 1, 1, 1})
+			vs, _ := fn.Slice(vIn, []int{0, tok * m, 0, 0}, []int{B, (tok + 1) * m, Hv, Dv}, []int{1, 1, 1, 1})
+			gs, _ := fn.Slice(gIn, []int{0, tok * m, 0}, []int{B, (tok + 1) * m, Hv}, []int{1, 1, 1})
+			bs, _ := fn.Slice(bIn, []int{0, tok * m, 0}, []int{B, (tok + 1) * m, Hv}, []int{1, 1, 1})
+			oTok, stTok, err := fops.FusedLinearAttention(qs, ks, vs, compute.AttentionAxesLayoutBSHD, &compute.FusedLinearAttentionConfig{
+				LogDecay:         gs,
+				Beta:             bs,
+				InitialState:     curSt,
+				UseQKL2Norm:      true,
+				ReturnFinalState: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			curSt = stTok
+			lastO, _ := fn.Slice(oTok, []int{0, m - 1, 0, 0}, []int{B, m, Hv, Dv}, []int{1, 1, 1, 1})
+			tokOuts[tok] = lastO
+			stExp, _ := fn.Reshape(stTok, 1, B, Hv, Dk, Dv)
+			recReshapes[tok] = stExp
+		}
+		coreOut, _ := fn.Concatenate(1, tokOuts...)
+		stacked, _ := fn.Concatenate(0, recReshapes...)
+		zero, _ := fn.Constant([]int32{0})
+		newHist, err := fn.DynamicUpdateSlice(histIn, stacked, []compute.Value{zero, zero, zero, zero, zero})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fn.Return([]compute.Value{coreOut, newHist}, nil); err != nil {
+			t.Fatal(err)
+		}
+
+		exec, err := bld.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer exec.Finalize()
+		ce := exec.(*Executable)
+		if len(ce.mainFn.fusedLinearAttnHist) != 1 {
+			t.Fatalf("expected 1 fusedLinearAttnHist, got %d", len(ce.mainFn.fusedLinearAttnHist))
+		}
+		for _, n := range ce.mainFn.nodes {
+			if n.opType == compute.OpTypeDynamicUpdateSlice {
+				if _, skip := ce.mainFn.linearAttnHistSkipped[n.id]; !skip {
+					if _, lead := ce.mainFn.fusedLinearAttnHist[n.id]; !lead {
+						t.Fatalf("unexpected live DynamicUpdateSlice node %d", n.id)
+					}
+				}
+			}
+		}
+
+		qBuf, _ := b.BufferFromFlatData(0, qBF, shapes.Make(dtypes.BFloat16, B, S, Hk, Dk))
+		kBuf, _ := b.BufferFromFlatData(0, kBF, shapes.Make(dtypes.BFloat16, B, S, Hk, Dk))
+		vBuf, _ := b.BufferFromFlatData(0, vBF, shapes.Make(dtypes.BFloat16, B, S, Hv, Dv))
+		gBuf, _ := b.BufferFromFlatData(0, gF32, shapes.Make(dtypes.Float32, B, S, Hv))
+		bBuf, _ := b.BufferFromFlatData(0, betaF32, shapes.Make(dtypes.Float32, B, S, Hv))
+		defer qBuf.Finalize()
+		defer kBuf.Finalize()
+		defer vBuf.Finalize()
+		defer gBuf.Finalize()
+		defer bBuf.Finalize()
+
+		slotSize := B * Hv * Dk * Dv
+		qScale := 1.0 / math.Sqrt(float64(Dk))
+		group := Hv / Hk
+
+		for _, donate := range []bool{true, false} {
+			for _, commitSlot := range []int32{7, 5, 0} {
+				hCopy := make([]float32, len(histInit))
+				copy(hCopy, histInit)
+				hBuf, _ := b.BufferFromFlatData(0, hCopy, shapes.Make(dtypes.Float32, histSlots, B, Hv, Dk, Dv))
+				cBuf, _ := b.BufferFromFlatData(0, []int32{commitSlot}, shapes.Make(dtypes.Int32))
+				outs, err := exec.Execute(
+					[]compute.Buffer{qBuf, kBuf, vBuf, gBuf, bBuf, hBuf, cBuf},
+					[]bool{false, false, false, false, false, donate, false},
+					0,
+				)
+				cBuf.Finalize()
+				if !donate {
+					hBuf.Finalize()
+				}
+				if err != nil {
+					t.Fatalf("donate=%v commitSlot=%d: %v", donate, commitSlot, err)
+				}
+				gotOutBF := make([]bfloat16.BFloat16, B*H*Hv*Dv)
+				gotHist := make([]float32, histSlots*slotSize)
+				_ = outs[0].ToFlatData(gotOutBF)
+				_ = outs[1].ToFlatData(gotHist)
+				outs[0].Finalize()
+				outs[1].Finalize()
+
+				// CPU reference starting from histInit[commitSlot].
+				state := make([]float64, slotSize)
+				for i := range slotSize {
+					state[i] = float64(histInit[int(commitSlot)*slotSize+i])
+				}
+				for tok := range H {
+					for sub := range m {
+						tStep := tok*m + sub
+						for hv := range Hv {
+							hk := hv / group
+							var kVec [Dk]float64
+							kSq := 0.0
+							for d := range Dk {
+								val := float64(kBF[(tStep*Hk+hk)*Dk+d].Float32())
+								kVec[d] = val
+								kSq += val * val
+							}
+							invK := 1.0 / math.Sqrt(kSq+1e-6)
+							for d := range Dk {
+								kVec[d] *= invK
+							}
+							gVal := math.Exp(float64(gF32[tStep*Hv+hv]))
+							beta := float64(betaF32[tStep*Hv+hv])
+							sOff := hv * Dk * Dv
+							for dv := range Dv {
+								var kv float64
+								for dk := range Dk {
+									kv += state[sOff+dk*Dv+dv] * kVec[dk]
+								}
+								vVal := float64(vBF[(tStep*Hv+hv)*Dv+dv].Float32())
+								delta := (vVal - gVal*kv) * beta
+								for dk := range Dk {
+									state[sOff+dk*Dv+dv] = gVal*state[sOff+dk*Dv+dv] + kVec[dk]*delta
+								}
+							}
+							if sub == m-1 {
+								var qVec [Dk]float64
+								qSq := 0.0
+								for d := range Dk {
+									val := float64(qBF[(tStep*Hk+hk)*Dk+d].Float32())
+									qVec[d] = val
+									qSq += val * val
+								}
+								invQ := qScale / math.Sqrt(qSq+1e-6)
+								for d := range Dk {
+									qVec[d] *= invQ
+								}
+								for dv := range Dv {
+									var o float64
+									for dk := range Dk {
+										o += state[sOff+dk*Dv+dv] * qVec[dk]
+									}
+									got := float64(gotOutBF[(tok*Hv+hv)*Dv+dv].Float32())
+									if math.Abs(got-o) > 0.03 {
+										t.Fatalf("donate=%v commit=%d out[tok=%d hv=%d dv=%d]: got=%v want=%v", donate, commitSlot, tok, hv, dv, got, o)
+									}
+								}
+							}
+						}
+					}
+					for i := range slotSize {
+						if math.Abs(float64(gotHist[tok*slotSize+i])-state[i]) > 2e-3 {
+							t.Fatalf("donate=%v commit=%d hist[slot=%d idx=%d]: got=%v want=%v", donate, commitSlot, tok, i, gotHist[tok*slotSize+i], state[i])
+						}
+					}
+				}
+				// Verify untouched tail slots [H..histSlots-1] remain bit-exact!
+				for slot := H; slot < histSlots; slot++ {
+					for i := range slotSize {
+						idx := slot*slotSize + i
+						if gotHist[idx] != histInit[idx] {
+							t.Fatalf("donate=%v commit=%d tail hist[slot=%d idx=%d]: got=%v want=%v", donate, commitSlot, slot, i, gotHist[idx], histInit[idx])
+						}
+					}
+				}
+			}
+		}
+	})
+}
