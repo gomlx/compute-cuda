@@ -3001,3 +3001,22 @@ Baseline measurements on RTX 5090 (`sm_120`, 170 SMs, CUDA 13.5):
 | BF16 SWE-bench `conf=0.35 max=8` (`3` warm) | `133.85 tok/s` | **`135.50 tok/s`** | **`+1.2%`** (`+1.4%` vs baseline) |
 | NVFP4 SWE-bench `conf=0.50 max=8` (`3` warm) | `152.94 tok/s` | **`160.15 tok/s`** | **`+4.7%`** (**`+15.4%`** vs baseline `138.76`) |
 | NVFP4 Dolly `conf=0.50 max=8` (`5` warm) | — | **`141.50 tok/s`** | **`+4.9%`** vs baseline `block=4` (`134.92`) |
+
+#### 4. Step 4 — In-Place Dynamic History-Slot Write Fusion in `FusedLinearAttention` & `FusedConv1DStep` (plus `minDraft=2` Burst Analysis) (`compute-cuda`: `kernels/gomlx/{linear_attn,fused}.cu`, `internal/ptx/gen_{linear_attn,fused}.ptx`, `internal/passes/{passes,fuse_linear_attn_history,fuse_conv1d_step}.go`, `exec_{linear_attn,fused}.go`, `executable.go`, `graph_arena.go`, `dory2_opt_test.go`; `gomlx`: `ml/zoo/transformer/loop_drafter.go`)
+
+- **Diagnosis**:
+  - Profiling dynamic-confidence drafting after Step 3 (`GOMLX_OP_PROFILE=20`, `GOMLX_CUDA_GRAPH_DEBUG=1`) revealed two major overheads:
+    1. `LoopDrafter`'s `step0`/`stepNext` dynamic draft graphs had a `19 MiB` CUDA Graph arena (`24 × 768 KiB` temporary `finalState` buffers) and executed **48 `DynamicUpdateSlice` kernels per draft step** (`24` copying `18.4 MB` of recurrent state into `hist[writeSlot]` + `24` copying conv frames into `convHist[writeOff]`), accounting for `4,800` `DynamicUpdateSlice` calls (`28.61 ms`, `4.1%` of total GPU time).
+    2. In Step 3, advancing `leadID` to `dusCand.ID` when `dusCand` was emitted after layer consumers caused `FuseConv1DStep` to bail out on `step0`, leaving `Mul` at `12.68 ms`.
+  - Meanwhile, measuring fused `block=4` (`114.57 tok/s`, `29.03 ms/step`) vs `conf=0.0001 block=4` (`114.26 tok/s`, `28.80 ms/step`) proved that the host roundtrip overhead of 2 extra `model.Exec.Call` steps per round is **`< 0.08 ms/round` (`< 0.3%`)** once Step 2 + Step 4a are in place. Therefore forcing a `minDraft = 2` burst (which wastes a `2.9 ms` draft step on the `~13%` of Dolly rounds with `conf0 < 0.50`, costing `+0.38 ms/round`) would be net negative and was intentionally skipped.
+- **Changes**:
+  - **`compute-cuda`**:
+    - Extended `FuseLinearAttnHistory` Phase 2 (`FusedLinearAttentionParams.{HasOutHistWrite,OutHistNodeID,OutHistWriteIdx}`) and `fused_linear_attn_decode_d{32,64,128,256}` (`write_slot_ptr`, `gate_flags` bits `6..7`) to absorb `ExpandDims(proj1, 0) -> DynamicUpdateSlice(histRecState, ..., [writeSlot, 0, 0, 0, 0])` and write `final_state` directly into donated `histRecState[writeSlot]` in-place (with `MemcpyDtoDAsync` full-history preservation when non-donated).
+    - Extended `FuseConv1DStep` (`HasWriteOff`, `WriteOffInputIdx`) and `fused_conv1d_step_multi*` (`write_off_ptr`, `flags` bits `2..3`) to absorb chained `Slice(padded) -> [Slice(lastFrame)] -> DynamicUpdateSlice(convHist, ..., [0, writeOff, 0])` while keeping `leadID` anchored at the conv output so `step0` and `stepNext` both fuse cleanly.
+    - Updated `graph_arena.go` to ignore dead (`!cf.live[proj.id]`) multi-output projections.
+  - **`gomlx/ml/zoo/transformer/loop_drafter.go`**: Precomputed `convWriteIdx = AddScalar(writeSlot, padLen-1)` before `d.draftModel.Forward` in `buildDynamicStepGraph` so `convWriteIdx.ID < leadID` for all 24 linear layers.
+- **Step 4 Results (RTX 5090, `gen_tokens=128`, warm examples)**:
+  - Draft `step0` / `stepNext` CUDA Graph arena: **`19 MiB → 0 MiB`** (`-54 MiB` VRAM across draft graphs); `DynamicUpdateSlice` count cut **`-53.5%`** (`60.0 → 27.9/run`); `Mul` time `12.68 → 2.33 ms`.
+  - **BF16 Dolly `conf=0.50 max=8`**: `114.09 →` **`115.33 tok/s`** (`+1.1%`, `+7.0%` vs baseline `107.81`, exact `3.87 tok/step` & `81.4%` acc).
+  - **BF16 SWE-bench `conf=0.35 max=8`**: `135.50 →` **`136.58 tok/s`** (`+0.8%`, `+2.2%` vs baseline `133.65`, exact `6.32 tok/step` & `95.4%` acc).
+  - **NVFP4 SWE-bench `conf=0.50 max=8`**: `159.34 tok/s` (`2.4s`, `+14.8%` vs baseline `138.76`); **NVFP4 Dolly `conf=0.50 max=8`**: `141.41 tok/s`.

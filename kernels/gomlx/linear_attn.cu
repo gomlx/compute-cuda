@@ -578,13 +578,14 @@ __device__ void fused_linear_attn_decode_impl(
     const uint8_t* __restrict__ commit_idx_ptr,
     const uint8_t* __restrict__ g_bias_ptr,
     const uint8_t* __restrict__ g_scale_ptr,
+    const uint8_t* __restrict__ write_slot_ptr,
     uint8_t* __restrict__ out_ptr,
     float* __restrict__ final_state_ptr,
     uint32_t compact_q_steps,
     uint32_t compact_g_steps,
     uint32_t init_hist_slots,
     uint32_t commit_idx_is_i64,
-    uint32_t gate_flags, // bit0=beta_sigmoid, bit1=g_softplus, bits2..3=g_bias_dt, bits4..5=g_scale_dt
+    uint32_t gate_flags, // bit0=beta_sigmoid, bit1=g_softplus, bits2..3=g_bias_dt, bits4..5=g_scale_dt, bit6=has_out_hist_write, bit7=write_slot_is_i64
     LinearAttnSpec spec
 ) {
     const bool beta_sigmoid = (gate_flags & 1U) != 0U;
@@ -640,6 +641,15 @@ __device__ void fused_linear_attn_decode_impl(
         if (raw < 0) raw = 0;
         else if (raw >= static_cast<int64_t>(init_hist_slots)) raw = static_cast<int64_t>(init_hist_slots) - 1;
         init_slot_off = static_cast<uint64_t>(raw) * (spec.B * Hv * static_cast<uint64_t>(DK) * Dv);
+    }
+    uint64_t out_slot_off = 0ULL;
+    if ((gate_flags & 64U) != 0U && init_hist_slots > 0U) {
+        int64_t raw = ((gate_flags & 128U) != 0U)
+            ? *reinterpret_cast<const int64_t*>(write_slot_ptr)
+            : static_cast<int64_t>(*reinterpret_cast<const int32_t*>(write_slot_ptr));
+        if (raw < 0) raw = 0;
+        else if (raw >= static_cast<int64_t>(init_hist_slots)) raw = static_cast<int64_t>(init_hist_slots) - 1;
+        out_slot_off = static_cast<uint64_t>(raw) * (spec.B * Hv * static_cast<uint64_t>(DK) * Dv);
     }
 
     const uint64_t state_head_base = (b * Hv + h) * (static_cast<uint64_t>(DK) * Dv);
@@ -779,7 +789,7 @@ __device__ void fused_linear_attn_decode_impl(
 
         float4 out4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         const bool write_state = (t + 1ULL == S) && (spec.return_final_state != 0U) && col_valid;
-        float* s_out = final_state_ptr + state_head_base;
+        float* s_out = final_state_ptr + out_slot_off + state_head_base;
         #pragma unroll
         for (int r = 0; r < R_PER_T; ++r) {
             const uint32_t row = static_cast<uint32_t>(r) * 32U + row_group;
@@ -868,6 +878,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_linear_attn_decode_d#
     const uint8_t* __restrict__ commit_idx_ptr,                                       \
     const uint8_t* __restrict__ g_bias_ptr,                                           \
     const uint8_t* __restrict__ g_scale_ptr,                                          \
+    const uint8_t* __restrict__ write_slot_ptr,                                       \
     uint8_t* __restrict__ out_ptr,                                                    \
     float* __restrict__ final_state_ptr,                                              \
     uint32_t compact_q_steps,                                                         \
@@ -879,8 +890,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_linear_attn_decode_d#
 ) {                                                                                   \
     fused_linear_attn_decode_impl<DK>(                                                \
         q_ptr, k_ptr, v_ptr, g_ptr, beta_ptr, init_state_ptr, commit_idx_ptr,         \
-        g_bias_ptr, g_scale_ptr, out_ptr, final_state_ptr, compact_q_steps,           \
-        compact_g_steps, init_hist_slots, commit_idx_is_i64, gate_flags, spec);       \
+        g_bias_ptr, g_scale_ptr, write_slot_ptr, out_ptr, final_state_ptr,            \
+        compact_q_steps, compact_g_steps, init_hist_slots, commit_idx_is_i64,         \
+        gate_flags, spec);                                                            \
 }
 
 DEFINE_LINEAR_ATTN_DECODE_KERNEL(32)

@@ -42,6 +42,8 @@ type FusedConv1DStepSpec struct {
 	XConcatDims       [3]int // channel widths of absorbed input concat slices
 	HasCommitIdx      bool   // true if upstream GatherAxis(convHist, iota(K-1)+commitIdx, 1) was absorbed
 	CommitIdxInputIdx int    // index in lead node's Inputs holding scalar commitIdx
+	HasWriteOff       bool   // true if downstream DynamicUpdateSlice writes at dynamic axis-1 offset
+	WriteOffInputIdx  int    // index in lead node's Inputs holding scalar writeOff (-1 if none)
 	OutSplitCount     int    // 0 = single output; 2 or 3 = absorbed axis-2 channel Slices partitioning [0, C)
 	OutSplitDims      [3]int // channel widths of absorbed output slices
 	OutSplitIDs       [3]int // output node IDs of absorbed output slices (in channel order)
@@ -571,41 +573,81 @@ func (*FuseConv1DStep) Apply(g *Graph, state *State) bool {
 			hasCommitIdx = true
 		}
 
-		// Optional downstream DynamicUpdateSlice(effectiveState, sliceNode, [0, 0, 0]) absorption
-		// for B == 1 bucketed speculative verify (S < historySlots) where only frames [0..newStLen-1]
-		// of the fixed-size history buffer are overwritten.
+		// Optional downstream DynamicUpdateSlice(effectiveState, sliceNode [or subSlice], [0, writeOff, 0])
+		// absorption for B == 1 history-buffered Conv1D (both bucketed verify zero-offset updates and
+		// single-step dynamic-offset updates in LoopDrafter).
 		outID := cur.ID
 		stateOutNode := sliceNode
 		var absorbedStateSlice *Node
+		var absorbedSubSlice *Node
+		var writeOffNode *Node
+		hasWriteOff := false
 		if B == 1 && sliceNode != nil &&
 			useCount[sliceNode.ID] == 1 && !state.IsOutput[sliceNode.ID] &&
 			len(capturedBy[sliceNode.ID]) == 0 && len(consumers[sliceNode.ID]) == 1 {
-			dusCand := g.Nodes[consumers[sliceNode.ID][0]]
+			updCand := sliceNode
+			candStart := newStStart
+			candLen := newStLen
+			var subCand *Node
+			cons0 := g.Nodes[consumers[sliceNode.ID][0]]
+			if state.Live[cons0.ID] && cons0.OpType == compute.OpTypeSlice && len(cons0.Inputs) == 1 &&
+				cons0.ParentNode == nil && !cons0.IsCaptured && !cons0.IsMultiOutput &&
+				useCount[cons0.ID] == 1 && !state.IsOutput[cons0.ID] &&
+				len(capturedBy[cons0.ID]) == 0 && len(consumers[cons0.ID]) == 1 {
+				if sp, okSP := cons0.Data.(SliceParams); okSP &&
+					len(sp.Starts) == 3 && len(sp.Limits) == 3 && len(sp.Strides) == 3 &&
+					sp.Starts[0] == 0 && sp.Limits[0] == B &&
+					sp.Starts[2] == 0 && sp.Limits[2] == C &&
+					sp.Strides[0] == 1 && sp.Strides[1] == 1 && sp.Strides[2] == 1 &&
+					sp.Starts[1] >= 0 && sp.Limits[1] > sp.Starts[1] && sp.Limits[1] <= newStLen {
+					subCand = cons0
+					updCand = cons0
+					candStart = newStStart + sp.Starts[1]
+					candLen = sp.Limits[1] - sp.Starts[1]
+					cons0 = g.Nodes[consumers[cons0.ID][0]]
+				}
+			}
+			dusCand := cons0
 			if state.Live[dusCand.ID] && dusCand.OpType == compute.OpTypeDynamicUpdateSlice &&
 				len(dusCand.Inputs) == 5 && dusCand.ParentNode == nil &&
 				!dusCand.IsCaptured && !dusCand.IsMultiOutput &&
-				dusCand.Inputs[0].ID == effectiveState.ID && dusCand.Inputs[1].ID == sliceNode.ID &&
+				dusCand.Inputs[0].ID == effectiveState.ID && dusCand.Inputs[1].ID == updCand.ID &&
 				dusCand.Shape.Equal(effectiveState.Shape) &&
 				isConstZeroScalar(dusCand.Inputs[2]) &&
-				isConstZeroScalar(dusCand.Inputs[3]) &&
 				isConstZeroScalar(dusCand.Inputs[4]) {
-				absorbedStateSlice = sliceNode
-				stateOutNode = dusCand
+				wOff := dusCand.Inputs[3]
+				if isConstZeroScalar(wOff) {
+					absorbedStateSlice = sliceNode
+					absorbedSubSlice = subCand
+					stateOutNode = dusCand
+					newStStart = candStart
+					newStLen = candLen
+				} else if wOff != nil && wOff.Shape.Ok() && !wOff.Shape.IsDynamic() &&
+					wOff.Shape.Size() == 1 &&
+					(wOff.Shape.DType == dtypes.Int32 || wOff.Shape.DType == dtypes.Int64) &&
+					wOff.ID < leadID {
+					absorbedStateSlice = sliceNode
+					absorbedSubSlice = subCand
+					stateOutNode = dusCand
+					newStStart = candStart
+					newStLen = candLen
+					writeOffNode = wOff
+					hasWriteOff = true
+				}
 			}
 		}
 
 		newStateOutID := -1
 		if stateOutNode != nil {
 			newStateOutID = stateOutNode.ID
-			if newStateOutID > leadID {
-				leadID = newStateOutID
-			}
 		}
 
 		// Verify topological order: all inputs precede leadID, and all consumers/captures of
-		// non-lead outputs strictly follow leadID.
+		// non-lead outputs strictly follow leadID (note: if stateOutNode.ID > leadID, all its
+		// consumers strictly follow stateOutNode.ID > leadID automatically).
 		if effectiveState.ID >= leadID || xNode.ID >= leadID || wNode.ID >= leadID ||
-			(hasCommitIdx && commitIdxNode.ID >= leadID) {
+			(hasCommitIdx && commitIdxNode.ID >= leadID) ||
+			(hasWriteOff && writeOffNode.ID >= leadID) {
 			continue
 		}
 		topoOK := true
@@ -677,11 +719,19 @@ func (*FuseConv1DStep) Apply(g *Graph, state *State) bool {
 			commitIdxInputIdx = len(leadInputs)
 			leadInputs = append(leadInputs, commitIdxNode)
 		}
+		writeOffInputIdx := -1
+		if hasWriteOff {
+			writeOffInputIdx = len(leadInputs)
+			leadInputs = append(leadInputs, writeOffNode)
+		}
 
 		// Commit fusion anchored at leadID.
 		g.Nodes[leadID].Inputs = leadInputs
 		if absorbedStateSlice != nil {
 			g.Nodes[absorbedStateSlice.ID].Inputs = nil
+		}
+		if absorbedSubSlice != nil {
+			g.Nodes[absorbedSubSlice.ID].Inputs = nil
 		}
 		if stateOutNode != nil && stateOutNode.ID != leadID {
 			g.Nodes[stateOutNode.ID].Inputs = nil
@@ -731,6 +781,8 @@ func (*FuseConv1DStep) Apply(g *Graph, state *State) bool {
 			XConcatDims:       xConcatDims,
 			HasCommitIdx:      hasCommitIdx,
 			CommitIdxInputIdx: commitIdxInputIdx,
+			HasWriteOff:       hasWriteOff,
+			WriteOffInputIdx:  writeOffInputIdx,
 			OutSplitCount:     outSplitCount,
 			OutSplitDims:      outSplitDims,
 			OutSplitIDs:       outSplitIDs,

@@ -6492,6 +6492,19 @@ __device__ __forceinline__ uint32_t conv1d_resolve_st_off(
     return static_cast<uint32_t>(raw);
 }
 
+__device__ __forceinline__ uint32_t conv1d_resolve_write_off(
+    const uint8_t* write_off_ptr, uint32_t st_len, uint32_t new_st_len, uint32_t flags
+) {
+    if ((flags & 4U) == 0U) return 0U;
+    int64_t raw = ((flags & 8U) != 0U)
+        ? *reinterpret_cast<const int64_t*>(write_off_ptr)
+        : static_cast<int64_t>(*reinterpret_cast<const int32_t*>(write_off_ptr));
+    const int64_t max_off = static_cast<int64_t>(st_len) - static_cast<int64_t>(new_st_len);
+    if (raw < 0) raw = 0;
+    else if (raw > max_off) raw = max_off;
+    return static_cast<uint32_t>(raw);
+}
+
 template <bool IsBF16>
 __device__ __forceinline__ void conv1d_step_multi_vec8_k4_half_impl(
     const uint4* __restrict__ conv_state,
@@ -6500,6 +6513,7 @@ __device__ __forceinline__ void conv1d_step_multi_vec8_k4_half_impl(
     const uint4* __restrict__ x2,
     const void* __restrict__ weight_raw,
     const uint8_t* __restrict__ commit_idx_ptr,
+    const uint8_t* __restrict__ write_off_ptr,
     uint4* __restrict__ out0,
     uint4* __restrict__ out1,
     uint4* __restrict__ out2,
@@ -6515,6 +6529,7 @@ __device__ __forceinline__ void conv1d_step_multi_vec8_k4_half_impl(
     const uint64_t b = idx / C8;
     const uint64_t c8 = idx % C8;
     const uint32_t st_off = conv1d_resolve_st_off(commit_idx_ptr, st_len, 3U, flags);
+    const uint32_t wr_off = conv1d_resolve_write_off(write_off_ptr, st_len, new_st_len, flags);
 
     // Load 3 initial state taps into explicit registers (zero local-memory stack frame,
     // 100% safe for in-place conv_state == new_conv_state).
@@ -6524,7 +6539,7 @@ __device__ __forceinline__ void conv1d_step_multi_vec8_k4_half_impl(
     uint4 t2 = conv_state[st_base + 2ULL * C8];
 
     // Write any state-sourced slots of new_conv_state now before registers shift.
-    const uint64_t nst_base = b * static_cast<uint64_t>(new_st_len) * C8 + c8;
+    const uint64_t nst_base = (b * static_cast<uint64_t>(new_st_len) + static_cast<uint64_t>(wr_off)) * C8 + c8;
     const uint32_t new_st_end = new_st_start + new_st_len;
     if (new_conv_state != nullptr) {
         if (0U >= new_st_start && 0U < new_st_end) {
@@ -6638,27 +6653,27 @@ __device__ __forceinline__ void conv1d_step_multi_vec8_k4_half_impl(
 
 extern "C" __global__ __launch_bounds__(64, 4) void fused_conv1d_step_multi_vec8_k4_f16(
     const uint4* conv_state, const uint4* x0, const uint4* x1, const uint4* x2,
-    const void* weight_raw, const uint8_t* commit_idx_ptr,
+    const void* weight_raw, const uint8_t* commit_idx_ptr, const uint8_t* write_off_ptr,
     uint4* out0, uint4* out1, uint4* out2, uint4* new_conv_state,
     uint64_t B, uint32_t S, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
     uint64_t C8, uint64_t c0_8, uint64_t c01_8, uint64_t oc0_8, uint64_t oc01_8,
     uint32_t w_dt, uint32_t act, uint32_t flags
 ) {
     conv1d_step_multi_vec8_k4_half_impl<false>(
-        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, out0, out1, out2, new_conv_state,
+        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, write_off_ptr, out0, out1, out2, new_conv_state,
         B, S, st_len, new_st_start, new_st_len, C8, c0_8, c01_8, oc0_8, oc01_8, w_dt, act, flags);
 }
 
 extern "C" __global__ __launch_bounds__(64, 4) void fused_conv1d_step_multi_vec8_k4_bf16(
     const uint4* conv_state, const uint4* x0, const uint4* x1, const uint4* x2,
-    const void* weight_raw, const uint8_t* commit_idx_ptr,
+    const void* weight_raw, const uint8_t* commit_idx_ptr, const uint8_t* write_off_ptr,
     uint4* out0, uint4* out1, uint4* out2, uint4* new_conv_state,
     uint64_t B, uint32_t S, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
     uint64_t C8, uint64_t c0_8, uint64_t c01_8, uint64_t oc0_8, uint64_t oc01_8,
     uint32_t w_dt, uint32_t act, uint32_t flags
 ) {
     conv1d_step_multi_vec8_k4_half_impl<true>(
-        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, out0, out1, out2, new_conv_state,
+        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, write_off_ptr, out0, out1, out2, new_conv_state,
         B, S, st_len, new_st_start, new_st_len, C8, c0_8, c01_8, oc0_8, oc01_8, w_dt, act, flags);
 }
 
@@ -6670,6 +6685,7 @@ __device__ __forceinline__ void conv1d_step_multi_vec8_half_impl(
     const uint4* __restrict__ x2,
     const void* __restrict__ weight_raw,
     const uint8_t* __restrict__ commit_idx_ptr,
+    const uint8_t* __restrict__ write_off_ptr,
     uint4* __restrict__ out0,
     uint4* __restrict__ out1,
     uint4* __restrict__ out2,
@@ -6686,6 +6702,7 @@ __device__ __forceinline__ void conv1d_step_multi_vec8_half_impl(
     const uint64_t c8 = idx % C8;
     const uint32_t km1 = K - 1U;
     const uint32_t st_off = conv1d_resolve_st_off(commit_idx_ptr, st_len, km1, flags);
+    const uint32_t wr_off = conv1d_resolve_write_off(write_off_ptr, st_len, new_st_len, flags);
 
     // Load all K-1 state taps and all S input tokens into registers BEFORE any output/state writes
     // (100% safe for in-place conv_state == new_conv_state and out == x).
@@ -6716,7 +6733,7 @@ __device__ __forceinline__ void conv1d_step_multi_vec8_half_impl(
     }
 
     if (new_conv_state != nullptr) {
-        const uint64_t nst_base = b * static_cast<uint64_t>(new_st_len) * C8 + c8;
+        const uint64_t nst_base = (b * static_cast<uint64_t>(new_st_len) + static_cast<uint64_t>(wr_off)) * C8 + c8;
         for (uint32_t t = 0U; t < new_st_len; ++t) {
             const uint32_t pos = new_st_start + t;
             new_conv_state[nst_base + static_cast<uint64_t>(t) * C8] = (pos < km1) ? raw_st[pos] : raw_x[pos - km1];
@@ -6786,27 +6803,27 @@ __device__ __forceinline__ void conv1d_step_multi_vec8_half_impl(
 
 extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_multi_vec8_f16(
     const uint4* conv_state, const uint4* x0, const uint4* x1, const uint4* x2,
-    const void* weight_raw, const uint8_t* commit_idx_ptr,
+    const void* weight_raw, const uint8_t* commit_idx_ptr, const uint8_t* write_off_ptr,
     uint4* out0, uint4* out1, uint4* out2, uint4* new_conv_state,
     uint64_t B, uint32_t S, uint32_t K, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
     uint64_t C8, uint64_t c0_8, uint64_t c01_8, uint64_t oc0_8, uint64_t oc01_8,
     uint32_t w_dt, uint32_t act, uint32_t flags
 ) {
     conv1d_step_multi_vec8_half_impl<false>(
-        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, out0, out1, out2, new_conv_state,
+        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, write_off_ptr, out0, out1, out2, new_conv_state,
         B, S, K, st_len, new_st_start, new_st_len, C8, c0_8, c01_8, oc0_8, oc01_8, w_dt, act, flags);
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_multi_vec8_bf16(
     const uint4* conv_state, const uint4* x0, const uint4* x1, const uint4* x2,
-    const void* weight_raw, const uint8_t* commit_idx_ptr,
+    const void* weight_raw, const uint8_t* commit_idx_ptr, const uint8_t* write_off_ptr,
     uint4* out0, uint4* out1, uint4* out2, uint4* new_conv_state,
     uint64_t B, uint32_t S, uint32_t K, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
     uint64_t C8, uint64_t c0_8, uint64_t c01_8, uint64_t oc0_8, uint64_t oc01_8,
     uint32_t w_dt, uint32_t act, uint32_t flags
 ) {
     conv1d_step_multi_vec8_half_impl<true>(
-        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, out0, out1, out2, new_conv_state,
+        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, write_off_ptr, out0, out1, out2, new_conv_state,
         B, S, K, st_len, new_st_start, new_st_len, C8, c0_8, c01_8, oc0_8, oc01_8, w_dt, act, flags);
 }
 
@@ -6817,6 +6834,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_multi_vec
     const float4* __restrict__ x2,
     const float4* __restrict__ weight,
     const uint8_t* __restrict__ commit_idx_ptr,
+    const uint8_t* __restrict__ write_off_ptr,
     float4* __restrict__ out0,
     float4* __restrict__ out1,
     float4* __restrict__ out2,
@@ -6833,6 +6851,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_multi_vec
     const uint64_t c4 = idx % C4;
     const uint32_t km1 = K - 1U;
     const uint32_t st_off = conv1d_resolve_st_off(commit_idx_ptr, st_len, km1, flags);
+    const uint32_t wr_off = conv1d_resolve_write_off(write_off_ptr, st_len, new_st_len, flags);
 
     float4 st[7];
     const uint64_t st_base = (b * static_cast<uint64_t>(st_len) + static_cast<uint64_t>(st_off)) * C4 + c4;
@@ -6861,7 +6880,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_multi_vec
     }
 
     if (new_conv_state != nullptr) {
-        const uint64_t nst_base = b * static_cast<uint64_t>(new_st_len) * C4 + c4;
+        const uint64_t nst_base = (b * static_cast<uint64_t>(new_st_len) + static_cast<uint64_t>(wr_off)) * C4 + c4;
         for (uint32_t t = 0U; t < new_st_len; ++t) {
             const uint32_t pos = new_st_start + t;
             new_conv_state[nst_base + static_cast<uint64_t>(t) * C4] = (pos < km1) ? st[pos] : xv[pos - km1];
@@ -6916,6 +6935,7 @@ __device__ __forceinline__ void conv1d_step_multi_scalar_impl(
     const T* __restrict__ x2,
     const void* __restrict__ weight_raw,
     const uint8_t* __restrict__ commit_idx_ptr,
+    const uint8_t* __restrict__ write_off_ptr,
     T* __restrict__ out0,
     T* __restrict__ out1,
     T* __restrict__ out2,
@@ -6932,6 +6952,7 @@ __device__ __forceinline__ void conv1d_step_multi_scalar_impl(
     const uint64_t c = idx % C;
     const uint32_t km1 = K - 1U;
     const uint32_t st_off = conv1d_resolve_st_off(commit_idx_ptr, st_len, km1, flags);
+    const uint32_t wr_off = conv1d_resolve_write_off(write_off_ptr, st_len, new_st_len, flags);
 
     T raw_st[7];
     const uint64_t st_base = (b * static_cast<uint64_t>(st_len) + static_cast<uint64_t>(st_off)) * C + c;
@@ -6960,7 +6981,7 @@ __device__ __forceinline__ void conv1d_step_multi_scalar_impl(
     }
 
     if (new_conv_state != nullptr) {
-        const uint64_t nst_base = b * static_cast<uint64_t>(new_st_len) * C + c;
+        const uint64_t nst_base = (b * static_cast<uint64_t>(new_st_len) + static_cast<uint64_t>(wr_off)) * C + c;
         for (uint32_t t = 0U; t < new_st_len; ++t) {
             const uint32_t pos = new_st_start + t;
             new_conv_state[nst_base + static_cast<uint64_t>(t) * C] = (pos < km1) ? raw_st[pos] : raw_x[pos - km1];
@@ -7013,40 +7034,40 @@ __device__ __forceinline__ void conv1d_step_multi_scalar_impl(
 
 extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_multi_f32(
     const float* conv_state, const float* x0, const float* x1, const float* x2,
-    const void* weight_raw, const uint8_t* commit_idx_ptr,
+    const void* weight_raw, const uint8_t* commit_idx_ptr, const uint8_t* write_off_ptr,
     float* out0, float* out1, float* out2, float* new_conv_state,
     uint64_t B, uint32_t S, uint32_t K, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
     uint64_t C, uint64_t c0, uint64_t c01, uint64_t oc0, uint64_t oc01,
     uint32_t w_dt, uint32_t act, uint32_t flags
 ) {
     conv1d_step_multi_scalar_impl<float, false, false>(
-        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, out0, out1, out2, new_conv_state,
+        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, write_off_ptr, out0, out1, out2, new_conv_state,
         B, S, K, st_len, new_st_start, new_st_len, C, c0, c01, oc0, oc01, w_dt, act, flags);
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_multi_f16(
     const uint16_t* conv_state, const uint16_t* x0, const uint16_t* x1, const uint16_t* x2,
-    const void* weight_raw, const uint8_t* commit_idx_ptr,
+    const void* weight_raw, const uint8_t* commit_idx_ptr, const uint8_t* write_off_ptr,
     uint16_t* out0, uint16_t* out1, uint16_t* out2, uint16_t* new_conv_state,
     uint64_t B, uint32_t S, uint32_t K, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
     uint64_t C, uint64_t c0, uint64_t c01, uint64_t oc0, uint64_t oc01,
     uint32_t w_dt, uint32_t act, uint32_t flags
 ) {
     conv1d_step_multi_scalar_impl<uint16_t, true, false>(
-        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, out0, out1, out2, new_conv_state,
+        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, write_off_ptr, out0, out1, out2, new_conv_state,
         B, S, K, st_len, new_st_start, new_st_len, C, c0, c01, oc0, oc01, w_dt, act, flags);
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void fused_conv1d_step_multi_bf16(
     const uint16_t* conv_state, const uint16_t* x0, const uint16_t* x1, const uint16_t* x2,
-    const void* weight_raw, const uint8_t* commit_idx_ptr,
+    const void* weight_raw, const uint8_t* commit_idx_ptr, const uint8_t* write_off_ptr,
     uint16_t* out0, uint16_t* out1, uint16_t* out2, uint16_t* new_conv_state,
     uint64_t B, uint32_t S, uint32_t K, uint32_t st_len, uint32_t new_st_start, uint32_t new_st_len,
     uint64_t C, uint64_t c0, uint64_t c01, uint64_t oc0, uint64_t oc01,
     uint32_t w_dt, uint32_t act, uint32_t flags
 ) {
     conv1d_step_multi_scalar_impl<uint16_t, false, true>(
-        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, out0, out1, out2, new_conv_state,
+        conv_state, x0, x1, x2, weight_raw, commit_idx_ptr, write_off_ptr, out0, out1, out2, new_conv_state,
         B, S, K, st_len, new_st_start, new_st_len, C, c0, c01, oc0, oc01, w_dt, act, flags);
 }
 

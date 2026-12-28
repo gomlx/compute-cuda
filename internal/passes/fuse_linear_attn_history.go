@@ -795,6 +795,55 @@ func (*FuseLinearAttnHistory) Apply(g *Graph, state *State) bool {
 				}
 			}
 		}
+		// Absorb downstream ExpandDims(proj1, 0) -> DynamicUpdateSlice(histRecState, ..., [writeSlot,0,0,0,0])
+		// so single-step history updates write finalState directly into histRecState[writeSlot] in-place.
+		if !p.HasOutHistWrite && p.ReturnFinalState && p.InitHistSlots > 0 && p.InitStateIdx >= 0 {
+			stProj := laProjs[la.ID][1]
+			if stProj != nil && state.Live[stProj.ID] && useCount[stProj.ID] == 1 &&
+				!state.IsOutput[stProj.ID] && len(capturedBy[stProj.ID]) == 0 && len(consumers[stProj.ID]) == 1 {
+				rNode := g.Nodes[consumers[stProj.ID][0]]
+				if state.Live[rNode.ID] && rNode.OpType == compute.OpTypeReshape && len(rNode.Inputs) == 1 &&
+					useCount[rNode.ID] == 1 && !state.IsOutput[rNode.ID] &&
+					len(capturedBy[rNode.ID]) == 0 && len(consumers[rNode.ID]) == 1 &&
+					rNode.Shape.Rank() == 5 && rNode.Shape.Dimensions[0] == 1 {
+					dusCand := g.Nodes[consumers[rNode.ID][0]]
+					histNode := la.Inputs[p.InitStateIdx]
+					if state.Live[dusCand.ID] && dusCand.OpType == compute.OpTypeDynamicUpdateSlice &&
+						len(dusCand.Inputs) == 7 && dusCand.ParentNode == nil &&
+						!dusCand.IsCaptured && !dusCand.IsMultiOutput &&
+						dusCand.Inputs[0].ID == histNode.ID && dusCand.Inputs[1].ID == rNode.ID &&
+						dusCand.Shape.Equal(histNode.Shape) {
+						writeSlot := dusCand.Inputs[2]
+						writeOK := writeSlot != nil && writeSlot.Shape.Ok() && !writeSlot.Shape.IsDynamic() &&
+							writeSlot.Shape.Size() == 1 &&
+							(writeSlot.Shape.DType == dtypes.Int32 || writeSlot.Shape.DType == dtypes.Int64) &&
+							writeSlot.ID < step
+						if writeOK {
+							for i := 1; i < 5; i++ {
+								idx := dusCand.Inputs[2+i]
+								if !idx.Shape.Ok() || idx.Shape.Rank() != 0 || !idx.Shape.DType.IsInt() || !isConstZeroTensor(idx, 0) {
+									writeOK = false
+									break
+								}
+							}
+						}
+						if writeOK {
+							la.Inputs = append(la.Inputs, writeSlot)
+							p.HasOutHistWrite = true
+							p.OutHistNodeID = dusCand.ID
+							p.OutHistWriteIdx = len(la.Inputs) - 1
+							rNode.Inputs = nil
+							dusCand.Inputs = nil
+							if state.LinearAttnHistSkipped == nil {
+								state.LinearAttnHistSkipped = make(map[int]int)
+							}
+							state.LinearAttnHistSkipped[dusCand.ID] = la.ID
+							changed = true
+						}
+					}
+				}
+			}
+		}
 		if changed {
 			la.Data = p
 			modified = true

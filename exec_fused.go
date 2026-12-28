@@ -2894,6 +2894,7 @@ func (e *Executable) execFusedConv1DStepInContext(
 	xBufs [3]*Buffer,
 	wBuf *Buffer,
 	commitIdxBuf *Buffer,
+	writeOffBuf *Buffer,
 	outBufs [3]*Buffer,
 	newStateBuf *Buffer,
 	stream driver.Stream,
@@ -2940,7 +2941,7 @@ func (e *Executable) execFusedConv1DStepInContext(
 			return err
 		}
 	}
-	var commitIdxPtr driver.DevicePtr
+	var commitIdxPtr, writeOffPtr driver.DevicePtr
 	var flags uint32
 	if spec.HasCommitIdx && commitIdxBuf != nil {
 		commitIdxPtr, err = commitIdxBuf.devicePtrLocked()
@@ -2950,6 +2951,16 @@ func (e *Executable) execFusedConv1DStepInContext(
 		flags |= 1
 		if commitIdxBuf.shape.DType == dtypes.Int64 {
 			flags |= 2
+		}
+	}
+	if spec.HasWriteOff && writeOffBuf != nil {
+		writeOffPtr, err = writeOffBuf.devicePtrLocked()
+		if err != nil {
+			return err
+		}
+		flags |= 4
+		if writeOffBuf.shape.DType == dtypes.Int64 {
+			flags |= 8
 		}
 	}
 
@@ -2995,8 +3006,8 @@ func (e *Executable) execFusedConv1DStepInContext(
 
 	allAligned16 := (uint64(stPtr)|uint64(x0Ptr)|uint64(x1Ptr)|uint64(x2Ptr)|uint64(wPtr)|uint64(out0Ptr)|uint64(out1Ptr)|uint64(out2Ptr)|uint64(newStPtr))%16 == 0
 
-	// Multi-step (S > 1), history-indexed, or split-output path.
-	if S > 1 || spec.HasCommitIdx || spec.OutSplitCount >= 2 || (newStateBuf != nil && (spec.NewStateStart != 1 || spec.NewStateLen != spec.K-1)) {
+	// Multi-step (S > 1), history-indexed, dynamic write offset, or split-output path.
+	if S > 1 || spec.HasCommitIdx || spec.HasWriteOff || spec.OutSplitCount >= 2 || (newStateBuf != nil && (spec.NewStateStart != 1 || spec.NewStateLen != spec.K-1)) {
 		stLen := uint32(spec.StateLen)
 		if stLen == 0 {
 			stLen = K - 1
@@ -3016,6 +3027,7 @@ func (e *Executable) execFusedConv1DStepInContext(
 			ka.PushUint64(uint64(x2Ptr))
 			ka.PushUint64(uint64(wPtr))
 			ka.PushUint64(uint64(commitIdxPtr))
+			ka.PushUint64(uint64(writeOffPtr))
 			ka.PushUint64(uint64(out0Ptr))
 			ka.PushUint64(uint64(out1Ptr))
 			ka.PushUint64(uint64(out2Ptr))
@@ -3056,6 +3068,7 @@ func (e *Executable) execFusedConv1DStepInContext(
 				ka.PushUint64(uint64(x2Ptr))
 				ka.PushUint64(uint64(wPtr))
 				ka.PushUint64(uint64(commitIdxPtr))
+				ka.PushUint64(uint64(writeOffPtr))
 				ka.PushUint64(uint64(out0Ptr))
 				ka.PushUint64(uint64(out1Ptr))
 				ka.PushUint64(uint64(out2Ptr))
@@ -3092,6 +3105,7 @@ func (e *Executable) execFusedConv1DStepInContext(
 			ka.PushUint64(uint64(x2Ptr))
 			ka.PushUint64(uint64(wPtr))
 			ka.PushUint64(uint64(commitIdxPtr))
+			ka.PushUint64(uint64(writeOffPtr))
 			ka.PushUint64(uint64(out0Ptr))
 			ka.PushUint64(uint64(out1Ptr))
 			ka.PushUint64(uint64(out2Ptr))
@@ -3130,6 +3144,7 @@ func (e *Executable) execFusedConv1DStepInContext(
 		ka.PushUint64(uint64(x2Ptr))
 		ka.PushUint64(uint64(wPtr))
 		ka.PushUint64(uint64(commitIdxPtr))
+		ka.PushUint64(uint64(writeOffPtr))
 		ka.PushUint64(uint64(out0Ptr))
 		ka.PushUint64(uint64(out1Ptr))
 		ka.PushUint64(uint64(out2Ptr))

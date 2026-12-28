@@ -282,6 +282,9 @@ func estimateGraphArenaBytes(cf *compiledFunc, paramShapes []shapes.Shape, stage
 			if len(node.multiOutputs) > 0 {
 				var sum uintptr
 				for _, proj := range node.multiOutputs {
+					if !cf.live[proj.id] {
+						continue
+					}
 					sum += resolveBytes(proj.shape)
 				}
 				nodeBytes[step] = sum

@@ -316,6 +316,9 @@ type FusedLinearAttentionParams struct {
 	GModeSoftplus      bool // if true, g input holds raw a_proj; computes scale[h] * softplus(a + bias[h])
 	GBiasIdx           int  // index into node.Inputs of per-V-head bias [Hv] when GModeSoftplus
 	GScaleIdx          int  // index into node.Inputs of per-V-head scale [Hv] when GModeSoftplus
+	HasOutHistWrite    bool // if true, finalState writes directly into InitState history buffer at OutHistWriteIdx
+	OutHistNodeID      int  // absorbed downstream DynamicUpdateSlice node ID when HasOutHistWrite
+	OutHistWriteIdx    int  // index into node.Inputs of scalar writeSlot when HasOutHistWrite
 }
 
 // Node is the driver-free SSA IR node view operated on by compile-time passes.

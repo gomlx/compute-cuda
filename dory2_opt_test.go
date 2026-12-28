@@ -2657,3 +2657,363 @@ func TestBucketedVerifyConv1DAndLinearAttnHist(t *testing.T) {
 		}
 	})
 }
+
+// TestInPlaceHistorySlotWriteFusion verifies single-step dynamic-offset history write fusion
+// (LoopDrafter dynamic-confidence step0/stepNext):
+//  1. FuseConv1DStep absorbs chained Slice(padded) -> Slice(lastFrame) -> DynamicUpdateSlice(hist, lastFrame, [0, writeOff, 0]).
+//  2. FuseLinearAttnHistory Phase 2 absorbs ExpandDims(proj1, 0) -> DynamicUpdateSlice(hist, recUpd, [writeSlot, 0, 0, 0, 0]).
+//
+// Both are verified for zero live DynamicUpdateSlice, donated and non-donated execution, and
+// both readSlot == writeSlot and readSlot != writeSlot.
+func TestInPlaceHistorySlotWriteFusion(t *testing.T) {
+	b := newInternalBackendOrSkip(t, "streams=1,graph=true")
+	defer b.Finalize()
+
+	t.Run("Conv1DStep_DynamicWriteOff", func(t *testing.T) {
+		const (
+			B, S, K, histSlots = 1, 1, 4, 7
+			padLen             = K - 1
+			histLen            = padLen + histSlots - 1 // 9
+			c0, c1, c2         = 32, 32, 16
+			C                  = c0 + c1 + c2
+		)
+		histBF := make([]bfloat16.BFloat16, B*histLen*C)
+		vBF := make([]bfloat16.BFloat16, B*S*c0)
+		kBF := make([]bfloat16.BFloat16, B*S*c1)
+		qBF := make([]bfloat16.BFloat16, B*S*c2)
+		wBF := make([]bfloat16.BFloat16, K*C)
+		for i := range histBF {
+			histBF[i] = bfloat16.FromFloat32(float32(((i*13+5)%41)-20) * 0.08)
+		}
+		for i := range vBF {
+			vBF[i] = bfloat16.FromFloat32(float32(((i*7+1)%29)-14) * 0.1)
+		}
+		for i := range kBF {
+			kBF[i] = bfloat16.FromFloat32(float32(((i*11+3)%31)-15) * 0.1)
+		}
+		for i := range qBF {
+			qBF[i] = bfloat16.FromFloat32(float32(((i*17+9)%23)-11) * 0.1)
+		}
+		for i := range wBF {
+			wBF[i] = bfloat16.FromFloat32(float32(((i*19+2)%19)-9) * 0.15)
+		}
+
+		bld := b.Builder("inplace_conv1d_writeoff")
+		fn := bld.Main()
+		histIn, _ := fn.Parameter("hist", shapes.Make(dtypes.BFloat16, B, histLen, C), nil)
+		vIn, _ := fn.Parameter("v", shapes.Make(dtypes.BFloat16, B, S, c0), nil)
+		kIn, _ := fn.Parameter("k", shapes.Make(dtypes.BFloat16, B, S, c1), nil)
+		qIn, _ := fn.Parameter("q", shapes.Make(dtypes.BFloat16, B, S, c2), nil)
+		readIn, _ := fn.Parameter("readSlot", shapes.Make(dtypes.Int32), nil)
+		writeOffIn, _ := fn.Parameter("writeOff", shapes.Make(dtypes.Int32), nil)
+		wNode, _ := fn.Constant(wBF, 1, K, C)
+		wF32, _ := fn.ConvertDType(wNode, dtypes.Float32)
+
+		iotaN, _ := fn.Iota(shapes.Make(dtypes.Int32, padLen), 0)
+		readB, _ := fn.BroadcastInDim(readIn, shapes.Make(dtypes.Int32, padLen), nil)
+		idx1D, _ := fn.Add(iotaN, readB)
+		idx2D, _ := fn.Reshape(idx1D, padLen, 1)
+		activeSt, err := fn.Gather(histIn, idx2D, 1, []int{0, 2}, []int{1}, []int{1}, []int{B, 1, C}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		xCat, _ := fn.Concatenate(2, vIn, kIn, qIn)
+		padded, _ := fn.Concatenate(1, activeSt, xCat)
+		stepConvState, _ := fn.Slice(padded, []int{0, 1, 0}, []int{B, padLen + 1, C}, []int{1, 1, 1})
+		paddedF32, _ := fn.ConvertDType(padded, dtypes.Float32)
+		prod, _ := fn.Mul(paddedF32, wF32)
+		red, _ := fn.ReduceSum(prod, 1)
+		redBF, _ := fn.ConvertDType(red, dtypes.BFloat16)
+		out3D, _ := fn.Reshape(redBF, B, 1, C)
+		actOut, _ := fn.(compute.FusedOps).FusedActivation(out3D, compute.ActivationConfig{Type: compute.ActivationSilu})
+		// Emit trailing subSlice + DUS AFTER actOut (just like LoopDrafter.updateHistoryCacheSlot).
+		lastFrame, _ := fn.Slice(stepConvState, []int{0, padLen - 1, 0}, []int{B, padLen, C}, []int{1, 1, 1})
+		zero, _ := fn.Constant([]int32{0})
+		newHist, err := fn.DynamicUpdateSlice(histIn, lastFrame, []compute.Value{zero, writeOffIn, zero})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fn.Return([]compute.Value{actOut, newHist}, nil); err != nil {
+			t.Fatal(err)
+		}
+
+		exec, err := bld.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer exec.Finalize()
+		ce := exec.(*Executable)
+		if len(ce.mainFn.fusedConv1DStep) != 1 {
+			t.Fatalf("expected 1 fusedConv1DStep, got %d", len(ce.mainFn.fusedConv1DStep))
+		}
+		for _, spec := range ce.mainFn.fusedConv1DStep {
+			if !spec.HasWriteOff || spec.NewStateStart != padLen || spec.NewStateLen != 1 {
+				t.Fatalf("unexpected spec: %+v", spec)
+			}
+		}
+		for _, n := range ce.mainFn.nodes {
+			if n.opType == compute.OpTypeDynamicUpdateSlice {
+				if _, skip := ce.mainFn.conv1DStepSkipped[n.id]; !skip {
+					t.Fatalf("unexpected live DynamicUpdateSlice node %d", n.id)
+				}
+			}
+		}
+
+		vBuf, _ := b.BufferFromFlatData(0, vBF, shapes.Make(dtypes.BFloat16, B, S, c0))
+		kBuf, _ := b.BufferFromFlatData(0, kBF, shapes.Make(dtypes.BFloat16, B, S, c1))
+		qBuf, _ := b.BufferFromFlatData(0, qBF, shapes.Make(dtypes.BFloat16, B, S, c2))
+		defer vBuf.Finalize()
+		defer kBuf.Finalize()
+		defer qBuf.Finalize()
+
+		for _, donate := range []bool{true, false} {
+			for _, tc := range [][2]int32{{0, 3}, {2, 5}, {3, 3}} {
+				readSlot, writeOff := tc[0], tc[1]
+				hCopy := make([]bfloat16.BFloat16, len(histBF))
+				copy(hCopy, histBF)
+				hBuf, _ := b.BufferFromFlatData(0, hCopy, shapes.Make(dtypes.BFloat16, B, histLen, C))
+				rBuf, _ := b.BufferFromFlatData(0, []int32{readSlot}, shapes.Make(dtypes.Int32))
+				wBuf, _ := b.BufferFromFlatData(0, []int32{writeOff}, shapes.Make(dtypes.Int32))
+				outs, err := exec.Execute(
+					[]compute.Buffer{hBuf, vBuf, kBuf, qBuf, rBuf, wBuf},
+					[]bool{donate, false, false, false, false, false},
+					0,
+				)
+				rBuf.Finalize()
+				wBuf.Finalize()
+				if !donate {
+					hBuf.Finalize()
+				}
+				if err != nil {
+					t.Fatalf("donate=%v read=%d write=%d: %v", donate, readSlot, writeOff, err)
+				}
+				gotOut := make([]bfloat16.BFloat16, C)
+				gotH := make([]bfloat16.BFloat16, histLen*C)
+				_ = outs[0].ToFlatData(gotOut)
+				_ = outs[1].ToFlatData(gotH)
+				outs[0].Finalize()
+				outs[1].Finalize()
+
+				xRow := make([]bfloat16.BFloat16, C)
+				copy(xRow[0:c0], vBF)
+				copy(xRow[c0:c0+c1], kBF)
+				copy(xRow[c0+c1:C], qBF)
+
+				for tIdx := range histLen {
+					for c := range C {
+						want := histBF[tIdx*C+c]
+						if tIdx == int(writeOff) {
+							want = xRow[c]
+						}
+						if gotH[tIdx*C+c] != want {
+							t.Fatalf("donate=%v read=%d write=%d hist[%d,%d]: got=%v want=%v", donate, readSlot, writeOff, tIdx, c, gotH[tIdx*C+c], want)
+						}
+					}
+				}
+				for c := range C {
+					var acc float64
+					for kIdx := range padLen {
+						acc += float64(histBF[(int(readSlot)+kIdx)*C+c].Float32()) * float64(wBF[kIdx*C+c].Float32())
+					}
+					acc += float64(xRow[c].Float32()) * float64(wBF[padLen*C+c].Float32())
+					want := acc / (1.0 + math.Exp(-acc))
+					if math.Abs(float64(gotOut[c].Float32())-want) > 0.025 {
+						t.Fatalf("donate=%v read=%d write=%d out[%d]: got=%v want=%v", donate, readSlot, writeOff, c, gotOut[c].Float32(), want)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("LinearAttn_SingleSlotOutHistWrite", func(t *testing.T) {
+		const (
+			B, S, histSlots = 1, 3, 7
+			Hk, Hv, Dk, Dv  = 2, 4, 32, 16
+		)
+		qBF := make([]bfloat16.BFloat16, B*S*Hk*Dk)
+		kBF := make([]bfloat16.BFloat16, B*S*Hk*Dk)
+		vBF := make([]bfloat16.BFloat16, B*S*Hv*Dv)
+		gF32 := make([]float32, B*S*Hv)
+		betaF32 := make([]float32, B*S*Hv)
+		histInit := make([]float32, histSlots*B*Hv*Dk*Dv)
+		for i := range qBF {
+			qBF[i] = bfloat16.FromFloat32(float32(((i*13+7)%29)-14) * 0.08)
+			kBF[i] = bfloat16.FromFloat32(float32(((i*17+3)%31)-15) * 0.08)
+		}
+		for i := range vBF {
+			vBF[i] = bfloat16.FromFloat32(float32(((i*11+5)%23)-11) * 0.08)
+		}
+		for i := range gF32 {
+			gF32[i] = -0.05 - float32(i%5)*0.02
+			betaF32[i] = 0.2 + float32(i%4)*0.15
+		}
+		for i := range histInit {
+			histInit[i] = float32(((i*7+1)%37)-18) * 0.04
+		}
+
+		bld := b.Builder("inplace_linattn_write_slot")
+		fn := bld.Main()
+		fops := fn.(compute.FusedOps)
+		qIn, _ := fn.Parameter("q", shapes.Make(dtypes.BFloat16, B, S, Hk, Dk), nil)
+		kIn, _ := fn.Parameter("k", shapes.Make(dtypes.BFloat16, B, S, Hk, Dk), nil)
+		vIn, _ := fn.Parameter("v", shapes.Make(dtypes.BFloat16, B, S, Hv, Dv), nil)
+		gIn, _ := fn.Parameter("g", shapes.Make(dtypes.Float32, B, S, Hv), nil)
+		bIn, _ := fn.Parameter("beta", shapes.Make(dtypes.Float32, B, S, Hv), nil)
+		histIn, _ := fn.Parameter("hist", shapes.Make(dtypes.Float32, histSlots, B, Hv, Dk, Dv), nil)
+		readIn, _ := fn.Parameter("readSlot", shapes.Make(dtypes.Int32), nil)
+		writeIn, _ := fn.Parameter("writeSlot", shapes.Make(dtypes.Int32), nil)
+
+		rIdx1, _ := fn.Reshape(readIn, 1)
+		initSt, err := fn.Gather(histIn, rIdx1, 0, []int{0, 1, 2, 3}, []int{0}, []int{0}, []int{1, B, Hv, Dk, Dv}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outNode, stNode, err := fops.FusedLinearAttention(qIn, kIn, vIn, compute.AttentionAxesLayoutBSHD, &compute.FusedLinearAttentionConfig{
+			LogDecay:         gIn,
+			Beta:             bIn,
+			InitialState:     initSt,
+			UseQKL2Norm:      true,
+			ReturnFinalState: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stExp, _ := fn.Reshape(stNode, 1, B, Hv, Dk, Dv)
+		zero, _ := fn.Constant([]int32{0})
+		newHist, err := fn.DynamicUpdateSlice(histIn, stExp, []compute.Value{writeIn, zero, zero, zero, zero})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fn.Return([]compute.Value{outNode, newHist}, nil); err != nil {
+			t.Fatal(err)
+		}
+
+		exec, err := bld.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer exec.Finalize()
+		ce := exec.(*Executable)
+		foundFused := false
+		for _, n := range ce.mainFn.nodes {
+			if n.opType == compute.OpTypeFusedLinearAttention {
+				if p, ok := n.data.(fusedLinearAttentionParams); ok && p.HasOutHistWrite {
+					foundFused = true
+				}
+			}
+			if n.opType == compute.OpTypeDynamicUpdateSlice {
+				if _, skip := ce.mainFn.linearAttnHistSkipped[n.id]; !skip {
+					t.Fatalf("unexpected live DynamicUpdateSlice node %d", n.id)
+				}
+			}
+		}
+		if !foundFused {
+			t.Fatalf("expected FusedLinearAttention with HasOutHistWrite=true")
+		}
+
+		qBuf, _ := b.BufferFromFlatData(0, qBF, shapes.Make(dtypes.BFloat16, B, S, Hk, Dk))
+		kBuf, _ := b.BufferFromFlatData(0, kBF, shapes.Make(dtypes.BFloat16, B, S, Hk, Dk))
+		vBuf, _ := b.BufferFromFlatData(0, vBF, shapes.Make(dtypes.BFloat16, B, S, Hv, Dv))
+		gBuf, _ := b.BufferFromFlatData(0, gF32, shapes.Make(dtypes.Float32, B, S, Hv))
+		bBuf, _ := b.BufferFromFlatData(0, betaF32, shapes.Make(dtypes.Float32, B, S, Hv))
+		defer qBuf.Finalize()
+		defer kBuf.Finalize()
+		defer vBuf.Finalize()
+		defer gBuf.Finalize()
+		defer bBuf.Finalize()
+
+		slotSize := B * Hv * Dk * Dv
+		qScale := 1.0 / math.Sqrt(float64(Dk))
+		group := Hv / Hk
+
+		for _, donate := range []bool{true, false} {
+			for _, tc := range [][2]int32{{2, 3}, {5, 0}, {4, 4}} {
+				readSlot, writeSlot := tc[0], tc[1]
+				hCopy := make([]float32, len(histInit))
+				copy(hCopy, histInit)
+				hBuf, _ := b.BufferFromFlatData(0, hCopy, shapes.Make(dtypes.Float32, histSlots, B, Hv, Dk, Dv))
+				rBuf, _ := b.BufferFromFlatData(0, []int32{readSlot}, shapes.Make(dtypes.Int32))
+				wBuf, _ := b.BufferFromFlatData(0, []int32{writeSlot}, shapes.Make(dtypes.Int32))
+				outs, err := exec.Execute(
+					[]compute.Buffer{qBuf, kBuf, vBuf, gBuf, bBuf, hBuf, rBuf, wBuf},
+					[]bool{false, false, false, false, false, donate, false, false},
+					0,
+				)
+				rBuf.Finalize()
+				wBuf.Finalize()
+				if !donate {
+					hBuf.Finalize()
+				}
+				if err != nil {
+					t.Fatalf("donate=%v read=%d write=%d: %v", donate, readSlot, writeSlot, err)
+				}
+				gotOutBF := make([]bfloat16.BFloat16, B*S*Hv*Dv)
+				gotHist := make([]float32, histSlots*slotSize)
+				_ = outs[0].ToFlatData(gotOutBF)
+				_ = outs[1].ToFlatData(gotHist)
+				outs[0].Finalize()
+				outs[1].Finalize()
+
+				state := make([]float64, slotSize)
+				for i := range slotSize {
+					state[i] = float64(histInit[int(readSlot)*slotSize+i])
+				}
+				for tStep := range S {
+					for hv := range Hv {
+						hk := hv / group
+						var kVec, qVec [Dk]float64
+						kSq, qSq := 0.0, 0.0
+						for d := range Dk {
+							kv := float64(kBF[(tStep*Hk+hk)*Dk+d].Float32())
+							qv := float64(qBF[(tStep*Hk+hk)*Dk+d].Float32())
+							kVec[d] = kv
+							qVec[d] = qv
+							kSq += kv * kv
+							qSq += qv * qv
+						}
+						invK := 1.0 / math.Sqrt(kSq+1e-6)
+						invQ := qScale / math.Sqrt(qSq+1e-6)
+						for d := range Dk {
+							kVec[d] *= invK
+							qVec[d] *= invQ
+						}
+						gVal := math.Exp(float64(gF32[tStep*Hv+hv]))
+						beta := float64(betaF32[tStep*Hv+hv])
+						sOff := hv * Dk * Dv
+						for dv := range Dv {
+							var kv float64
+							for dk := range Dk {
+								kv += state[sOff+dk*Dv+dv] * kVec[dk]
+							}
+							vVal := float64(vBF[(tStep*Hv+hv)*Dv+dv].Float32())
+							delta := (vVal - gVal*kv) * beta
+							for dk := range Dk {
+								state[sOff+dk*Dv+dv] = gVal*state[sOff+dk*Dv+dv] + kVec[dk]*delta
+							}
+							var o float64
+							for dk := range Dk {
+								o += state[sOff+dk*Dv+dv] * qVec[dk]
+							}
+							got := float64(gotOutBF[(tStep*Hv+hv)*Dv+dv].Float32())
+							if math.Abs(got-o) > 0.03 {
+								t.Fatalf("donate=%v read=%d write=%d out[t=%d hv=%d dv=%d]: got=%v want=%v", donate, readSlot, writeSlot, tStep, hv, dv, got, o)
+							}
+						}
+					}
+				}
+				for slot := range histSlots {
+					for i := range slotSize {
+						idx := slot*slotSize + i
+						if slot == int(writeSlot) {
+							if math.Abs(float64(gotHist[idx])-state[i]) > 2e-3 {
+								t.Fatalf("donate=%v read=%d write=%d hist[slot=%d idx=%d]: got=%v want=%v", donate, readSlot, writeSlot, slot, i, gotHist[idx], state[i])
+							}
+						} else if gotHist[idx] != histInit[idx] {
+							t.Fatalf("donate=%v read=%d write=%d untouched hist[slot=%d idx=%d]: got=%v want=%v", donate, readSlot, writeSlot, slot, i, gotHist[idx], histInit[idx])
+						}
+					}
+				}
+			}
+		}
+	})
+}

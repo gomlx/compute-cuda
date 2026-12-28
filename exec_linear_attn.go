@@ -62,6 +62,29 @@ func (e *Executable) execFusedLinearAttentionInContext(
 	if p.ReturnFinalState {
 		if reusedStateBuf != nil {
 			stateBuf = reusedStateBuf
+		} else if p.HasOutHistWrite && p.InitStateIdx >= 0 {
+			histShape := inBufs[p.InitStateIdx].shape
+			stateBuf, err = e.backend.newExecBufferOnStreamInContextLocked(deviceNum, histShape, stream)
+			if err != nil {
+				_ = outBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, err
+			}
+			// Preserve all untouched history slots when non-donated.
+			srcPtr, pErr1 := inBufs[p.InitStateIdx].devicePtrLocked()
+			dstPtr, pErr2 := stateBuf.devicePtrLocked()
+			if pErr1 != nil || pErr2 != nil {
+				_ = outBuf.finalizeOnStreamInContextLocked(stream)
+				_ = stateBuf.finalizeOnStreamInContextLocked(stream)
+				if pErr1 != nil {
+					return nil, pErr1
+				}
+				return nil, pErr2
+			}
+			if cErr := e.backend.api.MemcpyDtoDAsync(dstPtr, srcPtr, uintptr(histShape.ByteSize()), stream); cErr != nil {
+				_ = outBuf.finalizeOnStreamInContextLocked(stream)
+				_ = stateBuf.finalizeOnStreamInContextLocked(stream)
+				return nil, cErr
+			}
 		} else {
 			stateBuf, err = e.backend.newExecBufferOnStreamInContextLocked(
 				deviceNum, shapes.Make(stateDType, int(B), int(numVHeads), int(headKDim), int(headVDim)), stream,
@@ -353,7 +376,7 @@ func (e *Executable) execFusedLinearAttentionInContext(
 	ka.PushUint64(uint64(betaPtr))
 	ka.PushUint64(uint64(initStatePtr))
 	if useCoalescedDecode {
-		var commitIdxPtr, gBiasPtr, gScalePtr driver.DevicePtr
+		var commitIdxPtr, gBiasPtr, gScalePtr, writeSlotPtr driver.DevicePtr
 		var commitIdxIsI64, gateFlags uint32
 		if p.InitHistSlots > 0 {
 			idxBuf := inBufs[p.InitStateCommitIdx]
@@ -364,6 +387,18 @@ func (e *Executable) execFusedLinearAttentionInContext(
 			}
 			if idxBuf.shape.DType == dtypes.Int64 {
 				commitIdxIsI64 = 1
+			}
+		}
+		if p.HasOutHistWrite {
+			gateFlags |= 64
+			wsBuf := inBufs[p.OutHistWriteIdx]
+			writeSlotPtr, err = wsBuf.devicePtrLocked()
+			if err != nil {
+				cleanup()
+				return nil, err
+			}
+			if wsBuf.shape.DType == dtypes.Int64 {
+				gateFlags |= 128
 			}
 		}
 		if p.BetaApplySigmoid {
@@ -394,6 +429,7 @@ func (e *Executable) execFusedLinearAttentionInContext(
 		ka.PushUint64(uint64(commitIdxPtr))
 		ka.PushUint64(uint64(gBiasPtr))
 		ka.PushUint64(uint64(gScalePtr))
+		ka.PushUint64(uint64(writeSlotPtr))
 		ka.PushUint64(uint64(outPtr))
 		ka.PushUint64(uint64(finalStatePtr))
 		ka.PushUint32(uint32(p.CompactQSteps))
