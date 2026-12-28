@@ -74,6 +74,7 @@ const (
 	LayerNormResidualPostSiLUGate     uint32 = 4 // FusedLayerNorm(x) * SiLU(gate)
 	LayerNormResidualPostNorm         uint32 = 5 // RMSNorm(RMSNorm(x, g1) + residual, g2)
 	LayerNormResidualPostNormWriteSum uint32 = 6 // sum = RMSNorm(x, g1) + residual (written to sum_out) AND RMSNorm(sum, g2)
+	LayerNormResidualPreSiLUGateGroup uint32 = 7 // RMSNorm_grouped(x * SiLU(z), NumGroups, eps) * gamma (Dory2.0 GDP)
 )
 
 // IsLayerNormWriteSum reports whether mode writes a secondary residual-sum output buffer.
@@ -273,6 +274,7 @@ type FusedLayerNormParams struct {
 	Axes                []int
 	Epsilon             float64
 	HasGamma            bool
+	HasGammaScale       bool // optional extra channel scale pre-multiplied with gamma (e.g. Dory2.0 AdaLN)
 	HasBeta             bool
 	IsRMSNorm           bool
 	IsL2Norm            bool    // when true, omits 1/N mean factor: x * rsqrt(sum(x^2) + eps)
@@ -285,6 +287,38 @@ type FusedLayerNormParams struct {
 	PostNormGammaOffset float64 // gamma offset for the inner (first) RMSNorm in PostNorm / PostNormWriteSum
 	HasPostNormGamma    bool    // whether the inner (first) RMSNorm has a gamma weight (placed right before residual)
 	HasResScale         bool    // optional scalar multiplier applied to (post_norm(x) + residual) before sum_out and outer RMSNorm (e.g. Gemma 4 layer_scalar)
+	NumGroups           int     // group count for LayerNormResidualPreSiLUGateGroup (Dory2.0 GDP RMSNormGatedGroup)
+}
+
+// Axis0ScalarGatherProvider is implemented by gather parameter structs that can check
+// whether a Gather node performs a scalar axis-0 slice extraction (e.g. historyState[commitIdx]).
+type Axis0ScalarGatherProvider interface {
+	IsAxis0ScalarGather(opShape, idxShape, outShape shapes.Shape) bool
+}
+
+// FusedLinearAttentionParams holds immutable parameters for OpTypeFusedLinearAttention.
+type FusedLinearAttentionParams struct {
+	AxesLayout         compute.AttentionAxesLayout
+	LogDecayIdx        int
+	BetaIdx            int
+	InitStateIdx       int
+	ChannelDecay       bool
+	UseQKL2Norm        bool
+	QueryScale         float64
+	TiledKVHeads       bool
+	ReturnFinalState   bool
+	QuantizedMatmuls   bool
+	CompactQSteps      int  // >1: q input is compact [B, S/m, ...] (BSHD), active only on sub-step m-1
+	CompactGSteps      int  // >1: logDecay input is compact [B, S/m, ...] (BSHD), active only on sub-step 0
+	InitStateCommitIdx int  // index into node.Inputs of scalar commitIdx when InitHistSlots > 0
+	InitHistSlots      int  // >0: InitStateIdx points to 5D history [H, B, Hv, Dk, Dv] indexed by InitStateCommitIdx
+	BetaApplySigmoid   bool // if true, beta input holds raw pre-sigmoid logits
+	GModeSoftplus      bool // if true, g input holds raw a_proj; computes scale[h] * softplus(a + bias[h])
+	GBiasIdx           int  // index into node.Inputs of per-V-head bias [Hv] when GModeSoftplus
+	GScaleIdx          int  // index into node.Inputs of per-V-head scale [Hv] when GModeSoftplus
+	HasOutHistWrite    bool // if true, finalState writes directly into InitState history buffer at OutHistWriteIdx
+	OutHistNodeID      int  // absorbed downstream DynamicUpdateSlice node ID when HasOutHistWrite
+	OutHistWriteIdx    int  // index into node.Inputs of scalar writeSlot when HasOutHistWrite
 }
 
 // Node is the driver-free SSA IR node view operated on by compile-time passes.
@@ -294,10 +328,11 @@ type Node struct {
 	Shape           shapes.Shape
 	Inputs          []*Node
 	ClosureCaptures [][]*Node
-	IsCaptured    bool
-	IsMultiOutput bool
-	HoistAsWeight bool
-	ParentNode    *Node
+	IsCaptured      bool
+	IsMultiOutput   bool
+	HoistAsWeight   bool
+	ParentNode      *Node
+	OutputIdx       int
 	// ConstBytes holds the host constant payload only when backed by host bytes
 	// (nil for pre-uploaded GPU constBufs and cross-builder shared constants).
 	ConstBytes []byte
@@ -328,9 +363,11 @@ type State struct {
 	FusedDUSChain       map[int]FusedDUSChainSpec
 	FusedQKVPrep        map[int]FusedQKVPrepSpec
 	QKVPrepSkipped      map[int]int // skipped member node ID -> lead node ID
-	FusedConv1DStep     map[int]FusedConv1DStepSpec
-	Conv1DStepSkipped   map[int]int // skipped newConvState Slice node ID -> lead node ID
-	LayerNormSumSkipped map[int]int // skipped multi-consumer Add node ID -> FusedLayerNorm lead node ID
+	FusedConv1DStep       map[int]FusedConv1DStepSpec
+	Conv1DStepSkipped     map[int]int // skipped newConvState Slice node ID -> lead node ID
+	FusedLinearAttnHist   map[int]FusedLinearAttnHistSpec
+	LinearAttnHistSkipped map[int]int // skipped secondary output node ID -> lead node ID
+	LayerNormSumSkipped   map[int]int // skipped multi-consumer Add node ID -> FusedLayerNorm lead node ID
 }
 
 // CountUses counts live consumers of each node (including closure captures and function outputs).
@@ -394,6 +431,9 @@ func (s *State) PruneDead(g *Graph) {
 			mark(leadID)
 		}
 		if leadID, ok := s.Conv1DStepSkipped[id]; ok {
+			mark(leadID)
+		}
+		if leadID, ok := s.LinearAttnHistSkipped[id]; ok {
 			mark(leadID)
 		}
 		if leadID, ok := s.LayerNormSumSkipped[id]; ok {
@@ -565,6 +605,9 @@ func IsPureConstExprOp(op compute.OpType) bool {
 		compute.OpTypeArgMinMax,
 		compute.OpTypeCumSum,
 		compute.OpTypeCumMax,
+		compute.OpTypeDotGeneral,
+		compute.OpTypeFusedDense,
+		compute.OpTypeFusedQuantizedDense,
 		compute.OpTypeFusedActivation,
 		compute.OpTypeFusedSoftmax,
 		compute.OpTypeFusedLayerNorm,
@@ -690,6 +733,12 @@ func ComputeConstExprMask(g *Graph, state *State) []bool {
 			continue
 		}
 		if _, ok := state.Conv1DStepSkipped[step]; ok {
+			continue
+		}
+		if _, ok := state.FusedLinearAttnHist[step]; ok {
+			continue
+		}
+		if _, ok := state.LinearAttnHistSkipped[step]; ok {
 			continue
 		}
 		if _, ok := state.LayerNormSumSkipped[step]; ok {

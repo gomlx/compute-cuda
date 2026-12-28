@@ -185,6 +185,9 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 		if _, skipped := cf.conv1DStepSkipped[step]; skipped {
 			continue
 		}
+		if _, skipped := cf.linearAttnHistSkipped[step]; skipped {
+			continue
+		}
 		if _, skipped := cf.layerNormSumSkipped[step]; skipped {
 			continue
 		}
@@ -292,6 +295,10 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 			addMod(ptx.ModuleFused)
 			continue
 		}
+		if _, isLAH := cf.fusedLinearAttnHist[step]; isLAH {
+			addMod(ptx.ModuleLinearAttn)
+			continue
+		}
 
 		switch node.opType {
 		case compute.OpTypeDotGeneral:
@@ -346,6 +353,7 @@ func analyzeCUDAGraphEligibility(cf *compiledFunc) {
 		case compute.OpTypeFusedLinearAttention:
 			cf.usesCuBLAS = true
 			addMod(ptx.ModuleLinearAttn)
+			addMod(ptx.ModuleLinearAttnTC)
 			addMod(ptx.ModuleConvert)
 		case compute.OpTypeConvertDType:
 			addMod(ptx.ModuleConvert)
@@ -418,6 +426,7 @@ func buildPrefixCompiledFunc(cf *compiledFunc, splitStep int, usesCuBLAS, usesCu
 		!checkSkippedMap(cf.multiSliceSkipped) ||
 		!checkSkippedMap(cf.qkvPrepSkipped) ||
 		!checkSkippedMap(cf.conv1DStepSkipped) ||
+		!checkSkippedMap(cf.linearAttnHistSkipped) ||
 		!checkSkippedMap(cf.layerNormSumSkipped) {
 		return
 	}
@@ -500,12 +509,15 @@ func buildPrefixCompiledFunc(cf *compiledFunc, splitStep int, usesCuBLAS, usesCu
 		multiSliceSkipped:   cf.multiSliceSkipped,
 		fusedQKVPrep:        cf.fusedQKVPrep,
 		qkvPrepSkipped:      cf.qkvPrepSkipped,
-		fusedConv1DStep:     cf.fusedConv1DStep,
-		conv1DStepSkipped:   cf.conv1DStepSkipped,
-		layerNormSumSkipped: cf.layerNormSumSkipped,
+		fusedConv1DStep:       cf.fusedConv1DStep,
+		conv1DStepSkipped:     cf.conv1DStepSkipped,
+		fusedLinearAttnHist:   cf.fusedLinearAttnHist,
+		linearAttnHistSkipped: cf.linearAttnHistSkipped,
+		layerNormSumSkipped:   cf.layerNormSumSkipped,
 		mergedWeights:       cf.mergedWeights,
 		scaledDenseWeights:  cf.scaledDenseWeights,
 		scaledDenseBias:     cf.scaledDenseBias,
+		scaledNormGamma:     cf.scaledNormGamma,
 		quantColScaleSafe:   cf.quantColScaleSafe,
 		constHoisted:        prefixConstHoisted,
 		graphCapturable:     true,

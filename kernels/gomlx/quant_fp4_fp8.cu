@@ -31,6 +31,7 @@
 #define F8ACT_GELU         9U
 #define F8ACT_GELU_APPROX  10U
 #define F8ACT_SOFTPLUS     12U
+#define F8ACT_RELU2        13U
 
 #define F8SELU_ALPHA_F32     1.6732632423543772848170429916717f
 #define F8SELU_SCALE_F32     1.0507009873554804934193349852946f
@@ -108,6 +109,7 @@ __device__ __forceinline__ float fp8_apply_act(float x, uint32_t act) {
             return 0.5f * x * (1.0f + t);
         }
         case F8ACT_SOFTPLUS: return (x > 0.0f ? x : 0.0f) + log1pf(expf(-fabsf(x)));
+        case F8ACT_RELU2: { float r = x > 0.0f ? x : 0.0f; return r * r; }
         default: return x;
     }
 }

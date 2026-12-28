@@ -593,6 +593,12 @@ func (*FuseElementwiseSubgraphs) Apply(g *Graph, state *State) bool {
 		if _, ok := state.Conv1DStepSkipped[step]; ok {
 			continue
 		}
+		if _, ok := state.FusedLinearAttnHist[step]; ok {
+			continue
+		}
+		if _, ok := state.LinearAttnHistSkipped[step]; ok {
+			continue
+		}
 		if _, ok := state.LayerNormSumSkipped[step]; ok {
 			continue
 		}

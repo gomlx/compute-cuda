@@ -66,6 +66,11 @@ func (e *Executable) Finalize() {
 				delete(cf.scaledDenseBias, id)
 			}
 			cf.scaledDenseBias = nil
+			for id, sb := range cf.scaledNormGamma {
+				_ = sb.Finalize()
+				delete(cf.scaledNormGamma, id)
+			}
+			cf.scaledNormGamma = nil
 		}
 		e.allCompiled = nil
 		e.compiledMap = nil
@@ -106,6 +111,11 @@ func (e *Executable) finalizeFromBackend() {
 				delete(cf.scaledDenseBias, id)
 			}
 			cf.scaledDenseBias = nil
+			for id, sb := range cf.scaledNormGamma {
+				_ = sb.Finalize()
+				delete(cf.scaledNormGamma, id)
+			}
+			cf.scaledNormGamma = nil
 		}
 		e.allCompiled = nil
 		e.compiledMap = nil
@@ -494,6 +504,9 @@ func (e *Executable) execFuncInContextWithProf(
 		if _, skipped := cf.conv1DStepSkipped[node.id]; skipped {
 			continue
 		}
+		if _, skipped := cf.linearAttnHistSkipped[node.id]; skipped {
+			continue
+		}
 		if _, skipped := cf.layerNormSumSkipped[node.id]; skipped {
 			continue
 		}
@@ -540,17 +553,96 @@ func (e *Executable) execFuncInContextWithProf(
 			nodeBufs[node.id] = cf.constBufs[node.id]
 			owned[node.id] = false
 
+		case cf.fusedLinearAttnHist != nil && cf.fusedLinearAttnHist[node.id].NumTokens >= 2:
+			lahSpec := cf.fusedLinearAttnHist[node.id]
+			inBufs := gatherInputs(node)
+			newStateShape := cf.nodes[lahSpec.NewStateOutID].shape
+			newStateBuf := tryReuseInputLocked(step, newStateShape, node.inputs[5])
+			reusedState := newStateBuf != nil
+			if reusedState {
+				inBufs[5] = newStateBuf
+			} else {
+				var aErr error
+				newStateBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, newStateShape, stream)
+				if aErr != nil {
+					cleanupOnErr()
+					return nil, aErr
+				}
+			}
+			outShape := cf.nodes[lahSpec.OutID].shape
+			outBuf, aErr := b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+			if aErr != nil {
+				_ = newStateBuf.finalizeOnStreamInContextLocked(stream)
+				cleanupOnErr()
+				return nil, aErr
+			}
+			if err := e.execFusedLinearAttnHistInContext(lahSpec, inBufs, outBuf, newStateBuf, stream); err != nil {
+				_ = outBuf.finalizeOnStreamInContextLocked(stream)
+				_ = newStateBuf.finalizeOnStreamInContextLocked(stream)
+				cleanupOnErr()
+				return nil, err
+			}
+			if !reusedState && newStateShape.Rank() == 5 && newStateShape.Dimensions[0] > lahSpec.NumTokens {
+				// Preserve untouched tail history slots [NumTokens..histSlots-1] for non-donated DUS semantics.
+				slotBytes := uintptr(newStateShape.ByteSize()) / uintptr(newStateShape.Dimensions[0])
+				writtenBytes := uintptr(lahSpec.NumTokens) * slotBytes
+				tailBytes := uintptr(newStateShape.ByteSize()) - writtenBytes
+				srcPtr, pErr1 := inBufs[5].devicePtrLocked()
+				dstPtr, pErr2 := newStateBuf.devicePtrLocked()
+				if pErr1 != nil || pErr2 != nil {
+					_ = outBuf.finalizeOnStreamInContextLocked(stream)
+					_ = newStateBuf.finalizeOnStreamInContextLocked(stream)
+					cleanupOnErr()
+					if pErr1 != nil {
+						return nil, pErr1
+					}
+					return nil, pErr2
+				}
+				if cErr := b.api.MemcpyDtoDAsync(dstPtr+driver.DevicePtr(writtenBytes), srcPtr+driver.DevicePtr(writtenBytes), tailBytes, stream); cErr != nil {
+					_ = outBuf.finalizeOnStreamInContextLocked(stream)
+					_ = newStateBuf.finalizeOnStreamInContextLocked(stream)
+					cleanupOnErr()
+					return nil, cErr
+				}
+			}
+			nodeBufs[lahSpec.OutID] = outBuf
+			owned[lahSpec.OutID] = true
+			nodeBufs[lahSpec.NewStateOutID] = newStateBuf
+			owned[lahSpec.NewStateOutID] = true
+
 		case cf.fusedConv1DStep != nil && cf.fusedConv1DStep[node.id].K >= 2:
 			c1dSpec := cf.fusedConv1DStep[node.id]
 			convStateBuf := nodeBufs[node.inputs[0].id]
-			xBuf := nodeBufs[node.inputs[1].id]
+			x0Buf := nodeBufs[node.inputs[1].id]
 			wBuf := nodeBufs[node.inputs[2].id]
+			xBufs := [3]*Buffer{x0Buf, x0Buf, x0Buf}
+			xNodes := [3]*irNode{node.inputs[1], node.inputs[1], node.inputs[1]}
+			if c1dSpec.XConcatCount == 2 {
+				xBufs[1] = nodeBufs[node.inputs[3].id]
+				xBufs[2] = xBufs[1]
+				xNodes[1] = node.inputs[3]
+				xNodes[2] = node.inputs[3]
+			} else if c1dSpec.XConcatCount == 3 {
+				xBufs[1] = nodeBufs[node.inputs[3].id]
+				xBufs[2] = nodeBufs[node.inputs[4].id]
+				xNodes[1] = node.inputs[3]
+				xNodes[2] = node.inputs[4]
+			}
+			var commitIdxBuf, writeOffBuf *Buffer
+			if c1dSpec.HasCommitIdx {
+				commitIdxBuf = nodeBufs[node.inputs[c1dSpec.CommitIdxInputIdx].id]
+			}
+			if c1dSpec.HasWriteOff {
+				writeOffBuf = nodeBufs[node.inputs[c1dSpec.WriteOffInputIdx].id]
+			}
 			var newStateBuf *Buffer
+			reusedConvState := false
 			if c1dSpec.NewStateOutID >= 0 {
 				newStateShape := cf.nodes[c1dSpec.NewStateOutID].shape
 				newStateBuf = tryReuseInputLocked(step, newStateShape, node.inputs[0])
 				if newStateBuf != nil {
 					convStateBuf = newStateBuf
+					reusedConvState = true
 				} else {
 					var aErr error
 					newStateBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, newStateShape, stream)
@@ -560,30 +652,117 @@ func (e *Executable) execFuncInContextWithProf(
 					}
 				}
 			}
-			outBuf := tryReuseInputLocked(step, node.shape, node.inputs[1])
-			if outBuf != nil {
-				xBuf = outBuf
-			} else {
-				var aErr error
-				outBuf, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, node.shape, stream)
-				if aErr != nil {
-					if newStateBuf != nil {
-						_ = newStateBuf.finalizeOnStreamInContextLocked(stream)
-					}
-					cleanupOnErr()
-					return nil, aErr
-				}
+			var outBufs [3]*Buffer
+			nOuts := 1
+			if c1dSpec.OutSplitCount >= 2 {
+				nOuts = c1dSpec.OutSplitCount
 			}
-			if err := e.execFusedConv1DStepInContext(c1dSpec, convStateBuf, xBuf, wBuf, outBuf, newStateBuf, stream); err != nil {
-				_ = outBuf.finalizeOnStreamInContextLocked(stream)
+			allocConvOutErr := func(upto int) {
+				for k := range upto {
+					_ = outBufs[k].finalizeOnStreamInContextLocked(stream)
+				}
 				if newStateBuf != nil {
 					_ = newStateBuf.finalizeOnStreamInContextLocked(stream)
 				}
+			}
+			if c1dSpec.OutSplitCount >= 2 {
+				for i := range c1dSpec.OutSplitCount {
+					oShape := cf.nodes[c1dSpec.OutSplitIDs[i]].shape
+					var ob *Buffer
+					if c1dSpec.XConcatCount == c1dSpec.OutSplitCount && c1dSpec.XConcatDims[i] == c1dSpec.OutSplitDims[i] {
+						ob = tryReuseInputLocked(step, oShape, xNodes[i])
+						if ob != nil {
+							xBufs[i] = ob
+						}
+					}
+					if ob == nil {
+						var aErr error
+						ob, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, oShape, stream)
+						if aErr != nil {
+							allocConvOutErr(i)
+							cleanupOnErr()
+							return nil, aErr
+						}
+					}
+					outBufs[i] = ob
+				}
+				for i := c1dSpec.OutSplitCount; i < 3; i++ {
+					outBufs[i] = outBufs[c1dSpec.OutSplitCount-1]
+				}
+			} else {
+				outShape := cf.nodes[c1dSpec.OutID].shape
+				var ob *Buffer
+				if c1dSpec.XConcatCount == 0 {
+					ob = tryReuseInputLocked(step, outShape, node.inputs[1])
+					if ob != nil {
+						xBufs = [3]*Buffer{ob, ob, ob}
+					}
+				}
+				if ob == nil {
+					var aErr error
+					ob, aErr = b.newExecBufferOnStreamInContextLocked(deviceNum, outShape, stream)
+					if aErr != nil {
+						allocConvOutErr(0)
+						cleanupOnErr()
+						return nil, aErr
+					}
+				}
+				outBufs = [3]*Buffer{ob, ob, ob}
+			}
+			if newStateBuf != nil && !reusedConvState && c1dSpec.HasWriteOff && c1dSpec.B == 1 && newStateBuf.shape.Rank() == 3 && newStateBuf.shape.Dimensions[1] > c1dSpec.NewStateLen {
+				// Preserve all untouched frames on both sides of dynamic writeOff before kernel overwrites [writeOff..writeOff+NewStateLen-1].
+				srcPtr, pErr1 := convStateBuf.devicePtrLocked()
+				dstPtr, pErr2 := newStateBuf.devicePtrLocked()
+				if pErr1 != nil || pErr2 != nil {
+					allocConvOutErr(nOuts)
+					cleanupOnErr()
+					if pErr1 != nil {
+						return nil, pErr1
+					}
+					return nil, pErr2
+				}
+				if cErr := b.api.MemcpyDtoDAsync(dstPtr, srcPtr, uintptr(newStateBuf.shape.ByteSize()), stream); cErr != nil {
+					allocConvOutErr(nOuts)
+					cleanupOnErr()
+					return nil, cErr
+				}
+			}
+			if err := e.execFusedConv1DStepInContext(c1dSpec, convStateBuf, xBufs, wBuf, commitIdxBuf, writeOffBuf, outBufs, newStateBuf, stream); err != nil {
+				allocConvOutErr(nOuts)
 				cleanupOnErr()
 				return nil, err
 			}
-			nodeBufs[node.id] = outBuf
-			owned[node.id] = true
+			if newStateBuf != nil && !reusedConvState && !c1dSpec.HasWriteOff && c1dSpec.B == 1 && newStateBuf.shape.Rank() == 3 && newStateBuf.shape.Dimensions[1] > c1dSpec.NewStateLen {
+				// Preserve untouched tail frames [NewStateLen..StateLen-1] for non-donated DUS semantics.
+				frameBytes := uintptr(newStateBuf.shape.ByteSize()) / uintptr(newStateBuf.shape.Dimensions[1])
+				writtenBytes := uintptr(c1dSpec.NewStateLen) * frameBytes
+				tailBytes := uintptr(newStateBuf.shape.ByteSize()) - writtenBytes
+				srcPtr, pErr1 := convStateBuf.devicePtrLocked()
+				dstPtr, pErr2 := newStateBuf.devicePtrLocked()
+				if pErr1 != nil || pErr2 != nil {
+					allocConvOutErr(nOuts)
+					cleanupOnErr()
+					if pErr1 != nil {
+						return nil, pErr1
+					}
+					return nil, pErr2
+				}
+				if cErr := b.api.MemcpyDtoDAsync(dstPtr+driver.DevicePtr(writtenBytes), srcPtr+driver.DevicePtr(writtenBytes), tailBytes, stream); cErr != nil {
+					allocConvOutErr(nOuts)
+					cleanupOnErr()
+					return nil, cErr
+				}
+			}
+			if c1dSpec.OutSplitCount >= 2 {
+				for i := range c1dSpec.OutSplitCount {
+					oid := c1dSpec.OutSplitIDs[i]
+					nodeBufs[oid] = outBufs[i]
+					owned[oid] = true
+				}
+			} else {
+				nodeBufs[c1dSpec.OutID] = outBufs[0]
+				owned[c1dSpec.OutID] = true
+			}
 			if c1dSpec.NewStateOutID >= 0 {
 				nodeBufs[c1dSpec.NewStateOutID] = newStateBuf
 				owned[c1dSpec.NewStateOutID] = true
@@ -2475,7 +2654,7 @@ func (e *Executable) execFuncInContextWithProf(
 				}
 			}
 			var q8Written bool
-			if q8Written, err = e.execFusedLayerNormInContext(node, inBufs, outBuf, sumBuf, q8Buf, lnQ8Mode, deviceNum, stream); err != nil {
+			if q8Written, err = e.execFusedLayerNormInContext(node, inBufs, cf.scaledNormGamma[node.id], outBuf, sumBuf, q8Buf, lnQ8Mode, deviceNum, stream); err != nil {
 				_ = outBuf.finalizeOnStreamInContextLocked(stream)
 				if sumBuf != nil {
 					_ = sumBuf.finalizeOnStreamInContextLocked(stream)
@@ -2649,22 +2828,31 @@ func (e *Executable) execFuncInContextWithProf(
 		case node.opType == compute.OpTypeFusedLinearAttention:
 			inBufs := gatherInputs(node)
 			var reusedStateBuf *Buffer
-			if p, ok := node.data.(fusedLinearAttentionParams); ok && p.returnFinalState && p.initStateIdx >= 0 && p.initStateIdx < len(node.inputs) {
-				qBuf, vBuf := inBufs[0], inBufs[2]
-				stateDType := dtypes.Float32
-				if qBuf.shape.DType == dtypes.Float64 {
-					stateDType = dtypes.Float64
-				}
-				stateShape := shapes.Make(
-					stateDType,
-					qBuf.shape.Dimensions[0],
-					vBuf.shape.Dimensions[p.axesLayout.HeadsAxis()],
-					qBuf.shape.Dimensions[3],
-					vBuf.shape.Dimensions[3],
-				)
-				reusedStateBuf = tryReuseInputLocked(step, stateShape, node.inputs[p.initStateIdx])
-				if reusedStateBuf != nil {
-					inBufs[p.initStateIdx] = reusedStateBuf
+			pLA, hasPLA := node.data.(fusedLinearAttentionParams)
+			if hasPLA && pLA.ReturnFinalState && pLA.InitStateIdx >= 0 && pLA.InitStateIdx < len(node.inputs) {
+				if pLA.HasOutHistWrite {
+					histShape := cf.nodes[pLA.OutHistNodeID].shape
+					reusedStateBuf = tryReuseInputLocked(step, histShape, node.inputs[pLA.InitStateIdx])
+					if reusedStateBuf != nil {
+						inBufs[pLA.InitStateIdx] = reusedStateBuf
+					}
+				} else if pLA.InitHistSlots == 0 {
+					kBuf, vBuf := inBufs[1], inBufs[2]
+					stateDType := dtypes.Float32
+					if kBuf.shape.DType == dtypes.Float64 {
+						stateDType = dtypes.Float64
+					}
+					stateShape := shapes.Make(
+						stateDType,
+						kBuf.shape.Dimensions[0],
+						vBuf.shape.Dimensions[pLA.AxesLayout.HeadsAxis()],
+						kBuf.shape.Dimensions[3],
+						vBuf.shape.Dimensions[3],
+					)
+					reusedStateBuf = tryReuseInputLocked(step, stateShape, node.inputs[pLA.InitStateIdx])
+					if reusedStateBuf != nil {
+						inBufs[pLA.InitStateIdx] = reusedStateBuf
+					}
 				}
 			}
 			outs, err := e.execFusedLinearAttentionInContext(node, inBufs, reusedStateBuf, deviceNum, stream)
@@ -2672,7 +2860,17 @@ func (e *Executable) execFuncInContextWithProf(
 				cleanupOnErr()
 				return nil, err
 			}
-			if len(node.multiOutputs) > 0 {
+			if hasPLA && pLA.HasOutHistWrite {
+				proj0 := node.multiOutputs[0]
+				if !cf.isOutput[proj0.id] && cf.lastUse[proj0.id] < 0 {
+					_ = outs[0].finalizeOnStreamInContextLocked(stream)
+				} else {
+					nodeBufs[proj0.id] = outs[0]
+					owned[proj0.id] = true
+				}
+				nodeBufs[pLA.OutHistNodeID] = outs[1]
+				owned[pLA.OutHistNodeID] = true
+			} else if len(node.multiOutputs) > 0 {
 				e.assignMultiOutputs(cf, node, outs, nodeBufs, owned, stream)
 			} else {
 				nodeBufs[node.id] = outs[0]

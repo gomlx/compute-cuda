@@ -255,6 +255,8 @@ func elemVMNodeOpCore(node *Node) (op uint8, domain uint8, ok bool) {
 				return ptx.VMOpSoftplus, d, true
 			}
 			return 0, 0, false
+		case compute.ActivationRelu2:
+			return ptx.VMOpRelu2, d, true
 		default:
 			return 0, 0, false
 		}

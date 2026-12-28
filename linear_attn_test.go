@@ -513,8 +513,16 @@ func TestFuseConv1DStepAndGatedDeltaNetFusions(t *testing.T) {
 		exec := execRaw.(*Executable)
 		defer exec.Finalize()
 
-		if len(exec.mainFn.fusedElemVM) != 1 {
-			t.Fatalf("expected beta + logDecay to merge into 1 multi-output FusedElemVM, got %d", len(exec.mainFn.fusedElemVM))
+		// For coalesced decode (S <= 32), FuseLinearAttnHistory absorbs beta=sigmoid(b) and
+		// logDecay=scale*softplus(a+bias) directly into FusedLinearAttention warp 2 lane 0
+		// (0 FusedElemVM launches instead of 1).
+		if len(exec.mainFn.fusedElemVM) != 0 {
+			t.Fatalf("expected beta + logDecay to be absorbed directly into FusedLinearAttention (0 FusedElemVM), got %d", len(exec.mainFn.fusedElemVM))
+		}
+		laNode := exec.mainFn.nodes[outV.(*irNode).parentNode.id]
+		p, ok := laNode.data.(fusedLinearAttentionParams)
+		if !ok || !p.BetaApplySigmoid || !p.GModeSoftplus {
+			t.Fatalf("expected BetaApplySigmoid and GModeSoftplus on FusedLinearAttention, got %+v", p)
 		}
 	})
 }

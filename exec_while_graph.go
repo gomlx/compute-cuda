@@ -222,6 +222,10 @@ func analyzeClosureHostEval(cf *compiledFunc) {
 			mark(leadID)
 			continue
 		}
+		if leadID, ok := cf.linearAttnHistSkipped[id]; ok {
+			mark(leadID)
+			continue
+		}
 		for _, in := range node.inputs {
 			mark(in.id)
 		}

@@ -521,7 +521,7 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 
 	// Path 3: QuantLinear, QuantNF4 & QuantFP4 with floating-point X
 	hasScaleOrRes := p.colScaleIdx >= 0 || p.residualIdx >= 0
-	if !hasScaleOrRes && p.wScheme == compute.QuantFP4 && !p.outHasQuant && M == 1 &&
+	if p.wScheme == compute.QuantFP4 && !p.outHasQuant && M == 1 &&
 		K >= 16 && K%16 == 0 && spec.WeightLayout == 1 &&
 		(logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4) &&
 		p.activation.Type != compute.ActivationSwiGLU {
@@ -529,15 +529,71 @@ func (e *Executable) execFusedQuantizedDenseCoreInContext(
 			return err
 		}
 	}
-	if !hasScaleOrRes && p.wScheme == compute.QuantFP4 && !p.outHasQuant && spec.BiasIsI32 == 0 && M >= 2 &&
+	if p.wScheme == compute.QuantFP4 && !p.outHasQuant && spec.BiasIsI32 == 0 && M >= 2 &&
 		K >= 64 && K%64 == 0 && spec.WeightLayout == 1 &&
 		(logicalWDType == dtypes.Uint4 || logicalWDType == dtypes.Int4) &&
 		p.activation.Type != compute.ActivationSwiGLU {
-		if handled, err := e.tryExecFP4FP8TensorCoreInContext(xBuf, inBufs, p, spec, xPtr, wPtr, wScalePtr, biasPtr, outPtr, out, M, K, N, deviceNum, stream); handled || err != nil {
-			return err
+		var colScaleBuf, resBuf *Buffer
+		epilogueOK := true
+		if p.colScaleIdx >= 0 {
+			colScaleBuf = inBufs[p.colScaleIdx]
+			if colScaleBuf.shape.DType != out.shape.DType {
+				epilogueOK = false
+			}
 		}
-		if handled, err := e.tryExecFP4TensorCoreInContext(xBuf, inBufs, p, spec, xPtr, wPtr, wScalePtr, biasPtr, outPtr, out, M, K, N, deviceNum, stream); handled || err != nil {
-			return err
+		if p.residualIdx >= 0 {
+			resBuf = inBufs[p.residualIdx]
+			if resBuf.shape.DType != out.shape.DType {
+				epilogueOK = false
+			}
+		}
+		if epilogueOK {
+			tcOut := out
+			tcOutPtr := outPtr
+			var tmpOut *Buffer
+			// If out aliases residual (in-place donation), write TC output into a tiny [M, N] scratch
+			// instead of dequantizing the entire FP4 weight matrix into BF16 VRAM.
+			if resBuf != nil && resBuf.storage == out.storage {
+				var aErr error
+				tmpOut, aErr = e.backend.newDeviceBufferOnStreamInContextLocked(deviceNum, out.shape, stream)
+				if aErr != nil {
+					return aErr
+				}
+				defer func() { _ = tmpOut.finalizeOnStreamInContextLocked(stream) }()
+				tcOut = tmpOut
+				var pErr error
+				tcOutPtr, pErr = tmpOut.devicePtrLocked()
+				if pErr != nil {
+					return pErr
+				}
+			}
+			handled, err := e.tryExecFP4FP8TensorCoreInContext(xBuf, inBufs, p, spec, xPtr, wPtr, wScalePtr, biasPtr, tcOutPtr, tcOut, M, K, N, deviceNum, stream)
+			if err != nil {
+				return err
+			}
+			if !handled {
+				handled, err = e.tryExecFP4TensorCoreInContext(xBuf, inBufs, p, spec, xPtr, wPtr, wScalePtr, biasPtr, tcOutPtr, tcOut, M, K, N, deviceNum, stream)
+				if err != nil {
+					return err
+				}
+			}
+			if handled {
+				if colScaleBuf != nil {
+					if err := e.launchScaleResInContext(tcOut, colScaleBuf, resBuf, int(M), int(N), stream); err != nil {
+						return err
+					}
+					if tmpOut != nil {
+						if err := e.backend.api.MemcpyDtoDAsync(outPtr, tcOutPtr, uintptr(out.shape.ByteSize()), stream); err != nil {
+							return err
+						}
+					}
+				} else if resBuf != nil {
+					if err := e.execBinaryInContext(compute.OpTypeAdd, tcOut, resBuf, out, stream); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
 		}
 	}
 	if !hasScaleOrRes && p.wScheme == compute.QuantLinear && !p.outHasQuant && M == 1 &&
@@ -688,6 +744,30 @@ func (e *Executable) tryExecFP4M1InContext(
 		ActType:      spec.ActType,
 	}
 
+	var colScalePtr, resPtr driver.DevicePtr
+	if p.colScaleIdx >= 0 {
+		csBuf := inBufs[p.colScaleIdx]
+		if csBuf.shape.DType != out.shape.DType {
+			return false, nil
+		}
+		var err error
+		colScalePtr, err = csBuf.devicePtrLocked()
+		if err != nil {
+			return true, err
+		}
+	}
+	if p.residualIdx >= 0 {
+		rBuf := inBufs[p.residualIdx]
+		if rBuf.shape.DType != out.shape.DType {
+			return false, nil
+		}
+		var err error
+		resPtr, err = rBuf.devicePtrLocked()
+		if err != nil {
+			return true, err
+		}
+	}
+
 	var kname string
 	var grid uint32
 	blockDim := uint32(ptx.QuantWarpBlockSize)
@@ -717,6 +797,8 @@ func (e *Executable) tryExecFP4M1InContext(
 	ka.PushUint64(uint64(wPtr))
 	ka.PushUint64(uint64(wScalePtr))
 	ka.PushUint64(uint64(biasPtr))
+	ka.PushUint64(uint64(colScalePtr))
+	ka.PushUint64(uint64(resPtr))
 	ka.PushUint64(uint64(outPtr))
 	arena.PushValue(ka, m1Spec)
 	err = e.backend.api.LaunchKernel(fn, grid, 1, 1, blockDim, 1, 1, 0, stream, ka.ParamsPtr())

@@ -82,6 +82,7 @@ enum ElemVMOp : uint8_t {
     VM_OP_BIT_COUNT    = 34, // popcount(x)         (int/uint domains)
     VM_OP_CLZ          = 35, // clz(x)              (int/uint domains)
     VM_OP_SOFTPLUS     = 36, // log(1 + exp(x))     (float domains, beta=1)
+    VM_OP_RELU2        = 37, // max(x, 0)^2         (float domains, NaN-propagating)
 
     // Binary arithmetic ops: r[dst] = f(r[src0], r[src1])
     VM_OP_ADD          = 40,
@@ -328,6 +329,12 @@ __device__ __forceinline__ float elem_vm_exec_f32(
                 r[dst] = (x > 0.0f) ? (x + log1pf(expf(-x))) : log1pf(expf(x));
                 break;
             }
+            case VM_OP_RELU2: {
+                float x = r[src0];
+                float a = isnan(x) ? x : (x > 0.0f ? x : 0.0f);
+                r[dst] = a * a;
+                break;
+            }
             case VM_OP_FLOOR:       r[dst] = floorf(r[src0]); break;
             case VM_OP_CEIL:        r[dst] = ceilf(r[src0]); break;
             case VM_OP_ROUND:       r[dst] = rintf(r[src0]); break;
@@ -471,6 +478,12 @@ __device__ __forceinline__ double elem_vm_exec_f64(
             case VM_OP_SOFTPLUS: {
                 double x = r[src0];
                 r[dst] = (x > 0.0) ? (x + log1p(exp(-x))) : log1p(exp(x));
+                break;
+            }
+            case VM_OP_RELU2: {
+                double x = r[src0];
+                double a = isnan(x) ? x : (x > 0.0 ? x : 0.0);
+                r[dst] = a * a;
                 break;
             }
             case VM_OP_FLOOR:       r[dst] = floor(r[src0]); break;
@@ -1029,6 +1042,17 @@ __device__ __forceinline__ ElemVMVec<float, 4> elem_vm_exec_f32_vec4_rf(
                 rf.set(dst, o);
                 break;
             }
+            case VM_OP_RELU2: {
+                ElemVMVec<float, 4> a = rf.get(src0), o;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float x = a.v[k];
+                    float r = isnan(x) ? x : (x > 0.0f ? x : 0.0f);
+                    o.v[k] = r * r;
+                }
+                rf.set(dst, o);
+                break;
+            }
             case VM_OP_FLOOR: {
                 ElemVMVec<float, 4> a = rf.get(src0), o;
                 #pragma unroll
@@ -1459,6 +1483,17 @@ __device__ __forceinline__ ElemVMVec<double, 2> elem_vm_exec_f64_vec2(
                 for (int k = 0; k < 2; ++k) {
                     double x = a.v[k];
                     o.v[k] = (x > 0.0) ? (x + log1p(exp(-x))) : log1p(exp(x));
+                }
+                r[dst] = o;
+                break;
+            }
+            case VM_OP_RELU2: {
+                ElemVMVec<double, 2> a = r[src0], o;
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    double x = a.v[k];
+                    double v = isnan(x) ? x : (x > 0.0 ? x : 0.0);
+                    o.v[k] = v * v;
                 }
                 r[dst] = o;
                 break;

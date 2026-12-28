@@ -78,7 +78,8 @@ func validateSupportedActivation(opName string, cfg compute.ActivationConfig) er
 		compute.ActivationGelu,
 		compute.ActivationGeluApproximate,
 		compute.ActivationSwiGLU,
-		compute.ActivationSoftplus:
+		compute.ActivationSoftplus,
+		compute.ActivationRelu2:
 		return nil
 	default:
 		return errors.Wrapf(compute.ErrNotImplemented, "backend %q: %s unsupported activation %s", BackendName, opName, cfg.Type)
@@ -887,19 +888,6 @@ func (f *Function) FusedRoPE(x, cos, sin compute.Value, config compute.FusedRoPE
 	}), nil
 }
 
-type fusedLinearAttentionParams struct {
-	axesLayout       compute.AttentionAxesLayout
-	logDecayIdx      int
-	betaIdx          int
-	initStateIdx     int
-	channelDecay     bool
-	useQKL2Norm      bool
-	queryScale       float64
-	tiledKVHeads     bool
-	returnFinalState bool
-	quantizedMatmuls bool
-}
-
 // FusedLinearAttention computes multi-head causal linear attention / gated delta-rule recurrences
 // (Simple, Mamba-2/SSD, GLA, DeltaNet, Gated DeltaNet, KDA) in a single fused CUDA kernel.
 func (f *Function) FusedLinearAttention(
@@ -933,15 +921,15 @@ func (f *Function) FusedLinearAttention(
 
 	inputs := []*irNode{qn, kn, vn}
 	params := fusedLinearAttentionParams{
-		axesLayout:       axesLayout,
-		logDecayIdx:      -1,
-		betaIdx:          -1,
-		initStateIdx:     -1,
-		useQKL2Norm:      cfg.UseQKL2Norm,
-		queryScale:       cfg.QueryScale,
-		tiledKVHeads:     cfg.TiledKVHeads,
-		returnFinalState: cfg.ReturnFinalState,
-		quantizedMatmuls: cfg.QuantizedMatmuls,
+		AxesLayout:       axesLayout,
+		LogDecayIdx:      -1,
+		BetaIdx:          -1,
+		InitStateIdx:     -1,
+		UseQKL2Norm:      cfg.UseQKL2Norm,
+		QueryScale:       cfg.QueryScale,
+		TiledKVHeads:     cfg.TiledKVHeads,
+		ReturnFinalState: cfg.ReturnFinalState,
+		QuantizedMatmuls: cfg.QuantizedMatmuls,
 	}
 
 	var logDecayShape, betaShape, initStateShape shapes.Shape
@@ -953,8 +941,8 @@ func (f *Function) FusedLinearAttention(
 		if !isFusedFloatDType(gn.shape.DType) {
 			return nil, nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLinearAttention unsupported LogDecay dtype %s", BackendName, gn.shape.DType)
 		}
-		params.logDecayIdx = len(inputs)
-		params.channelDecay = gn.shape.Rank() == 4
+		params.LogDecayIdx = len(inputs)
+		params.ChannelDecay = gn.shape.Rank() == 4
 		inputs = append(inputs, gn)
 		logDecayShape = gn.shape
 	}
@@ -966,7 +954,7 @@ func (f *Function) FusedLinearAttention(
 		if !isFusedFloatDType(bn.shape.DType) {
 			return nil, nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLinearAttention unsupported Beta dtype %s", BackendName, bn.shape.DType)
 		}
-		params.betaIdx = len(inputs)
+		params.BetaIdx = len(inputs)
 		inputs = append(inputs, bn)
 		betaShape = bn.shape
 	}
@@ -978,7 +966,7 @@ func (f *Function) FusedLinearAttention(
 		if !isFusedFloatDType(sn.shape.DType) {
 			return nil, nil, errors.Wrapf(compute.ErrNotImplemented, "backend %q: FusedLinearAttention unsupported InitialState dtype %s", BackendName, sn.shape.DType)
 		}
-		params.initStateIdx = len(inputs)
+		params.InitStateIdx = len(inputs)
 		inputs = append(inputs, sn)
 		initStateShape = sn.shape
 	}

@@ -2810,3 +2810,253 @@ Profiling traced the correctness, decode, prefill, VRAM, and wall-time gaps to *
 | **Peak GPU VRAM** | `6,829 MiB` (CPU PLE) | `13,075 MiB` fresh | **`10,163 MiB`** (`8.62 GiB` weights) | **`-2,912 MiB`** | All weights resident on GPU |
 
 *(Verified with `CGO_ENABLED=0 go test ./...` and `go test -race ./...` in `compute-cuda`, plus unit tests in `gomlx`, `go-huggingface`, and `ollame`.)*
+
+---
+
+### Follow-Up 44 (2026-12-27): NVIDIA Nemotron-Labs Dory2.0 4B (`Relu2`, Constant-Dense Hoisting & AdaLN Pre-Folding, BF16 Tensor-Core Chunkwise Linear Attention, `RMSNormGatedGroup`, 6-Way Half Multi-Dense, Native 1D Depthwise Conv+SiLU, Half GEMV Tuning & `FusedConv1DStep` `vec8`+Concat3)
+
+#### Baseline & Root-Cause Profiling (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF`, BF16, RTX 5090)
+Dory2.0 4B is a looped hybrid transformer (`52` physical layers with `K = 4` recurrent loops over 24 core layers = **124 effective layers**: `56` Gated Delta Product (GDP) linear-attention layers with `Hk=8, Hv=96` (`12×` GVA), `Dk=64, Dv=32`, `num_householder=3` (`S_virt = 3*S`), `conv_kernel=4`; `15` NoPE GQA full-attention layers (`24Q/8KV, D=128`); `53` `Relu2` (`SquaredRelu`) MLPs (`3072 ↔ 12288`); plus `110` loop-conditioned AdaLN + rank-256 low-rank adapters). Every decode step streams **`~16.03 GB`** of BF16 weights (placing RTX 5090's ~`1,550–1,650 GB/s` practical HBM roofline around `~93 tok/s`).
+
+Baseline measurements on RTX 5090 (`sm_120`, 170 SMs, CUDA 13.5):
+- **`ollame` GSM8K (`--limit 3`, `cached_toks=0`)**: GSM8K `66.7% / 66.7%`, Prefill **`4,802.7 tok/s`**, Decode **`71.6 tok/s`**, `infer_wall=3.5 s` (`eval_toks=199`), Peak VRAM **`9,689 MiB`**, Load `1.85 s`.
+- **`ollame` GSM8K (`--limit 5`, `cached_toks=0`)**: GSM8K **`80.0% / 80.0%`**, Prefill **`4,890.0 tok/s`**, Decode **`72.0 tok/s`**, `infer_wall=6.0 s` (`eval_toks=345`), Peak VRAM **`9,689 MiB`**, Load `1.83 s`.
+- **`hf-generate` `swebench` 1024-tok warm prefill**: GPU **`194.28 ms`** (`TTFT = 203.7 ms`, **`5,027.6 tok/s`**): `FusedDense` 651 calls (`85.32 ms`, 43.9%), `FusedLinearAttention` 56 calls (`84.13 ms`, 43.3%, **`1,502 µs/layer`**), `ConvertDType` 519 (`4.30 ms`), `Add` 509 (`3.85 ms`), `FusedActivation` 224 (`3.22 ms`), `ConvGeneral` 168 (`3.20 ms`).
+- **Eager decode per-step profile (`GOMLX_OP_PROFILE=1`)**: `18.63 ms` eager (`13.9 ms` CUDA Graph): `FusedDense` 651 calls (`12.76 ms`), `Add` 339 (`1.41 ms`), `FusedLayerNorm` 184 (`0.89 ms`), `Mul` 169 (`0.66 ms`), `Concatenate` 168 (`0.55 ms`), `FusedActivation` 112 (`0.53 ms`), `ConvertDType` 112 (`0.52 ms`), `FusedLinearAttention` 56 (`0.39 ms`).
+
+Profiling identified six primary bottlenecks across prefill and decode:
+1. **Missing `ActivationRelu2` (`SquaredRelu`) support**: Dory2.0's 53 MLPs fell back to decomposed `Max(0, x)^2` instead of fusing `Relu2` into `FusedDense`, `FusedActivation`, `ElemVM`, `Conv`, and quantized kernels.
+2. **461 unhoisted pure-constant conditioning `FusedDense`s & AdaLN affine ops**: Loop-conditioning projections (`gamma_head`, `beta_head`, `gate_head`, `adapter_gate`) depended purely on compile-time constants (`loop_emb`), yet ran at runtime every step and left 334 trailing `Add`/`Mul` AdaLN ops unfused (`FusedLayerNorm -> Mul(scale) -> Add(shift)`).
+3. **Chunkwise `FusedLinearAttention` prefill (`1,585 µs/layer` = 43.3% of prefill)**: At `S_virt = 3072, Hk=8, Hv=96, Dk=64, Dv=32`, the original FP32 chunkwise path ignored `12×` K-head sharing (running `KK`/`QK` GEMMs on all 96 V-heads), used a 1-warp serial triangular solve, ran a separate `scaleQK` launch (`213 µs`), and executed `7.recur` (`462 µs`) + `8.AttnD` (`75 µs`) + `9.store` (`27 µs`) as separate FP32 cuBLAS/PTX launches across 3 segments.
+4. **Unfused GDP `RMSNormGatedGroup`, 4-way cap on `HalfMultiDenseArgs`, & F32-wrapped 1D depthwise `ConvGeneral`**: Each of 56 GDP layers ran 7–8 separate ops for `RMSNormGatedGroup` (`BF16 -> F32 -> SiLU -> Mul -> Reshape -> RMSNorm -> Reshape -> Mul(w) -> BF16`), split its 6 sibling projections (`v,k,q,z,b,a`) into 4-way + 2-way launches, and cast 168 1D depthwise convs (`BF16 -> F32 -> Conv -> BF16 -> SiLU`) through FP32.
+5. **Suboptimal `M=1` BF16 GEMV dispatch & scalar `FusedConv1DStep` + `Concatenate(v,k,q)`**: `MLP down_proj` (`K=12288, N=3072`) and `out_proj`/`o_proj` (`3072×3072`) missed `k8_r1`/`k4_r1`, `MLP up_proj` (`3072×12288`) ran `r2` instead of `k4_r1`, `GDP 6-way` (`TotalOut=14720`) missed `multi_k2` due to an `8192` cap, and 56 `FusedConv1DStep` layers ran scalar BF16 behind 56 separate `Concatenate([v,k,q], axis=2)` launches.
+
+#### Optimizations Implemented
+1. **Step 1 — First-Class `compute.ActivationRelu2` (`ActivationSquaredRelu`) (`ops_fused.go`, `internal/ptx/elem_vm_specs.go`, `internal/passes/{elem_vm_ops,fuse_conv_bias_act,fuse_conv1d_step}.go`, `kernels/gomlx/{fused.cu,conv_epilogue.cuh,elem_vm_core.cuh,quant*.cu}`):**
+   - Wired `ActivationRelu2` forward & VJP (both `use_y=0` and `use_y=1`), vectorized `apply_act_vec_f32`, `glu_act_vec8_half_impl`, `fused_half_gemv_m1*`, `VMOpRelu2 = 37`, Conv epilogues, and all quantized kernels.
+   - GSM8K `--limit 5`: Prefill `4,890.0 → 4,996.6 tok/s` (`+2.2%`), Decode `72.0 → 72.7 tok/s` (`+1.0%`), `infer_wall=5.9 s`, VRAM `9,689 MiB`, `80.0% / 80.0%`.
+2. **Step 2 — Pure-Constant `FusedDense`/`DotGeneral` Hoisting, AdaLN `HasGammaScale` Pre-Folding & `preFoldScaledDenseLocked` Guard (`internal/passes/{passes,fuse_sibling_dense,fuse_layernorm_residual}.go`, `exec_dense_epilogue.go`, `builder.go`, `executable.go`, `exec_cudagraph.go`, `exec_fused.go`, `graph_arena.go`):**
+   - Added `OpTypeFusedDense`/`OpTypeDotGeneral` to `IsPureConstExprOp` and skipped `isConstExpr` nodes in `FuseSiblingDense` so all 461 pure-constant loop-conditioning projections hoist cleanly at compile time (`FusedDense` calls/step `651 → 529`).
+   - Extended `FuseLayerNormResidual` Section 0 to fold `FusedLayerNorm(x, constGamma) -> Mul(constScale) [-> Add(constShift)]` into `FusedLayerNorm(HasGamma=true, HasGammaScale=true, HasBeta=...)` with compile-time `gamma * scale` pre-folding (`cf.scaledNormGamma`, handling mixed F32/BF16 dtypes), slashing decode `Add` calls **`339 → 5`** (`1.41 → 0.03 ms`) and `Mul` calls `169 → 116`.
+   - Guarded `preFoldScaledDenseLocked` on shared/large weights (`wUses > 1 || wBytes > 8 MiB || total > 64 MiB`) so Dory2.0's recurrent shared weights are never duplicated in VRAM.
+   - GSM8K `--limit 5`: **Decode `72.7 → 79.1 tok/s` (`+9.9%` vs baseline)**, Prefill `4,996.6 → 5,057.7 tok/s`, **VRAM `9,689 → 9,615 MiB` (`-74 MiB`)**, `80.0% / 80.0%`.
+3. **Step 3 — Chunkwise `FusedLinearAttention` Prefill: K-Head Sharing, Parallel `4×(16×16)` Solve & `compute_80` Tensor-Core Fused Steps 7+8+9 (`kernels/gomlx/{linear_attn.cu,linear_attn_tc.cu}`, `internal/ptx/registry.go`, `scripts/build_kernels.sh`, `exec_linear_attn.go`, `exec_cudagraph.go`):**
+   - Added K-head-shared `linear_attn_chunk_prep_k` (`12×` reduction on `KK`/`QK` GEMMs: `147 → 25 µs`), parallel `4×(16×16)` unit lower-triangular inversion `linear_attn_chunk_solve_t_mask_shared[_bf16]`, eliminated Step 5 (`scaleQK`, `213 → 0 µs`), and added lazy-loaded `compute_80` `ptx.ModuleLinearAttnTC` fusing Steps `7a+7b+8+9+7c` into a single Tensor-Core kernel with full FP32 recurrent state `S`.
+   - **Step 3a (TF32 `mma.sync.m16n8k8.tf32`)**: `1,585 → 804 µs/layer`; GSM8K `--limit 5` Prefill **`5,057.7 → 6,230.1 tok/s`**, VRAM `9,615 → 9,519 MiB`.
+   - **Step 3b (BF16 V-head intermediates + `mma.sync.m16n8k16.bf16`, `maxSegChunks=48` = 1 segment for `S=3072`)**: `804 → 586 µs/layer` (`2.70×` faster); GSM8K `--limit 5` Prefill **`6,230.1 → 6,745.4 tok/s` (`+37.9%` vs baseline)**, **VRAM `9,519 → 9,455 MiB` (`-234 MiB`)**, `80.0% / 80.0%`.
+4. **Step 4 — `RMSNormGatedGroup` (`LayerNormResidualPreSiLUGateGroup`), 6-Way Zero-Copy Half `FusedMultiDense` & Native Half 1D Depthwise `ConvGeneral+SiLU` (`internal/passes/{passes,fuse_layernorm_residual,fuse_sibling_dense,fuse_conv_bias_act}.go`, `internal/ptx/{fused_specs,conv_specs}.go`, `const_hoist.go`, `exec_{fused,multidense,conv}.go`, `kernels/gomlx/{fused,conv_pool_bn}.cu`):**
+   - **4A**: Added zero-SMEM, zero-barrier warp-per-group `fused_layernorm_pre_silu_gate_group_{f32,f16,bf16}` (128-bit `uint4`/`float4` fast path for `group_size <= 512` + `gamma_is_f32` support) fusing all 7–8 ops of `RMSNormGatedGroup` (`norm_before_gate=false`) into 1 kernel (`-112` `ConvertDType`, `-56` `FusedActivation`, `-56` `Mul` per step).
+   - **4B**: Widened `MaxHalfMultiDenseSiblings` and `HalfMultiDenseArgs` / `FusedHalfMultiOut` from `4 → 6`, collapsing all 6 GDP projections (`v,k,q,z,b,a`) into 1 zero-copy launch (`FusedDense` calls/step `529 → 473`).
+   - **4C**: Unwrapped half-precision 1D depthwise `ConvGeneral` FP32 sandwiches (`BF16/F16 -> F32 -> Conv1D -> BF16/F16`) and fused `Conv1DDepthwiseSpec.Act` into `conv1d_depthwise[_vec*]_{f32,f64,f16,bf16}` (cutting 168-conv + SiLU prefill time `6.42 → 2.09 ms`, `3.07×` faster).
+   - GSM8K `--limit 5`: **Decode `79.0 → 81.6 tok/s`**, **Prefill `6,745.4 → 6,985.0 tok/s`**, `infer_wall=5.1 s`, `80.0% / 80.0%`.
+5. **Step 5 — Dynamic-Shape `RMSNormGatedGroup` Rewiring + Packed-SMEM/Factorized-Exp Solve & `cp.async` Double-Buffered BF16 Tensor-Core Linear Attention (`internal/passes/fuse_layernorm_residual.go`, `kernels/gomlx/{linear_attn,linear_attn_tc}.cu`):**
+   - **5A**: Allowed `DynamicDimensionSize` consumers on `gatedNode`/`unGrouped`/`wMul` in `FuseLayerNormResidual` Section 3b (rewiring them to `xSrc`) and used `ShapesMatchForBinaryFusion`, enabling all 56 `RMSNormGatedGroup` layers to fuse in dynamic-shape prefill too (`ConvertDType` prefill `2.65 → 0.59 ms`).
+   - **5B**: Packed strictly-lower `L` (upper triangle) and lower-triangular `T` (lower triangle) into a single `s_M[64][65]` matrix (`33.8 → 17.2 KiB` SMEM, `__launch_bounds__(256, 4)`), replaced `2,016` per-chunk `__expf` calls with shifted factorized `s_ep[row] * s_em[col]` (`128 __expf`s, exact overflow fallback), skipped upper-triangle global reads, and vectorized global I/O (`float4`/`uint2`).
+   - **5C**: Double-buffered `s_W[2][64][72]` with `cp.async.cg.shared.global` in `linear_attn_chunk_recur_out_tc_bf16_d64_vt16` to overlap `Attn[c]` behind `7a+7b` MMAs and `W_neg[c+1]` behind `7c` MMA, precomputed `s_eg`/`s_ed` once per chunk (`128` vs `2,048` `__expf`s), and packed BF16/FP16 output stores (`uint32_t`).
+   - Cut 56-layer `FusedLinearAttention` prefill **`32.84 → 27.03 ms`** (`586 → 482.7 µs/layer`, **`3.11×` faster** than baseline `84.13 ms`), lifting `swebench` 1024-tok warm prefill **`137.5 → 128.5 ms` (`7,967.6 tok/s`, `+58.5%`)** and GSM8K `--limit 5` prefill **`6,985.0 → 7,353.7 tok/s`**.
+6. **Step 6 — Cold-HBM `M=1` Half GEMV Dispatch Tuning & `FusedConv1DStep` `vec8` + 3-Input `Concatenate` Absorption (`exec_{fused,multidense}.go`, `internal/passes/fuse_conv1d_step.go`, `executable.go`, `kernels/gomlx/fused.cu`):**
+   - **6A**: Cold-HBM microbenchmarks (`>256 MB` slab rotation on RTX 5090) showed `k8_r1` wins on `MLP down_proj` (`12288×3072`: `49.74 → 46.09 µs`, `1,638 GB/s`) and `Adapter down` (`3072×256`: `2.57 → 2.36 µs`), `k4_r1` wins on `MLP up_proj` (`3072×12288`: `47.18 → 46.18 µs`, `1,635 GB/s`), `out_proj` (`3072×3072`), and `lm_head` (`477.45 → 473.45 µs`, `1,701 GB/s`), and `multi_k2` beats `multi_r2` on `GDP 6-way` (`TotalOut=14720`: `56.82 → 54.91 µs`, `1,647 GB/s`). Updated dispatch thresholds in `exec_fused.go` and `exec_multidense.go` (`-0.40 ms/tok` across 453 GEMVs).
+   - **6B**: Added 128-bit `uint4` (`vec8`) kernels `fused_conv1d_step_vec8_{bf16,f16}` and extended `FuseConv1DStep` to absorb single-consumer 2/3-input `Concatenate([v, k, q], axis=2)` inputs directly (`XConcatCount`), eliminating all 56 `Concatenate(v,k,q)` launches per token (`Concatenate` calls `168 → 112`).
+   - GSM8K `--limit 5`: **Decode `81.7 → 84.3 tok/s` (`+17.1%` vs baseline, ~91% of RTX 5090's 16 GB/tok HBM ceiling)**, **Prefill `7,429.6 tok/s` (`+51.9%`)**, `infer_wall = 4.9 s` (`-18.3%`), VRAM **`9,455 MiB` (`-234 MiB`)**, `80.0% / 80.0%`.
+
+#### Negative Experiments Documented & Reverted
+1. **SIMT register-resident `linear_attn_chunk_recur_d64_vt16` (`kernels/gomlx/linear_attn.cu`):** Fusing Steps `7a+7b+7c` with 1D SIMT thread tiling (`192 CTAs × 4 warps`) regressed Step 7 from `462 → 568 µs` because 8 FMAs per 9 SMEM loads left it LDS-throughput-bound at low warp occupancy. Replaced with `mma.sync` Tensor-Core `linear_attn_chunk_recur_out_tc[_bf16]_d64_vt16` and removed the dead SIMT kernel.
+2. **Single-CTA-per-head `linear_attn_chunk_recur_out_tc_d64_v32` (`96 CTAs`):** Keeping all `Dv = 32` columns in one CTA left 74 of 170 SMs idle and doubled per-CTA serial MMA work, regressing Steps 7+8+9 from `295 → 354 µs` vs `vt16` (`192 CTAs`). Reverted to `vt16`.
+3. **8-column-tile TF32 `linear_attn_chunk_recur_out_tc_d64_vt8` (`384 CTAs`) for `Dv = 32`:** Measured `298 µs` vs `vt16`'s `295 µs` — 4× redundant `w_neg`/`qk_attn` DRAM reads offset the occupancy gain (kept only for `Dv % 16 != 0 && Dv % 8 == 0` shapes).
+
+#### Step-by-Step Progression (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF`, BF16, `ollame` GSM8K `--limit 5`, RTX 5090)
+
+| Stage | GSM8K Strict / Flex | Prefill (tok/s) | Decode (tok/s) | Infer Wall | Peak VRAM | Key Change |
+|---|---:|---:|---:|---:|---:|---|
+| Baseline (`--limit 5`) | `80.0% / 80.0%` | `4,890.0` | `72.0` | `6.0 s` | `9,689 MiB` | Initial Dory2.0 baseline (`swebench` 1024-tok: `5,027.6 tok/s`) |
+| + Step 1 (`ActivationRelu2`) | `80.0% / 80.0%` | `4,996.6` | `72.7` | `5.9 s` | `9,689 MiB` | First-class `Relu2` across FusedDense/ElemVM/Conv/Quant |
+| + Step 2 (Const-Dense + AdaLN) | `80.0% / 80.0%` | `5,057.7` | `79.1` | `5.6 s` | `9,615 MiB` | Hoist 461 const `FusedDense` + pre-fold AdaLN `HasGammaScale` (`Add: 339→5`) |
+| + Step 3a (LA K-Share + TF32 TC) | `80.0% / 80.0%` | `6,230.1` | `79.0` | `5.6 s` | `9,519 MiB` | `12×` K-head sharing + parallel solve + TF32 TC `7+8+9` (`1,585→804 µs`) |
+| + Step 3b (LA BF16 TC + 1-seg) | `80.0% / 80.0%` | `6,745.4` | `79.0` | `5.6 s` | `9,455 MiB` | BF16 intermediates + `m16n8k16.bf16` + FP32 state `S` (`804→586 µs`) |
+| + Step 4 (RMSNormGrp + 6-way + Conv1D) | `80.0% / 80.0%` | `6,985.0` | `81.6` | `5.1 s` | `9,455 MiB` | `RMSNormGatedGroup` + 6-way `HalfMultiDense` + native BF16 Conv1D+SiLU |
+| + Step 5 (Dyn RMSNormGrp + LA `cp.async`) | `80.0% / 80.0%` | `7,353.7` | `81.7` | `5.0 s` | `9,455 MiB` | Dynamic prefill `RMSNormGatedGroup` + packed-SMEM solve + `cp.async` TC (`586→483 µs`, `swebench` `7,968 tok/s`) |
+| **+ Step 6 (GEMV Tune + Conv1DStep `vec8`+Concat3)** | **`80.0% / 80.0%`** | **`7,429.6`** | **`84.3`** | **`4.9 s`** | **`9,455 MiB`** | Cold-HBM `k8_r1`/`k4_r1`/`multi_k2` + `vec8` 3-input `FusedConv1DStep` (`+51.9%` prefill, `+17.1%` decode, `-234 MiB` VRAM) |
+| **Final `--limit 10` Verification** | **`80.0% / 80.0%`** | **`7,695.3`** | **`84.3`** | **`14.1 s`** | — | `1,051` eval tokens (`cached_toks=0`, greedy) |
+
+*(Verified with `CGO_ENABLED=0 go test ./...` and `go test -race ./...` in `compute-cuda`.)*
+
+### Follow-Up 45 (2026-12-27): NVIDIA Nemotron-Labs Dory2.0 4B Self-Speculative `loop_draft` Decoding (`M=2..8` Half GEMM & 6-Way Multi-Dense, `seqLen>=2` GQA Split-KV FA2, `FuseLinearAttnHistory`, Compact `Q`/`g` + Fused `beta`/`logDecay` Linear Attention, Multi-Step `FusedConv1DStep`)
+
+#### Baseline & Root-Cause Profiling (`hf-generate`, `-model nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF -draft loop_draft`, BF16, `draft_loops=1 → target_loops=4, block=4`, RTX 5090)
+Dory2.0's self-speculative `loop_draft` reuses 100% of target weights (`0` extra VRAM weights) to draft `3` tokens/round through `52` layers (`draft_loops=1`) in one fused CUDA Graph (`proposeExec` `[S=1, 1, 1]`, or `proposeCatchupExec` `[S=2, 1, 1]` when all 3 draft tokens were accepted in the prior round), then verifies all `4` tokens (`M=4`) in parallel through `124` effective layers (`verifyExec`) with history-buffered linear-attention states (`histRecState [4, 1, 96, 64, 32]`, `histConvState [1, 6, 11264]`) and scalar `commitIdx` rollback.
+
+Baseline measurements on RTX 5090 (`sm_120`, 170 SMs, CUDA 13.5):
+- **`dolly` (`-n 6 -warmup 1 -gen_tokens 128`, 5 warm)**: Prefill `2,133.91 tok/s` (`308.4 ms`), **Decode `93.06 tok/s`** (`3.34 tok/step`, `77.9%` acc, **`35.20 ms/step`**), Total `4.7 s`.
+- **`swebench` (`-n 4 -warmup 1 -gen_tokens 128`, 3 warm)**: Prefill `5,253.53 tok/s` (`536.6 ms`), **Decode `103.88 tok/s`** (`3.72 tok/step`, `90.6%` acc, **`35.88 ms/step`**), Total `4.2 s`.
+- **CUDA Graph debug (`GOMLX_CUDA_GRAPH_DEBUG=1`)**: All 3 graphs captured cleanly, but `verifyExec` had **`highWater = 182 MiB`** (`56 × 3 MiB` non-donatable `Stack` linear-state history buffers).
+- **Eager per-round op profile (`GOMLX_BACKEND=cuda:nograph`)**:
+  - **Target Verify (`M=4`, ~4,100 ops, `21.2 ms` eager)**:
+    1. `FusedDense` (`8.87 ms`) + `FusedMultiDense` (`5.19 ms`): `M=4` missed `fused_half_gemv_m1` and fell back to `cuBLASLt` + separate epilogues + 6 separate `cuBLAS` GEMMs per GDP layer (`85.0 µs` for 6-way `M=4` vs `56.5 µs` for `M=1`).
+    2. `56 × (Gather(histState) + 4× FusedLinearAttention(S=3) + 20× Slice + Concat(outs) + 4× Reshape + Stack(states))` (`~2.95 ms`, `168 MiB` arena VRAM, `756 MB` redundant state traffic).
+    3. `56 × (Gather(convHist) + Concat([v,k,q]) + Concat([state,x]) + Slice(newConvHist) + ConvGeneral + FusedMultiSlice)` (`1.15 ms`, 336 ops).
+    4. `15 × FusedScaledDotProductAttention` (`0.809 ms`, `54.0 µs/layer`): `useGQASplitKV` required `seqLen >= 5` while FlashDecoding `SplitKV` capped at `totalRows <= 64` (`24 × 4 = 96 > 64`), forcing 32-CTA single-pass `fused_sdpa_decode_gqa`.
+    5. `112 × CUDA.FusedElemVM` (`0.554 ms`) for GDP `beta = sigmoid(b)` & `logDecay = -exp(A_log) * softplus(a + dt_bias)`, plus `112 × Concatenate` (`0.392 ms`) for zero-padded `qVirtual`/`logDecayVirtual`.
+  - **Draft `propose` / `proposeCatchup` (`S=1,1,1` / `S=2,1,1`, `2,637–2,808` ops)**: `M=2` Catchup fell back to `cuBLAS` (`+1.69 ms` over `M=1`) and `S=6` uncoalesced linear attention; `138 × Concatenate` (`0.482 ms`) zero-padded `Q`/`g`; `138 × CUDA.FusedElemVM` (`0.656 ms`) computed `beta`/`logDecay`; `46 × Gather` (`0.325 ms`) extracted `histRecState`/`histConvState`.
+
+#### Optimizations Implemented
+1. **Step 1 — Lower GQA-Packed Split-KV FA2 Threshold to `seqLen >= 2` (`exec_fused.go`, `graph_arena.go`):**
+   - Enabled `sdpa_fa2_gqa_splitkv_*` for half-precision `seqLen >= 2` and `Float32` `seqLen >= 2` when `totalRows > 64` (preserving full FP32 FlashDecoding precision for small `Float32` `totalRows <= 64`).
+   - Cut Verify SDPA **`0.809 → 0.242 ms`** (`54.0 → 16.1 µs/layer`, **`3.34×`**) and Draft Catchup SDPA **`0.435 → 0.217 ms`** (`2.0×`).
+   - Benchmarks: `dolly` `93.06 → 94.63 tok/s` (`35.20 → 34.82 ms/step`); `swebench` `35.88 → 34.84 ms/step` (`-1.04 ms/step`).
+2. **Step 2 — Pure-PTX 128-Bit Small-Batch (`M = 2..8`) Half (`BF16`/`FP16`) GEMM & Zero-Copy 6-Way Multi-Dense (`kernels/gomlx/fused.cu`, `exec_fused.go`, `exec_multidense.go`):**
+   - Added `fused_half_gemm_small_m_{k2,k4,k8,r1}_{f16,bf16}` and 6-way zero-copy `fused_half_gemm_small_m_multi_k2_{f16,bf16}` (specialized 2× K-unrolled `M==4` & `M==2` paths + generic `M<=8` loop, streaming weights once via 128-bit `uint4`, fusing `bias + col_scale + residual + activation + mul_gate` in registers, parallel `tid < M` epilogue/store).
+   - Eliminated the entire `M=2`/`M=4` penalty over `M=1`: GDP 6-way `M=4` dropped **`85.0 → 57.1 µs`** (`1,584 GB/s`, matching `M=1`'s `57.2 µs`!), MLP `12288` hit `49.1 µs` (`1,538 GB/s`), and `lm_head` `M=4` hit `478.8 µs` (`1,681 GB/s`, 93.8% of RTX 5090 theoretical HBM peak!).
+   - Benchmarks: `dolly` **`94.63 → 104.88 tok/s`** (`34.82 → 31.42 ms/step`); `swebench` **`103.00 → 113.97 tok/s`** (`34.84 → 31.20 ms/step`, **`-4.68 ms/step`** vs baseline).
+3. **Step 3 — `FuseLinearAttnHistory` Pass (Priority 64) & Register-Resident Snapshot Kernel (`internal/passes/{passes,fuse_linear_attn_history,fuse_elem_vm,fuse_elem_vm_reduce,fuse_sibling_slices}.go`, `kernels/gomlx/linear_attn.cu`, `ops_{fused,shape}.go`, `exec_{linear_attn,cudagraph,while_graph,graph_fork}.go`, `executable.go`, `builder.go`, `const_hoist.go`, `graph_arena.go`, `profile.go`):**
+   - Collapsed each layer's speculative verification chain (`optional Gather(histRecState, commitIdx) + H × FusedLinearAttention(S=m) + Slice(last sub-step) + Concat(outs, 1) + Stack(states, 0)`) into one `fused_linear_attn_decode_snapshots_d{32,64,128,256}` launch that loads the starting state once into registers, writes all `H` post-token snapshots safely in-place (`init == final` donated history reuse), and skips `Q` loads & output reductions on intermediate sub-steps (`keep_last_substep`).
+   - All 56 Verify GDP layers fused (`~2.95 → 0.922 ms`, ops **`~4,100 → 1,943`**), slashing Verify CUDA Graph arena **`182 → 9 MiB` (`20×` reduction)**!
+   - Benchmarks: `dolly` **`104.88 → 108.20 tok/s`** (`31.42 → 30.33 ms/step`); `swebench` **`113.97 → 117.45 tok/s`** (`31.20 → 29.63 ms/step`).
+4. **Step 4 — Coalesced `S <= 32` Linear Attention + Compact Zero-Padded `Q`/`g` & Draft `Gather(histState, commitIdx)` Absorption (`internal/passes/{passes,fuse_linear_attn_history}.go`, `kernels/gomlx/linear_attn.cu`, `exec_linear_attn.go`, `executable.go`, `graph_arena.go`):**
+   - Raised `canCoalescedDecode` from `S <= 4` to `S <= 32` (covering Draft Catchup `S=6` and short prefill), peeled zero-padded GDP `Concat([zeros, qReal])` and `Concat([gReal, zeros])` in both `FuseLinearAttnHistory` and standalone coalesced `FusedLinearAttention` (eliminating `112` Verify + `138` Draft `Concatenate` launches and skipping `expf(0)` + `Q` loads/reductions on 2/3 of sub-steps), and absorbed upstream axis-0 scalar `Gather(histState, commitIdx)` in standalone `FusedLinearAttention` (`-23` Draft `Gather`s).
+   - Eager GPU time dropped `-0.706 ms` in Draft (`19.72 → 19.02 ms`) and `-0.467 ms` in Verify (`16.23 → 15.77 ms`).
+   - Benchmarks: `dolly` **`108.20 → 110.64 tok/s`** (`29.75 ms/step`); `swebench` **`117.45 → 119.05 tok/s`** (identical `86.1%` acc).
+5. **Step 5 — Multi-Step `FuseConv1DStep` (`S = 1..8`) with History `GatherAxis`, 3-Way Input Concat & 3-Way Output Split + Zero-Spill `K=4` Kernel (`internal/passes/fuse_conv1d_step.go`, `kernels/gomlx/fused.cu`, `exec_fused.go`, `executable.go`):**
+   - Extended `FuseConv1DStep` to match `S = 2..8` 1D depthwise `ConvGeneral`, upstream `GatherAxis(convHist, Add(Iota(K-1), commitIdx), 1)` (also eliminating 23 `Gather`s in Draft `propose`), 2/3-way input channel `Concatenate`, and 2/3-way output channel `Slice` split with in-place `convHist` donation (`Verify` ops `1,719 → 1,437`, zero `Concatenate`, zero `ConvGeneral`, zero `FusedMultiSlice`).
+   - **Step 5a (generic `raw_st[7]`/`raw_x[8]` multi-step kernel)**: Initial `fused_conv1d_step_multi_vec8_bf16` took `11.6 µs/layer` (`0.649 ms`) due to a `240 B/thread` `.local` stack spill from runtime-indexed arrays (`dolly` `111.41 tok/s`, `swebench` `119.94 tok/s`).
+   - **Step 5b (zero-spill `K=4` sliding-register `fused_conv1d_step_multi_vec8_k4_{f16,bf16}`, `64` threads/block)**: Replaced arrays with explicit register variables `t0, t1, t2` and single weight load per channel (`0` `.local` bytes in PTX), dropping Verify `FusedConv1DStep` `11.6 → 9.5 µs` (`0.649 → 0.531 ms`, vs `1.154 ms` unfused).
+   - Benchmarks: `dolly` **`110.64 → 112.51 tok/s`** (`29.68 ms/step`); `swebench` **`119.05 → 121.51 tok/s`** (`29.53 ms/step`).
+6. **Step 6 — Fused `beta = sigmoid(b_raw)` & `logDecay = scale * softplus(a_raw + bias)` inside Linear Attention Warp 2 (`internal/passes/{passes,fuse_linear_attn_history}.go`, `kernels/gomlx/linear_attn.cu`, `exec_linear_attn.go`):**
+   - Absorbed `beta = Logistic/Sigmoid(ConvertDType(b_raw))` and `logDecay = Mul(scale[Hv], Softplus(Add(ConvertDType(a_raw), bias[Hv])))` directly into warp 2 `lane == 0` of both `FusedLinearAttnHist` and coalesced `FusedLinearAttention` (`S <= 32`), overlapping scalar gate computation inside Warp 0/1's `K`/`Q` L2-norm shadow.
+   - Eliminated **`250` `CUDA.FusedElemVM` launches/round** (`Verify`: `118 → 6`, `0.634 → 0.058 ms`; `Draft`: `141 → 3`, `0.647 → 0.029 ms`), reducing total Verify ops to **`1,213`** (`834` real GPU launches, `79.1%` pure HBM-floor dense GEMMs) and also lifting non-speculative Dory2.0 decode (`84.3 → 86.9 tok/s`).
+   - Benchmarks: `dolly` **`112.51 → 114.69 tok/s` (`+23.2%` vs baseline, `29.11 ms/step`)**; `swebench` **`121.51 → 123.81 tok/s` (`+19.2%` vs baseline, `28.99 ms/step`, identical `86.3%` acc)**.
+
+#### Step-by-Step Progression (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF`, BF16, `hf-generate -draft loop_draft`, RTX 5090)
+
+| Stage | `dolly` Decode (`n=6`) | `dolly` ms/step | `swebench` Decode (`n=4`) | `swebench` ms/step | Verify Arena | Key Change |
+|---|---:|---:|---:|---:|---:|---|
+| Baseline (`loop_draft`) | `93.06 tok/s` | `35.20 ms` | `103.88 tok/s` | `35.88 ms` | `182 MiB` | Initial `loop_draft` speculative baseline (`~4,100` Verify ops) |
+| + Step 1 (FA2 Split-KV `S>=2`) | `94.63 tok/s` | `34.82 ms` | `103.00 tok/s` | `34.84 ms` | `182 MiB` | GQA Split-KV FA2 for `seqLen >= 2` (Verify SDPA `54.0→16.1 µs`) |
+| + Step 2 (`M=2..8` Half GEMM + Multi6) | `104.88 tok/s` | `31.42 ms` | `113.97 tok/s` | `31.20 ms` | `182 MiB` | Pure-PTX 128-bit `M=2..8` GEMM + 6-way Multi-Dense (`85→57 µs`, 88–94% HBM peak) |
+| + Step 3 (`FuseLinearAttnHistory`) | `108.20 tok/s` | `30.33 ms` | `117.45 tok/s` | `29.63 ms` | **`9 MiB`** | Single-launch register-resident `H`-token snapshot kernel + in-place donation (`-173 MiB` arena) |
+| + Step 4 (Compact `Q`/`g` + `S<=32` LA) | `110.64 tok/s` | `29.75 ms` | `119.05 tok/s` | `29.87 ms` | `9 MiB` | Coalesced `S<=32` + zero-pad `Q`/`g` & Draft `Gather` absorption (`-250` Concats, `-23` Gathers) |
+| + Step 5 (`FusedConv1DStep` Multi + `K=4`) | `112.51 tok/s` | `29.68 ms` | `121.51 tok/s` | `29.53 ms` | `9 MiB` | Multi-step `S=1..8` Conv1D + `GatherAxis` + 3-in/3-out split + zero-spill `K=4` (`11.6→9.5 µs`) |
+| **+ Step 6 (Fused `beta`/`logDecay` LA)** | **`114.69 tok/s`** | **`29.11 ms`** | **`123.81 tok/s`** | **`28.99 ms`** | **`9 MiB`** | Warp-2 fused `sigmoid`/`softplus` gates (`-250` `ElemVM`s; `1,213` Verify ops) |
+
+#### Final Verification (`dolly -n 11` / 10 warm & `swebench -n 6` / 5 warm, `gen_tokens=128`, RTX 5090)
+
+| Dataset | Mode | Prefill (tok/s) | Decode (tok/s) | Acceptance / tok-step | Step Latency | Speedup vs Non-Spec |
+|---|---|---:|---:|---:|---:|---:|
+| `dolly` (10 warm) | `-draft none` | `4,207.16` | `86.87` | — | `11.51 ms/tok` | `1.00×` |
+| `dolly` (10 warm) | **`-draft loop_draft`** | `2,361.25` | **`114.57`** | `78.4%` (`3.35 tok/step`) | **`28.98 ms/step`** | **`1.32×` (`+31.9%`)** |
+| `swebench` (5 warm) | `-draft none` | `8,270.43` | `86.54` | — | `11.56 ms/tok` | `1.00×` |
+| `swebench` (5 warm) | **`-draft loop_draft`** | `5,349.68` | **`128.21`** *(peak `137.60`)* | `90.5%` (`3.72 tok/step`) | **`29.02 ms/step`** | **`1.48×` (`+48.2%`)** |
+
+*(Verified with `CGO_ENABLED=0 go test ./...` and `go test -race ./...` in `compute-cuda`.)*
+
+---
+
+### Follow-Up 46 — Self-Speculative `loop_draft` Round 2: NVFP4 AdaLN Constant-Hoist, `QuantFP4` Fused `colScale`/`residual` Epilogue, & Dynamic Confidence Optimizations
+
+#### 1. Step 1 — NVFP4 `OpTypeFusedQuantizedDense` Constant-Hoisting + `QuantFP4` `colScale`/`residual` Fast Paths (`internal/passes/passes.go`, `kernels/gomlx/quant.cu`, `internal/ptx/gen_quant.ptx`, `exec_quant.go`, `dory2_opt_test.go`)
+
+- **Diagnosis (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4`, RTX 5090)**:
+  - In `Dory2.0-4B-NVFP4`, AdaLN conditioning heads (`loop_conditioning.{beta_head,gate_head,adapter_gate}`) are `QuantFP4` (`OpTypeFusedQuantizedDense`). Because `IsPureConstExprOp` included `OpTypeFusedDense` but omitted `OpTypeFusedQuantizedDense`, ~220 constant AdaLN projections ran on every decode/draft/verify step and blocked downstream epilogue fusion (`380` unfused `Add`s = `1.59 ms` and `90` `Mul`s = `0.29 ms` in Verify alone).
+  - Worse, in `exec_quant.go`, `!hasScaleOrRes` (`colScaleIdx >= 0 || residualIdx >= 0`) bypassed both `tryExecFP4M1InContext` (`M=1`) and `tryExecFP4FP8TensorCoreInContext` (`M>=2`), forcing FP4 layers with fused `branchGate`/`residual` (`mlp/down_proj`) into `execLinearNF4DequantGemmInContext` (dequantizing the FP4 weights to BF16 in VRAM + cuBLASLt).
+- **Changes**:
+  - Added `compute.OpTypeFusedQuantizedDense` to `passes.IsPureConstExprOp`.
+  - Extended `quant_fp4_m1[_row4|_vec16_r2|_vec16_row4]_{f16,bf16,f32}` with optional in-register `col_scale` + `residual` epilogue pointers (race-free when `out == residual` via in-place donation).
+  - Enabled `tryExecFP4FP8TensorCoreInContext` / `tryExecFP4TensorCoreInContext` (`M >= 2`) when `hasScaleOrRes` is true, applying `launchScaleResInContext` / `Add` in-place (with a tiny `[M, N]` scratch buffer only when `out` aliases `residual`) instead of dequantizing FP4 weights.
+- **Negative Experiment Reverted**:
+  - Implemented zero-spill 128-bit SIMT `quant_fp4_small_m_vec16[_row4|_multi]_{f16,bf16,f32}` kernels for `M in 2..8`. Even with zero `.local` spills, scalar SIMT FMAs across `M=4..8` were compute-bound relative to `tryExecFP4FP8TensorCoreInContext` (`mma.sync.m16n8k32` FP8 Tensor Cores): SWE-bench `conf=0.50 max=8` dropped from `152.41 → 121.33 tok/s` (`27.4 → 33.7 ms/step`), and Dolly `block=4` step latency regressed `22.1 → 23.9 ms/step`. Reverted immediately and kept the FP4-FP8 Tensor Core path for `M >= 2`.
+- **Step 1 Results (`Dory2.0-4B-NVFP4`, RTX 5090, `gen_tokens=128`, warm examples)**:
+
+| Workload (`NVFP4`) | Baseline | **Step 1 (Const-Hoist + FP4 Epilogue)** | Delta |
+| --- | ---: | ---: | ---: |
+| Dolly `-draft=none` (`5` warm) | `105.85 tok/s` (Prefill `3,674`) | **`120.80 tok/s`** (Prefill **`3,928`**) | **`+14.1%` decode (`+6.9%` prefill)** |
+| Dolly `-draft=loop_draft -draft_block 4` (`5` warm) | `134.92 tok/s` (`24.3 ms/step`, Prefill `2,004`) | **`137.14 tok/s`** (**`21.4 ms/step`**, Prefill **`2,207`**) | **`-12.0%` step latency (`+10.1%` prefill)** |
+| SWE-bench `-draft=loop_draft -draft_block 4` (`3` warm) | `137.96 tok/s` (`3.41 tok/step`, `24.7 ms/step`) | **`155.13 tok/s`** (`3.41 tok/step`, **`22.0 ms/step`**) | **`+12.4%` decode (exact `80.2%` acc)** |
+| SWE-bench `-draft=loop_draft -draft_confidence 0.50 -draft_block 8` (`3` warm) | `138.76 tok/s` (`31.5 ms/step`) | **`152.93 tok/s`** (**`27.3 ms/step`**) | **`+10.2%` decode (`-13.3%` step latency)** |
+
+#### 2. Step 2 — Zero-Spill Vectorized `ReduceSum(Exp(Sub(x, scalar)))` + Single Packed D2H Sync in `LoopDrafter` (`compute-cuda`: `kernels/gomlx/elem_vm_reduce.cu`, `internal/ptx/gen_elem_vm_reduce.ptx`, `exec_elem_vm.go`, `dory2_opt_test.go`; `gomlx`: `ml/zoo/transformer/loop_drafter.go`)
+
+- **Diagnosis**:
+  - `LoopDrafter`'s `argMaxAndConfidence` cast the full `131,072`-vocab BF16 logits to FP32, ran both `ArgMax` and `ReduceMax` over all 131K floats, evaluated `ReduceSum(Exp(Sub(logitsF32, maxLogit)))` via the generic `fused_elem_vm_reduce_all_f32` bytecode interpreter (`96 B/thread` `.local` register-file spills), and performed 2 separate D2H `CopyFlatData` syncs per dynamic draft step (`pred` + `conf`).
+- **Changes**:
+  - Added zero-spill 128-bit vectorized `fused_reduce_sum_exp_sub_{f32,bf16,f16}` kernels in `elem_vm_reduce.cu` and `matchReduceSumExpSub` dispatch in `exec_elem_vm.go` (reading raw BF16/F16/F32 logits directly without materializing an FP32 intermediate; steady-state `~2.7 µs/call` on 131K BF16 vocab).
+  - Updated `argMaxAndConfidence` in `gomlx/ml/zoo/transformer/loop_drafter.go` to run `ArgMax` on raw logits, replace `ReduceMax` with a single-element `Gather(logits1D, pred)`, and pack `(pred, Bitcast(conf, Int32))` into a single `[2]Int32` output tensor (halving host syncs per dynamic step from 2 → 1).
+- **Step 2 Results (RTX 5090, `gen_tokens=128`, warm examples)**:
+  - Steady-state `Exp`+`ReduceSum` on `131,072` BF16 logits: **`~2.7 µs/call`**, `ReduceMax` calls: **`21 → 0`**, D2H syncs/draft step: **`2 → 1`**.
+  - BF16 Dolly `conf=0.50 max=8`: `107.81 → 108.00 tok/s`; BF16 SWE-bench `conf=0.35 max=8`: `133.65 → 133.85 tok/s`; NVFP4 SWE-bench `conf=0.50 max=8`: `152.93 → 152.94 tok/s`.
+
+#### 3. Step 3 — Bucketed Verify (`M = 2, 4, 6, 8`) for Dynamic Confidence (`gomlx`: `ml/layers/attention/linear/gdp.go`, `gdp_test.go`; `compute-cuda`: `kernels/gomlx/linear_attn.cu`, `internal/ptx/gen_linear_attn.ptx`, `exec_linear_attn.go`, `internal/passes/{fuse_conv1d_step,fuse_linear_attn_history}.go`, `executable.go`, `dory2_opt_test.go`; `go-huggingface`: `benchmarks/generate/draft.go`)
+
+- **Diagnosis**:
+  - In dynamic-confidence mode (`max_block=8`), Target Verify always padded every short candidate block (e.g. `actualBlock = 2..4` on Dolly where average committed length is `3.83 tok/step`) all the way to `M = 8`, wasting `~3.3 ms/round` on unused BF16/NVFP4 verify tokens (`24` vs `12` sequential Householder steps + larger GEMMs).
+- **Changes**:
+  - **`gomlx/ml/layers/attention/linear/gdp.go`**: Relaxed `WithStateCommitIdx` from `seqDim == historySlots` to `2 <= seqDim <= historySlots`. When `seqDim < historySlots`, `newConvState` and `newRecurrentState` update the leading prefix `[0..seqDim-1]` of the fixed-size history buffers via zero-offset `DynamicUpdateSlice` so history buffer shapes stay invariant across all verify buckets.
+  - **`compute-cuda`**:
+    - Extended `FuseConv1DStep` (`B == 1`) and `FuseLinearAttnHistory` to absorb single-consumer zero-offset trailing `DynamicUpdateSlice` nodes directly into `NewStateOutID` (zero extra kernels, in-place donated updates, plus `MemcpyDtoDAsync` tail preservation when non-donated in `executable.go`).
+    - Packed full `hist_slots = initBuf.shape.Dimensions[0]` into upper bits `16..31` of `flags` in `fused_linear_attn_decode_snapshots_impl` (`linear_attn.cu` / `exec_linear_attn.go`) so `commitIdx` clamps against `hist_slots` rather than `num_tokens` (preventing truncation when e.g. an `M=8` round commits 7 tokens with `commitIdx=6` and the next round runs bucket `M=4`).
+  - **`go-huggingface/benchmarks/generate/draft.go`**: Added `verifyBlockBucket(actualBlock, maxBlock)` rounding variable-length dynamic blocks to even buckets (`2, 4, 6, 8`), keeping `0–3 MiB` CUDA Graph arena per bucket and `7` compiled graphs total (`265–366 ms` JIT compile).
+- **Step 3 Results (RTX 5090, `gen_tokens=128`, warm examples)**:
+
+| Workload (`-draft=loop_draft`) | Before Step 3 | **After Step 3 (Bucketed Verify)** | Delta |
+| --- | ---: | ---: | ---: |
+| BF16 Dolly `conf=0.50 max=8` (`5` warm) | `108.00 tok/s` | **`114.09 tok/s`** | **`+5.6%`** (`+5.8%` vs baseline) |
+| BF16 SWE-bench `conf=0.35 max=8` (`3` warm) | `133.85 tok/s` | **`135.50 tok/s`** | **`+1.2%`** (`+1.4%` vs baseline) |
+| NVFP4 SWE-bench `conf=0.50 max=8` (`3` warm) | `152.94 tok/s` | **`160.15 tok/s`** | **`+4.7%`** (**`+15.4%`** vs baseline `138.76`) |
+| NVFP4 Dolly `conf=0.50 max=8` (`5` warm) | — | **`141.50 tok/s`** | **`+4.9%`** vs baseline `block=4` (`134.92`) |
+
+#### 4. Step 4 — In-Place Dynamic History-Slot Write Fusion in `FusedLinearAttention` & `FusedConv1DStep` (plus `minDraft=2` Burst Analysis) (`compute-cuda`: `kernels/gomlx/{linear_attn,fused}.cu`, `internal/ptx/gen_{linear_attn,fused}.ptx`, `internal/passes/{passes,fuse_linear_attn_history,fuse_conv1d_step}.go`, `exec_{linear_attn,fused}.go`, `executable.go`, `graph_arena.go`, `dory2_opt_test.go`; `gomlx`: `ml/zoo/transformer/loop_drafter.go`)
+
+- **Diagnosis**:
+  - Profiling dynamic-confidence drafting after Step 3 (`GOMLX_OP_PROFILE=20`, `GOMLX_CUDA_GRAPH_DEBUG=1`) revealed two major overheads:
+    1. `LoopDrafter`'s `step0`/`stepNext` dynamic draft graphs had a `19 MiB` CUDA Graph arena (`24 × 768 KiB` temporary `finalState` buffers) and executed **48 `DynamicUpdateSlice` kernels per draft step** (`24` copying `18.4 MB` of recurrent state into `hist[writeSlot]` + `24` copying conv frames into `convHist[writeOff]`), accounting for `4,800` `DynamicUpdateSlice` calls (`28.61 ms`, `4.1%` of total GPU time).
+    2. In Step 3, advancing `leadID` to `dusCand.ID` when `dusCand` was emitted after layer consumers caused `FuseConv1DStep` to bail out on `step0`, leaving `Mul` at `12.68 ms`.
+  - Meanwhile, measuring fused `block=4` (`114.57 tok/s`, `29.03 ms/step`) vs `conf=0.0001 block=4` (`114.26 tok/s`, `28.80 ms/step`) proved that the host roundtrip overhead of 2 extra `model.Exec.Call` steps per round is **`< 0.08 ms/round` (`< 0.3%`)** once Step 2 + Step 4a are in place. Therefore forcing a `minDraft = 2` burst (which wastes a `2.9 ms` draft step on the `~13%` of Dolly rounds with `conf0 < 0.50`, costing `+0.38 ms/round`) would be net negative and was intentionally skipped.
+- **Changes**:
+  - **`compute-cuda`**:
+    - Extended `FuseLinearAttnHistory` Phase 2 (`FusedLinearAttentionParams.{HasOutHistWrite,OutHistNodeID,OutHistWriteIdx}`) and `fused_linear_attn_decode_d{32,64,128,256}` (`write_slot_ptr`, `gate_flags` bits `6..7`) to absorb `ExpandDims(proj1, 0) -> DynamicUpdateSlice(histRecState, ..., [writeSlot, 0, 0, 0, 0])` and write `final_state` directly into donated `histRecState[writeSlot]` in-place (with `MemcpyDtoDAsync` full-history preservation when non-donated).
+    - Extended `FuseConv1DStep` (`HasWriteOff`, `WriteOffInputIdx`) and `fused_conv1d_step_multi*` (`write_off_ptr`, `flags` bits `2..3`) to absorb chained `Slice(padded) -> [Slice(lastFrame)] -> DynamicUpdateSlice(convHist, ..., [0, writeOff, 0])` while keeping `leadID` anchored at the conv output so `step0` and `stepNext` both fuse cleanly.
+    - Updated `graph_arena.go` to ignore dead (`!cf.live[proj.id]`) multi-output projections.
+  - **`gomlx/ml/zoo/transformer/loop_drafter.go`**: Precomputed `convWriteIdx = AddScalar(writeSlot, padLen-1)` before `d.draftModel.Forward` in `buildDynamicStepGraph` so `convWriteIdx.ID < leadID` for all 24 linear layers.
+- **Step 4 Results (RTX 5090, `gen_tokens=128`, warm examples)**:
+  - Draft `step0` / `stepNext` CUDA Graph arena: **`19 MiB → 0 MiB`** (`-54 MiB` VRAM across draft graphs); `DynamicUpdateSlice` count cut **`-53.5%`** (`60.0 → 27.9/run`); `Mul` time `12.68 → 2.33 ms`.
+  - **BF16 Dolly `conf=0.50 max=8`**: `114.09 →` **`115.33 tok/s`** (`+1.1%`, `+7.0%` vs baseline `107.81`, exact `3.87 tok/step` & `81.4%` acc).
+  - **BF16 SWE-bench `conf=0.35 max=8`**: `135.50 →` **`136.58 tok/s`** (`+0.8%`, `+2.2%` vs baseline `133.65`, exact `6.32 tok/step` & `95.4%` acc).
+  - **NVFP4 SWE-bench `conf=0.50 max=8`**: `159.34 tok/s` (`2.4s`, `+14.8%` vs baseline `138.76`); **NVFP4 Dolly `conf=0.50 max=8`**: `141.41 tok/s`.
+
+#### 5. Step 5 — `generate.Generator` Variable-Length Bug Fix, On-Device Greedy `ArgMax` Verify Fast Path & Bucketed Verify (`gomlx`: `ml/zoo/transformer/generate/{generate,draft_decode,options}.go`, `ml/zoo/transformer/loop_drafter_test.go`)
+
+- **Diagnosis**:
+  - `Generator.Decode` (`draft_decode.go:399`) still had a stale `if len(candidateBlock) != blockSize` check that broke variable-length dynamic confidence in `Decode()` (only `Generate()` worked).
+  - Both `Decode()` and `Generate()` cast `[1, verifyLen, vocabSize]` verify logits to `Float32` and copied the full `2–4 MB` logits tensor D2H every verify round even under greedy decoding (`StrategyGreedy`), and padded short dynamic blocks to `maxBlock`.
+- **Changes**:
+  - Removed the stale `len(candidateBlock) != blockSize` error in `draft_decode.go`.
+  - Added `getDraftVerifyGreedyExec` computing `ArgMax(logits, -1, dtypes.Int32)` on-device (transferring `8–32 bytes` instead of `2–4 MB` per verify round) and verifying via `draft.VerifyGreedyPreds` / `draft.VerifyTeacherForcedPreds` in both `Decode()` and `Generate()`.
+  - Added `verifyBlockBucket(actualBlock, maxBlock)` (even buckets `2, 4, 6, ..., maxBlock`) to both `draft_decode.go` and `options.go`.
+  - Expanded `TestDory2LoopDrafterGreedyParity` to test `genDyn.Decode()` alongside `genDyn.Generate()` for `thresh ∈ {0.05, 0.99}` (verified across `go` and `cuda`).
+
+#### 6. Step 6 — Share Dory2.0's 14 Unconditioned Input Layers (`0..13`) Between Target Prefill and `LoopDrafter.Prefill` (`gomlx`: `ml/zoo/transformer/{dory2,loop_drafter,loop_drafter_test}.go`; `go-huggingface`: `benchmarks/generate/draft.go`)
+
+- **Diagnosis**:
+  - In Dory2.0-4B (`14` input + `24` recurrent + `14` output layers), the `14` input layers (`0..13`) have `cond == nil`, making both their output `inputH` (`[1, promptLen, 3072]`) and their post-prefill attention KV / linear conv+recurrent caches bit-for-bit identical between Target Prefill (`4` loops) and `LoopDrafter.Prefill` (`1` loop). Running full `LoopDrafter.Prefill` recomputed all `14` input layers (`26.9%` of draft prefill) from scratch.
+- **Changes**:
+  - **`gomlx/ml/zoo/transformer/dory2.go`**: Factored `forwardDory2FromInputH` out of `forwardDory2Layers` and added `forwardDory2FromInputHWithCache` and `dory2InputCacheScopes`.
+  - **`gomlx/ml/zoo/transformer/loop_drafter.go`**: Added `InputCaptureLayer()`, `CompilePrefillFromInputH`, and `PrefillFromInputH(backend, inputH, targetCache)`. Inside a single dynamic-shape on-device graph, seeds layers `0..nIn-1`'s caches from read-only `targetCache` into donated draft cache buffers via `DynamicUpdateSlice` (copying only slot `0` / first `padLen` conv frames for linear layers, zero host copies, no aliasing) and executes only the `38` recurrent + output layers from `inputH`.
+  - **`go-huggingface/benchmarks/generate/draft.go`**: Captures `loopDrafter.InputCaptureLayer()` during Target Prefill only (zero overhead during Verify) and calls `PrefillFromInputH` whenever `bucketLen == promptLen`.
+  - **`gomlx/ml/zoo/transformer/loop_drafter_test.go`**: Added parity test confirming `PrefillFromInputH` yields identical candidate blocks to full `Prefill` across `go` and `cuda`.
+- **Step 6 Results (RTX 5090, `gen_tokens=128`, warm examples)**:
+
+| Workload (`-draft=loop_draft`) | Prefill Before Step 6 | **Prefill After Step 6 (Shared Input Block)** | Delta (Exact Same Draft Acc/Steps) |
+| --- | ---: | ---: | ---: |
+| BF16 Dolly `conf=0.50 max=8` (`5` warm) | `357.7 ms` (`1,839.5 tok/s`) | **`306.2 ms` (`2,149.0 tok/s`)** | **`+16.8%` prefill (`-14.4%` TTFT)** |
+| BF16 SWE-bench `conf=0.35 max=8` (`3` warm) | `526.1 ms` (`5,358.3 tok/s`) | **`500.2 ms` (`5,635.6 tok/s`)** | **`+5.2%` prefill (`-25.9 ms` TTFT)** |
+| NVFP4 SWE-bench `conf=0.50 max=8` (`3` warm) | `623.3 ms` (`4,522.5 tok/s`) | **`579.3 ms` (`4,866.0 tok/s`)** | **`+7.6%` prefill (`-44.0 ms` TTFT)** |
+| NVFP4 Dolly `conf=0.50 max=8` (`5` warm) | `372.6 ms` (`1,766.0 tok/s`) | **`331.8 ms` (`1,983.3 tok/s`)** | **`+12.3%` prefill (`-40.8 ms` TTFT)** |
+
+#### Follow-Up 46 Cumulative Summary (`Dory2.0-4B`, RTX 5090 `sm_120`, `gen_tokens=128`, warm examples)
+
+| Workload | Baseline | **Final (Steps 1–6)** | Total Gain |
+| --- | ---: | ---: | ---: |
+| NVFP4 Dolly `-draft=none` | `105.85 tok/s` (Prefill `3,674`) | **`120.80 tok/s`** (Prefill **`3,928`**) | **`+14.1%` decode (`+6.9%` prefill)** |
+| NVFP4 SWE-bench `block=4` | `137.96 tok/s` | **`155.13 tok/s`** | **`+12.4%` decode** |
+| NVFP4 SWE-bench `conf=0.50 max=8` | `138.76 tok/s` (Prefill `4,524`) | **`159.25–160.15 tok/s`** (Prefill **`4,866`**) | **`+14.8–15.4%` decode (`+7.6%` prefill)** |
+| NVFP4 Dolly `conf=0.50 max=8` | `134.92 tok/s` (`block=4`, Prefill `2,004`) | **`140.89–141.50 tok/s`** (Prefill **`1,983–2,197`**) | **`+4.4–4.9%` decode (`+9.6%` `block=4` prefill)** |
+| BF16 Dolly `conf=0.50 max=8` | `107.81 tok/s` (Prefill `1,871`) | **`115.30 tok/s`** (Prefill **`2,149`**) | **`+6.9%` decode (`+14.9%` prefill)** |
+| BF16 SWE-bench `conf=0.35 max=8` | `133.65 tok/s` (Prefill `5,349`) | **`136.53 tok/s`** (Prefill **`5,636`**) | **`+2.2%` decode (`+5.4%` prefill)** |

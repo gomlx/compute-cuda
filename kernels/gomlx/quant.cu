@@ -62,6 +62,7 @@
 #define ACT_GELU         9U
 #define ACT_GELU_APPROX  10U
 #define ACT_SOFTPLUS     12U
+#define ACT_RELU2        13U
 
 // ActivationParamKind matching shapeinference.ActivationParamKind.
 #define ACT_PARAM_NONE          0U
@@ -218,6 +219,7 @@ __device__ __forceinline__ float q_apply_act(float x, uint32_t act) {
             return 0.5f * x * (1.0f + tanhf(inner));
         }
         case ACT_SOFTPLUS:     return (x > 0.0f ? x : 0.0f) + log1pf(expf(-fabsf(x)));
+        case ACT_RELU2:        { float r = x > 0.0f ? x : 0.0f; return r * r; }
         default: return x;
     }
 }
@@ -3553,6 +3555,8 @@ extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_##SUFFIX(     
     const uint8_t* __restrict__ w,                                                                          \
     const uint8_t* __restrict__ w_scale,                                                                    \
     const uint8_t* __restrict__ bias,                                                                       \
+    const uint8_t* __restrict__ col_scale,                                                                  \
+    const uint8_t* __restrict__ residual,                                                                   \
     uint8_t* __restrict__ out,                                                                              \
     QuantLinear4BitM1Spec spec                                                                              \
 ) {                                                                                                         \
@@ -3567,6 +3571,8 @@ extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_##SUFFIX(     
             x, w + n * w_row_bytes, w_scale, n * ws_row_stride, num_blk16, spec.ws_blk_shift, spec.ws_dt, lane); \
         if (lane == 0U) {                                                                                   \
             if (spec.has_bias) acc += load_any_f32(bias, n, spec.bias_dt);                                  \
+            if (col_scale != nullptr) acc *= load_any_f32(col_scale, n, spec.out_dt);                       \
+            if (residual != nullptr) acc += load_any_f32(residual, n, spec.out_dt);                         \
             if (spec.act_type != ACT_NONE) acc = q_apply_act(acc, spec.act_type);                           \
             store_float_elem(out, n, spec.out_dt, acc);                                                     \
         }                                                                                                   \
@@ -3577,6 +3583,8 @@ extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_row4_##SUFFIX(
     const uint8_t* __restrict__ w,                                                                          \
     const uint8_t* __restrict__ w_scale,                                                                    \
     const uint8_t* __restrict__ bias,                                                                       \
+    const uint8_t* __restrict__ col_scale,                                                                  \
+    const uint8_t* __restrict__ residual,                                                                   \
     uint8_t* __restrict__ out,                                                                              \
     QuantLinear4BitM1Spec spec                                                                              \
 ) {                                                                                                         \
@@ -3594,6 +3602,8 @@ extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_row4_##SUFFIX(
         if (threadIdx.x == 0U) {                                                                            \
             float total = (s_warp[0] + s_warp[1]) + (s_warp[2] + s_warp[3]);                                \
             if (spec.has_bias) total += load_any_f32(bias, n, spec.bias_dt);                                \
+            if (col_scale != nullptr) total *= load_any_f32(col_scale, n, spec.out_dt);                     \
+            if (residual != nullptr) total += load_any_f32(residual, n, spec.out_dt);                       \
             if (spec.act_type != ACT_NONE) total = q_apply_act(total, spec.act_type);                       \
             store_float_elem(out, n, spec.out_dt, total);                                                   \
         }                                                                                                   \
@@ -3605,6 +3615,8 @@ extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_vec16_r2_##SUF
     const uint8_t* __restrict__ w,                                                                          \
     const uint8_t* __restrict__ w_scale,                                                                    \
     const uint8_t* __restrict__ bias,                                                                       \
+    const uint8_t* __restrict__ col_scale,                                                                  \
+    const uint8_t* __restrict__ residual,                                                                   \
     uint8_t* __restrict__ out,                                                                              \
     QuantLinear4BitM1Spec spec                                                                              \
 ) {                                                                                                         \
@@ -3628,6 +3640,14 @@ extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_vec16_r2_##SUF
                     acc0 += load_any_f32(bias, n0, spec.bias_dt);                                           \
                     acc1 += load_any_f32(bias, n1, spec.bias_dt);                                           \
                 }                                                                                           \
+                if (col_scale != nullptr) {                                                                 \
+                    acc0 *= load_any_f32(col_scale, n0, spec.out_dt);                                       \
+                    acc1 *= load_any_f32(col_scale, n1, spec.out_dt);                                       \
+                }                                                                                           \
+                if (residual != nullptr) {                                                                  \
+                    acc0 += load_any_f32(residual, n0, spec.out_dt);                                        \
+                    acc1 += load_any_f32(residual, n1, spec.out_dt);                                        \
+                }                                                                                           \
                 if (spec.act_type != ACT_NONE) {                                                            \
                     acc0 = q_apply_act(acc0, spec.act_type);                                                \
                     acc1 = q_apply_act(acc1, spec.act_type);                                                \
@@ -3641,6 +3661,8 @@ extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_vec16_r2_##SUF
                 num_blk32, spec.ws_mode, spec.ws_blk_shift, spec.ws_dt, lane, 0U, 1U, lut);                 \
             if (lane == 0U) {                                                                               \
                 if (spec.has_bias) acc += load_any_f32(bias, n0, spec.bias_dt);                             \
+                if (col_scale != nullptr) acc *= load_any_f32(col_scale, n0, spec.out_dt);                  \
+                if (residual != nullptr) acc += load_any_f32(residual, n0, spec.out_dt);                    \
                 if (spec.act_type != ACT_NONE) acc = q_apply_act(acc, spec.act_type);                       \
                 store_float_elem(out, n0, spec.out_dt, acc);                                                \
             }                                                                                               \
@@ -3652,6 +3674,8 @@ extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_vec16_row4_##S
     const uint8_t* __restrict__ w,                                                                          \
     const uint8_t* __restrict__ w_scale,                                                                    \
     const uint8_t* __restrict__ bias,                                                                       \
+    const uint8_t* __restrict__ col_scale,                                                                  \
+    const uint8_t* __restrict__ residual,                                                                   \
     uint8_t* __restrict__ out,                                                                              \
     QuantLinear4BitM1Spec spec                                                                              \
 ) {                                                                                                         \
@@ -3671,6 +3695,8 @@ extern "C" __global__ __launch_bounds__(128, 6) void quant_fp4_m1_vec16_row4_##S
         if (threadIdx.x == 0U) {                                                                            \
             float total = (s_warp[0] + s_warp[1]) + (s_warp[2] + s_warp[3]);                                \
             if (spec.has_bias) total += load_any_f32(bias, n, spec.bias_dt);                                \
+            if (col_scale != nullptr) total *= load_any_f32(col_scale, n, spec.out_dt);                     \
+            if (residual != nullptr) total += load_any_f32(residual, n, spec.out_dt);                       \
             if (spec.act_type != ACT_NONE) total = q_apply_act(total, spec.act_type);                       \
             store_float_elem(out, n, spec.out_dt, total);                                                   \
         }                                                                                                   \

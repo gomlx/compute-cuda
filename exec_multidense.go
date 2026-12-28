@@ -379,7 +379,7 @@ func (b *Backend) prepareMergedWeightsLocked(cf *compiledFunc, deviceNum compute
 			}
 			wBufs[i] = wb
 		}
-		if !spec.IsGGML && spec.Layout == compute.DenseLayoutOutputsInput && count <= 4 &&
+		if !spec.IsGGML && spec.Layout == compute.DenseLayoutOutputsInput && count <= maxHalfMultiDenseSiblings &&
 			(wBufs[0].shape.DType == dtypes.Float16 || wBufs[0].shape.DType == dtypes.BFloat16) {
 			sameDT := true
 			for i := 1; i < count; i++ {
@@ -709,10 +709,10 @@ func (e *Executable) execFusedMultiDenseInContext(
 
 	dt := xBuf.shape.DType
 
-	// Single-kernel M=1 fused Multi-Output Half/BF16 GEMV fast path: writes directly into
-	// outBufs[0..count-1] with zero mergedBuf allocation, zero fused_split_multi launch,
-	// and zero merged weight copy when per-member weights are passed directly.
-	if !spec.IsGGML && !spec.IsFP4 && !spec.IsLinear4Bit && M == 1 && count <= 4 &&
+	// Single-kernel M=1..8 fused Multi-Output Half/BF16 GEMV/Small-M GEMM fast path: writes
+	// directly into outBufs[0..count-1] with zero mergedBuf allocation, zero fused_split_multi
+	// launch, and zero merged weight copy when per-member weights are passed directly.
+	if !spec.IsGGML && !spec.IsFP4 && !spec.IsLinear4Bit && M >= 1 && M <= 8 && count <= maxHalfMultiDenseSiblings &&
 		(dt == dtypes.Float16 || dt == dtypes.BFloat16) &&
 		K%8 == 0 && spec.TotalOut > 0 {
 		xPtr, xErr := xBuf.devicePtrLocked()
@@ -775,23 +775,40 @@ func (e *Executable) execFusedMultiDenseInContext(
 					suffix = "f16"
 				}
 				kVec := uint64(K / 8)
-				var kname string
-				var gridX, blockDim uint32
-				if kVec >= 128 && spec.TotalOut <= 8192 {
-					kname = "fused_half_gemv_m1_multi_k2_" + suffix
-					gridX = uint32(spec.TotalOut)
-					blockDim = 64
-				} else {
-					kname = "fused_half_gemv_m1_multi_" + suffix
-					warpsNeeded := (uint64(spec.TotalOut) + 1) / 2
-					warpsPerBlock := uint32(4)
-					if warpsNeeded < 512 {
-						warpsPerBlock = 2
+				if M == 1 {
+					var kname string
+					var gridX, blockDim uint32
+					if kVec >= 128 && spec.TotalOut <= 32768 {
+						kname = "fused_half_gemv_m1_multi_k2_" + suffix
+						gridX = uint32(spec.TotalOut)
+						blockDim = 64
+					} else {
+						kname = "fused_half_gemv_m1_multi_" + suffix
+						warpsNeeded := (uint64(spec.TotalOut) + 1) / 2
+						warpsPerBlock := uint32(4)
+						if warpsNeeded < 512 {
+							warpsPerBlock = 2
+						}
+						gridX = uint32((warpsNeeded + uint64(warpsPerBlock) - 1) / uint64(warpsPerBlock))
+						blockDim = warpsPerBlock * 32
 					}
-					gridX = uint32((warpsNeeded + uint64(warpsPerBlock) - 1) / uint64(warpsPerBlock))
-					blockDim = warpsPerBlock * 32
+					fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
+					if err != nil {
+						return err
+					}
+					ka := arena.GetKernelArgs()
+					defer arena.PutKernelArgs(ka)
+					ka.PushUint64(uint64(xPtr))
+					arena.PushValue(ka, mo)
+					ka.PushUint64(uint64(spec.TotalOut))
+					ka.PushUint64(kVec)
+					err = e.backend.api.LaunchKernel(fn, gridX, 1, 1, blockDim, 1, 1, 0, stream, ka.ParamsPtr())
+					runtime.KeepAlive(ka)
+					return err
 				}
-				fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, kname)
+
+				// M in [2, 8] small-batch zero-copy Multi-Output Half/BF16 GEMM.
+				fn, err := e.backend.ptxReg.GetFunctionInContext(ptx.ModuleFused, "fused_half_gemm_small_m_multi_k2_"+suffix)
 				if err != nil {
 					return err
 				}
@@ -799,9 +816,10 @@ func (e *Executable) execFusedMultiDenseInContext(
 				defer arena.PutKernelArgs(ka)
 				ka.PushUint64(uint64(xPtr))
 				arena.PushValue(ka, mo)
+				ka.PushUint64(uint64(M))
 				ka.PushUint64(uint64(spec.TotalOut))
 				ka.PushUint64(kVec)
-				err = e.backend.api.LaunchKernel(fn, gridX, 1, 1, blockDim, 1, 1, 0, stream, ka.ParamsPtr())
+				err = e.backend.api.LaunchKernel(fn, uint32(spec.TotalOut), 1, 1, 64, 1, 1, 0, stream, ka.ParamsPtr())
 				runtime.KeepAlive(ka)
 				return err
 			}
